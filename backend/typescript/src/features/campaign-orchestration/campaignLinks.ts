@@ -28,7 +28,7 @@ import { declareCollection } from '../../host/dataCatalog.js';
 import { createLogger } from '../../observability/logger.js';
 import { onProductDeleted } from '../commerce/productLifecycleSeam.js';
 import { getProduct } from '../commerce/commerceService.js';
-import { getAsset } from '../media/mediaService.js';
+import { readAssetAs } from '../media/mediaService.js';
 import { listSendsForMarketingCampaign } from '../email/emailService.js';
 import { listPlansForCampaign } from '../campaign-studio/planLinks.js';
 import { listAssets as listOpsAssets } from '../campaign-ops/assetService.js';
@@ -137,7 +137,9 @@ type LinkState = 'linked' | 'missing';
 export interface CampaignLinks {
   products: LinkSection<{ productId: string; role: CampaignProductRef['role']; state: LinkState; name?: string }>;
   project: LinkSection<{ projectId: string }>;
-  assets: LinkSection<{ assetId: string; state: LinkState; name?: string }>;
+  /** `unavailable`: deleted, or a private project's file this reader cannot open. One answer
+   *  for both, so it never says which. */
+  assets: LinkSection<{ assetId: string; state: 'linked' | 'unavailable'; name?: string }>;
   runs: LinkSection<Pick<CampaignRunIndexRow, 'runId' | 'workflowId' | 'startedAt' | 'role' | 'forkOf' | 'parentRunId'>>;
   /** ADR 0941 P2 — the children that point up at the campaign. */
   emailSends: LinkSection<{ sendId: string; status: string; templateId: string; legacy?: true }>;
@@ -162,9 +164,10 @@ async function section<T>(name: string, campaignId: string, enabled: boolean, re
  * Read every link of a campaign through its owner. The caller has checked
  * `workspace:read` on the campaign's org; every owner read is scoped to that
  * org, and only display fields leave this function (never product cost,
- * inventory or download tokens).
+ * inventory or download tokens). `subject` is the reader: a private project's file is
+ * named only to someone who can open it (ADR 1211 D5.1).
  */
-export async function readCampaignLinks(campaign: MarketingCampaign, isEnabled: (featureId: string) => Promise<boolean>): Promise<CampaignLinks> {
+export async function readCampaignLinks(campaign: MarketingCampaign, isEnabled: (featureId: string) => Promise<boolean>, subject: string | undefined): Promise<CampaignLinks> {
   const { tenantId, orgId, id } = campaign;
   const [commerceOn, emailOn, plansOn, opsOn] = await Promise.all([
     isEnabled('commerce'), isEnabled('email'), isEnabled('campaign-studio'), isEnabled('campaign-ops'),
@@ -181,8 +184,8 @@ export async function readCampaignLinks(campaign: MarketingCampaign, isEnabled: 
     }),
     // Media is always on (ADR 0027).
     section('assets', id, true, async () => Promise.all((campaign.assetIds ?? []).slice(0, LINKS_ASSET_LIMIT).map(async (assetId) => {
-      const a = await getAsset(tenantId, orgId, assetId);
-      return a ? { assetId, state: 'linked' as const, name: a.name } : { assetId, state: 'missing' as const };
+      const a = await readAssetAs(tenantId, orgId, assetId, subject);
+      return a ? { assetId, state: 'linked' as const, name: a.name } : { assetId, state: 'unavailable' as const };
     }))),
     section('runs', id, true, async () => (await listCampaignRuns(tenantId, id)).slice(0, LINKS_RUN_LIMIT).map((r) => ({
       runId: r.runId, workflowId: r.workflowId, startedAt: r.startedAt,

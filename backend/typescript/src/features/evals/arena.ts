@@ -53,7 +53,7 @@ export interface ArenaMatch {
 
 const matches = new DurableCollection<ArenaMatch>('evals:arena-match', (m) => m.matchId, undefined, (m) => m.tenantId);
 declareCollection('evals:arena-match', { // ADR 1169 P2
-  owner: 'evals', description: 'One arena verdict between two runs that answered the same prompts: the attributed models and providers, the two run ids, the winner and the rating user', tenantKey: 'indexed', pii: ['raterSubject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the verdict ledger the standings are fitted over; no age-out is registered' }, references: [{ field: 'runIdA', target: 'run', onDelete: 'keep' }, { field: 'runIdB', target: 'run', onDelete: 'keep' }],
+  owner: 'evals', description: 'One arena verdict between two runs that answered the same prompts: the attributed models and providers, the two run ids, the winner and the rating user', tenantKey: 'indexed', pii: ['raterSubject'], erasure: 'eraser', eraser: 'eraseArenaRaterSubject', retention: { kind: 'permanent', reason: 'the verdict ledger the standings are fitted over; no age-out is registered' }, references: [{ field: 'runIdA', target: 'run', onDelete: 'keep' }, { field: 'runIdB', target: 'run', onDelete: 'keep' }],
 });
 
 /** EVC-2 — one rater's verdicts involving any single model are capped (either

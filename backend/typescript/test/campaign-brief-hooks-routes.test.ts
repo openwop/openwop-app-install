@@ -48,6 +48,7 @@ afterAll(async () => { await new Promise<void>((res) => server.close(() => res()
 
 /** The response bodies this file reads (each route fills a subset). */
 interface Body {
+  results?: Array<{ ok: boolean; id?: string; status?: string; reason?: string }>;
   angles?: AdAngle[]; hooks?: Hook[]; hook?: Hook; packs?: TargetingPack[]; brief?: CampaignBrief;
   user?: { userId: string }; details?: { citingAngleIds?: string[]; citingPlatforms?: string[] };
 }
@@ -145,6 +146,70 @@ describe('hook-bank routes', () => {
     expect((await stranger.post('/host/openwop-app/test/login', { email: uniqEmail(), tenantId: TENANT })).status).toBe(201);
     expect((await stranger.get(`${CB}/hooks?orgId=${orgId}`)).status).toBe(404);
     expect((await stranger.post(`${CB}/hooks/${emitted[0].id}/promote`, { orgId, status: 'tested' })).status).toBe(404);
+  });
+});
+
+describe('ADR-1347 D1/D2 — verdicts on lines', () => {
+  const verdicts = (c: Client, orgId: string, items: unknown): Promise<Res> => c.post(`${CB}/orgs/${orgId}/hooks/verdicts`, { items });
+
+  it('rejects several at once, one result per item; a reconsidered line is a candidate that remembers it was rejected', async () => {
+    const { owner, orgId } = await ownerWithBrief();
+    const { emitted } = await emitCandidateHooks(TENANT, orgId, 'angle-1', [{ text: 'World-class picking', format: 'headline' }, { text: 'Proven opener', format: 'headline' }], 'test');
+    const [line, proven] = emitted;
+    expect((await owner.post(`${CB}/hooks/${proven!.id}/promote`, { orgId, status: 'tested' })).status).toBe(200);
+    const long = `Hello. ${'A long email body. '.repeat(40)}`;
+    const out = await verdicts(owner, orgId, [
+      { text: 'World-class  picking [src_2]', verdict: 'reject', reasonCode: 'sounds_generic', note: 'We never say world-class.' },
+      { text: long, format: 'email_sequence', verdict: 'reject', reasonCode: 'other' },
+      { text: 'No reason given', verdict: 'reject' },
+      { text: 'Not a listed reason', verdict: 'reject', reasonCode: 'ugly' },
+      { text: 'Proven opener', verdict: 'reject', reasonCode: 'off_brand' },
+      { text: 'Never seen', verdict: 'reconsider' },
+      { text: 'n', verdict: 'reject', reasonCode: 'other', note: 'x'.repeat(201) },
+      null,
+    ]);
+    expect(out.status, JSON.stringify(out.body)).toBe(200);
+    expect(out.body.results!.map((r) => (r.ok ? r.status : r.reason))).toEqual(['rejected', 'rejected', 'invalid', 'invalid', 'not_allowed', 'not_found', 'too_long', 'invalid']);
+    expect(out.body.results![0]!.id).toBe(line!.id); // the same bank line: spacing, case and source markers do not make a new one
+
+    const rejected = (await owner.get(`${CB}/hooks?orgId=${orgId}&status=rejected`)).body.hooks!;
+    expect(rejected).toHaveLength(2);
+    expect(rejected.find((h) => h.id === line!.id)).toMatchObject({ createdBy: 'test', verdict: { reasonCode: 'sounds_generic', note: 'We never say world-class.' } });
+    const stored = rejected.find((h) => h.id !== line!.id)!;
+    expect([stored.text.length, stored.format]).toEqual([300, 'email_sequence']);
+
+    // A promotion is not a way round a rejection.
+    expect((await owner.post(`${CB}/hooks/${line!.id}/promote`, { orgId, status: 'tested' })).status).toBe(422);
+    expect((await verdicts(owner, orgId, [{ text: 'World-class picking', verdict: 'reconsider' }])).body.results).toEqual([{ ok: true, id: line!.id, status: 'candidate' }]);
+    const back = (await owner.get(`${CB}/hooks?orgId=${orgId}&status=candidate`)).body.hooks!.find((h) => h.id === line!.id)!;
+    expect(back.lastRejectedAt).toBeTruthy();
+    expect([back.verdict, back.decidedBy]).toEqual([undefined, undefined]);
+  });
+
+  it('ADR 1347 D4: a rejected line keeps the labels its draft was written for; a label of the wrong form refuses the item', async () => {
+    const { owner, orgId } = await ownerWithBrief();
+    const labels = { personaId: 'per:ops', buyerStage: 'problem_aware', pain: 'slow picking', tone: 'urgent' };
+    const out = await verdicts(owner, orgId, [
+      { text: 'Pick in half the time', verdict: 'reject', reasonCode: 'wrong_audience', labels },
+      { text: 'Unknown stage', verdict: 'reject', reasonCode: 'other', labels: { buyerStage: 'consideration' } },
+      { text: 'Extra key', verdict: 'reject', reasonCode: 'other', labels: { channel: 'sms' } },
+      { text: 'Long pain', verdict: 'reject', reasonCode: 'other', labels: { pain: 'x'.repeat(201) } },
+      { text: 'Bad id', verdict: 'reject', reasonCode: 'other', labels: { personaId: 'has space' } },
+    ]);
+    expect(out.body.results!.map((r) => (r.ok ? r.status : r.reason))).toEqual(['rejected', 'invalid', 'invalid', 'invalid', 'invalid']);
+    const rows = (await owner.get(`${CB}/hooks?orgId=${orgId}&status=rejected`)).body.hooks!;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ text: 'Pick in half the time', labels });
+  });
+
+  it('refuses a stranger, an empty batch and an oversized one, and writes nothing', async () => {
+    const { owner, orgId } = await ownerWithBrief();
+    const one = { text: 'Private line', verdict: 'reject', reasonCode: 'off_brand' };
+    const stranger = client();
+    expect((await stranger.post('/host/openwop-app/test/login', { email: uniqEmail(), tenantId: TENANT })).status).toBe(201);
+    expect((await verdicts(stranger, orgId, [one])).status).toBe(404);
+    for (const bad of [[], 'x', Array.from({ length: 101 }, () => one)]) expect((await verdicts(owner, orgId, bad)).status).toBe(422);
+    expect((await owner.get(`${CB}/hooks?orgId=${orgId}`)).body.hooks).toEqual([]);
   });
 });
 

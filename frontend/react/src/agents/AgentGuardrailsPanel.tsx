@@ -39,6 +39,7 @@ import { StateCard } from '../ui/StateCard.js';
 import { Field } from '../ui/Field.js';
 import { ShieldIcon, ZapIcon, LifeBuoyIcon, PlugIcon, ActivityIcon } from '../ui/icons/index.js';
 import { writeErrorMessage, useAgentWriteAccess } from './agentWriteAccess.js';
+import { announceProfileSaved, useProfileSaves } from './sharedAgentProfile.js';
 
 /** roster level → spec level (ADR 0101 — the backend re-derives this from
  *  `roster.autonomyLevel` on save; we send a consistent value for the type). */
@@ -126,7 +127,11 @@ export function AgentGuardrailsPanel({
   // ADR 0775 P3 (`ARUX-18`) — a viewer reads the guardrails; Add/Edit are offered only to writers.
   const canWrite = useAgentWriteAccess();
   const [profile, setProfile] = useState<AgentProfile | null>(null);
+  useProfileSaves(rosterId, setProfile);
   const [loading, setLoading] = useState(true);
+  // A failed read is not "no guardrails": saving from it would send every field empty.
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -136,12 +141,13 @@ export function AgentGuardrailsPanel({
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+    setLoadFailed(false);
     void getAgentProfile(rosterId)
       .then((p) => { if (!cancelled) { setProfile(p); setForm(toForm(p)); } })
-      .catch((err) => { if (!cancelled) setError(err instanceof Error ? err.message : String(err)); })
+      .catch(() => { if (!cancelled) setLoadFailed(true); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
-  }, [rosterId]);
+  }, [rosterId, attempt]);
 
   const set = <K extends keyof FormState>(key: K, value: FormState[K]): void =>
     setForm((f) => ({ ...f, [key]: value }));
@@ -179,15 +185,16 @@ export function AgentGuardrailsPanel({
         requiredConnections: parseList(form.requiredConnections),
         metrics: parseList(form.metrics),
         // Autonomy is owned by `roster.autonomyLevel`; the backend re-derives
-        // `specLevel`/`level` from it. We only carry the auto allowlist (and only
-        // when the agent is actually at `auto`).
+        // `specLevel`/`level` from it. The auto allowlist is sent whenever its field is
+        // shown (at `auto`), emptied as `[]` (clear); otherwise the server keeps it.
         autonomy: {
           specLevel: specLevelForLevel(autonomyLevel, profile?.autonomy.specLevel),
-          ...(isAuto && withinPolicyActions.length ? { withinPolicyActions } : {}),
+          ...(isAuto ? { withinPolicyActions } : {}),
         },
       };
-      const saved = await putAgentProfile(rosterId, input, { ifMatch: profile?.etag });
+      const saved = await putAgentProfile(rosterId, input, profile ? { ifMatch: profile.etag } : { createOnly: true });
       setProfile(saved);
+      announceProfileSaved(rosterId, profile, saved);
       setForm(toForm(saved));
       setEditing(false);
       setNotice(t('profileSaved'));
@@ -205,6 +212,17 @@ export function AgentGuardrailsPanel({
   };
 
   if (loading) return <StateCard title={t('profileLoading')} loading />;
+
+  if (loadFailed) {
+    return (
+      <StateCard
+        announce
+        icon={<ShieldIcon size={20} />}
+        title={t('guardrailsLoadFailed')}
+        action={<Button variant="secondary" onClick={() => setAttempt((n) => n + 1)}>{t('common:retry')}</Button>}
+      />
+    );
+  }
 
   if (!profile && !editing) {
     return (

@@ -46,7 +46,7 @@ import { reattributeSubjectActors, exportRowsNamingSubject } from '../../host/su
 import { describeStructureProblem, funnelStructureProblems } from './funnelStructure.js';
 
 const nowIso = (): string => new Date().toISOString();
-const MAX = { name: 200, slug: 80, stepName: 120, steps: 20, perOrg: 200, rulesPerStep: 10, utm: 200, variants: 4, variantKey: 40 } as const;
+const MAX = { name: 200, slug: 80, stepName: 120, steps: 20, perOrg: 200, rulesPerStep: 10, utm: 200, variants: 4, variantKey: 40, stepId: 100 } as const;
 
 export const FUNNEL_STEP_KINDS = ['landing', 'optin', 'sales', 'checkout', 'upsell', 'downsell', 'thankyou', 'webinar', 'application'] as const;
 /** ADR 0948 D4 — kinds whose routing outcome the SERVER derives (never the visitor). */
@@ -65,6 +65,9 @@ export interface FunnelStep {
   pageId: string;
   /** Optional operator label; defaults to the kind in UIs. */
   name?: string;
+  /** ADR 1281 (FUN-01) — where the flow editor drew this step (canvas units).
+   *  Layout only: routing never reads it. Kept when a writer omits it. */
+  position?: { x: number; y: number };
   /** Phase 2 — conditional next-step rules (pure evaluation, funnelRouting.ts);
    *  absent ⇒ sequential. `goto` validated against sibling stepIds at write. */
   routing?: StepRule[];
@@ -159,7 +162,7 @@ export interface Funnel {
 
 const funnels = new DurableCollection<Funnel>('funnels:funnel', (f) => f.funnelId, undefined, (f) => f.tenantId);
 declareCollection('funnels:funnel', { // ADR 1169 P2
-  owner: 'funnels', description: 'A marketing funnel of an org: name, slug, status, ordered steps with their pages, routing, offers, webinar or application binding and step experiments, the campaign, the custom domain and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the funnel' }, references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }, { field: 'steps.pageId', target: 'cms:page', onDelete: 'keep' }, { field: 'steps.webinar.marketingEventId', target: 'webinars:event', onDelete: 'keep' }, { field: 'steps.application.formId', target: 'forms:def', onDelete: 'keep' }, { field: 'steps.offer.productIds', target: 'entity:record', onDelete: 'keep' }, { field: 'steps.experiment.experimentId', target: 'experiments:experiment', onDelete: 'keep' }, { field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'keep' }, { field: 'primaryHostname', target: 'custom-domains:domain', onDelete: 'keep' }],
+  owner: 'funnels', description: 'A marketing funnel of an org: name, slug, status, ordered steps with their pages, routing, offers, webinar or application binding and step experiments, the campaign, the custom domain and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseFunnelsSubject', retention: { kind: 'permanent', reason: 'kept until a user deletes the funnel' }, references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }, { field: 'steps.pageId', target: 'cms:page', onDelete: 'keep' }, { field: 'steps.webinar.marketingEventId', target: 'webinars:event', onDelete: 'keep' }, { field: 'steps.application.formId', target: 'forms:def', onDelete: 'keep' }, { field: 'steps.offer.productIds', target: 'entity:record', onDelete: 'keep' }, { field: 'steps.experiment.experimentId', target: 'experiments:experiment', onDelete: 'keep' }, { field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'keep' }, { field: 'primaryHostname', target: 'custom-domains:domain', onDelete: 'keep' }],
 });
 
 // ── ADR 0949 P2c — a stored step experiment is a POINTER ─────────────────────
@@ -446,9 +449,9 @@ async function coercePrimaryHostname(tenantId: string, orgId: string, raw: unkno
   return d.hostname;
 }
 
-/** Whether funnels are served on custom domains on this host. Not yet: the
- *  custom-domain funnel document is ADR 0948 P6b (after the edge-ownership ADR). */
-const CUSTOM_DOMAIN_FUNNELS_SERVED = false;
+/** Whether funnels are served on custom domains on this host: yes since ADR 0948
+ *  P6b (D13), as plain pages at `/fn/:slug` (`funnelDocument.ts`). */
+const CUSTOM_DOMAIN_FUNNELS_SERVED = true;
 
 /** ADR 0948 D7 / P6a — the ONE public URL of a funnel. The platform viewer
  *  (`/fn/:orgId/:slug`) unless the funnel names a primary hostname that is still
@@ -457,10 +460,23 @@ export async function funnelPublicUrl(f: Pick<Funnel, 'tenantId' | 'orgId' | 'sl
   const platform = `${platformBase.replace(/\/+$/, '')}/fn/${encodeURIComponent(f.orgId)}/${encodeURIComponent(f.slug)}`;
   if (!CUSTOM_DOMAIN_FUNNELS_SERVED || !f.primaryHostname) return platform;
   const d = await getDomain(f.tenantId, f.orgId, f.primaryHostname);
-  return d && isServingDomain(d) ? `https://${d.hostname}/f/${encodeURIComponent(f.slug)}` : platform;
+  return d && isServingDomain(d) ? `https://${d.hostname}/fn/${encodeURIComponent(f.slug)}` : platform;
 }
 
 /** Validate the steps array: kinds legal, pages resolve for THIS tenant+org (IDOR guard). */
+/** ADR 1281 — a step's canvas position: two finite numbers within ±POSITION_LIMIT,
+ *  rounded to whole units. `undefined`/`null` = none (null clears a stored one). */
+const POSITION_LIMIT = 100_000;
+function coercePosition(raw: unknown): { x: number; y: number } | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const o = raw as { x?: unknown; y?: unknown };
+  const ok = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= POSITION_LIMIT;
+  if (typeof raw !== 'object' || Array.isArray(raw) || !ok(o.x) || !ok(o.y) || Object.keys(raw).some((k) => k !== 'x' && k !== 'y')) {
+    throw new OpenwopError('validation_error', `A step position is { x, y }: two numbers within ±${POSITION_LIMIT}.`, 400, { field: 'steps' });
+  }
+  return { x: Math.round(o.x), y: Math.round(o.y) };
+}
+
 async function coerceSteps(tenantId: string, orgId: string, raw: unknown): Promise<FunnelStep[]> {
   if (raw === undefined) return [];
   if (!Array.isArray(raw)) throw new OpenwopError('validation_error', 'steps must be an array.', 400, { field: 'steps' });
@@ -475,6 +491,12 @@ async function coerceSteps(tenantId: string, orgId: string, raw: unknown): Promi
       throw new OpenwopError('validation_error', `Step page not found in this workspace: ${pageId}`, 400, { field: 'steps' });
     }
     const name = cleanString(o.name, MAX.stepName) || undefined;
+    // ADR 1281 — a client may mint step ids (the flow editor connects steps before
+    // the first save); bound them like every other string here.
+    if (typeof o.stepId === 'string' && o.stepId.trim().length > MAX.stepId) {
+      throw new OpenwopError('validation_error', `A stepId may have at most ${MAX.stepId} characters.`, 400, { field: 'steps' });
+    }
+    const position = coercePosition((o as { position?: unknown }).position);
     let routing: StepRule[] | undefined;
     if (o.routing !== undefined) {
       if (!Array.isArray(o.routing)) throw new OpenwopError('validation_error', 'routing must be an array of rules.', 400, { field: 'steps' });
@@ -487,7 +509,7 @@ async function coerceSteps(tenantId: string, orgId: string, raw: unknown): Promi
     const application = await coerceApplicationBinding(tenantId, orgId, kind, o.application);
     steps.push({
       stepId: typeof o.stepId === 'string' && o.stepId.trim() ? o.stepId.trim() : randomUUID(),
-      kind, pageId, ...(name ? { name } : {}), ...(routing ? { routing } : {}), ...(offer ? { offer } : {}),
+      kind, pageId, ...(name ? { name } : {}), ...(position ? { position } : {}), ...(routing ? { routing } : {}), ...(offer ? { offer } : {}),
       ...(webinar ? { webinar } : {}), ...(application ? { application } : {}),
     });
   }
@@ -630,6 +652,7 @@ export async function cloneFunnel(tenantId: string, orgId: string, funnelId: str
   const steps = source.steps.map((s) => ({
     stepId: newId.get(s.stepId)!, kind: s.kind, pageId: s.pageId,
     ...(s.name ? { name: s.name } : {}),
+    ...(s.position ? { position: { ...s.position } } : {}),
     ...(s.routing ? { routing: s.routing.map((r) => ({ ...r, goto: newId.get(r.goto) ?? r.goto })) } : {}),
     ...(s.offer ? { offer: s.offer } : {}),
     ...(s.webinar ? { webinar: s.webinar } : {}),
@@ -682,6 +705,26 @@ function carryOffers(prev: FunnelStep[], next: FunnelStep[], raw: unknown): Funn
   });
 }
 
+/** ADR 1281 — a writer that does not send `position` (the list editor of an older
+ *  tab, the funnel agent's tools, a chain node) must not wipe the flow editor's
+ *  layout. Kept by stepId when the key is absent; `null` clears it. Unlike
+ *  `carryOffers`, a kind change keeps it: where a step sits is not about its kind. */
+function carryPositions(prev: FunnelStep[], next: FunnelStep[], raw: unknown): FunnelStep[] {
+  const sent = new Set<string>();
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (item && typeof item === 'object' && 'position' in item && typeof (item as { stepId?: unknown }).stepId === 'string') {
+        sent.add(((item as { stepId: string }).stepId).trim());
+      }
+    }
+  }
+  const byId = new Map(prev.map((st) => [st.stepId, st]));
+  return next.map((st) => {
+    const before = byId.get(st.stepId);
+    return !sent.has(st.stepId) && before?.position ? { ...st, position: before.position } : st;
+  });
+}
+
 /** Steps re-submitted from the client never carry experiments — preserve a
  *  step's running/stopped experiment across edits by stepId. */
 function carryExperiments(prev: FunnelStep[], next: FunnelStep[]): FunnelStep[] {
@@ -717,7 +760,7 @@ export async function updateFunnel(tenantId: string, orgId: string, funnelId: st
       next.slug = slug;
     }
   }
-  if (input.steps !== undefined) next.steps = carryOffers(f.steps, carryExperiments(f.steps, await coerceSteps(tenantId, orgId, input.steps)), input.steps);
+  if (input.steps !== undefined) next.steps = carryPositions(f.steps, carryOffers(f.steps, carryExperiments(f.steps, await coerceSteps(tenantId, orgId, input.steps)), input.steps), input.steps);
   if (input.campaignId !== undefined) {
     const campaignId = await coerceCampaignId(tenantId, orgId, input.campaignId);
     if (campaignId) next.campaignId = campaignId; else delete next.campaignId;
@@ -930,6 +973,9 @@ export async function deleteFunnel(tenantId: string, orgId: string, funnelId: st
   // funnelStats imports this module, so a static edge back would cycle.
   const { deleteFunnelStats } = await import('./funnelStats.js');
   await deleteFunnelStats(tenantId, orgId, funnelId);
+  // ADR 1326 D2 — the visitors' kept places in it (dynamic for the same reason).
+  const { deleteFunnelVisits } = await import('./funnelVisits.js');
+  await deleteFunnelVisits(tenantId, funnelId);
   return true;
 }
 

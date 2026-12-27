@@ -92,8 +92,10 @@ import {
 } from '../host/protocolAuthorization.js';
 import { callerSubject, isOwnPersonalWorkspace, tenantOf } from '../host/requestSubject.js';
 import { isSuperadmin, superadminNeedsMfa } from '../host/superadmin.js';
-import { recordLegacySubjectBind, type AddExistingGuards } from './orgAddExisting.js';
-import { actingAccess, actingMemberId, callerOrgAccess, callerTenantAccess } from '../host/actingAccess.js';
+import { samlSettings } from '../host/auth/samlSso.js';
+import { recordLegacySubjectBind, refuseLastingGrant, type AddExistingGuards } from './orgAddExisting.js';
+import { refuseLastingAccess } from '../host/recentAuth.js';
+import { actingAccess, actingMemberId, callerOrgAccess, callerTenantAccess, requireOwner } from '../host/actingAccess.js';
 import { memberAdded, memberRolesChanged, registerMemberLifecycleEvents } from '../host/memberLifecycleEvents.js';
 
 /**
@@ -150,17 +152,6 @@ async function requireScope(req: Request, scope: Scope): Promise<EffectiveAccess
   return access;
 }
 
-/**
- * ADR 0797 (CE-8) — only an OWNER grants, changes or removes ownership.
- * `host:members:manage` and `host:groups:manage` are an admin's too, and with
- * them alone an admin could make itself (or anyone) an owner, demote the owner,
- * or delete them: the top role was reachable from the rung below it. A
- * superadmin keeps the break-glass.
- */
-function requireOwner(req: Request, access: EffectiveAccess, what: string): void {
-  if (access.roles.includes('owner') || isSuperadmin(req)) return;
-  throw new OpenwopError('forbidden', `Only an owner can ${what}.`, 403, { code: 'owner_required' });
-}
 const namesOwner = (roles: readonly string[] | undefined): boolean => roles?.includes('owner') === true;
 
 /** ADR 0815 D2 — is this member an owner as a PERSON: directly, through an
@@ -210,25 +201,29 @@ async function cascadeLostManagement(req: Request, orgId: string, before: Readon
  * Exits: the caller's OWN personal workspace (the `isPersonalTenantId` shape —
  * never `default`); the wildcard operator or an operator env key; and the
  * bootstrap of a NON-workspace tenant with no org at all (nobody to escalate
- * over). Otherwise the acting access (act-as only narrows) must hold the
+ * over) — except the SAML tenant, which every SAML user shares: there the first
+ * visitor would become its owner, so an operator seats the first owner instead
+ * (`routes/ssoTenantOwners.ts`). Otherwise the acting access (act-as only narrows) must hold the
  * `owner` ROLE — ADR 0797's rule, so a key (roles `[]`) never qualifies: from the
  * ROOT membership in a shared workspace, and from any org in a root-less shared
  * tenant (the SAML `default` tenant — never its single-principal exit, which
  * would make every SAML user its owner).
+ *
+ * Exported for campaign-ops: adding a client creates an org its creator owns.
  */
-async function requireOrgCreate(req: Request): Promise<void> {
+export async function requireOrgCreate(req: Request, what = 'create an organization here'): Promise<void> {
   if (isOwnPersonalWorkspace(req)) return;
   if (req.principal?.tenants?.includes('*') === true || req.principal?.auth?.kind === 'env-key') return;
   const tenantId = tenantOf(req);
   // A strict read: a store error surfaces, it never reads as "no orgs yet".
   // ADR 0910 D0 — a declared default workspace (`host-kicktodo`) is membership-rooted
   // like a `ws:` one: creating an org there needs the owner role on the ROOT row.
-  if (!isMembershipRootedWorkspace(tenantId) && (await listOrgs(tenantId)).length === 0) return;
+  if (!isMembershipRootedWorkspace(tenantId) && samlSettings()?.tenantId !== tenantId && (await listOrgs(tenantId)).length === 0) return;
   const subject = callerSubject(req);
   let own: EffectiveAccess = { roles: [], scopes: [], basis: 'none' };
   if (subject && isMembershipRootedWorkspace(tenantId)) own = await callerTenantAccess(req);
   else if (subject && (await holdsOwnerRoleInTenant(tenantId, subject))) own = { roles: ['owner'], scopes: [], basis: 'member' };
-  requireOwner(req, await actingAccess(req, own), 'create an organization here');
+  requireOwner(req, await actingAccess(req, own), what);
 }
 
 function requireString(value: unknown, field: string): string {
@@ -397,6 +392,27 @@ function refuseLegacyPersonSubject(req: Request, subject: string | null | undefi
   throw new OpenwopError('conflict', `Add a person through ${via === 'add-existing' ? 'Add existing person' : 'Link'}, not by their user id.`, 409, { field: 'subject', ...field, reason: via === 'add-existing' ? 'use_add_existing' : 'use_link', use });
 }
 
+/** The member ids a group may hold: rows of its own organization. An id that names nobody
+ *  and one that names a row elsewhere get the same answer. An id the group already held is
+ *  dropped instead, so an older group can still be edited. */
+async function orgMemberIds(tenantId: string, orgId: string, memberIds: string[] | undefined, held: readonly string[] = []): Promise<string[] | undefined> {
+  if (memberIds === undefined) return undefined;
+  const ids = [...new Set(memberIds)];
+  const rows = await Promise.all(ids.map((id) => getMember(id)));
+  const kept = ids.filter((_id, i) => rows[i]?.tenantId === tenantId && rows[i]?.orgId === orgId);
+  if (ids.some((id) => !kept.includes(id) && !held.includes(id))) {
+    throw new OpenwopError('validation_error', 'Every id in `memberIds` MUST be a member of this organization.', 400, { field: 'memberIds', reason: 'not_a_member' });
+  }
+  return kept;
+}
+
+/** The people behind a group's member rows; a row that is gone names nobody. */
+const subjectsOf = async (memberIds: readonly string[] | undefined): Promise<Array<string | undefined>> =>
+  (await Promise.all((memberIds ?? []).map((id) => getMember(id)))).map((m) => m?.subject);
+
+/** Does `after` hold something `before` does not? (`undefined` = not being changed.) */
+const gains = (before: readonly string[], after: readonly string[] | undefined): boolean => (after ?? []).some((x) => !before.includes(x));
+
 export function memberCreateHandler(opts: MemberRouteOptions = {}): RequestHandler {
   return async (req, res, next) => {
   try {
@@ -413,6 +429,7 @@ export function memberCreateHandler(opts: MemberRouteOptions = {}): RequestHandl
     if (namesOwner(roles)) requireOwner(req, access, 'add an owner');
     const subject = optionalString(body.subject, 'subject');
     refuseLegacyPersonSubject(req, subject, opts, 'add-existing');
+    await refuseLastingGrant(req, [subject], 'add this person');
     // ADR 0815 D3 — a sub-org row has a random id, so adding an identity that
     // already holds a row there mints the twin ADR 0697 D1 forbids. (A root row
     // converges on its derived id instead.)
@@ -484,6 +501,9 @@ export function memberPatchHandler(opts: MemberRouteOptions = {}): RequestHandle
         throw new OpenwopError('conflict', 'That identity is already a member of this organization.', 409, { field: 'subject', memberId: member.memberId, reason: 'identity_taken' });
       }
     }
+    // Binding a placeholder hands its person every role on the row; otherwise only a role they lack counts.
+    if (subject && subject !== member.subject) await refuseLastingGrant(req, [subject], 'link this person');
+    if (gains(member.roles, roles)) await refuseLastingGrant(req, [member.subject], 'give this person another role');
     const managersBefore = roles !== undefined ? await managersAmong(tenantOf(req), req.params.orgId, [member.memberId]) : new Set<string>();
     const updated = await updateMember(req.params.memberId, {
       displayName: optionalString(body.displayName, 'displayName'),
@@ -778,6 +798,7 @@ export function registerAccessControlRoutes(app: Express): void {
 
       // Grant owner to the target (idempotent — a no-op if already an owner).
       if (!target.roles.includes('owner')) {
+        await refuseLastingGrant(req, [target.subject], 'make this person an owner');
         const granted = await updateMember(target.memberId, { roles: [...target.roles, 'owner'] });
         if (granted) memberRolesChanged(granted, target.roles, granted.roles, callerSubject(req)); // ADR 0815 D5
       }
@@ -821,13 +842,15 @@ export function registerAccessControlRoutes(app: Express): void {
       const roles = parseRoleIds(body.roles, await validRoleIds(tenantOf(req), req.params.orgId));
       // A group's roles are inherited by its members: an owner group is an owner grant.
       if (namesOwner(roles)) requireOwner(req, access, 'create a group that grants ownership');
+      const memberIds = await orgMemberIds(tenantOf(req), req.params.orgId, parseMemberIds(body.memberIds));
+      if (gains([], roles)) await refuseLastingGrant(req, await subjectsOf(memberIds), 'give these people a role');
       const group = await createGroup({
         orgId: req.params.orgId,
         tenantId: tenantOf(req),
         name: requireString(body.name, 'name'),
         description: optionalString(body.description, 'description'),
         roles,
-        memberIds: parseMemberIds(body.memberIds),
+        memberIds,
       });
       res.status(201).json(group);
     } catch (err) {
@@ -847,7 +870,10 @@ export function registerAccessControlRoutes(app: Express): void {
       const roles = parseRoleIds(body.roles, await validRoleIds(tenantOf(req), req.params.orgId));
       // Any change to an owner group (its members ARE owners), or making one.
       if (namesOwner(group.roles) || namesOwner(roles)) requireOwner(req, access, 'change a group that grants ownership');
-      const memberIds = parseMemberIds(body.memberIds);
+      const memberIds = await orgMemberIds(tenantOf(req), req.params.orgId, parseMemberIds(body.memberIds), group.memberIds);
+      // A new role reaches everyone in the group; otherwise only the people being added gain anything.
+      const gaining = gains(group.roles, roles) ? memberIds ?? group.memberIds : (memberIds ?? []).filter((id) => !group.memberIds.includes(id));
+      if ((roles ?? group.roles).length > 0) await refuseLastingGrant(req, await subjectsOf(gaining), 'give these people a role');
       const managersBefore = await managersAmong(tenantOf(req), req.params.orgId, group.memberIds);
       const updated = await updateGroup(req.params.groupId, {
         name: optionalString(body.name, 'name'),
@@ -920,10 +946,13 @@ export function registerAccessControlRoutes(app: Express): void {
         throw new OpenwopError('not_found', 'Custom role not found.', 404, { roleId: req.params.roleId });
       }
       const body = (req.body ?? {}) as { name?: unknown; description?: unknown; scopes?: unknown };
+      const scopes = parseScopes(body.scopes);
+      // Widening a role widens everyone who holds it.
+      if (gains(role.scopes, scopes)) refuseLastingAccess(req, 'add permissions to a role');
       const updated = await updateCustomRole(req.params.roleId, {
         name: optionalString(body.name, 'name'),
         description: patchString(body.description, 'description'),
-        scopes: parseScopes(body.scopes),
+        scopes,
       });
       res.json(updated);
     } catch (err) {

@@ -8,6 +8,7 @@
  * shared data, so nothing is stored on the server.
  */
 import type { MediaAsset } from './mediaClient.js';
+import { STORAGE_PREFIXES, prefixedSpec, readRaw, writeRaw } from '../../platform/storage.js';
 
 export const MEDIA_KINDS = ['all', 'image', 'video', 'audio', 'document'] as const;
 export type MediaKind = (typeof MEDIA_KINDS)[number];
@@ -45,7 +46,8 @@ export function tagChoices(counts: ReadonlyMap<string, number>, chosen: string):
 
 export const isFiltering = (f: Pick<LibraryFilter, 'q' | 'tag' | 'kind'>): boolean => Boolean(f.q.trim()) || Boolean(f.tag) || f.kind !== 'all';
 
-const storageKey = (orgId: string): string => `openwop.media.savedFilters.v1:${orgId}`;
+/** Declared in the storage registry (ADR 1171); read and written only through its wrappers. */
+const storageSpec = (orgId: string) => prefixedSpec(STORAGE_PREFIXES.mediaSavedFilters, orgId);
 
 function readOne(raw: unknown): SavedFilter | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -60,7 +62,7 @@ function readOne(raw: unknown): SavedFilter | null {
  *  never thrown: a broken entry in the browser must not break the library. */
 export function readSavedFilters(orgId: string): SavedFilter[] {
   try {
-    const parsed: unknown = JSON.parse(localStorage.getItem(storageKey(orgId)) ?? '[]');
+    const parsed: unknown = JSON.parse(readRaw(storageSpec(orgId)) ?? '[]');
     const out: SavedFilter[] = [];
     // A stored value that is not a list has nothing to read (and one that cannot be walked is caught below).
     for (const raw of Array.isArray(parsed) ? parsed : []) {
@@ -73,7 +75,7 @@ export function readSavedFilters(orgId: string): SavedFilter[] {
 
 /** False when the browser refused to keep it (private mode, storage full). */
 export function writeSavedFilters(orgId: string, list: ReadonlyArray<SavedFilter>): boolean {
-  try { localStorage.setItem(storageKey(orgId), JSON.stringify(list)); return true; } catch { return false; }
+  try { return writeRaw(storageSpec(orgId), JSON.stringify(list)); } catch { return false; }
 }
 
 /** Add a filter under a name. The same name replaces its filter in place; a new name

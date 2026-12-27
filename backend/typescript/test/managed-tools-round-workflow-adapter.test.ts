@@ -89,6 +89,35 @@ describe('callAIWithTools on a managed credential (workflow runs)', () => {
     expect(out.toolCalls).toEqual([{ id: 'tu-2', name: tool.name, input: {}, argumentsInvalid: true }]);
   });
 
+  it.each<[import('../src/providers/managedProvider.js').ManagedUpstreamFailure, string]>([
+    [{ status: 429 }, 'provider_rate_limited'],
+    [{ status: 503 }, 'provider_unavailable'],
+    [{ reason: 'timeout' }, 'provider_timed_out'],
+  ])('a failure %o reaches a workflow run as %s, with its cause kept', async (upstream, code) => {
+    const { ManagedProviderError } = await import('../src/providers/managedProvider.js');
+    managedRound.mockRejectedValueOnce(new ManagedProviderError('managed_unavailable', 'The free tier could not answer.', upstream));
+    await expect(adapter.callAIWithTools({
+      provider: 'openwop-free', model: 'openwop-free', credentialRef: 'managed:openwop-free',
+      messages: [{ role: 'user', content: 'Nudge me.' }], tools: [tool],
+    })).rejects.toMatchObject({ code, details: { managedCode: 'managed_unavailable', ...upstream } });
+  });
+
+  // `fatal`: a structured call must not send the same request again.
+  it.each([
+    ['managed_request_refused', { status: 400 }, 'invalid_request'],
+    ['managed_not_offered', {}, 'model_not_supported'],
+  ] as const)('%s %o reaches a workflow run as %s, which is not retried', async (managedCode, upstream, code) => {
+    const { ManagedProviderError } = await import('../src/providers/managedProvider.js');
+    const { classifyProviderRefusal } = await import('../src/aiProviders/providerRefusalRetry.js');
+    managedRound.mockRejectedValueOnce(new ManagedProviderError(managedCode, 'Its own sentence.', upstream));
+    const err = await adapter.callAIWithTools({
+      provider: 'openwop-free', model: 'openwop-free', credentialRef: 'managed:openwop-free',
+      messages: [{ role: 'user', content: 'Nudge me.' }], tools: [tool],
+    }).then(() => null, (e: unknown) => e);
+    expect(err).toMatchObject({ code, message: 'Its own sentence.', details: { managedCode, ...upstream } });
+    expect(classifyProviderRefusal(err)).toBe('fatal');
+  });
+
   it('a non-managed unknown provider is still refused (the guard is intact)', async () => {
     await expect(adapter.callAIWithTools({
       provider: 'openwop-free',

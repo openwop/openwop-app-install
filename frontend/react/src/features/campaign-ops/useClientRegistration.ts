@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { Organization } from '../../client/accessClient.js';
+import { planLimitOf, type Refusal } from '../../client/planLimit.js';
 import { CampaignOpsError, createClient, listClients, type ClientAccount } from './campaignOpsClient.js';
 export type RegistrationTarget = { org?: Organization; name: string };
 type Target = RegistrationTarget;
@@ -16,7 +17,7 @@ export function useClientRegistration({ isCurrent, onStart, onRegistered, onAuth
   const owner = useRef<Target | null>(null);
   const checking = useRef(false);
   const [operation, setOperation] = useState<Operation | null>(null);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<Refusal>('');
   /** The server's `details.reason` for the last refusal (e.g. `root_org_not_client`). */
   const [errorReason, setErrorReason] = useState('');
   const reset = useCallback(() => { owner.current = null; checking.current = false; setOperation(null); setError(''); setErrorReason(''); }, []);
@@ -34,8 +35,10 @@ export function useClientRegistration({ isCurrent, onStart, onRegistered, onAuth
     }).catch((e: unknown) => {
       if (!current()) return;
       if (e instanceof CampaignOpsError && (e.status === 400 || e.status === 403)) {
-        reset(); setError(e.message || t('registrationDenied')); setErrorReason(e.reason ?? '');
-        if (e.status === 403) onAuthorityLost();
+        const limit = planLimitOf(e);
+        reset(); setError(limit ?? (e.message || t('registrationDenied'))); setErrorReason(e.reason ?? '');
+        // A full plan is not lost authority: the admin keeps their controls.
+        if (e.status === 403 && !limit) onAuthorityLost();
       } else setOperation({ ...target, phase: 'uncertain', checking: false, error: t('registrationUncertain') });
     });
   };

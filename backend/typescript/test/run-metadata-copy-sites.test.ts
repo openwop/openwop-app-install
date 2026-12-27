@@ -160,7 +160,7 @@ const CLASSIFIED: Record<string, { source: MetadataSource; why: string }> = {
       'guards and keeps the direct parent\'s metadata; a second `storage.getRun(childRunId)` reads the ' +
       'child\'s final status after it ran. The child run is built from the reserved-stripped handoff plus ' +
       'narrow parent reads, never the parent metadata blob: the ADR 1108 operator plan-exemption stamp ' +
-      '(`childPlanExemptionStamp`), the parent person as `orgScopeSubject` (ADR 0832 D3) and the keys features ' +
+      '(`childPlanExemptionStamp`), the parent person as `orgScopeSubject` (ADR 0832 D3; `orgScopeSubjectStartedRun` beside it, ADR 1211 D5.1) and the keys features ' +
       'register in `host/inheritedRunMetadata.ts` (ADR 0941 D2b: the campaign run tag + frozen goal), ' +
       'copied through feature-owned projectors (campaign-ops projects orgId without approval authority). ' +
       'An inherited key that is ABSENT on the parent stays absent only if its contributor ' +

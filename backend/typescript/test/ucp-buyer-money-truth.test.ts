@@ -21,7 +21,9 @@ import { listApprovals, resolveApproval } from '../src/host/approvalService.js';
 import { eraseSubject } from '../src/host/subjectErasure.js';
 import { purgeRetained } from '../src/host/retentionPurger.js';
 import { claimApproval } from '../src/host/approvalDecision.js';
+import { createMember } from '../src/host/accessControlService.js';
 import { createHostAdapterSuite } from '../src/host/index.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 const T = 'tenant-ucpb-r2';
 const ORG = 'org-ucpb-r2';
@@ -92,8 +94,9 @@ describe('UCP-P2-B1/B4 (review B-1) — the approval a human presses actually ap
     await expect(checkoutPurchase(T, ORG, id, { actor: BY })).rejects.toThrow(/sign-off/i);
     const appr = (await listApprovals(T, 'pending')).find((a) => a.spendIdemKey === `ucp-buy:${id}`);
 
+    await createMember({ tenantId: T, orgId: ORG, subject: BY, displayName: 'buyer', roles: ['editor'] });
     const deps = { storage, hostSuite: createHostAdapterSuite({ storage }) };
-    const decided = await claimApproval(deps, { tenantId: T, decidedBy: BY }, appr!.approvalId);
+    const decided = await claimApproval(deps, { tenantId: T, decider: actor(BY) }, appr!.approvalId);
     expect(decided.status).toBe('approved');
 
     merchantReply = { orderId: 'ext-approved', totalMinor: 2400, currency: 'USD' };

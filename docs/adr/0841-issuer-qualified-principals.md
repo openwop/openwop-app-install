@@ -67,6 +67,22 @@ implements D3 in the same change, or consciously re-pins with a stated reason.
   | `subjectLinkService` deny key | `tenant:externalId` | `tenant:idpEntityId:externalId` |
   | OIDC-bind `rekeyMemberSubject` (global) | string | issuer-scoped |
 
+> **CORRECTION 2026-12-22 (ADR-1345 P1) — the trigger fired, and D3 was met by
+> naming new principals, not by keying on the issuer.** A shared workspace can now
+> store its own SAML provider (`auth:workspace-sso`), the per-tenant IdP this ADR
+> waited for. Every principal such a provider asserts is
+> `saml:<connectionId>:<NameID>`, and the deny key uses the same qualified name.
+> That is a string that carries its issuer, but it rewrites nothing: only NEW rows
+> have it, so the migration that made alternative 1 below too expensive does not
+> exist, and no `userId` moves. String equality is safe again at the sites in the
+> table, because no two providers can produce one string. The host's own OIDC,
+> SAML and SCIM principals stay unqualified; each still has exactly one IdP, and
+> the ratchet now admits that one collection by name and nothing else.
+>
+> **One account, one sign-in.** A person who also signs in directly has two accounts,
+> and they stay two: joining them would mean trusting the email the workspace's
+> provider asserts, and we do not. So every rule about such a person is per account.
+
 **Alternatives weighed.**
 1. *Rewrite principal strings now* (`saml:<entityHash>:<NameID>` …). Rejected. It is a wide, replay-sensitive migration for a hazard that cannot occur today.
 2. *Do nothing and rely on review.* Rejected. The invariant lives in env-reading code, and nothing would notice a second IdP being added. The original CE-15 entry shows how easily this is misjudged in both directions.
@@ -83,7 +99,7 @@ implements D3 in the same change, or consciously re-pins with a stated reason.
 | Phase | What | Status |
 |---|---|---|
 | P0 | This ADR + the D2 ratchet (sabotage: adding an env read or an SSO collection reds it) | implemented |
-| P1 | D3, in the same change that adds a second IdP surface | deferred — triggered by the ratchet |
+| P1 | D3, in the same change that adds a second IdP surface | done for stored workspace SAML connections by ADR-1345 P1 (see the correction in D3); still deferred for a second host-configured IdP |
 
 ## Open questions
 

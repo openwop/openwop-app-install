@@ -171,6 +171,14 @@ function resolutionMatches(left: unknown, right: unknown): boolean {
   return a !== null && a === shape(right);
 }
 
+/** A read that is tried up to five times, a little later each time. */
+async function readAgain<T>(read: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try { return await read(); } catch (err) { if (attempt >= 5) throw err; }
+    await new Promise((resolve) => setTimeout(resolve, 50 * attempt));
+  }
+}
+
 /** Serialize host wait resumes sharing a parent generation through the existing
  *  invocation claim owner. Completion/new suspension advances the generation;
  *  a crashed claimant is retried after the existing dispatch lease window. */
@@ -191,8 +199,9 @@ export async function claimDispatchWaitResume(storage: Storage, interrupt: Inter
   if (!exact?.resolvedAt || !wave || !validatedJoin(wave, exact.resolvedValue) || exact.interruptId !== interrupt.interruptId || !resolutionMatches(exact.resolvedValue, resumeValue)) return null;
   const generation = createHash('sha256').update(JSON.stringify([run.schedulerSnapshot, ids])).digest('hex');
   if (!(await storage.claimInvocation({ runId: run.runId, nodeId: '__host_dispatch_resume__', invocationId: `host-dispatch-resume:${generation}` }, { nowMs: Date.now(), staleAfterMs: leaseMs }))) return null;
-  const fresh = await storage.getRun(run.runId);
-  const latest = await latestDispatchWait(storage, run.runId, interrupt.nodeId);
+  // The generation is taken now, so a failed read here would hold the wave for a whole lease.
+  const fresh = await readAgain(() => storage.getRun(run.runId));
+  const latest = await readAgain(() => latestDispatchWait(storage, run.runId, interrupt.nodeId));
   return fresh && dispatchWaitStillParked(fresh, interrupt.nodeId) && fresh.schedulerSnapshot === run.schedulerSnapshot
     && latest?.interruptId === interrupt.interruptId && latest.resolvedAt && resolutionMatches(latest.resolvedValue, resumeValue) ? fresh : null;
 }

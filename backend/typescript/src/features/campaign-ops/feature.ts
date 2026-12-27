@@ -40,7 +40,7 @@ import { registerRunContextProvider } from '../../host/runContextProviders.js';
 import { registerRunClientKnowledge } from '../../host/runClientKnowledge.js';
 import { clientContextProvider, clientContextRunStartContributor, clientKnowledgeForRun } from './clientContext.js';
 import { setAutonomyClientResolver } from '../../host/autonomyPolicy/index.js';
-import { getClient } from './clientService.js';
+import { getClient, PLAN_LIMIT_CLIENTS } from './clientService.js';
 import { registerCampaignMcpReadTools } from './mcpTools.js';
 import { registerMcpChangeRequestStarter } from './externalRead.js';
 import { registerClientRequestAttention } from './campaignAttention.js';
@@ -102,7 +102,7 @@ export const campaignOpsFeature: BackendFeature = {
     // ADR 0957 D2 — scheduled reports: refuse a slot when the toggles are off, the
     // client is not active, or the definition moved past the job's pinned version.
     registerScheduledJobFireGate('campaign-ops.client-reports', { owns: ownsReportJob, gate: reportFireGate, refusal: 'dispatch-error', reservedJobIdPrefix: REPORT_JOB_PREFIX,
-      managedBy: { id: 'client-report', message: 'This schedule belongs to a client report. Change or pause it from the report.' } });
+      managedBy: { id: 'client-report', message: 'This schedule belongs to a client report. Change it by editing the report.' } });
     // ADR 0942 D3 layer 1 — the client floor at every effect chokepoint: a preview
     // or non-active client blocks external effects. An org with no client account
     // is not an agency client, so no client floor applies to it.
@@ -144,6 +144,7 @@ export const campaignOpsFeature: BackendFeature = {
     registerCollaborationRoutes(deps);
   },
   surface: { id: CAMPAIGN_OPS_TOGGLE, build: buildCampaignOpsSurface },
+  hostContributions: { enforcedPlanLimitKeys: [PLAN_LIMIT_CLIENTS] }, // ADR-1346 D1
   requiredPacks: ['feature.campaign-ops.nodes'],
   toggleDefault: {
     id: CAMPAIGN_OPS_TOGGLE,

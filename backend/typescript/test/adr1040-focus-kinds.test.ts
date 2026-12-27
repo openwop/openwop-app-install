@@ -26,6 +26,7 @@ import {
   __unregisterConversationFocusKind,
   registerConversationFocusKind,
   resolveAuthorizedFocus,
+  resolveAuthorizedFocusTarget,
 } from '../src/host/conversationFocus.js';
 import type { Storage } from '../src/storage/storage.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
@@ -110,6 +111,26 @@ describe('bind', () => {
     const throws = sid('throws');
     expect((await a.put(FOCUS(throws), { kind: THROWING, id: 'book-1' })).status).toBe(404);
     for (const id of [unknown, refused, throws]) expect(await getConversationMeta(tenantId, id)).toBeNull();
+  });
+
+  // ADR 1368 D2. Sabotage: store the part of a kind that reads none.
+  it('takes a part only for a kind that reads parts, and hands it out only with its entity', async () => {
+    const { tenantId, a } = await pair();
+    const plain = sid('nopart');
+    expect((await a.put(FOCUS(plain), { kind: KIND, id: 'book-1', part: 'ch-1' })).status).toBe(400);
+    expect(await getConversationMeta(tenantId, plain)).toBeNull();
+    const parted = 'testfeat.parted';
+    registerConversationFocusKind({ kind: parted, featureId: 'testfeat', label: 'thing', parts: true, authorize: async (s, id) => readable.has(`${s.tenantId}|${s.actingUserId}|${id}`) });
+    try {
+      const id = sid('part');
+      expect((await a.put(FOCUS(id), { kind: parted, id: 'book-1', part: 'x'.repeat(401) })).status).toBe(400);
+      expect((await a.put(FOCUS(id), { kind: parted, id: 'book-1', part: 'ch-1' })).status).toBe(200);
+      const scope = { tenantId, conversationId: id, actingUserId: a.userId };
+      expect(await resolveAuthorizedFocusTarget(scope, parted)).toEqual({ id: 'book-1', part: 'ch-1' });
+      expect(await resolveAuthorizedFocusTarget(scope, parted, 'book-1'), 'a named id is not what was chosen').toEqual({ id: 'book-1' });
+      readable.delete(`${tenantId}|${a.userId}|book-1`);
+      expect(await resolveAuthorizedFocusTarget(scope, parted)).toBeUndefined();
+    } finally { __unregisterConversationFocusKind(parted); }
   });
 
   it('a participant who can see the conversation cannot re-point or clear the owner\'s focus', async () => {

@@ -1,8 +1,8 @@
 {
   "name": "vendor.openwop-app.workflows.cms",
-  "version": "1.0.2",
+  "version": "1.2.0",
   "kind": "workflow-chain",
-  "description": "CMS content workflows (RFC 0013 / ADR 0204 C6) — chains over the feature.cms.nodes governed verbs. `cms.localize-and-submit` translates ONE draft section into a target locale and submits the page for editorial review: read the draft section, AI-translate its base data (structure-preserving), store the overlay on the draft (sanitized like an editor save), then submit — the SAME approval-gate composition as the editor UI, so when `cms-approval-gate` is ON the run ends at a human ApprovalsInbox row. There is deliberately NO publish step: a node can draft and submit, never publish (the Phase-C architecture ruling). All tenant/org/page values are run parameters (replay-deterministic).",
+  "description": "CMS content workflows (RFC 0013 / ADR 0204 C6) — chains over the feature.cms.nodes governed verbs. `cms.localize-and-submit` translates ONE draft section into a target locale and submits the page for editorial review: read the draft section, AI-translate its base data (structure-preserving), store the overlay on the draft (sanitized like an editor save), then submit — the SAME approval-gate composition as the editor UI, so when `cms-approval-gate` is ON the run ends at a human ApprovalsInbox row. `cms.translate-page` does the same for every section of a draft and several languages at once (ADR 1369). `cms.bulk-edit` and `cms.refresh-stale-pages` change several live pages in their drafts and send them as one site release for one review. There is deliberately NO publish step: a node can draft and submit, never publish (the Phase-C architecture ruling). All tenant/org/page values are run parameters (replay-deterministic).",
   "author": "OpenWOP App",
   "license": "Apache-2.0",
   "engines": {
@@ -127,6 +127,726 @@
         "submitted": {
           "type": "boolean",
           "description": "Whether the page reached in_review (awaiting a human — a review row is queued under both toggle states)."
+        }
+      }
+    },
+    {
+      "chainId": "cms.translate-page",
+      "version": "1.0.0",
+      "label": "Translate a draft page & submit for review",
+      "description": "Translate every section of one DRAFT page into the languages you choose, then send the page for review. Translations that are up to date, or that a person may have written, are kept. If one language fails, the others are still sent and the run names the one that failed. If nothing could be translated, the page is not sent. Nothing is published by this chain.",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "orgId",
+          "pageId",
+          "locales"
+        ],
+        "properties": {
+          "orgId": {
+            "type": "string",
+            "description": "The org that owns the page."
+          },
+          "pageId": {
+            "type": "string",
+            "description": "The DRAFT page to translate."
+          },
+          "locales": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 20,
+            "items": {
+              "type": "string"
+            },
+            "description": "The languages to translate into, e.g. [\"fr\", \"pt-BR\"]. Each must be one of the site's languages."
+          },
+          "replace": {
+            "type": "boolean",
+            "default": false,
+            "description": "Also translate again what is already translated."
+          }
+        }
+      },
+      "capabilities": [
+        "side-effectful"
+      ],
+      "dag": {
+        "nodes": [
+          {
+            "id": "translate",
+            "typeId": "feature.cms.nodes.translate-page@1.0.0",
+            "name": "AI translate every section",
+            "position": {
+              "x": 0,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}",
+              "pageId": "{{params.pageId}}",
+              "locales": "{{params.locales}}",
+              "replace": "{{params.replace}}"
+            }
+          },
+          {
+            "id": "store",
+            "typeId": "feature.cms.nodes.store-translations@1.0.0",
+            "name": "Store translations on draft",
+            "position": {
+              "x": 280,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}",
+              "pageId": "{{params.pageId}}"
+            }
+          },
+          {
+            "id": "submit",
+            "typeId": "feature.cms.nodes.submit-page@1.1.0",
+            "name": "Submit for review",
+            "position": {
+              "x": 560,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}",
+              "pageId": "{{params.pageId}}"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "translate.translations",
+            "to": "store.translations"
+          },
+          {
+            "from": "translate.failed",
+            "to": "store.failed"
+          },
+          {
+            "from": "store.translated",
+            "to": "submit.after"
+          }
+        ]
+      },
+      "outputs": {
+        "submitted": {
+          "type": "boolean",
+          "description": "Whether the page reached in_review (awaiting a human)."
+        }
+      }
+    },
+    {
+      "chainId": "cms.bulk-edit",
+      "version": "1.0.0",
+      "label": "Edit several pages & send for one review",
+      "description": "Apply one instruction to several live pages. Each change goes into the page's own draft, the drafts are checked, and all of them wait in one release for one review. The live pages do not change until that review is approved, and a rejection leaves them as they are. A page that someone is already editing, or that needs no change, is left out and named. If no page changes, the run fails and asks nobody.",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "orgId",
+          "instruction"
+        ],
+        "properties": {
+          "orgId": {
+            "type": "string",
+            "description": "The org that owns the pages."
+          },
+          "instruction": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000,
+            "description": "What to change on every page, e.g. \"Replace the old product name Acme One with Acme Go.\""
+          },
+          "tag": {
+            "type": "string",
+            "default": "",
+            "description": "Only pages with this tag. Empty: every live page."
+          },
+          "maxPages": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 25,
+            "default": 10,
+            "description": "The most pages to change, least recently edited first."
+          },
+          "releaseName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "default": "Page edits",
+            "description": "What the review is called."
+          }
+        }
+      },
+      "capabilities": [
+        "side-effectful"
+      ],
+      "dag": {
+        "nodes": [
+          {
+            "id": "find",
+            "typeId": "feature.cms.nodes.find-pages@1.1.0",
+            "name": "Find the pages",
+            "position": {
+              "x": 0,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}",
+              "status": "published",
+              "tag": "{{params.tag}}",
+              "limit": "{{params.maxPages}}"
+            }
+          },
+          {
+            "id": "suggest",
+            "typeId": "feature.cms.nodes.suggest-page-edits@1.0.0",
+            "name": "AI suggests a change for each",
+            "position": {
+              "x": 280,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}",
+              "instruction": "{{params.instruction}}"
+            }
+          },
+          {
+            "id": "apply",
+            "typeId": "feature.cms.nodes.apply-page-edits@1.0.0",
+            "name": "Put the changes in drafts",
+            "position": {
+              "x": 560,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}"
+            }
+          },
+          {
+            "id": "check",
+            "typeId": "feature.cms.nodes.run-page-checks@1.1.0",
+            "name": "Check the drafts",
+            "position": {
+              "x": 840,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}"
+            }
+          },
+          {
+            "id": "release",
+            "typeId": "feature.cms.nodes.create-release@1.1.0",
+            "name": "Start a release",
+            "position": {
+              "x": 1120,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}",
+              "name": "{{params.releaseName}}"
+            }
+          },
+          {
+            "id": "add",
+            "typeId": "feature.cms.nodes.add-to-release@1.0.0",
+            "name": "Add the pages",
+            "position": {
+              "x": 1400,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}",
+              "kind": "page"
+            }
+          },
+          {
+            "id": "submit",
+            "typeId": "feature.cms.nodes.submit-release@1.0.0",
+            "name": "Send for one review",
+            "position": {
+              "x": 1680,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "find.pageIds",
+            "to": "suggest.pageIds"
+          },
+          {
+            "from": "suggest.edits",
+            "to": "apply.edits"
+          },
+          {
+            "from": "suggest.leftOut",
+            "to": "apply.leftOut"
+          },
+          {
+            "from": "apply.draftIds",
+            "to": "check.pageIds"
+          },
+          {
+            "from": "check.pages",
+            "to": "release.checks"
+          },
+          {
+            "from": "apply.changes",
+            "to": "release.changes"
+          },
+          {
+            "from": "apply.leftOut",
+            "to": "release.leftOut"
+          },
+          {
+            "from": "release.releaseId",
+            "to": "add.releaseId"
+          },
+          {
+            "from": "apply.pageIds",
+            "to": "add.pageIds"
+          },
+          {
+            "from": "add.releaseId",
+            "to": "submit.releaseId"
+          }
+        ]
+      },
+      "outputs": {
+        "releaseId": {
+          "type": "string",
+          "description": "The release that waits for review."
+        }
+      }
+    },
+    {
+      "chainId": "cms.refresh-stale-pages",
+      "version": "1.0.0",
+      "label": "Refresh old pages & send for one review",
+      "description": "Find live pages that nobody edited for a long time, or that lost visitors, and suggest a change for each with its reason. The changes go into drafts, the drafts are checked, and all of them wait in one release for one review. The live pages do not change until that review is approved, and a rejection leaves them as they are. With nothing to refresh, the run ends without asking anyone. It can run on a schedule.",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "orgId"
+        ],
+        "properties": {
+          "orgId": {
+            "type": "string",
+            "description": "The org that owns the pages."
+          },
+          "notEditedInDays": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3650,
+            "default": 180,
+            "description": "A page counts as old after this many days without an edit."
+          },
+          "visitsDownByPercent": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 30,
+            "description": "A page also counts when its visitors fell by this much in the last 28 days, from at least 100 in the 28 days before."
+          },
+          "instruction": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000,
+            "default": "Make this page clearer and up to date. Fix wording that has aged, long sentences and vague headings. Change only what is better changed, and never invent facts.",
+            "description": "What a refresh means for this site."
+          },
+          "maxPages": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 25,
+            "default": 10,
+            "description": "The most pages to refresh in one run, least recently edited first."
+          },
+          "releaseName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "default": "Page refresh",
+            "description": "What the review is called."
+          }
+        }
+      },
+      "capabilities": [
+        "side-effectful"
+      ],
+      "dag": {
+        "nodes": [
+          {
+            "id": "find",
+            "typeId": "feature.cms.nodes.find-pages@1.1.0",
+            "name": "Find the pages",
+            "position": {
+              "x": 0,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}",
+              "status": "published",
+              "notEditedInDays": "{{params.notEditedInDays}}",
+              "visitsDownByPercent": "{{params.visitsDownByPercent}}",
+              "limit": "{{params.maxPages}}"
+            }
+          },
+          {
+            "id": "suggest",
+            "typeId": "feature.cms.nodes.suggest-page-edits@1.0.0",
+            "name": "AI suggests a change for each",
+            "position": {
+              "x": 280,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}",
+              "instruction": "{{params.instruction}}"
+            }
+          },
+          {
+            "id": "apply",
+            "typeId": "feature.cms.nodes.apply-page-edits@1.0.0",
+            "name": "Put the changes in drafts",
+            "position": {
+              "x": 560,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}"
+            }
+          },
+          {
+            "id": "check",
+            "typeId": "feature.cms.nodes.run-page-checks@1.1.0",
+            "name": "Check the drafts",
+            "position": {
+              "x": 840,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}"
+            }
+          },
+          {
+            "id": "release",
+            "typeId": "feature.cms.nodes.create-release@1.1.0",
+            "name": "Start a release",
+            "position": {
+              "x": 1120,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}",
+              "name": "{{params.releaseName}}"
+            }
+          },
+          {
+            "id": "add",
+            "typeId": "feature.cms.nodes.add-to-release@1.0.0",
+            "name": "Add the pages",
+            "position": {
+              "x": 1400,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}",
+              "kind": "page"
+            }
+          },
+          {
+            "id": "submit",
+            "typeId": "feature.cms.nodes.submit-release@1.0.0",
+            "name": "Send for one review",
+            "position": {
+              "x": 1680,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "find.pageIds",
+            "to": "suggest.pageIds",
+            "condition": {
+              "type": "truthy",
+              "left": "found"
+            }
+          },
+          {
+            "from": "suggest.edits",
+            "to": "apply.edits",
+            "condition": {
+              "type": "truthy",
+              "left": "count"
+            }
+          },
+          {
+            "from": "suggest.leftOut",
+            "to": "apply.leftOut",
+            "condition": {
+              "type": "truthy",
+              "left": "count"
+            }
+          },
+          {
+            "from": "apply.draftIds",
+            "to": "check.pageIds"
+          },
+          {
+            "from": "check.pages",
+            "to": "release.checks"
+          },
+          {
+            "from": "apply.changes",
+            "to": "release.changes"
+          },
+          {
+            "from": "apply.leftOut",
+            "to": "release.leftOut"
+          },
+          {
+            "from": "release.releaseId",
+            "to": "add.releaseId"
+          },
+          {
+            "from": "apply.pageIds",
+            "to": "add.pageIds"
+          },
+          {
+            "from": "add.releaseId",
+            "to": "submit.releaseId"
+          }
+        ]
+      },
+      "outputs": {
+        "releaseId": {
+          "type": "string",
+          "description": "The release that waits for review."
+        }
+      }
+    },
+    {
+      "chainId": "cms.launch-from-brief",
+      "version": "1.0.0",
+      "label": "Draft pages from a brief & send for one review",
+      "description": "Turn a brief into a set of new pages. AI plans the pages and a person approves the plan before anything is written. Each page is then written as a draft and checked, and all of them wait in one release for one review. Nothing goes live until that review is approved. If the plan is rejected, the run ends and makes no page. A page that could not be written is left out and named.",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "orgId",
+          "brief"
+        ],
+        "properties": {
+          "orgId": {
+            "type": "string",
+            "description": "The org that will own the pages."
+          },
+          "brief": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 12000,
+            "description": "What the pages are for: the offer, who it is for, the facts to use. AI may only use what it says here."
+          },
+          "maxPages": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10,
+            "default": 3,
+            "description": "The most pages to plan."
+          },
+          "buttonUrl": {
+            "type": "string",
+            "maxLength": 2048,
+            "default": "",
+            "description": "Where every button goes, e.g. /p/contact. Empty: a person adds the links."
+          },
+          "releaseName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "default": "New pages",
+            "description": "What the review is called."
+          }
+        }
+      },
+      "capabilities": [
+        "side-effectful"
+      ],
+      "dag": {
+        "nodes": [
+          {
+            "id": "outline",
+            "typeId": "feature.cms.nodes.outline-pages@1.0.0",
+            "name": "AI plans the pages",
+            "position": {
+              "x": 0,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}",
+              "brief": "{{params.brief}}",
+              "maxPages": "{{params.maxPages}}"
+            }
+          },
+          {
+            "id": "approve",
+            "typeId": "core.approvalGate@1.0.0",
+            "name": "Approve the plan",
+            "position": {
+              "x": 280,
+              "y": 80
+            },
+            "config": {
+              "prompt": "Review the planned pages. Approve to have each one written as a draft. Reject to stop here: no page is made."
+            }
+          },
+          {
+            "id": "write",
+            "typeId": "feature.cms.nodes.write-pages@1.0.0",
+            "name": "AI writes each page",
+            "position": {
+              "x": 560,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}",
+              "brief": "{{params.brief}}",
+              "buttonUrl": "{{params.buttonUrl}}"
+            }
+          },
+          {
+            "id": "store",
+            "typeId": "feature.cms.nodes.store-draft-pages@1.0.0",
+            "name": "Store them as drafts",
+            "position": {
+              "x": 840,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}"
+            }
+          },
+          {
+            "id": "check",
+            "typeId": "feature.cms.nodes.run-page-checks@1.1.0",
+            "name": "Check the drafts",
+            "position": {
+              "x": 1120,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}"
+            }
+          },
+          {
+            "id": "release",
+            "typeId": "feature.cms.nodes.create-release@1.1.0",
+            "name": "Start a release",
+            "position": {
+              "x": 1400,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}",
+              "name": "{{params.releaseName}}"
+            }
+          },
+          {
+            "id": "add",
+            "typeId": "feature.cms.nodes.add-to-release@1.0.0",
+            "name": "Add the pages",
+            "position": {
+              "x": 1680,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}",
+              "kind": "new-page"
+            }
+          },
+          {
+            "id": "submit",
+            "typeId": "feature.cms.nodes.submit-release@1.0.0",
+            "name": "Send for one review",
+            "position": {
+              "x": 1960,
+              "y": 80
+            },
+            "config": {
+              "orgId": "{{params.orgId}}"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "outline.outline",
+            "to": "approve.outline"
+          },
+          {
+            "from": "approve",
+            "to": "write"
+          },
+          {
+            "from": "outline.outline",
+            "to": "write.outline"
+          },
+          {
+            "from": "write.pages",
+            "to": "store.pages"
+          },
+          {
+            "from": "write.leftOut",
+            "to": "store.leftOut"
+          },
+          {
+            "from": "store.pageIds",
+            "to": "check.pageIds"
+          },
+          {
+            "from": "check.pages",
+            "to": "release.checks"
+          },
+          {
+            "from": "store.changes",
+            "to": "release.changes"
+          },
+          {
+            "from": "store.leftOut",
+            "to": "release.leftOut"
+          },
+          {
+            "from": "release.releaseId",
+            "to": "add.releaseId"
+          },
+          {
+            "from": "store.pageIds",
+            "to": "add.pageIds"
+          },
+          {
+            "from": "add.releaseId",
+            "to": "submit.releaseId"
+          }
+        ]
+      },
+      "outputs": {
+        "releaseId": {
+          "type": "string",
+          "description": "The release that waits for review."
         }
       }
     }

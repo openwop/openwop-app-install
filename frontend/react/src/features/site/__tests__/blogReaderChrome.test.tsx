@@ -24,6 +24,8 @@ import type { PublicPage, PublicPageResult } from '../siteClient.js';
 const fetchBlog = vi.fn<() => Promise<BlogPost[] | null>>();
 const pageResult = vi.fn<() => Promise<PublicPageResult>>();
 
+// ADR 1276 — the page view is not under test here (visitorSignal.test.tsx owns it).
+vi.mock('../visitorSignal.js', async (importOriginal) => ({ ...(await importOriginal<Record<string, unknown>>()), trackPageview: () => () => {} }));
 vi.mock('../blogClient.js', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   fetchBlog: () => fetchBlog(),
@@ -34,6 +36,9 @@ vi.mock('../siteClient.js', async (importOriginal) => ({
   fetchPublicPageResult: () => pageResult(),
 }));
 
+// BEH-01 (ADR 1288): heat capture is not under test here (its own cases are in
+// heatCapture.test.ts), and it would read the consent posture over the network.
+vi.mock('../usePublicHeat.js', async (importOriginal) => ({ ...(await importOriginal<Record<string, unknown>>()), usePublicHeat: () => undefined }));
 const { BlogPage } = await import('../BlogPage.js');
 const { BlogPostPage } = await import('../BlogPostPage.js');
 

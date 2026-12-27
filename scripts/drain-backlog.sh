@@ -547,6 +547,11 @@ while IFS='=' read -r name dir; do
     # it proves is the tree this train builds. The review check (ADR 1230 D5) is
     # its train_compose_admit hook, defined above; it fills PINS.
     PINS=""; HEADS=""
+    # A release PR, or one labelled land-alone, trains by itself (train-compose.sh).
+    # A failed listing is not "none": a release PR could ride in a mixed batch.
+    if ! TRAIN_SOLO="$(train_solo_prs "$slug" "$base" 2>>"$LOG")"; then
+      say "$name: could not list release / land-alone PRs — no $name train this pass"; break
+    fi
     train_compose "$name" "$pairs" "$batch"; prs="$TRAIN_PRS"
     PINS="${PINS# }"; HEADS="${HEADS# }"
     [ -n "${prs// /}" ] || { say "$name: no eligible PRs left"; break; }

@@ -28,7 +28,8 @@ import {
 } from '../../host/approvalService.js';
 import { getOrg, hasDistinctScopeHolder, resolveEffectiveAccess } from '../../host/accessControlService.js';
 import { isEligibleApprover, resolveEligibleApprovers } from '../../host/approverResolution.js';
-import { selfApprovalBlockedCore } from '../../host/approvalSelfCheck.js';
+import { selfApprovalRefusal, selfApprovalVerdict, type SelfApprovalVerdict } from '../../host/approvalSelfCheck.js';
+import { actsOnlyForThem, type DeciderIdentity } from '../../host/approvalIdentity.js';
 import { approvalRecipients } from '../../host/approvalAudience.js';
 import { canonicalDecider } from '../../host/delegatedSubject.js';
 import { getNotificationEmitter } from '../../notifications/emitter.js';
@@ -197,25 +198,35 @@ const refsOf = (a: PendingApproval): { approverGroupRefs?: string[]; approverRol
   ...(a.policy?.approverRoleRefs ? { approverRoleRefs: a.policy.approverRoleRefs } : {}),
 });
 
+async function isAdmin(tenantId: string, orgId: string, subject: string): Promise<boolean> {
+  const access = await resolveEffectiveAccess(tenantId, { subject, orgId });
+  return (access.scopes as readonly string[]).includes(ADMIN_SCOPE);
+}
+
 /** May `subject` decide this row? An org admin, or a member the row's refs name. */
 async function mayDecide(tenantId: string, orgId: string, subject: string, approval: PendingApproval): Promise<boolean> {
-  const access = await resolveEffectiveAccess(tenantId, { subject, orgId });
-  if ((access.scopes as readonly string[]).includes(ADMIN_SCOPE)) return true;
+  if (await isAdmin(tenantId, orgId, subject)) return true;
   return (await isEligibleApprover(subject, refsOf(approval), { tenantId, orgId })).eligible;
 }
 
 /** ADR 0905 D3 — separation of duties, while the gate is in force (with it OFF the
  *  submitter may simply send, so refusing would only push them to the bypass). */
-export async function emailSelfApprovalBlocked(tenantId: string, orgId: string, decidedBy: string, approval: PendingApproval): Promise<boolean> {
-  if (approval.kind !== 'email-campaign-send' || approval.status !== 'pending') return false;
-  if (!(await emailApprovalGateOn(tenantId))) return false;
-  return selfApprovalBlockedCore({
-    tenantId, approvalId: approval.approvalId, decidedBy, logTag: 'email_review', submitters: [...(approval.submitters ?? []), ...(approval.submitterCauses ?? [])],
-    otherApproverExists: async (decider, exclude) => {
-      if (await hasDistinctScopeHolder(tenantId, ADMIN_SCOPE, decider, { orgId, alsoExclude: exclude })) return true;
+export async function emailSelfApproval(tenantId: string, orgId: string, decider: DeciderIdentity, approval: PendingApproval): Promise<SelfApprovalVerdict> {
+  if (approval.kind !== 'email-campaign-send' || approval.status !== 'pending') return 'allowed';
+  if (!(await emailApprovalGateOn(tenantId))) return 'allowed';
+  const submitters = [...(approval.submitters ?? []), ...(approval.submitterCauses ?? [])];
+  // ADR 1355 — a delegate who may decide only by covering the submitter is not a second person.
+  if (!(await isAdmin(tenantId, orgId, decider.ref))) {
+    const via = (await isEligibleApprover(decider.ref, refsOf(approval), { tenantId, orgId })).viaPrincipals ?? [];
+    if (await actsOnlyForThem(tenantId, via, submitters)) return 'other_approver';
+  }
+  return selfApprovalVerdict({
+    tenantId, approvalId: approval.approvalId, decider, logTag: 'email_review', submitters,
+    otherApproverExists: async (self, exclude) => {
+      if (await hasDistinctScopeHolder(tenantId, ADMIN_SCOPE, self, { orgId, alsoExclude: exclude })) return true;
       const named = await resolveEligibleApprovers(refsOf(approval), { tenantId, orgId }, { includeDelegates: false });
       if (named.openGate) return false;
-      const excluded = new Set([decider, ...exclude]);
+      const excluded = new Set([self, ...exclude]);
       for (const s of named.subjects) {
         const canon = await canonicalDecider(tenantId, s);
         if (!excluded.has(s) && (canon === null || !excluded.has(canon))) return true;
@@ -226,14 +237,14 @@ export async function emailSelfApprovalBlocked(tenantId: string, orgId: string, 
 }
 
 async function decideEmailSend(
-  tenantId: string, approvalId: string, outcome: 'approved' | 'rejected', opts: { decidedByUserId?: string; note?: string; expectedContentHash?: string },
+  tenantId: string, approvalId: string, outcome: 'approved' | 'rejected', opts: { decider: DeciderIdentity | undefined; note?: string; expectedContentHash?: string },
 ): Promise<{ approval: PendingApproval; changed: boolean } | null> {
   const approval = await getApproval(approvalId);
   if (!approval || approval.tenantId !== tenantId || approval.kind !== 'email-campaign-send' || !approval.emailSend) return null;
   const orgId = approval.orgId ?? '';
   const campaignId = approval.emailSend.campaignId;
-  const decidedBy = opts.decidedByUserId;
-  if (!decidedBy) throw new OpenwopError('forbidden_scope', 'A signed-in member is required to decide an approval.', 403, {});
+  const decidedBy = opts.decider?.ref;
+  if (!opts.decider || !decidedBy) throw new OpenwopError('forbidden_scope', 'A signed-in member is required to decide an approval.', 403, {});
 
   // IDOR first: a cross-org/tenant row is a uniform not-found, never "exists but no".
   const org = await getOrg(orgId);
@@ -270,9 +281,10 @@ async function decideEmailSend(
         reason: 'stale_review', approvedVersion: rowPin.templateVersion, currentVersion: live?.templateVersion,
       });
     }
-    if (await emailSelfApprovalBlocked(tenantId, orgId, decidedBy, approval)) {
+    const verdict = await emailSelfApproval(tenantId, orgId, opts.decider, approval);
+    if (verdict !== 'allowed') {
       log.info('email_review_self_approval_refused', { tenantId, approvalId });
-      throw new OpenwopError('forbidden', 'You submitted this campaign for review, so someone else has to approve it.', 403, { reason: 'separation-of-duties' });
+      throw selfApprovalRefusal(verdict, 'You submitted this campaign for review, so someone else has to approve it.');
     }
   }
 

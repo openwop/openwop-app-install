@@ -36,9 +36,9 @@ vi.mock('../../features/marketplace/marketplaceClient.js', () => ({
   }],
   fetchPublicPricing: async (): Promise<PublicPlanTier[]> => [],
 }));
-vi.mock('../../lib/writeAccess.js', async (orig) => ({
+vi.mock('../../client/useEffectiveAccess.js', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
-  useScopeWriteAccess: () => true,
+  useEffectiveAccessState: () => ({ access: { roles: ['owner'], scopes: [], basis: 'tenant-owner' }, resolved: true, failed: false, retry: () => {} }),
 }));
 
 // The page's own read: the backend refuses it with the central plan 403 — and,

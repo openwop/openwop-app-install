@@ -28,10 +28,15 @@ export const isBuiltIn = (id: string): id is BuiltInRoleId => (ALL_ROLES as stri
 // ── Role catalog helpers (built-in + custom) ──
 export const assignableRoleIdsFor = (customRoles: CustomRole[]): string[] => [...ALL_ROLES, ...customRoles.map((r) => r.roleId)];
 export const roleLabelFor = (customRoles: CustomRole[], id: string): string => (isBuiltIn(id) ? id : customRoles.find((r) => r.roleId === id)?.name ?? id);
-// Scopes assignable to a CUSTOM role: RFC 0049 protocol scopes only (the
-// `host:` management scopes are reserved to built-in admin/owner). Derived
-// from the owner role's scope set, filtered to the non-`host:` (protocol) ones.
-export const assignableScopesFor = (roles: AccessRole[]): string[] => (roles.find((r) => r.id === 'owner')?.scopes ?? []).filter((s) => !s.startsWith('host:'));
+/** The `host:` scopes a custom role may carry: the server's `DELEGABLE_HOST_SCOPES`
+ *  (ADR 0947 D2, ADR 0942 D13). `adr0815-owner-tier-controller.test.tsx` pins the two
+ *  lists together. */
+export const DELEGABLE_HOST_SCOPES: readonly string[] = ['host:comments:write', 'host:content:publish', 'host:content:design', 'host:ads:spend'];
+// Scopes assignable to a CUSTOM role: the RFC 0049 protocol scopes plus the delegable
+// host scopes above. Every other `host:` scope is a management scope, reserved to the
+// built-in admin/owner. Derived from the owner role's scope set; the server's
+// `isCustomRoleScope` is the check that counts.
+export const assignableScopesFor = (roles: AccessRole[]): string[] => (roles.find((r) => r.id === 'owner')?.scopes ?? []).filter((s) => !s.startsWith('host:') || DELEGABLE_HOST_SCOPES.includes(s));
 
 /**
  * ADR 0815 — the orgs-catalog key for a TYPED refusal the access-control routes
@@ -46,12 +51,14 @@ export type OrgsRefusalKey =
   | 'errorIdentityLocked'
   | 'errorIdentityTaken'
   | 'errorTransferToSelf'
-  | 'errorForbiddenScope';
+  | 'errorForbiddenScope'
+  | 'errorWorkspaceOnlySession';
 export const refusalKeyOf = (err: unknown): OrgsRefusalKey | null => {
   const body = (err as { body?: unknown } | null)?.body;
   // ADR 0797 answers the owner rule as `details.code: 'owner_required'`; the
   // ADR 0815 refusals carry `details.reason`.
   if (readErrorDetail(body, 'code') === 'owner_required') return 'errorOwnerTier';
+  if (readErrorDetail(body, 'code') === 'workspace_only_session') return 'errorWorkspaceOnlySession'; // ADR-1345
   switch (readErrorDetail(body, 'reason')) {
     case 'owner_required': return 'errorOwnerTier';
     case 'transfer_to_self': return 'errorTransferToSelf';

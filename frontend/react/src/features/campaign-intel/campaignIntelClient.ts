@@ -17,7 +17,14 @@ export interface CampaignForecast {
   campaignName: string; platform: string;
   creativeFatigue: { detected: boolean; firstHalfCtr: number; secondHalfCtr: number; dropPercent: number };
   projection: { days: number; projectedSpend: number; projectedConversions: number };
+  /** ADR 1305 D4 — 10th to 90th percentile of the campaign's own rolling 7-day
+   *  averages × the horizon. Absent with too little history, and from an older backend. */
+  range?: { spend: { low: number; high: number }; conversions: { low: number; high: number } };
+  historyDays?: number;
+  assumptions?: AssumptionCode[];
 }
+/** ADR 1305 D4 — the closed list the UI translates (`assumption_<code>`). */
+export type AssumptionCode = 'recent_average' | 'no_seasonality' | 'budget_unchanged' | 'platform_reported_conversions' | 'too_little_history' | 'fatigue_detected';
 /** `tenantId` comes with every org from `/orgs`; a root has orgId === tenantId. */
 export interface OrgRef { orgId: string; name: string; tenantId?: string }
 
@@ -26,7 +33,7 @@ export class FeatureDisabledError extends Error {}
 /** A refused request, with the server's status and typed `details`, so a screen can
  *  tell "you may not" (403) from "someone else changed it" (409) without reading prose. */
 export class CampaignIntelError extends Error {
-  constructor(message: string, readonly status: number, readonly reason?: string | undefined, readonly field?: string | undefined) { super(message); }
+  constructor(message: string, readonly status: number, readonly reason?: string | undefined, readonly field?: string | undefined, readonly details?: Record<string, unknown> | undefined) { super(message); }
 }
 
 const base = `${config.baseUrl}/host/openwop-app/campaign-intel`;
@@ -36,14 +43,16 @@ async function asJson<T>(res: Response, ctx: string): Promise<T> {
     let detail = '';
     let reason: string | undefined;
     let field: string | undefined;
+    let details: Record<string, unknown> | undefined;
     try {
-      const body = (await res.json()) as { message?: string; details?: { reason?: string; field?: string } } | null;
+      const body = (await res.json()) as { message?: string; details?: { reason?: string; field?: string } & Record<string, unknown> } | null;
       detail = body?.message ?? '';
       reason = body?.details?.reason;
       field = body?.details?.field;
+      details = body?.details ?? undefined;
     } catch { /* non-JSON */ }
     if (res.status === 404 && /not enabled/i.test(detail)) throw new FeatureDisabledError(detail);
-    throw new CampaignIntelError(detail || `${ctx} returned ${res.status}`, res.status, reason, field);
+    throw new CampaignIntelError(detail || `${ctx} returned ${res.status}`, res.status, reason, field, details);
   }
   return (await res.json()) as T;
 }
@@ -106,6 +115,33 @@ export interface AttributionModelReport {
 export async function getAttributionModels(orgId: string, model?: AttributionModel): Promise<AttributionModelReport> {
   const q = model ? `?model=${encodeURIComponent(model)}` : '';
   return asJson<AttributionModelReport>(await fetch(`${base}/orgs/${encodeURIComponent(orgId)}/attribution/models${q}`, fetchOpts({ headers: authedHeaders() })), 'attributionModels');
+}
+/** ADR 1343 D3/D4 (ANL-12) — customer cohorts and observed lifetime value. Money is
+ *  in minor units per currency, never converted; an average is `null` below
+ *  `minCustomersForAverage`. */
+export const COHORT_BASES = ['purchase', 'signup'] as const;
+export type CohortBasis = (typeof COHORT_BASES)[number];
+export interface CohortMoneyCell { currency: string; totalMinor: number; perCustomerMinor: number | null; customers: number }
+export interface CohortRetentionCell { month: number; active: number; share: number; open: boolean }
+export interface CohortRow { cohort: string; size: number; buyers?: number; retention: CohortRetentionCell[]; value: CohortMoneyCell[] }
+export interface CohortLtvCell { months: 3 | 6 | 12; eligible: number; value: Array<{ currency: string; avgMinor: number | null }> }
+export interface CohortSourceRow { source: string; customers: number; ltv: CohortLtvCell[] }
+export interface CustomerCohortsReport {
+  status: 'ok';
+  basis: CohortBasis; timeZone: string; openMonth: string; source: string | null;
+  cohorts: CohortRow[]; sources: CohortSourceRow[];
+  coverage: { ordersWithoutContact: number; customers: number; customersWithTouch: number };
+  minCustomersForAverage: number;
+  note: 'computed_from_data_held_today';
+}
+export type CustomerCohortsResult = CustomerCohortsReport | { status: 'unavailable'; reason: string };
+export async function getCustomerCohorts(orgId: string, q: { basis?: CohortBasis; source?: string; tz?: string } = {}): Promise<CustomerCohortsResult> {
+  const params = new URLSearchParams();
+  if (q.basis) params.set('basis', q.basis);
+  if (q.source) params.set('source', q.source);
+  if (q.tz) params.set('tz', q.tz);
+  const qs = params.toString();
+  return asJson<CustomerCohortsResult>(await fetch(`${base}/orgs/${encodeURIComponent(orgId)}/cohorts${qs ? `?${qs}` : ''}`, fetchOpts({ headers: authedHeaders() })), 'customerCohorts');
 }
 /** ADR 0956 D6 — platform claims beside measured credit. */
 export interface InflationVerdict { ratio: number | null; measuredZero: boolean; flagged: boolean; daysAbove: number }
@@ -200,7 +236,19 @@ export interface BudgetPlanDto {
   confidence: 'high' | 'medium' | 'low';
   /** INT-04 — days of history the confidence rests on, weighted by budget. Absent from an older backend. */
   confidenceDays?: number;
-  platforms: Array<{ platform: string; allocationMinor: number; expectedConversions: number; historicalCpaMinor: number }>;
+  platforms: Array<{
+    platform: string; allocationMinor: number; expectedConversions: number; historicalCpaMinor: number;
+    /** ADR 1305 D1 — the limit it was planned under. Absent from an older backend. */
+    limit?: { minMinor?: number; maxMinor?: number; atMin: boolean; atMax: boolean };
+    /** ADR 1305 D2 — falling returns: measured from 8+ full weeks, or not. */
+    returns?: 'measured' | 'not_measured';
+    /** Cost of a conversion past the highest recorded week; null = none on record. */
+    marginalCpaMinor?: number | null;
+    highestWeekMinor?: number;
+    beyondHistory?: boolean;
+  }>;
+  /** ADR 1305 D1 — budget the maximums left over. Absent from an older backend. */
+  unallocatedMinor?: number;
   /** `expectedConversions` optional defensively: a mid-deploy older backend omits it. */
   pacing: Array<{ week: number; budgetMinor: number; expectedConversions?: number }>;
   note?: string;
@@ -208,10 +256,41 @@ export interface BudgetPlanDto {
   noteParams?: Record<string, number>;
 }
 
-export interface BudgetGoalInput { totalBudgetMinor: number; targetConversions: number; horizonDays: number }
+/** ADR 1305 D1 — a per-platform limit for the whole horizon, in minor units. */
+export interface BudgetLimitInput { platform: string; minMinor?: number; maxMinor?: number }
+export interface BudgetGoalInput { totalBudgetMinor: number; targetConversions: number; horizonDays: number; limits?: BudgetLimitInput[] }
 /** INT-05 — "move `pct` (0..1) of `from`'s allocation to `to`". */
 export interface BudgetScenarioInput { from: string; to: string; pct: number }
-export interface BudgetScenarioResult { expectedConversions: number; delta: number }
+/** ADR 1305 P3 — a split worked out on the plan's own model. `range` is absent when
+ *  no platform has two full weeks on record; `limits` are limits the split crosses
+ *  (said, never clamped); `beyondHistory` names platforms spent past 1.5× their
+ *  highest recorded week. Older backends send only the two figures. */
+export interface BudgetScenarioResult {
+  expectedConversions: number;
+  delta: number;
+  range?: { low: number; high: number };
+  limits?: Array<{ platform: string; bound: 'min' | 'max'; limitMinor: number; allocationMinor: number }>;
+  beyondHistory?: string[];
+}
+
+/** ADR 1305 D5 — advice per campaign, by rule. The figures and the choice are the
+ *  server's rule; the page only translates the codes. */
+export type AdviceKind = 'scale' | 'reduce' | 'pause' | 'refresh' | 'retarget' | 'reallocate';
+export type AdviceReason = 'cpa_below_benchmark' | 'cpa_above_benchmark' | 'spend_without_conversions' | 'creative_fatigue' | 'landing_leads_low' | 'platform_pair' | 'not_enough_data' | 'scale_blocked_by_cap' | 'no_rule_met';
+export interface AdviceEvidenceDto { metric: string; value: number; compareTo: number | null; from: string; to: string; source: string }
+export interface CampaignAdviceDto {
+  platform: string; campaignName: string; campaignId?: string;
+  advice: AdviceKind | null; reasonCode: AdviceReason;
+  opens?: 'reallocation' | 'staged_pause' | 'create_step' | 'audience';
+  evidence: AdviceEvidenceDto[]; confidence: 'high' | 'medium' | 'low'; historyDays: number;
+}
+export interface AdviceReportDto { items: CampaignAdviceDto[]; benchmark: { kind: 'target' | 'median'; cpaMinor: number } | { kind: 'none' } }
+
+export async function getAdvice(orgId: string, targetCpaMinor?: number): Promise<AdviceReportDto> {
+  const q = targetCpaMinor !== undefined ? `&targetCpaMinor=${encodeURIComponent(String(targetCpaMinor))}` : '';
+  const res = await fetch(`${base}/advice?orgId=${encodeURIComponent(orgId)}${q}`, fetchOpts({ headers: authedHeaders() }));
+  return asJson(res, 'getAdvice');
+}
 /**
  * INT-05 — the plan for a goal plus one what-if shift. `scenario` is ABSENT when
  * the server could not work the shift out (a platform not in the plan, the same
@@ -222,7 +301,7 @@ export async function planBudgetScenario(orgId: string, goal: BudgetGoalInput, s
   return asJson(res, 'planBudgetScenario');
 }
 
-export async function planBudget(orgId: string, goal: { totalBudgetMinor: number; targetConversions: number; horizonDays: number }): Promise<{ plan: BudgetPlanDto }> {
+export async function planBudget(orgId: string, goal: BudgetGoalInput): Promise<{ plan: BudgetPlanDto }> {
   const res = await fetch(`${base}/plan-budget`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ orgId, ...goal }) }));
   return asJson(res, 'planBudget');
 }
@@ -336,3 +415,50 @@ export async function setUtmAlias(orgId: string, utmCampaign: string, campaignId
 export async function deleteUtmAlias(orgId: string, utmCampaign: string): Promise<void> {
   await asJson<unknown>(await fetch(`${orgPath(orgId)}/utm-aliases/${encodeURIComponent(utmCampaign)}`, fetchOpts({ method: 'DELETE', headers: authedHeaders() })), 'deleteUtmAlias');
 }
+
+// ── ADR 1305 D3/D4 — saved budget plans and forecasts ──
+
+export type PredictionKind = 'budget-plan' | 'forecast';
+export interface ForecastOutcomeDto {
+  campaignName: string; platform: string; projectedConversions: number;
+  range?: CampaignForecast['range'];
+  /** null until the window has passed, or when a day of it has no record. */
+  actual: { spend: number; conversions: number } | null;
+  reason?: 'not_finished' | 'days_missing';
+  inRange?: boolean;
+  pctDiff?: number;
+}
+export interface PredictionDto {
+  predictionId: string; orgId: string; campaignId?: string; kind: PredictionKind;
+  inputs: BudgetGoalInput | { horizonDays: number };
+  result: BudgetPlanDto | CampaignForecast[];
+  assumptions: Array<{ code: AssumptionCode; params?: Record<string, number | string> }>;
+  currency: string | null;
+  historyFrom: string; historyTo: string; windowStart: string; windowEnd: string;
+  createdBy: string; createdAt: string;
+  outcomes?: ForecastOutcomeDto[];
+}
+export interface PredictionListDto {
+  predictions: PredictionDto[];
+  currentPlanId?: string;
+  accuracy?: { finished: number; inside: number };
+}
+
+/** Save the plan the server computes now for `goal` (optionally as a campaign's current plan). */
+export async function saveBudgetPlan(orgId: string, goal: BudgetGoalInput, campaignId?: string): Promise<{ prediction: PredictionDto }> {
+  const res = await fetch(`${base}/predictions`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ orgId, kind: 'budget-plan', goal, ...(campaignId ? { campaignId } : {}) }) }));
+  return asJson(res, 'saveBudgetPlan');
+}
+
+/** Save the forecast the server computes now over `horizonDays`. */
+export async function saveForecast(orgId: string, horizonDays: number, campaignId?: string): Promise<{ prediction: PredictionDto }> {
+  const res = await fetch(`${base}/predictions`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ orgId, kind: 'forecast', horizonDays, ...(campaignId ? { campaignId } : {}) }) }));
+  return asJson(res, 'saveForecast');
+}
+
+export async function listPredictions(orgId: string, opts: { campaignId?: string; kind?: PredictionKind } = {}): Promise<PredictionListDto> {
+  const q = `orgId=${encodeURIComponent(orgId)}${opts.campaignId ? `&campaignId=${encodeURIComponent(opts.campaignId)}` : ''}${opts.kind ? `&kind=${opts.kind}` : ''}`;
+  const res = await fetch(`${base}/predictions?${q}`, fetchOpts({ headers: authedHeaders() }));
+  return asJson(res, 'listPredictions');
+}
+

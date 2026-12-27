@@ -50,4 +50,5 @@ export const RLS_DIRECT_VERIFIED: readonly string[] = [
   'putInvocation', 'putWorkspaceFile', 'reassignTenant', 'redactChatMessagesByAuthor', 'redriveDispatchOutbox', 'releaseIdempotentResponse',
   'renewRunDispatchLeaseIfOwner', 'rescheduleDispatchOutbox', 'setRunDispatchLease', 'updateChatSession', 'updateRun',
   'walkRunChildRuns', // ADR 1222 D2 — case 6, from inside tenant A's request and as a worker
+  'cleanRunChildOrphans', // ADR 1222 P7c — case 6, the same, then the worker's delete
 ];

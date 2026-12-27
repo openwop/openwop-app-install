@@ -75,12 +75,13 @@
  */
 import type { Storage } from '../storage/storage.js';
 import { createLogger } from '../observability/logger.js';
-import { buildDataCatalog, type CollectionDeclaration, type ReferenceDeclaration } from './dataCatalog.js';
+import { buildDataCatalog, referencesDiscriminated, type CollectionDeclaration, type ReferenceDeclaration } from './dataCatalog.js';
 import { hostExtStorage, isHostExtPersistenceInitialized } from './hostExtPersistence.js';
 import { setEntityDeletedListener } from './entityDeleted.js';
 import { runUnderWorkerContract } from '../storage/eventEraAdapter.js';
+import { countAlertLogEvent } from '../observability/alertSignalWindow.js';
 import {
-  planReference, readLastOrphanReport, readSource, referenceKeyFor, referenceTrustKey, resolveReferencedKey, sampleIdFor, tenantOfRow, valuesAt,
+  planReference, readLastOrphanReport, readSource, referenceApplies, referenceIdsOf, referenceKeyFor, referenceTrustKey, resolveReferencedKey, sampleIdFor, tenantOfRow, valuesAt,
   type CatalogEntryLike, type OrphanReferenceResult, type OrphanScanReport, type OrphanScanWorkflowCatalog,
 } from './orphanScan.js';
 
@@ -138,6 +139,10 @@ export interface InboundReference {
   polymorphic: boolean;
   /** DEL-1: the field stores `valuePrefix + id` (`conn:<id>`), not the bare id. */
   valuePrefix?: string;
+  /** ADR 1222 D7 — applies only to rows whose discriminator is in `when.in`. */
+  when?: { field: string; in: readonly string[] };
+  /** ADR 1222 D7 — the field stores `<id><idBefore><suffix>` or the bare id. */
+  idBefore?: string;
 }
 
 /** The catalog's reverse index: for each target, every reference that points at it. */
@@ -146,9 +151,15 @@ export function buildReverseIndex(entries: readonly CatalogEntryLike[]): Map<str
   for (const e of entries) {
     const refs = e.declaration?.references ?? [];
     for (const r of refs) {
-      const polymorphic = refs.filter((x) => x.field === r.field).length > 1;
+      // ADR 1222 D7 — a field whose declarations each carry a disjoint `when` is
+      // matched row by row, so it is no longer polymorphic to the engine.
+      const polymorphic = !referencesDiscriminated(refs.filter((x) => x.field === r.field));
       const list = out.get(r.target) ?? [];
-      list.push({ source: e.namespace, field: r.field, target: r.target, onDelete: r.onDelete, polymorphic, ...(r.valuePrefix !== undefined ? { valuePrefix: r.valuePrefix } : {}) });
+      list.push({
+        source: e.namespace, field: r.field, target: r.target, onDelete: r.onDelete, polymorphic,
+        ...(r.valuePrefix !== undefined ? { valuePrefix: r.valuePrefix } : {}),
+        ...(r.when ? { when: r.when } : {}), ...(r.idBefore !== undefined ? { idBefore: r.idBefore } : {}),
+      });
       out.set(r.target, list);
     }
   }
@@ -337,7 +348,11 @@ export async function compareDelete(
     if (spent()) { r.status = 'not-reached'; budgetHit = true; continue; }
     // DEL-1 — the value as the field stores it (`conn:<id>` for a prefixed field).
     const stored = `${ref.valuePrefix ?? ''}${id}`;
-    const needle = JSON.stringify(stored);
+    // ADR 1222 D7 — a composite field (`<id>#<anchor>`) is searched by its opening
+    // quote and the id only, so both `"<id>"` and `"<id>#…"` match; the row check
+    // below keeps only rows whose parsed id IS this one (the ADR's `"<id>#` needle
+    // would have missed a bare-id row: corrected in the ADR).
+    const needle = ref.idBefore !== undefined ? JSON.stringify(stored).slice(0, -1) : JSON.stringify(stored);
     const decl = decls.get(ref.source);
     const children = [...names].filter((n) => n.startsWith(`${ref.source}:`));
     const childPrefixes = children.map((c) => `hostext:${c}:`);
@@ -383,7 +398,9 @@ export async function compareDelete(
       r.truncated = src.truncated;
     }
     for (const { id: rowId, row } of rows) {
-      if (!valuesAt(row, ref.field).values.includes(stored)) continue;
+      if (ref.when || ref.idBefore !== undefined) {
+        if (!referenceApplies(ref, row) || !referenceIdsOf(ref, row).values.includes(id)) continue;
+      } else if (!valuesAt(row, ref.field).values.includes(stored)) continue;
       // The budget holds per row too: an `indexed` row with no tenantId costs a
       // point read per match. The clock is checked on every row.
       const needsRead = tenantId !== undefined && tenantOfRow(row) === undefined && decl?.tenantKey === 'indexed';
@@ -572,14 +589,11 @@ export const REF2B_CENSUS_MAX_AGE_MS = 48 * 3_600_000;
  * marker stays. Until the scan can tell, a clean census says nothing here.
  */
 export const REF2B_CENSUS_BLIND: Readonly<Record<string, string>> = {
-  'campaign-orchestration:campaign': 'its delete leaves a retired marker in place of the row, which the orphan scan reads as present',
-  // The live rows of these three are in the entity kernel (`entity:record`); the
-  // namespace the references name is the read-dark legacy store. The scan
-  // resolves no id against it, so every reference reads as orphans (or never
-  // verified) whatever the bespoke delete did.
-  'crm:company': 'its live rows are in the entity kernel; the declared target is the read-dark legacy store',
-  'crm:deal': 'its live rows are in the entity kernel; the declared target is the read-dark legacy store',
-  'commerce:product': 'its live rows are in the entity kernel; the declared target is the legacy pre-kernel store',
+  // ADR 1222 D8: the declaration now names `retiredField`, so the scan reads the marker as gone. Per D8 the seam leaves this
+  // list in its own PR, once its edge fixtures show the census clean; until then the census is not taken as its word.
+  'campaign-orchestration:campaign': 'its delete leaves a retired marker in place of the row; the scan reads it as gone since ADR 1222 D8, but no census of this seam has been shown clean yet',
+  // ADR 1222 D8 — crm:company, crm:deal and commerce:product left this list: their
+  // live rows are kernel `entity:record`s, and a registered resolver now answers there.
 };
 
 /**
@@ -589,7 +603,7 @@ export const REF2B_CENSUS_BLIND: Readonly<Record<string, string>> = {
  * fails when this list and what it observes differ, so the value in a build is
  * that build's CI result. A running install cannot recompute it.
  */
-export const REF2B_EDGE_COVERED: readonly string[] = ['crm:contact', 'roster', 'connections:connection', 'access-orgs', 'wfreg'];
+export const REF2B_EDGE_COVERED: readonly string[] = ['crm:contact', 'roster', 'connections:connection', 'access-orgs', 'wfreg', 'chat:conversation', 'crm:company', 'crm:deal', 'commerce:product'];
 
 /**
  * Seams whose bespoke delete does something the catalog engine would NOT do,
@@ -602,9 +616,10 @@ export const REF2B_EDGE_COVERED: readonly string[] = ['crm:contact', 'roster', '
 export const REF2B_BEHAVIOUR_CHANGE: Readonly<Record<string, string>> = {
   'access-orgs': 'deleteOrg deletes teams, members, groups and custom roles by orgId in ANY tenant; the engine scopes to the deleted org\'s tenant and would leave another tenant\'s row',
   // ADR 1235 A2 — found by the edge-coverage test's keep rows and whole-store diff.
-  'crm:contact': 'deleteContact also removes the contact\'s cdp:contact-ident rows (no reference to crm:contact is declared), writes an erasure tombstone and closes its lead-profile binding; the engine would do none of these',
-  'chat:conversation': 'the bespoke delete removes comments on the conversation\'s messages (resourceId `<conversationId>#<messageId>`, a polymorphic reference); the engine cannot match them and would leave them',
-  wfreg: 'deleteTenantWorkflow refuses while a scheduler job names the workflow (a `keep` edge); the engine would delete the workflow and keep the job',
+  // ADR 1222 D9 declared `cdp:contact-ident` as a cascade, so its rows left this entry.
+  'crm:contact': 'deleteContact also writes an erasure tombstone and closes its lead-profile binding; the engine would do neither',
+  // ADR 1222 D7: the engine now matches the comments (`<conversationId>#<messageId>`); the SQL step is what remains.
+  'chat:conversation': 'the bespoke delete removes the conversation\'s messages in SQL (chat_messages); the catalog engine has no SQL step and would leave them',
   'connections:connection': 'revokeConnection deletes the connection\'s stored secret in SQL (byok_secrets); the catalog engine has no SQL step and would leave the credential behind',
   'campaign-orchestration:campaign': 'deleteCampaign writes a brief-id reservation row (campaign-orchestration:brief-index), which no reference declares; the engine would write none',
 };
@@ -1207,6 +1222,7 @@ export async function drainDeleteEngineWithin(
     log.warn('delete_engine_shutdown_drain_failed', { ...fields, error: settled.error });
     return { outcome: 'failed', heldSkips };
   }
+  countAlertLogEvent('delete_engine_shutdown_cap_hit');
   log.warn('delete_engine_shutdown_cap_hit', fields);
   return { outcome: 'capped', heldSkips };
 }

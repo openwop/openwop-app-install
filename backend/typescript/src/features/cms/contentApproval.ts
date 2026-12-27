@@ -39,11 +39,12 @@ import type { PlanExemptScope } from '../../host/operatorPlanExemption.js';
 import { getOrg, hasDistinctScopeHolder, resolveEffectiveAccess } from '../../host/accessControlService.js';
 import { approvalRecipients } from '../../host/approvalAudience.js';
 import { canonicalDecider } from '../../host/delegatedSubject.js';
-import { selfApprovalBlockedCore } from '../../host/approvalSelfCheck.js';
+import { selfApprovalRefusal, selfApprovalVerdict, type SelfApprovalVerdict } from '../../host/approvalSelfCheck.js';
+import type { DeciderIdentity } from '../../host/approvalIdentity.js';
 import { hasContentSectionResolver } from '../../host/contentDataSources.js';
 import { getNotificationEmitter } from '../../notifications/emitter.js';
 import { createLogger } from '../../observability/logger.js';
-import { assertNoPublishBlockers, assertResolvedPageFits, deliverableSectionsForPage, getContentLanguageSettings, getPage, pageTranslationStatus, resolveSharedRefs, transitionPage, type Page } from './cmsService.js';
+import { assertLiveUnmoved, assertNoPublishBlockers, assertResolvedPageFits, deliverableSectionsForPage, getContentLanguageSettings, getPage, pagesHeldByRelease, pageTranslationStatus, publishLiveDraft, resolveSharedRefs, transitionPage, type Page } from './cmsService.js';
 import { SYSTEM_SITE_ORG, SYSTEM_SITE_TENANT } from '../../host/systemSite.js';
 import { autonomyToggleOn, findRule, resolveEffectivePolicy } from '../../host/autonomyPolicy/index.js';
 
@@ -71,17 +72,14 @@ const log = createLogger('cms.contentApproval');
  */
 const GATED_LIVE_EDIT_STATES = ['published', 'in_review'] as const;
 
-/** True when a live-content edit must be refused for this page — the ONE
- *  composition of (gate ON) × (not the reserved system site) × (page state). */
-export async function refuseLiveEdit(
-  tenantId: string,
-  orgId: string,
-  status: string,
-  exemption?: PlanExemptScope,
-): Promise<boolean> {
-  if (!isGatedLiveEditState(status)) return false;
-  return liveEditGateActive(tenantId, orgId, exemption);
+/** The page, when a live-content edit to it must be refused, or null — the ONE
+ *  composition of (gate ON) × (not the reserved system site) × (page state, or a release
+ *  that will put it live). */
+export async function refuseLiveEdit<T extends LiveEditPage>(tenantId: string, orgId: string, page: T, exemption?: PlanExemptScope): Promise<(T & LiveEditPage) | null> {
+  return (await blockingLiveEditPages(tenantId, orgId, [page], exemption))[0] ?? null;
 }
+/** `heldBy`: the release in review, approved or timed that launches this page (ADR 1366 D5). */
+export interface LiveEditPage { pageId: string; title: string; status: string; heldBy?: string }
 
 /** The PAGE-INDEPENDENT half of the rule: is this org's editorial gate in force
  *  at all? Split out so a fan-out over N pages resolves the toggle ONCE.
@@ -119,19 +117,23 @@ export function isGatedLiveEditState(status: string): boolean {
  * ref, an added locale) and is not the gate's to answer; the gate answers only
  * "is this page one the org's editorial gate protects right now".
  */
-export async function blockingLiveEditPages<T extends { pageId: string; title: string; status: string }>(
+export async function blockingLiveEditPages<T extends LiveEditPage>(
   tenantId: string,
   orgId: string,
   candidates: readonly T[],
   exemption?: PlanExemptScope,
-): Promise<T[]> {
-  // §C9 (review F4) — the PAGE half first: it is pure. Hoisting the toggle
-  // read above it added a durable read to the all-drafts case, where the
-  // loop this replaced did zero. Cheap-and-certain before costly-and-remote.
-  const gatedStates = candidates.filter((p) => isGatedLiveEditState(p.status));
-  if (gatedStates.length === 0) return [];
+): Promise<Array<T & LiveEditPage>> {
+  if (candidates.length === 0) return [];
   if (!(await liveEditGateActive(tenantId, orgId, exemption))) return []; // ONE toggle read
-  return gatedStates;
+  if (candidates.every((p) => isGatedLiveEditState(p.status))) return [...candidates];
+  // ADR 1366 D5 — a page in a release keeps the status `draft` through its review, its
+  // approval and its launch time. One read for the whole set.
+  const held = await pagesHeldByRelease(tenantId, orgId);
+  return candidates.flatMap((p) => {
+    if (isGatedLiveEditState(p.status)) return [p];
+    const heldBy = p.heldBy ?? held.get(p.pageId);
+    return heldBy === undefined ? [] : [{ ...p, heldBy }];
+  });
 }
 
 /**
@@ -148,7 +150,7 @@ export async function blockingLiveEditPages<T extends { pageId: string; title: s
  */
 export function liveEditRefusal(
   what: string,
-  pages: readonly { pageId: string; title: string; status: string }[],
+  pages: readonly LiveEditPage[],
   details: Record<string, unknown>,
 ): OpenwopError {
   const live = pages.filter((p) => p.status === 'published');
@@ -159,6 +161,9 @@ export function liveEditRefusal(
   }
   if (reviewing.length > 0) {
     parts.push(`under review on ${reviewing.map((p) => `"${p.title}"`).join(', ')} — a reviewer must approve or reject ${reviewing.length === 1 ? 'it' : 'them'} first`);
+  }
+  for (const name of new Set(pages.flatMap((p) => (p.heldBy !== undefined && p.status !== 'published' && p.status !== 'in_review' ? [p.heldBy] : [])))) {
+    parts.push(`part of the release "${name}", which was sent for review or is waiting to go live — change the release again first, and send it back for review after`);
   }
   return new OpenwopError(
     'conflict',
@@ -233,15 +238,16 @@ async function decideContentPublish(
   tenantId: string,
   approvalId: string,
   outcome: 'approved' | 'rejected',
-  opts: { decidedByUserId?: string; note?: string; isSuperadmin?: boolean; exemption?: PlanExemptScope },
+  opts: { decider: DeciderIdentity | undefined; note?: string; isSuperadmin?: boolean; exemption?: PlanExemptScope },
 ): Promise<{ approval: PendingApproval; changed: boolean } | null> {
   const approval = await getApproval(approvalId);
   if (!approval || approval.tenantId !== tenantId || approval.kind !== 'content-publish') return null;
 
   const orgId = approval.orgId ?? '';
   const pageId = approval.pageId ?? '';
-  const decidedBy = opts.decidedByUserId;
-  if (!decidedBy) {
+  const decider = opts.decider;
+  const decidedBy = decider?.ref;
+  if (!decider || !decidedBy) {
     throw new OpenwopError('forbidden_scope', 'A signed-in member is required to decide an approval.', 403, {});
   }
 
@@ -260,10 +266,16 @@ async function decideContentPublish(
   const systemSiteAuthority = opts.isSuperadmin === true
     && tenantId === SYSTEM_SITE_TENANT && orgId === SYSTEM_SITE_ORG;
   const access = systemSiteAuthority ? null : await resolveEffectiveAccess(tenantId, { subject: decidedBy, orgId });
-  if (access && !access.scopes.includes('host:members:manage')) {
-    throw new OpenwopError('forbidden_scope', 'Missing required scope: host:members:manage', 403, {
-      requiredScope: 'host:members:manage',
+  if (access && !access.scopes.includes('host:content:publish')) {
+    throw new OpenwopError('forbidden_scope', 'Missing required scope: host:content:publish', 403, {
+      requiredScope: 'host:content:publish',
     });
+  }
+
+  // ADR 1366 D5 — a release: the same authority, a different subject.
+  if (approval.contentSubject === 'release') {
+    if (!releaseDecider) throw new OpenwopError('host_capability_missing', 'Site releases are not part of this build.', 503, {});
+    return releaseDecider(approval, outcome, decider, { ...(opts.note !== undefined ? { note: opts.note } : {}), ...(opts.exemption ? { exemption: opts.exemption } : {}) });
   }
 
   // ADR 0593 D2 (CMSA-2 / CMSAWF-1) — SUBJECT RE-READ, the terminal backstop.
@@ -371,10 +383,17 @@ async function decideContentPublish(
     assertNoPublishBlockers(live);
     // ADR 1112 Phase E — and the resolved size, for the same reason: refused here, the row stays pending.
     await assertResolvedPageFits(live);
+    // ADR 1356 correction — the page this draft publishes into moved since it was
+    // opened. Refused here, the row stays pending: the reviewer sends it back and the
+    // author chooses. (`publishLiveDraft` checks again, against the row it writes.)
+    if (live.draftOf) {
+      const target = await getPage(tenantId, orgId, live.draftOf);
+      if (target) assertLiveUnmoved(live, target);
+    }
     // ADR 0859 D4 — separation of duties, BEFORE the CAS so a refusal consumes
     // nothing. Every decide lane (the page header, `/approvals/:id/claim`, `/reviews`,
     // the inbox) reaches this handler through `KIND_DISPATCH`, so this is the one place.
-    await assertNotSelfApproval(tenantId, orgId, decidedBy, approval, opts.exemption);
+    await assertNotSelfApproval(tenantId, orgId, decider, approval, opts.exemption);
   }
 
   // CAS flip pending→resolved; `changed` gates the page transition so a losing
@@ -385,7 +404,7 @@ async function decideContentPublish(
   // page stayed unpublished (review finding HIGH-1 / LOW-4).
   const lock = await resolveApproval(approvalId, {
     status: outcome,
-    ...(opts.decidedByUserId ? { decidedBy: opts.decidedByUserId } : {}),
+    decidedBy,
     ...(opts.note !== undefined ? { note: opts.note } : {}),
   });
   if (!lock) return null;
@@ -405,13 +424,20 @@ async function decideContentPublish(
   // write — a 409 the compensation below already knows how to handle.
   let page;
   try {
-    page = await transitionPage(
-      tenantId, orgId, pageId, outcome === 'approved' ? 'approve' : 'reject', decidedBy,
-      // Approve only: a REJECT must never be version-blocked (see above).
-      outcome === 'approved' && typeof approval.pageVersion === 'number'
-        ? { expectedVersion: approval.pageVersion }
-        : undefined,
-    );
+    // ADR 1356 — approving a DRAFT OF A LIVE PAGE publishes its changes into that
+    // page (one write, the page stays live), pinned to the version the reviewer
+    // read, exactly like the transition below. Reject is unchanged: the draft goes
+    // back to draft.
+    page = outcome === 'approved' && live.draftOf
+      ? await publishLiveDraft(tenantId, orgId, pageId, decidedBy,
+        typeof approval.pageVersion === 'number' ? { expectedVersion: approval.pageVersion } : undefined)
+      : await transitionPage(
+        tenantId, orgId, pageId, outcome === 'approved' ? 'approve' : 'reject', decidedBy,
+        // Approve only: a REJECT must never be version-blocked (see above).
+        outcome === 'approved' && typeof approval.pageVersion === 'number'
+          ? { expectedVersion: approval.pageVersion }
+          : undefined,
+      );
   } catch (err) {
     await reopenApproval(approvalId);
     throw err;
@@ -422,8 +448,24 @@ async function decideContentPublish(
   }
   // ADR 0859 D3 — the decision landed (row resolved AND page transitioned): tell the
   // submitters. After the compensation branches, so a decide that was undone says nothing.
-  await notifyReviewDecided(lock.approval, outcome, decidedBy);
+  // The page the transition returned: for an approved draft of a live page that is the
+  // LIVE page, because the draft the review was about is gone.
+  await notifyReviewDecided(lock.approval, outcome, decidedBy, page.pageId);
   return { approval: lock.approval, changed: true };
+}
+
+/** ADR 1366 — `releaseService` imports this file, so it hands its half in at boot. */
+type ReleaseDecider = (approval: PendingApproval, outcome: 'approved' | 'rejected', decider: DeciderIdentity, opts: { note?: string; exemption?: PlanExemptScope }) => Promise<{ approval: PendingApproval; changed: boolean } | null>;
+let releaseDecider: ReleaseDecider | null = null;
+export function registerReleaseDecider(fn: ReleaseDecider): void { releaseDecider = fn; }
+export function releasePath(orgId: string, releaseId: string): string {
+  return `/cms/releases/${encodeURIComponent(orgId)}/${encodeURIComponent(releaseId)}`;
+}
+/** Where a reviewer, or the person who asked, reads what the review is about. */
+function reviewPath(a: PendingApproval, pageId: string | undefined): string | undefined {
+  if (!a.orgId) return undefined;
+  if (a.contentSubject === 'release') return a.releaseId ? releasePath(a.orgId, a.releaseId) : undefined;
+  return pageId ? `/cms/p/${encodeURIComponent(a.orgId)}/${encodeURIComponent(pageId)}` : undefined;
 }
 
 /** Register the content-publish decision handler on the core approvals hook
@@ -604,7 +646,7 @@ export async function outdatedTranslationLocalesOf(tenantId: string, orgId: stri
  * fallback. The submitter is not told about their own submission. Best-effort and
  * after the durable write: a notice that fails is logged, never thrown.
  */
-async function notifyReviewRequested(approval: PendingApproval, submittedBy: string | undefined): Promise<void> {
+export async function notifyReviewRequested(approval: PendingApproval, submittedBy: string | undefined): Promise<void> {
   try {
     const { addressed, refs } = await approvalRecipients(approval.tenantId, approval);
     if (!addressed) return;
@@ -617,11 +659,11 @@ async function notifyReviewRequested(approval: PendingApproval, submittedBy: str
         type: 'approval.content-review-requested',
         priority: 'normal',
         title: `Review requested: ${approval.pageTitle ?? 'a page'}`,
-        message: 'A page was submitted for review and is waiting for an approver.',
+        message: approval.contentSubject === 'release' ? 'A release was submitted for review and is waiting for an approver.' : 'A page was submitted for review and is waiting for an approver.',
         // The PAGE, not the inbox: the reviewer reads what they are deciding, and the
         // editor carries Approve / Reject for a manager (UX grade CMSA2UX-2 — the
         // inbox deep link landed on the notification, not on the review).
-        ...(approval.orgId && approval.pageId ? { actionUrl: `/cms/p/${encodeURIComponent(approval.orgId)}/${encodeURIComponent(approval.pageId)}` } : {}),
+        ...(reviewPath(approval, approval.pageId) ? { actionUrl: reviewPath(approval, approval.pageId) as string } : {}),
         metadata: { approvalId: approval.approvalId, kind: 'content-publish', pageId: approval.pageId ?? '' },
       });
     }
@@ -638,7 +680,7 @@ async function notifyReviewRequested(approval: PendingApproval, submittedBy: str
  * reject REASON is not in the notice: notices fan out to push, and the reason is
  * written for the author, behind the page's own `workspace:write` review read.
  */
-async function notifyReviewDecided(approval: PendingApproval, outcome: 'approved' | 'rejected', decidedBy: string): Promise<void> {
+export async function notifyReviewDecided(approval: PendingApproval, outcome: 'approved' | 'rejected', decidedBy: string, pageId: string): Promise<void> {
   try {
     const decider = await canonicalDecider(approval.tenantId, decidedBy);
     const orgId = approval.orgId ?? '';
@@ -652,14 +694,18 @@ async function notifyReviewDecided(approval: PendingApproval, outcome: 'approved
         recipientUserId: who,
         type: 'approval.content-review-decided',
         priority: 'normal',
-        title: outcome === 'approved'
+        title: approval.contentSubject === 'release'
+          ? `${outcome === 'approved' ? 'Approved' : 'Changes requested'}: ${approval.pageTitle ?? 'your release'}`
+          : outcome === 'approved'
           ? `Approved and published: ${approval.pageTitle ?? 'your page'}`
           : `Changes requested: ${approval.pageTitle ?? 'your page'}`,
-        message: outcome === 'approved'
+        message: approval.contentSubject === 'release'
+          ? (outcome === 'approved' ? 'Your release was approved. Open it to see when it goes live.' : 'A reviewer sent your release back. Open it to read why.')
+          : outcome === 'approved'
           ? 'Your page was approved and is now live.'
           : 'A reviewer sent your page back. Open it to read why.',
-        ...(orgId && approval.pageId ? { actionUrl: `/cms/p/${encodeURIComponent(orgId)}/${encodeURIComponent(approval.pageId)}` } : {}),
-        metadata: { approvalId: approval.approvalId, kind: 'content-publish', pageId: approval.pageId ?? '', outcome },
+        ...(reviewPath(approval, pageId) ? { actionUrl: reviewPath(approval, pageId) as string } : {}),
+        metadata: { approvalId: approval.approvalId, kind: 'content-publish', pageId, outcome },
       });
     }
   } catch (err) {
@@ -685,29 +731,32 @@ async function notifyReviewDecided(approval: PendingApproval, outcome: 'approved
  * reports it so the editor can show "waiting for another approver" instead of
  * offering an Approve button that would 403.
  */
-export async function selfApprovalBlocked(tenantId: string, orgId: string, decidedBy: string, approval: PendingApproval, exemption?: PlanExemptScope): Promise<boolean> {
-  if (approval.kind !== 'content-publish' || approval.status !== 'pending') return false;
+export async function selfApprovalBlocked(tenantId: string, orgId: string, decider: DeciderIdentity, approval: PendingApproval, exemption?: PlanExemptScope): Promise<boolean> {
+  return (await selfApproval(tenantId, orgId, decider, approval, exemption)) !== 'allowed';
+}
+
+async function selfApproval(tenantId: string, orgId: string, decider: DeciderIdentity, approval: PendingApproval, exemption?: PlanExemptScope): Promise<SelfApprovalVerdict> {
+  if (approval.kind !== 'content-publish' || approval.status !== 'pending') return 'allowed';
   // CC-GATE-3 (#7180 review) — the DECIDER's scope: a listed operator gated on
   // their own publish is gated on approving their own submission too.
-  if (!(await liveEditGateActive(tenantId, orgId, exemption))) return false;
+  if (!(await liveEditGateActive(tenantId, orgId, exemption))) return 'allowed';
   // ADR 0905 D3 — the identity comparison is hoisted to `host/approvalSelfCheck.ts` so
   // `email-campaign-send` runs the same one. Causes count here and nowhere else (they
   // narrow; they are never notified).
-  return selfApprovalBlockedCore({
-    tenantId, approvalId: approval.approvalId, decidedBy, logTag: 'cms_review',
+  return selfApprovalVerdict({
+    tenantId, approvalId: approval.approvalId, decider, logTag: 'cms_review',
     submitters: [...(approval.submitters ?? []), ...(approval.submitterCauses ?? [])],
-    otherApproverExists: (decider, exclude) => hasDistinctScopeHolder(tenantId, 'host:members:manage', decider, { orgId, alsoExclude: exclude }),
+    otherApproverExists: (self, exclude) => hasDistinctScopeHolder(tenantId, 'host:content:publish', self, { orgId, alsoExclude: exclude }),
   });
 }
 
 /** The refusal form of `selfApprovalBlocked` — what the decide handler enforces. */
-async function assertNotSelfApproval(tenantId: string, orgId: string, decidedBy: string, approval: PendingApproval, exemption?: PlanExemptScope): Promise<void> {
-  if (await selfApprovalBlocked(tenantId, orgId, decidedBy, approval, exemption)) {
+export async function assertNotSelfApproval(tenantId: string, orgId: string, decider: DeciderIdentity, approval: PendingApproval, exemption?: PlanExemptScope): Promise<void> {
+  const verdict = await selfApproval(tenantId, orgId, decider, approval, exemption);
+  if (verdict !== 'allowed') {
     // Observable (code grade CMSA2CD-11): a refused self-approval writes no decision,
     // so without this line repeated attempts would be invisible.
     log.info('cms_review_self_approval_refused', { tenantId, approvalId: approval.approvalId, submitters: (approval.submitters?.length ?? 0) + (approval.submitterCauses?.length ?? 0) });
-    throw new OpenwopError('forbidden', 'You submitted this page for review, so someone else in the organization has to approve it.', 403, {
-      reason: 'separation-of-duties',
-    });
+    throw selfApprovalRefusal(verdict, `You submitted this ${approval.contentSubject === 'release' ? 'release' : 'page'} for review, so someone else in the organization has to approve it.`);
   }
 }

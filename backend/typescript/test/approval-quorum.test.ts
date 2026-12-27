@@ -43,6 +43,7 @@ import {
 import { claimApproval } from '../src/host/approvalDecision.js';
 import { __clearDecisionLedger } from '../src/host/reviewDecisionLedger.js';
 import { OpenwopError } from '../src/types.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 const storage = await openStorage('memory://');
 initHostExtPersistence(storage);
@@ -74,7 +75,7 @@ let priorHandler: ReturnType<typeof getContentApprovalHandler> = null;
 beforeAll(() => {
   priorHandler = getContentApprovalHandler();
   registerContentApprovalHandler(async (_tenantId, approvalId, outcome, opts) => {
-    published.push({ approvalId, outcome, by: opts.decidedByUserId });
+    published.push({ approvalId, outcome, by: opts.decider?.ref });
     const approval = (await getApproval(approvalId)) as PendingApproval;
     return { approval: { ...approval, status: 'approved' }, changed: true };
   });
@@ -104,7 +105,7 @@ describe('category: quorum vote accumulation + dedup', () => {
   it('stays pending until the threshold, reporting progress', async () => {
     const appr = await seedQuorumApproval([ALICE, BOB]);
 
-    const first = await claimApproval(deps, { tenantId: TENANT, decidedBy: ALICE }, appr.approvalId);
+    const first = await claimApproval(deps, { tenantId: TENANT, decider: actor(ALICE) }, appr.approvalId);
     expect(first.status).toBe('pending');
     expect(first.policy).toEqual({ requiredApprovals: 2, approvals: 1, rejections: 0 });
     expect(published).toHaveLength(0); // not finalized
@@ -113,8 +114,8 @@ describe('category: quorum vote accumulation + dedup', () => {
 
   it('dedups a reviewer who votes twice (counts once)', async () => {
     const appr = await seedQuorumApproval([ALICE, BOB]);
-    await claimApproval(deps, { tenantId: TENANT, decidedBy: ALICE }, appr.approvalId);
-    const again = await claimApproval(deps, { tenantId: TENANT, decidedBy: ALICE }, appr.approvalId);
+    await claimApproval(deps, { tenantId: TENANT, decider: actor(ALICE) }, appr.approvalId);
+    const again = await claimApproval(deps, { tenantId: TENANT, decider: actor(ALICE) }, appr.approvalId);
     expect(again.status).toBe('pending');
     expect(again.policy).toEqual({ requiredApprovals: 2, approvals: 1, rejections: 0 });
     expect(published).toHaveLength(0);
@@ -122,8 +123,8 @@ describe('category: quorum vote accumulation + dedup', () => {
 
   it('finalizes exactly once when a SECOND distinct approver meets quorum', async () => {
     const appr = await seedQuorumApproval([ALICE, BOB]);
-    await claimApproval(deps, { tenantId: TENANT, decidedBy: ALICE }, appr.approvalId);
-    const second = await claimApproval(deps, { tenantId: TENANT, decidedBy: BOB }, appr.approvalId);
+    await claimApproval(deps, { tenantId: TENANT, decider: actor(ALICE) }, appr.approvalId);
+    const second = await claimApproval(deps, { tenantId: TENANT, decider: actor(BOB) }, appr.approvalId);
     expect(second.status).toBe('approved');
     expect(second.pageId).toBe('page-1');
     expect(published).toEqual([{ approvalId: appr.approvalId, outcome: 'approved', by: BOB }]);
@@ -133,7 +134,7 @@ describe('category: quorum vote accumulation + dedup', () => {
 describe('category: eligibility', () => {
   it('rejects an approver not on the explicit approverRefs list (403)', async () => {
     const appr = await seedQuorumApproval([ALICE, BOB]);
-    await expect(claimApproval(deps, { tenantId: TENANT, decidedBy: CAROL }, appr.approvalId)).rejects.toMatchObject({
+    await expect(claimApproval(deps, { tenantId: TENANT, decider: actor(CAROL) }, appr.approvalId)).rejects.toMatchObject({
       httpStatus: 403,
       message: 'You are not an eligible approver for this gate.',
     });
@@ -142,7 +143,7 @@ describe('category: eligibility', () => {
 
   it('rejects an unauthenticated vote on a quorum gate (403)', async () => {
     const appr = await seedQuorumApproval([ALICE, BOB]);
-    const err = await claimApproval(deps, { tenantId: TENANT }, appr.approvalId).then(() => null, (e: unknown) => e);
+    const err = await claimApproval(deps, { tenantId: TENANT, decider: undefined }, appr.approvalId).then(() => null, (e: unknown) => e);
     expect(err).toBeInstanceOf(OpenwopError);
     expect(err).toMatchObject({ httpStatus: 403, message: 'A quorum approval requires an authenticated approver.' });
     expect(published).toHaveLength(0);

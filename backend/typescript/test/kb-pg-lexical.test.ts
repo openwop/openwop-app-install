@@ -1,5 +1,5 @@
 /** ADR 0904 D9: authoritative documents, cross-replica invalidation and late-write
- * fences. The SQL engine itself is exercised in kb-pg-lexical-live.test.ts.
+ * fences. The SQL engine itself is exercised in kb-pg-lexical-postgres-live.test.ts.
  *
  * The `sharedIndex()` double carries the ADAPTER half of each fence (generation
  * compare, pending refusal), so these cases assert the KB SERVICE half: that it

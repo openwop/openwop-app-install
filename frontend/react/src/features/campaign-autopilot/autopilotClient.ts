@@ -44,7 +44,7 @@ export async function launchAutopilot(campaignId: string, ai?: LaunchAiInput): P
 
 // ── ADR 1154 D8 — the launch run (go live) ──────────────────────────────────
 
-export type LaunchChannel = 'landing_page' | 'ad_variants' | 'email_sequence' | 'creative_briefs' | 'social_posts';
+export type LaunchChannel = 'landing_page' | 'ad_variants' | 'email_sequence' | 'creative_briefs' | 'social_posts' | 'sms';
 export type ChannelOutcomeState = 'drafting' | 'awaiting-review' | 'approved' | 'rejected' | 'published';
 export type LaunchBlocker =
   | { reason: 'campaign-closed'; status: string }

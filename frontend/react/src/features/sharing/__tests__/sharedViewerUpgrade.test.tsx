@@ -167,3 +167,80 @@ describe('R2 SR-1 — the picker default types RENDER (they used to say "Nothing
     expect(screen.queryByText(/nothing to show here/i)).toBeNull();
   });
 });
+
+/** ADR 1366 D4. Sabotage: follow every link; draw "now" in both frames; keep a stopped link's address on screen. */
+describe('a site release seen by link (ADR 1366 D4)', () => {
+  const pages = [
+    { pageId: 'home', title: 'Home', path: '/' },
+    { pageId: 'price', title: 'Pricing', path: '/pricing', change: 'page', comparable: true },
+    { pageId: 'old', title: 'Old offer', path: '/p/old', change: 'unpublish', comparable: false },
+  ];
+  const json = (body: unknown, status = 200): Response => new Response(status === 204 ? null : JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+  const serve = (answer: (method: string, url: URL) => Response): void => {
+    calls.length = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(input, 'http://localhost');
+      const method = init?.method ?? 'GET';
+      calls.push({ method, path: `${url.pathname}${url.search}`, ...(typeof init?.body === 'string' ? { body: JSON.parse(init.body) as unknown } : {}) });
+      return answer(method, url);
+    }));
+  };
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('shows any page of the site with the changes in, and beside it the page as it is now', async () => {
+    resolveSharedPublic.mockResolvedValue({ resourceType: 'cms_release', resource: { title: 'Spring' }, snapshotAt: SNAP });
+    serve((_m, url) => {
+      const pageId = url.searchParams.get('page') || 'home';
+      const show = url.searchParams.get('show') === 'now' ? 'now' : 'after';
+      return json({ name: 'Spring', origin: 'https://site.example', state: 'draft', pages, page: { pageId, show, html: `<main>${pageId} ${show}</main>` } });
+    });
+    const { container } = render(<SharedSharePage token="tok" />);
+    const picker = await screen.findByLabelText('Page');
+    const frames = (): Array<string | null> => [...container.querySelectorAll('iframe')].map((f) => f.getAttribute('srcdoc'));
+    expect(frames()).toEqual(['<main>home after</main>']);
+    expect(container.querySelector('iframe')?.getAttribute('sandbox'), 'nothing in the page runs').toBe('allow-same-origin');
+    expect(screen.queryByRole('button', { name: 'Compare with now' }), 'Home does not change').toBeNull();
+    fireEvent.change(picker, { target: { value: 'price' } });
+    fireEvent.click(await screen.findByRole('button', { name: 'Compare with now' }));
+    await waitFor(() => expect(frames()).toEqual(['<main>price now</main>', '<main>price after</main>']));
+    fireEvent.change(picker, { target: { value: 'old' } });
+    expect(await screen.findByText(/This page is taken down/)).toBeTruthy();
+  });
+
+  it('a link opens a page of the preview, and nothing else', async () => {
+    const { pageAt } = await import('../../cms/SharedReleaseView.js');
+    const at = (href: string): string | null => pageAt(href, { origin: 'https://site.example', pages } as Parameters<typeof pageAt>[1]);
+    expect([at('/'), at('/pricing'), at('/pricing/?a=1#top'), at('https://site.example/pricing')]).toEqual(['home', 'price', 'price', 'price']);
+    expect([at('/p/old'), at('/elsewhere'), at('https://other.example/pricing'), at('/%E0%A4%A'), at('https://[')]).toEqual([null, null, null, null, null]);
+  });
+
+  it('says when the changes are live, with no page to show', async () => {
+    resolveSharedPublic.mockResolvedValue({ resourceType: 'cms_release', resource: { title: 'Spring' }, snapshotAt: SNAP });
+    serve(() => json({ name: 'Spring', origin: 'https://site.example', state: 'live', pages: [], page: null }));
+    render(<SharedSharePage token="tok" />);
+    expect(await screen.findByText(/These changes are live now/)).toBeTruthy();
+    expect(screen.queryByLabelText('Page')).toBeNull();
+  });
+
+  it('a link is made for a set time, shown once, and stopped', async () => {
+    const { ReleaseLinks } = await import('../../cms/ReleaseLinks.js');
+    let links: unknown[] = [{ tokenHash: 'other', resourceType: 'cms_release', resourceId: 'r2', createdAt: SNAP, revoked: false }];
+    serve((method) => {
+      if (method === 'POST') { const made = { tokenHash: 'h1', token: 'secret', resourceType: 'cms_release', resourceId: 'r1', createdAt: SNAP, revoked: false, viewCount: 2 }; links = [...links, made]; return json(made, 201); }
+      if (method === 'DELETE') { links = links.slice(0, 1); return json(null, 204); }
+      return json({ links });
+    });
+    render(<ReleaseLinks orgId="o1" releaseId="r1" name="Spring" />);
+    fireEvent.change(await screen.findByLabelText('Works for'), { target: { value: '30' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Make a link' }));
+    expect(await screen.findByText(/\/shared\/secret$/)).toBeTruthy();
+    expect(calls.find((c) => c.method === 'POST')?.body).toMatchObject({ resourceType: 'cms_release', resourceId: 'r1', expiresInDays: 30 });
+    expect((await screen.findAllByRole('listitem')).length, 'only this release’s links').toBe(1);
+    expect(screen.getByRole('listitem').textContent).toContain('opened 2 times');
+    fireEvent.click(screen.getByRole('button', { name: /^Stop the link/ }));
+    await waitFor(() => expect(screen.queryByText(/\/shared\/secret$/)).toBeNull());
+    expect(calls.find((c) => c.method === 'DELETE')?.path).toMatch(/\/links\/h1$/);
+    expect(screen.queryByRole('listitem')).toBeNull();
+  });
+});

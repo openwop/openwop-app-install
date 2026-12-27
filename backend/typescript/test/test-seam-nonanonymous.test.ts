@@ -112,6 +112,19 @@ describe('an enabled test seam refuses anonymous callers', () => {
     expect(await res.json()).toEqual(SEAM_REFUSAL);
   });
 
+  it('the runner seam, which sits outside the guarded prefix, refuses too', async () => {
+    for (const verb of ['register', 'dispatch']) {
+      const call = (headers: Record<string, string>) => fetch(`${BASE}/host/openwop-app/runner/${verb}`, {
+        method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: '{}',
+      });
+      const anon = await call({});
+      expect(anon.status, verb).toBe(401);
+      expect(await anon.json()).toEqual({ ...SEAM_REFUSAL, message: 'the openwop-app runner seam requires an authenticated, non-anonymous principal.' });
+      // Live: with a credential the empty body reaches the handler's own validation.
+      expect((await call({ authorization: 'Bearer dev-token' })).status, verb).toBe(400);
+    }
+  });
+
   it('an authenticated caller still reaches the seam — the gate is not a wall', async () => {
     // The refusal must be about the PRINCIPAL, not about the seam being shut.
     // Without this, "no 200s" would also pass on a host that had simply broken

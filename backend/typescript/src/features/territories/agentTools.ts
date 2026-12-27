@@ -71,7 +71,7 @@ export function registerTerritoryAgentTools(): void {
   const orgProp = { orgId: { type: 'string', description: 'Organization id — only needed when the workspace has more than one organization.' } };
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: TERRITORIES_LIST_MODELS_TOOL_ID,
@@ -87,7 +87,7 @@ export function registerTerritoryAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: TERRITORIES_ACTIVE_MODEL_TOOL_ID,
@@ -103,7 +103,7 @@ export function registerTerritoryAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: TERRITORIES_LIST_TERRITORIES_TOOL_ID,
@@ -121,7 +121,7 @@ export function registerTerritoryAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: TERRITORIES_LIST_RULES_TOOL_ID,
@@ -139,7 +139,7 @@ export function registerTerritoryAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: TERRITORIES_LIST_QUOTAS_TOOL_ID,
@@ -157,7 +157,7 @@ export function registerTerritoryAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: TERRITORIES_PREVIEW_TOOL_ID,
@@ -175,7 +175,7 @@ export function registerTerritoryAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: TERRITORIES_ATTAINMENT_TOOL_ID,

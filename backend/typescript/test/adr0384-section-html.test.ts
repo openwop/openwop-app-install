@@ -20,8 +20,13 @@
  */
 import { describe, expect, it } from 'vitest';
 import { SECTION_TYPES, type Section } from '../src/features/cms/cmsService.js';
-import { escapeHtml, headingSlug, inlineMarkdownHtml, pageBodyHtml, sectionHtml } from '../src/features/publishing/sectionHtml.js';
+import { CMS_SECTION_FIELDS, designKeys } from '../src/features/cms/cmsSectionFields.js';
+import { escapeHtml, headingSlug, inlineMarkdownHtml, pageBodyHtml, PRESENTATION_KEYS, sectionHtml } from '../src/features/publishing/sectionHtml.js';
+import { markedSection } from '../src/features/publishing/fieldMarks.js';
 import { headingSlug as spaHeadingSlug } from '../../../frontend/react/src/features/cms/headingSlug.js';
+import { readFileSync, writeFileSync } from 'node:fs';
+import * as serverDevices from '../src/features/cms/sectionDevices.js';
+import * as spaDevices from '../../../frontend/react/src/features/cms/sectionDevices.js';
 
 // R2-D10 — KEEP IN LOCKSTEP with the frontend copy of these cases
 // (frontend/react/src/features/cms/__tests__/headingSlug.test.tsx): the SPA and
@@ -34,6 +39,30 @@ const SLUG_PARITY_CASES: Array<[string, string]> = [
   ['  spaced   out  ', 'spaced-out'],
 ];
 
+describe('ADR 1362 D2 — look choices reach the customer page or say why not', () => {
+  const src = readFileSync(new URL('../src/features/cms/cmsService.ts', import.meta.url), 'utf8');
+  const accepted = [...new Set([...src.matchAll(/pickEnum\([A-Z_0-9]+, d\.([A-Za-z0-9]+)\)/g)].map((m) => m[1]!))].sort();
+  it('every choice the validator accepts on a section is declared', () => {
+    expect(accepted.length).toBeGreaterThan(10); // the pattern still finds the validator
+    expect(accepted.filter((k) => !(k in PRESENTATION_KEYS))).toEqual([]);
+    // ADR 1365 D5 — the design lock covers every one of them.
+    const locked = new Set(Object.keys(CMS_SECTION_FIELDS).flatMap(designKeys));
+    expect(Object.keys(PRESENTATION_KEYS).filter((k) => !locked.has(k))).toEqual([]);
+  });
+  it('the list of choices that do nothing yet only shrinks', () => {
+    expect(Object.entries(PRESENTATION_KEYS).filter(([, v]) => 'gap' in v).length).toBeLessThanOrEqual(11);
+  });
+  it('a declared hook is on the section, and an author field of the same name is not', () => {
+    const html = pageBodyHtml([
+      { sectionId: 'a', type: 'cta', data: { heading: 'Go', label: 'Buy', url: '/p/buy', tone: 'inverse', align: 'split', head: 'split', headSize: 'sm' } } as Section,
+      { sectionId: 'b', type: 'fields', data: { tone: 'warm', align: 'left' } } as Section,
+    ], { assetBase: '' }) ?? '';
+    for (const a of ['data-owp-tone="inverse"', 'data-owp-align="split"', 'data-owp-head="split"', 'data-owp-head-size="sm"']) expect(html).toContain(a);
+    expect(html).not.toContain('"warm"');
+    expect(html).not.toContain('data-owp-align="left"');
+  });
+});
+
 describe('headingSlug parity (R2-D10)', () => {
   it.each(SLUG_PARITY_CASES)('%s → %s', (text, slug) => {
     expect(headingSlug(text)).toBe(slug);
@@ -44,62 +73,75 @@ describe('headingSlug parity (R2-D10)', () => {
 
 const OPTS = { assetBase: 'https://app.example.test' };
 
-/** A minimal renderable section per type (fields mirror SectionRenderer.tsx). */
+/** ADR 1362 D4 — the sections both renderers are held to, with the HTML this one
+ *  makes. The frontend half (`features/cms/__tests__/cmsA11yRendererParity.test.ts`)
+ *  draws the same sections in the app and compares what a reader gets.
+ *  Rewrite the HTML: SECTION_PARITY_WRITE=1, then read the diff. */
+const PARITY = new URL('./fixtures/site-section-parity.json', import.meta.url);
+type ParityCase = { name: string; section: Section; html: string };
+/** Sections the editor cannot take typing on in the customer document; their form does it. */
+const UNMARKED: string[] = ['fields', 'component'];
+const parity: ParityCase[] = JSON.parse(readFileSync(PARITY, 'utf8'));
+
+/** The minimal renderable section of a type (fields mirror SectionRenderer.tsx). */
 function fixture(type: Section['type']): Section {
-  const base = { sectionId: `sec-${type}`, type } as const;
-  switch (type) {
-    case 'statusTable': return { ...base, data: { heading: 'Orders', columns: ['Tag', 'Item'], rows: [{ cells: ['UP-07', 'Sofa'], status: 'CFA overdue', tone: 'bad' }] } };
-    case 'dateCalc': return { ...base, data: { heading: 'Work back', note: 'Lead times are estimates.', needDate: '2027-03-12', leadWeeks: 10, floatDays: 10, approveDays: 5 } };
-    case 'conversation': return { ...base, data: { heading: 'Ask', exchanges: [{ q: 'Why late?', a: 'The CFA is overdue.' }] } };
-    case 'featureIndex': return { ...base, data: { heading: 'Index', groups: [{ name: 'Leads', items: [{ label: 'Inquiry capture' }] }] } };
-    case 'decisionTree': return { ...base, data: { heading: 'Decide', trees: [{ title: 'Go', nodes: [{ id: 'a', text: 'In scope?', options: [{ label: 'No', outcome: 'Refer out.' }] }] }] } };
-    case 'scheduleSim': return { ...base, data: { heading: 'Timeline', milestones: [{ id: 'm', label: 'Plumbing rough', startWeek: 0, weeks: 2, floatDays: 3, rework: 'Open tile' }], decisions: [{ title: 'Valve', milestone: 'm', kind: 'selection', options: [{ label: 'On time', delayDays: 0 }] }] } };
-    case 'films': return { ...base, data: { heading: 'Examples', films: [{ src: 'https://cdn.example.com/a.mp4', poster: 'https://cdn.example.com/a.jpg', title: 'Onboard', description: 'A first run.', length: '0:45' }] } };
-    case 'marginCalc': return { ...base, data: { heading: 'Price it', cost: 4000, markup: 25, target: 30, currency: 'USD' } };
-    case 'allowanceGap': return { ...base, data: { heading: 'Allowances', currency: 'USD', lines: [{ name: 'Tile', allowance: 8000, specified: 9500 }, { name: 'Lighting', allowance: 6000, specified: 5200 }, { name: 'Plumbing fixtures', allowance: 4000 }] } };
-    case 'partyViews': return { ...base, data: { heading: 'Who sees what', parties: [{ label: 'Builder', needs: ['Dates that hold'], viewTitle: 'Builder view', rows: [{ title: 'Tile order', status: 'Late', tone: 'bad' }] }, { label: 'Client', needs: ['Fewer surprises'] }] } };
-    case 'stageChart': return { ...base, data: { heading: 'When decisions lock', unit: 'decisions', groups: [{ key: 'early', label: 'Before walls' }], stages: [{ label: 'Rough-in', count: 120, group: 'early' }, { label: 'Finishes', count: 30 }] } };
-    case 'embed': return { ...base, data: { heading: 'Try it', title: 'Calculator', src: 'https://calc.example.com/' } };
-    case 'downtimeCalc': return { ...base, data: { heading: 'Downtime', introQuestion: 'What does an hour cost?', industries: [{ label: 'Grocery', ecom: 100, retail: 1000, wholesale: 3000 }], laborRate: 35, productivityLoss: 0.7, recoveryMultiplier: 1.5, supportLevels: [{ label: 'Standard', min: 5, max: 8 }], aboutText: 'Estimates only.' } };
-    case 'hero':
-      return { ...base, data: { eyebrow: 'Eyebrow', heading: 'Hero heading', subheading: 'Sub with **bold**', ctaLabel: 'Go', ctaUrl: '/p/next', ctaLabel2: 'Docs', ctaUrl2: 'https://example.com/d' } };
-    case 'richText':
-      return { ...base, data: { heading: 'Rich', text: 'Para one with *em* and `code`.\n\nPara two with [link](https://example.com).' } };
-    case 'image':
-      return { ...base, data: { token: 'tok-abc', alt: 'An alt', caption: 'A caption' } };
-    case 'cta':
-      return { ...base, data: { heading: 'Act now', subheading: 'Because', label: 'Start', url: 'https://example.com/start' } };
-    case 'columns':
-      return { ...base, data: { heading: 'Cols', layout: 'cards', columns: [{ title: 'C1', text: 'T1', href: '/p/one' }, { title: 'C2', text: 'T2' }] } };
-    case 'productGrid':
-      return { ...base, data: { heading: 'Shop', storeOrgId: 'org-1', productIds: ['p1'] } };
-    case 'form':
-      return { ...base, data: { heading: 'Contact', formId: 'form-1' } };
-    case 'pricing':
-      return { ...base, data: { heading: 'Plans', blurb: 'All the **essentials**', tiers: ['free', 'pro'], ctaLabel: 'See pricing', ctaUrl: '/pricing' } };
-    // ADR 0407 — entity-backed sections degrade to their own chrome (the
-    // productGrid/form class); rows resolve client-side only.
-    case 'entityList':
-      return { ...base, data: { heading: 'Team', tenantId: 'tenant-1', typeName: 'team-member', titleField: 'name', limit: 6 } };
-    case 'entityDetail':
-      return { ...base, data: { heading: 'Spotlight', tenantId: 'tenant-1', typeName: 'team-member', entityId: 'e1', titleField: 'name' } };
-    // ADR 0485 — a capability comparison matrix renders as a semantic <table>.
-    case 'comparison':
-      return { ...base, data: { heading: 'Compare', columns: ['OpenWOP', 'n8n'], rows: [{ label: 'Replay + fork', cells: ['Y', 'N'] }], highlightColumn: 0, legend: 'Y ships, N no', note: 'As of mid-2026.' } };
-    // R2-G10 — authored Q/A (native disclosure; FAQPage JSON-LD rides jsonLdBlocks).
-    case 'faq':
-      return { ...base, data: { heading: 'FAQ', items: [{ q: 'How is pricing calculated?', a: 'Per workspace, flat.' }] } };
-    // R2-G10 — attributed social proof.
-    case 'quotes':
-      return { ...base, data: { heading: 'Loved by teams', items: [{ quote: 'It shipped our launch.', name: 'Ana', role: 'CTO at Acme' }] } };
-    // ADR 0748 — protocol-authored flat fields: a definition list, all text escaped.
-    case 'fields':
-      return { ...base, data: { heading: '<b>Plain</b>', seats: 3 } };
-    // ADR 0843 — a narrated film: poster <img>, title, description, followable links.
-    case 'video':
-      return { ...base, data: { heading: 'Watch', title: 'The film', description: 'What it shows.', length: '1:57', src: 'https://media.example.test/f.mp4', poster: 'https://media.example.test/f.jpg', captions: 'https://media.example.test/f.vtt', youtubeUrl: 'https://www.youtube.com/watch?v=abc123XYZ' } };
-  }
+  const row = parity.find((c) => c.name === type);
+  if (!row) throw new Error(`site-section-parity.json needs a case named "${type}"`);
+  return row.section;
 }
+
+describe('ADR 1362 D4 — the sections both renderers draw', () => {
+  const drawn = (c: ParityCase): string | null => pageBodyHtml([c.section], { assetBase: '' });
+  it('has a case for every section type and every layout, and its HTML is what this renderer makes', () => {
+    if (process.env.SECTION_PARITY_WRITE) writeFileSync(PARITY, `[\n${parity.map((c) => JSON.stringify({ ...c, html: drawn(c) })).join(',\n')}\n]\n`);
+    expect(SECTION_TYPES.filter((t) => !parity.some((c) => c.name === t))).toEqual([]);
+    const src = readFileSync(new URL('../src/features/cms/cmsService.ts', import.meta.url), 'utf8');
+    const layouts = [...(/const COLUMN_LAYOUTS = \[([^\]]*)\]/.exec(src)?.[1] ?? '').matchAll(/'([a-z]+)'/g)].map((m) => m[1]!);
+    expect(layouts.length).toBeGreaterThan(20);
+    expect(layouts.filter((l) => !parity.some((c) => c.section.type === 'columns' && c.section.data.layout === l))).toEqual([]);
+    for (const c of parity) expect(drawn(c), c.name).toBe(c.html);
+  });
+});
+
+// ADR 1364 D7. Sabotage: return the marked drawing without comparing it; mark by place on
+// the page instead of by field number; put the marks on a visitor's page.
+describe('ADR 1364 D7 — the editor marks each field of the customer document', () => {
+  const draw = (x: Section): string | null => sectionHtml(x, { assetBase: '' });
+  const bare = (html: string): string => html.replace(/ data-cms-(field|section)="[^"]*"/g, '').replace(/<\/?(div|span)>/g, '').replace(/\s+/g, '');
+  const shownAt = (html: string, path: string): string => {
+    const at = html.indexOf(`data-cms-field="${path}"`);
+    return at < 0 ? '' : html.slice(html.indexOf('>', at) + 1);
+  };
+  it('changes nothing a reader gets, in any section and layout, and leaves no trace of how', () => {
+    const unmarked: string[] = [];
+    for (const c of parity) {
+      const plain = draw(c.section)!;
+      const m = markedSection(c.section, draw);
+      if (!m || Object.keys(m.fields).length === 0) { unmarked.push(c.name); continue; }
+      expect(bare(m.html), c.name).toBe(bare(plain));
+      expect(m.html, c.name).not.toMatch(/[\uE000-\uF8FF]/);
+      expect((m.html.match(/data-cms-field=/g) ?? []).length, c.name).toBeGreaterThanOrEqual(Object.keys(m.fields).length);
+      expect(m.html.startsWith('<') && m.html.includes(`data-cms-section="${c.section.sectionId}"`), c.name).toBe(true);
+    }
+    expect(unmarked).toEqual(UNMARKED);
+    for (const c of parity) expect(c.html, c.name).not.toContain('data-cms-');
+  });
+  it('a mark is on the words of its own field', () => {
+    const cols = { sectionId: 'c', type: 'columns', data: { heading: 'Same', columns: [{ title: 'Same', text: 'First' }, { title: '', text: '' }, { title: 'Same', text: 'Third' }] } } as unknown as Section;
+    const { html, fields } = markedSection(cols, draw)!;
+    expect(fields).toEqual({ heading: 'Same', 'columns/0/title': 'Same', 'columns/0/text': 'First', 'columns/2/title': 'Same', 'columns/2/text': 'Third' });
+    expect(shownAt(html, 'columns/0/text')).toMatch(/^First</);
+    expect(shownAt(html, 'columns/2/text')).toMatch(/^Third</);
+    expect(html).toContain('<h2 id="same" data-cms-field="heading">Same</h2>');
+    const rich = markedSection({ sectionId: 'r', type: 'richText', data: { text: '### Title\n\nOne **bold**\n\n- a\n- b' } } as unknown as Section, draw)!;
+    expect(rich.html).toMatch(/<div data-cms-field="text"><h3>Title<\/h3>[\s\S]*<\/ul><\/div>/);
+    const two = markedSection({ sectionId: 'i', type: 'image', data: { token: 'tok1', alt: 'A <b> "c"' } } as unknown as Section, draw)!;
+    expect(two.html).toContain('<img data-cms-field="token" src="');
+    expect(two.html).toContain('alt="A &lt;b&gt; &quot;c&quot;"');
+    // Words that hold the characters used for marking are never marked.
+    expect(markedSection({ sectionId: 'r', type: 'richText', data: { heading: 'x\uE000', text: 'y' } } as unknown as Section, draw)).toBeNull();
+  });
+});
 
 describe('ADR 0384 sectionHtml — coverage', () => {
   it('renders EVERY SECTION_TYPES entry (drift gate: add a server branch with the CMS type)', () => {
@@ -202,6 +244,34 @@ describe('ADR 0384 sectionHtml — golden fixture', () => {
 <p><a href="https://media.example.test/f.mp4" rel="noopener noreferrer">Watch the video (1:57)</a> <a href="https://www.youtube.com/watch?v=abc123XYZ" rel="noopener noreferrer">Watch on YouTube</a> <a href="https://media.example.test/f.vtt" rel="noopener noreferrer">Captions (WebVTT)</a></p>
 </figcaption>
 </figure>
+</section>
+<section data-owp-section="component" data-owx-section="sec-component">
+<p>Our people</p>
+<h2 id="the-team">The team</h2>
+<p>Who you <strong>work</strong> with.</p>
+<div data-cp-list="" data-cp-columns="2">
+<article>
+<div data-cp="box" data-cp-edge="line">
+<img data-cp="image" data-cp-shape="square" src="https://app.example.test/host/openwop-app/assets/tok-ana" alt="Ana smiling" loading="lazy">
+<h3 data-cp="heading">Ana &lt;Lee&gt;</h3>
+<p data-cp="text" data-cp-tone="quiet">Leads <em>design</em></p>
+<div data-cp="text"><p>First part.</p>
+<ul><li>One point</li></ul></div>
+<div data-cp="stack" data-cp-direction="row">
+<ul data-cp="list" data-cp-style="checks"><li>Ten years</li><li>Three awards</li></ul>
+<a data-cp="button" href="/p/ana">Meet Ana</a>
+</div>
+</div>
+</article>
+<article>
+<div data-cp="box" data-cp-tone="inverse">
+<h3 data-cp="heading">Bo</h3>
+<div data-cp="stack" data-cp-direction="row">
+<a data-cp="button" data-cp-style="outline" href="mailto:bo@example.com" rel="noopener noreferrer">Write to Bo</a>
+</div>
+</div>
+</article>
+</div>
 </section>
 <section data-owp-section="statusTable" data-owx-section="sec-statusTable">
 <h2 id="orders">Orders</h2>
@@ -345,5 +415,57 @@ describe('ADR 0384 sectionHtml — safety', () => {
     const html = sectionHtml(cta, OPTS);
     expect(html).not.toContain('<a ');
     expect(html).toContain('Click &lt;b&gt;me&lt;/b&gt;');
+  });
+});
+
+// Campaign Studio PAG-04 (ADR 1287) — settings per kind of screen reach the
+// prerendered page as the same `data-owp-*` attributes the SPA stamps, and both
+// stylesheets carry the one generated block that applies them.
+// Red when: `withSectionHooks` stops stamping the device attributes; `pageBodyHtml`
+// drops the reorderable container; the two module copies accept or emit differently;
+// either stylesheet's block is edited by hand or left stale.
+describe('per-device settings (PAG-04)', () => {
+  const cta = (responsive: unknown, sectionId = 'sec:a'): Section => ({ sectionId, type: 'cta', data: { heading: 'Go', label: 'Start', url: '/start', responsive } });
+  it('a mobile-only change stamps mobile attributes only', () => {
+    const body = pageBodyHtml([cta({ mobile: { hidden: true, spacing: 'compact', align: 'center', size: 'smaller', oneColumn: true } })], OPTS) ?? '';
+    expect(body).toContain('data-owp-hide="mobile"');
+    expect(body).toContain('data-owp-pad-m="compact"');
+    expect(body).toContain('data-owp-align-m="center"');
+    expect(body).toContain('data-owp-size-m="smaller"');
+    expect(body).toContain('data-owp-cols-m="one"');
+    expect(body).not.toMatch(/data-owp-[a-z]+-[dt]=/);
+    expect(body.startsWith('<main>')).toBe(true);
+  });
+  it('a section placed on a screen makes the page reorderable there', () => {
+    const body = pageBodyHtml([cta(undefined, 'sec:a'), cta({ mobile: { order: 1 } }, 'sec:b')], OPTS) ?? '';
+    expect(body.startsWith('<main data-owp-ordered="">')).toBe(true);
+    expect(body).toContain('data-owp-order-m="1"');
+  });
+  it('a fields section never takes its own "responsive" key as settings', () => {
+    const body = pageBodyHtml([{ sectionId: 'sec:f', type: 'fields', data: { responsive: { mobile: { hidden: true, order: 1 } } } } as Section], OPTS) ?? '';
+    expect(body.startsWith('<main>')).toBe(true);
+    expect(body).not.toContain('data-owp-hide');
+  });
+  it('the server and SPA copies accept and emit the same', () => {
+    const inputs: unknown[] = [
+      { mobile: { hidden: true, order: 2, spacing: 'none', align: 'end', size: 'larger', oneColumn: true } },
+      { desktop: { order: 20 }, tablet: { hidden: true }, watch: { hidden: true } },
+      { mobile: { order: 21, spacing: 'huge', hidden: 'yes' } },
+      'mobile', null, [],
+    ];
+    for (const raw of inputs) {
+      expect(serverDevices.cleanResponsive(raw)).toEqual(spaDevices.cleanResponsive(raw));
+      expect(serverDevices.deviceAttrs(raw)).toEqual(spaDevices.deviceAttrs(raw));
+    }
+    expect(serverDevices.DEVICE_MEDIA).toEqual(spaDevices.DEVICE_MEDIA);
+    expect(serverDevices.deviceCss()).toBe(spaDevices.deviceCss());
+  });
+  it('both stylesheets carry exactly the generated block', () => {
+    const block = `${spaDevices.DEVICE_CSS_BEGIN}\n${spaDevices.deviceCss()}\n${spaDevices.DEVICE_CSS_END}`;
+    for (const f of ['styles/global.css', 'site-runtime/site.css']) {
+      const css = readFileSync(new URL(`../../../frontend/react/src/${f}`, import.meta.url), 'utf8');
+      expect(css.split(spaDevices.DEVICE_CSS_BEGIN).length, f).toBe(2);
+      expect(css, f).toContain(block);
+    }
   });
 });

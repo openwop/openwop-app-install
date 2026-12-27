@@ -203,6 +203,8 @@ describe('funnels — no organization, no write (ORG-HON-2)', () => {
     api.createFunnel.mockResolvedValue(created);
     const container = view();
     await waitFor(() => expect(api.listFunnels).toHaveBeenCalledWith('o1'));
+    // The name field opens by itself once the list is known to be empty.
+    await screen.findByText('No funnels yet');
     // The form exists here — the absence asserted in the org-state cases is real.
     expect(container.querySelector('form')).not.toBeNull();
     await attemptCreateFunnel(container);

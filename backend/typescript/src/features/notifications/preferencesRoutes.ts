@@ -52,6 +52,9 @@ const KNOWN_TYPES = [
   // ADR 0859 D3 — the CMS editorial review notices, mutable like any other type.
   'approval.content-review-requested',
   'approval.content-review-decided',
+  'cms.release-failed', // ADR 1366 — a timed launch that was stopped
+  // ADR 0330 addition A1 (FRM-11) — a form's new-response alert, mutable like any type.
+  'form.submitted',
 ] as const;
 
 const MAX = {
@@ -104,7 +107,7 @@ const prefs = new DurableCollection<NotificationPreferences>(
   (p) => `${p.tenantId}:${p.userId}`,
 );
 declareCollection('notifications:prefs', { // ADR 1169 P2
-  owner: 'notifications', description: 'The notification preferences of one user: global mute, per-type settings, quiet hours with time zone and muted conversations', tenantKey: 'id-prefix', pii: ['userId', 'quietHours.timezone', 'mutedConversations'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per user, overwritten on save and deleted on subject erasure' },
+  owner: 'notifications', description: 'The notification preferences of one user: global mute, per-type settings, quiet hours with time zone and muted conversations', tenantKey: 'id-prefix', pii: ['userId', 'quietHours.timezone', 'mutedConversations'], erasure: 'eraser', eraser: 'eraseNotificationPreferencesSubject', retention: { kind: 'permanent', reason: 'one row per user, overwritten on save and deleted on subject erasure' },
 });
 
 /** The seeded defaults, returned when a user has never saved prefs. Matches the

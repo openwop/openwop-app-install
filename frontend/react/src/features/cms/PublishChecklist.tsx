@@ -13,6 +13,7 @@ import { AlertIcon, CheckIcon } from '../../ui/icons/index.js';
 import { sectionLabel } from './sectionLabel.js';
 import type { Page, WorkflowAction } from './cmsClient.js';
 import type { PublishCheck } from './publishChecks.js';
+import './cmsEditor.css';
 
 export function PublishChecklist({ page, action, checks, busy, onConfirm, onFix, onClose }: {
   page: Page;
@@ -49,7 +50,7 @@ export function PublishChecklist({ page, action, checks, busy, onConfirm, onFix,
     : t(`action_${action}`, { defaultValue: action });
 
   return (
-    <Modal onClose={onClose} label={t('checkTitle')} className="hire-modal cms-checklist" showClose describedBy="cms-check-lede">
+    <Modal onClose={onClose} label={t('checkTitle')} className="surface-card hire-modal cms-checklist" showClose describedBy="cms-check-lede">
       <div className="u-grid u-gap-3">
         <div className="u-grid u-gap-1">
           <h2 className="u-fs-16 u-m-0">{t('checkTitle')}</h2>
@@ -62,19 +63,19 @@ export function PublishChecklist({ page, action, checks, busy, onConfirm, onFix,
         {blocks.length > 0 ? (
           <section className="u-grid u-gap-1" aria-labelledby="cms-check-blocks">
             <h3 id="cms-check-blocks" className="u-fs-14 u-m-0">{t('checkBlocksHeading', { count: blocks.length })}</h3>
-            <ul className="cms-check-list">{blocks.map(row)}</ul>
+            <ul role="list" className="cms-check-list">{blocks.map(row)}</ul>
           </section>
         ) : null}
         {warns.length > 0 ? (
           <section className="u-grid u-gap-1" aria-labelledby="cms-check-warns">
             <h3 id="cms-check-warns" className="u-fs-14 u-m-0">{t('checkWarnsHeading', { count: warns.length })}</h3>
-            <ul className="cms-check-list">{warns.map(row)}</ul>
+            <ul role="list" className="cms-check-list">{warns.map(row)}</ul>
           </section>
         ) : null}
         {oks.length > 0 ? (
           <section className="u-grid u-gap-1" aria-labelledby="cms-check-oks">
             <h3 id="cms-check-oks" className="u-fs-14 u-m-0">{t('checkOksHeading')}</h3>
-            <ul className="cms-check-list">{oks.map(row)}</ul>
+            <ul role="list" className="cms-check-list">{oks.map(row)}</ul>
           </section>
         ) : null}
         <div className="action-bar">

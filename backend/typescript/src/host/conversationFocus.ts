@@ -32,6 +32,8 @@ export interface ConversationFocusKind {
   featureId?: string;
   /** A noun for errors ("book"). Never an id, never model text. */
   label: string;
+  /** ADR 1368 D2 — this kind reads `focus.part`; for any other a part is refused. */
+  parts?: true;
   /** May this caller READ the entity? Fail closed: a throw counts as no. */
   authorize: (scope: FocusAuthScope, id: string) => Promise<boolean>;
 }
@@ -94,16 +96,26 @@ export async function resolveAuthorizedFocus(
   kind: string,
   explicit?: string,
 ): Promise<string | undefined> {
+  return (await resolveAuthorizedFocusTarget(scope, kind, explicit))?.id;
+}
+
+/** The same, with the part chosen inside the entity when the id came from the focus. */
+export async function resolveAuthorizedFocusTarget(
+  scope: Pick<BundleScope, 'tenantId' | 'conversationId' | 'actingUserId' | 'personalTenant'>,
+  kind: string,
+  explicit?: string,
+): Promise<{ id: string; part?: string } | undefined> {
   if (!scope.actingUserId) return undefined;
   let id = explicit;
+  let part: string | undefined;
   if (!id) {
     if (!scope.conversationId) return undefined;
     const focus = (await getConversationMeta(scope.tenantId, scope.conversationId))?.focus;
-    id = focus?.kind === kind ? focus.id : undefined;
+    if (focus?.kind === kind) ({ id, part } = focus);
   }
   if (!id) return undefined;
   const auth: FocusAuthScope = { tenantId: scope.tenantId, actingUserId: scope.actingUserId, ...(scope.personalTenant ? { personalTenant: scope.personalTenant } : {}) };
-  return (await focusAuthorized(kind, auth, id)) ? id : undefined;
+  return (await focusAuthorized(kind, auth, id)) ? { id, ...(part ? { part } : {}) } : undefined;
 }
 
 // The host's own kind: a canvas, read through THE canvas predicate (ADR 0768 P0).

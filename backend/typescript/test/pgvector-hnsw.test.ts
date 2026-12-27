@@ -2,7 +2,7 @@
  * ADR 1184 VEC-4 — the per-embedder HNSW index: the pure SQL builders, the env config,
  * the build's decision ladder over a recording client, and the query's short-page
  * backstop over a recording runner. The planner half (that the index is actually used,
- * and the recall it gives) needs real pgvector: `pgvector-hnsw-live.test.ts`.
+ * and the recall it gives) needs real pgvector: `pgvector-hnsw-postgres-live.test.ts`.
  *
  * Red when: the opclass stops matching `nearestSql`'s `<=>`; the predicate stops being
  * the bare equality the ANN branch carries; an embedder id can break out of the literal;
@@ -43,6 +43,11 @@ describe('HNSW SQL builders', () => {
     expect(hnswIndexName(longest, A).length).toBe(63);
     expect(() => hnswIndexName('a'.repeat(48), A)).toThrow(/too long/);
     expect(() => hnswIndexName('x; DROP TABLE y', A)).toThrow(/unsafe/);
+    // H-NEW-3 — the name Postgres stores (unquoted identifiers fold to lower case),
+    // so the catalog's text comparisons find a mixed-case table's indexes.
+    expect(hnswIndexName('My_Vectors', A)).toBe(hnswIndexName('my_vectors', A));
+    expect(hnswIndexName('My_Vectors', A)).toMatch(/^my_vectors_hnsw_[0-9a-f]{10}$/);
+    expect(hnswIndexSql('My_Vectors', A)).not.toContain('My_Vectors');
   });
   it('the embedder literal cannot break out: quotes doubled, backslashes and invalid ids refused', () => {
     expect(embedderTextLiteral("a'b")).toBe("'a''b'");

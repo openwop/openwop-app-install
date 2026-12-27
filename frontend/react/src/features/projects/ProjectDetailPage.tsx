@@ -41,7 +41,7 @@ import { classifyHttpError } from '../../client/classifyHttpError.js';
 import { loadErrorMessage } from '../../client/loadErrorMessage.js';
 import { toast } from '../../ui/toast.js';
 import { formatList, formatNumber } from '../../i18n/format.js';
-import { setProjectFacet, getProject, deleteProject, getDeletePreview, listMemory, addMemory, deleteMemory, type Project, type ProjectDependentCounts } from './projectsClient.js';
+import { setProjectFacet, getProject, deleteProject, deleteRefusalOf, getDeletePreview, listMemory, addMemory, deleteMemory, type Project, type ProjectDependentCounts } from './projectsClient.js';
 import {
   getProjectKnowledge, listOrgs, createCollection, unbindCollection, ingestText, deleteDocument, retrieve,
 } from './projectKnowledgeClient.js';
@@ -263,7 +263,12 @@ export function ProjectDetailPage(): JSX.Element {
       ].filter(Boolean).join(' '));
       navigate('/projects');
     }
-    catch (e) { setActionError(`${t('deleteProjectError')} ${loadErrorMessage(t, e)}`); }
+    catch (e) {
+      const refusal = deleteRefusalOf(e);
+      setActionError(`${t('deleteProjectError')} ${
+        refusal?.reason === 'restricted_documents' ? t('deleteRestrictedSources', { count: refusal.count })
+          : refusal ? t('deleteSyncedSources') : loadErrorMessage(t, e)}`);
+    }
   };
 
   if (loadError) return <Notice variant="error" announce={loadError}>{loadError}</Notice>;

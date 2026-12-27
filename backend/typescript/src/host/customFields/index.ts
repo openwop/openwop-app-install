@@ -14,8 +14,8 @@
 import { OpenwopError } from '../../types.js';
 import { cleanContent, cleanString } from '../boundedStrings.js';
 
-export type FieldType = 'string' | 'number' | 'boolean' | 'date' | 'enum' | 'reference' | 'media';
-export const FIELD_TYPES: FieldType[] = ['string', 'number', 'boolean', 'date', 'enum', 'reference', 'media'];
+export type FieldType = 'string' | 'longText' | 'number' | 'boolean' | 'date' | 'enum' | 'reference' | 'media';
+export const FIELD_TYPES: FieldType[] = ['string', 'longText', 'number', 'boolean', 'date', 'enum', 'reference', 'media'];
 
 /** Narrowing guard for consumers that pin the BUILT-IN vocabulary (CRM /
  *  commerce — extension kinds never reach them; ADR 0408 D2). */
@@ -23,10 +23,34 @@ export function isBuiltinFieldType(t: string): t is FieldType {
   return (FIELD_TYPES as string[]).includes(t);
 }
 
+/** The kinds that hold words: they translate. `longText` (ADR 1367 D2) is paragraphs in the
+ *  same text format as a page's rich text, and cannot be sorted or filtered on. */
+export function isTextField(t: string): boolean {
+  return t === 'string' || t === 'longText';
+}
+
+const EXCERPT = 200;
+/** The first paragraph of a long text, as plain words, for a list. */
+export function textExcerpt(text: string): string {
+  const blocks = text.split(/\n{2,}/).map((b) => b.trim()).filter(Boolean);
+  const plain = (blocks.find((b) => !/^#{1,6} /.test(b)) ?? blocks[0] ?? '')
+    .replace(/^(?:#{1,6}|[-*>]|\d+[.)]) /gm, '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/(\*\*|==|`|\*)(\S(?:[^\n]*?\S)?)\1/g, '$2')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (plain.length <= EXCERPT) return plain;
+  const cut = plain.slice(0, EXCERPT);
+  return `${cut.slice(0, cut.lastIndexOf(' ') > 0 ? cut.lastIndexOf(' ') : EXCERPT).replace(/[\s,;:.]+$/, '')}…`;
+}
+
 const MAX_ENUM_OPTIONS = 24;
 const MAX_ENUM_OPTION_LEN = 80;
 const MAX_LABEL = 120;
 const MAX_STRING_VALUE = 120;
+// ADR 1367 D2 — one line may be up to 500 characters when the type says so.
+const MAX_STRING_VALUE_SET = 500;
+const MAX_LONG_TEXT = 20_000;
 // ADR 0386 Phase 2 — a `media` field stores a Media TOKEN (ADR 0007; a ref,
 // never bytes). Tokens are opaque ids, longer than display strings.
 const MAX_MEDIA_TOKEN = 300;
@@ -42,7 +66,9 @@ export interface FieldSpec {
   required: boolean;
   options?: string[];        // enum only
   refEntityType?: string;    // reference only — the target entity, resolved by the injected resolver
-  /** ADR 0406 — the field's value may carry per-locale overlays. `string`
+  /** ADR 1367 D2 — `string` only: the most characters one value may hold. Absent = 120. */
+  maxLength?: number;
+  /** ADR 0406 — the field's value may carry per-locale overlays. `string` and `longText`
    *  fields only (text is what translates); other kinds reject the flag.
    *  Consumers that don't localize simply never read it (CRM/commerce). */
   localizable?: boolean;
@@ -119,7 +145,7 @@ export function cleanEnumOptions(raw: unknown): string[] {
  *  feature has no references, and `reference` is rejected). Returns the clean spec; the
  *  caller adds ids/scoping and persists. */
 export function buildFieldSpec(input: {
-  key: unknown; label: unknown; type: unknown; required?: unknown; options?: unknown; refEntityType?: unknown; localizable?: unknown;
+  key: unknown; label: unknown; type: unknown; required?: unknown; options?: unknown; refEntityType?: unknown; localizable?: unknown; maxLength?: unknown;
 }, allowedRefEntities: string[] = [], opts?: {
   /** ADR 0408 D2 — extension kinds this CALLER accepts (each must be
    *  registered). User-facing authoring paths never pass this; the system-type
@@ -141,10 +167,17 @@ export function buildFieldSpec(input: {
     if (input.localizable !== true && input.localizable !== false) {
       throw new OpenwopError('validation_error', '`localizable` must be a boolean.', 400, { field: 'localizable' });
     }
-    if (input.localizable && type !== 'string') {
-      throw new OpenwopError('validation_error', '`localizable` is only valid for a `string` field (text is what translates).', 400, { field: 'localizable', type });
+    if (input.localizable && !isTextField(type)) {
+      throw new OpenwopError('validation_error', '`localizable` is only valid for a `string` or `longText` field (text is what translates).', 400, { field: 'localizable', type });
     }
     if (input.localizable) spec.localizable = true;
+  }
+  if (input.maxLength !== undefined) {
+    const max = input.maxLength;
+    if (type !== 'string' || typeof max !== 'number' || !Number.isInteger(max) || max < 1 || max > MAX_STRING_VALUE_SET) {
+      throw new OpenwopError('validation_error', `\`maxLength\` is a whole number from 1 to ${MAX_STRING_VALUE_SET}, on a \`string\` field.`, 400, { field: 'maxLength' });
+    }
+    if (max !== MAX_STRING_VALUE) spec.maxLength = max;
   }
   if (type === 'enum') spec.options = cleanEnumOptions(input.options);
   else if (input.options !== undefined) throw new OpenwopError('validation_error', '`options` is only valid for an `enum` field.', 400, { field: 'options' });
@@ -166,7 +199,7 @@ export function buildFieldSpec(input: {
 export async function validateFieldValues(
   defs: FieldSpec[],
   provided: Record<string, unknown>,
-  opts: { requireAll: boolean; entityLabel: string; resolveReference?: (refEntityType: string, id: string) => Promise<boolean> },
+  opts: { requireAll: boolean; /** A built-in type: its own feature bounds its text, so a long value is cut, not refused. */ cutLong?: boolean; entityLabel: string; resolveReference?: (refEntityType: string, id: string) => Promise<boolean> },
 ): Promise<Record<string, string | number | boolean>> {
   const byKey = new Map(defs.map((d) => [d.key, d]));
   const out: Record<string, string | number | boolean> = {};
@@ -203,7 +236,13 @@ export async function validateFieldValues(
     } else {
       // Content lane: product values are served on the PUBLIC storefront, so they
       // are never rewritten; a credential-shaped value is a typed refusal instead.
-      out[key] = cleanContent(value, MAX_STRING_VALUE, `customFields.${key}`);
+      // Nor are they cut: a long value is refused, naming the field and the limit.
+      const limit = def.type === 'longText' ? MAX_LONG_TEXT : def.maxLength ?? MAX_STRING_VALUE;
+      const length = String(value ?? '').trim().length;
+      if (length > limit && !opts.cutLong) {
+        throw new OpenwopError('validation_error', `\`${def.label || key}\` holds up to ${limit} characters; this text has ${length}.`, 400, { reason: 'value_too_long', key, limit, length });
+      }
+      out[key] = cleanContent(value, limit, `customFields.${key}`);
     }
   }
   if (opts.requireAll) {

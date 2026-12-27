@@ -7,6 +7,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT="$ROOT/scripts/tracegate-package.sh"
 T="$(mktemp -d "${TMPDIR:-/tmp}/owp-tg-pkg-test.XXXXXX")"
+export TMPDIR="$T" # the sabotage case below is killed outright; what it leaves goes with $T
 trap 'pkill -9 -f "$T/hang.cjs" 2>/dev/null; pkill -f "owp-tg-pkg-hang-$$" 2>/dev/null; rm -rf "$T"' EXIT
 pass=0; fail=0
 check() { if [ "$2" = 0 ]; then echo "  ✓ $1"; pass=$((pass+1)); else echo "  ✗ $1${3:+ — $3}"; fail=$((fail+1)); fi; }
@@ -200,6 +201,20 @@ for lane_dir in $(node -e 'const c=require(process.argv[1]);for(const l of Objec
   cfg="$ROOT/$lane_dir/vitest.config.ts"
   grep -qF "...(process.env.TRACEGATE_RECORD && !process.env.OPENWOP_TRACEGATE_RECORD ? ['tracegate-ci/vitest-setup'] : [])," "$cfg"
   check "$lane_dir loads the package recorder, only without the fork's" $? "$cfg"
+done
+
+# unique-kill: scripts/tracegate-package.sh — an interrupted shadow-compare leaving its run dir behind.
+for keep in 0 1; do
+  mkdir -p "$T/int$keep"
+  TMPDIR="$T/int$keep" OPENWOP_CI_KEEP_RUN_ARTIFACTS=$keep TRACEGATE_PACKAGE_CLI="node $T/hang.cjs" TRACEGATE_PACKAGE_LEDGER="$T/ledger3" \
+    TRACEGATE_PACKAGE_TIMEOUT_S=20 bash "$SCRIPT" shadow-compare frontend "$fork2" >/dev/null 2>&1 &
+  ip=$!
+  for _ in $(seq 1 50); do ls "$T/int$keep"/owp-tracegate-pkg-frontend.*/select.log >/dev/null 2>&1 && break; sleep 0.1; done
+  made=$(ls -d "$T/int$keep"/owp-tracegate-pkg-frontend.* 2>/dev/null | wc -l | tr -d ' ')
+  for c in $(pgrep -P "$ip"); do kill "$c" 2>/dev/null; done; kill "$ip" 2>/dev/null; wait "$ip" 2>/dev/null
+  left=$(ls -d "$T/int$keep"/owp-tracegate-pkg-frontend.* 2>/dev/null | wc -l | tr -d ' ')
+  [ "$made" = 1 ] && [ "$left" = "$keep" ]
+  check "an interrupted shadow-compare leaves $keep run dir(s) with keep=$keep" $? "made $made, left $left"
 done
 
 if [ "$fail" = 0 ]; then echo "== tracegate package shadow: $pass passed =="; else echo "== tracegate package shadow: $fail FAILED, $pass passed =="; fi

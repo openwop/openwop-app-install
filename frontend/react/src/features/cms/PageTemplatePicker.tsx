@@ -12,6 +12,8 @@ import { Button } from '../../ui/Button.js';
 import { Modal } from '../../ui/Modal.js';
 import { Notice } from '../../ui/Notice.js';
 import { listPageTemplates, type PageTemplate, type PageTemplateLibrary } from './cmsClient.js';
+import { SectionSketch } from './SectionSketch.js';
+import './cmsEditor.css';
 
 export function PageTemplatePicker({ orgId, busy, onUse, onClose }: {
   orgId: string;
@@ -42,7 +44,7 @@ export function PageTemplatePicker({ orgId, busy, onUse, onClose }: {
   );
 
   return (
-    <Modal onClose={onClose} label={t('templatesTitle')} className="hire-modal cms-picker" showClose>
+    <Modal onClose={onClose} label={t('templatesTitle')} className="surface-card hire-modal cms-picker" showClose>
       <div className="u-grid u-gap-3">
         <h2 className="u-fs-16 u-m-0">{t('templatesTitle')}</h2>
         <p className="muted u-fs-13 u-m-0">{t('templatesLede')}</p>
@@ -77,6 +79,7 @@ export function PageTemplatePicker({ orgId, busy, onUse, onClose }: {
                       <Button variant="secondary" size="sm" className="u-ml-auto" disabled={busy} aria-label={t('templatesUseAria', { name: tpl.name })} onClick={() => onUse(tpl)}>{t('templatesUse')}</Button>
                     </div>
                     <p className="muted u-fs-13 u-m-0">{tpl.description}</p>
+                    <div className="cms-tpl-strip" aria-hidden="true">{tpl.sections.map((s, i) => <SectionSketch key={i} type={s.type} />)}</div>
                     <ol className="u-fs-12 muted u-m-0" aria-label={t('templatesSectionsAria', { name: tpl.name })}>
                       {tpl.sections.map((s, i) => (
                         <li key={i}>{t(`sectionType_${s.type}`, { defaultValue: s.type })}{typeof s.data.heading === 'string' && s.data.heading ? `: ${s.data.heading}` : ''}</li>

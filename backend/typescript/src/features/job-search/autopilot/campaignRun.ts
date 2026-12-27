@@ -104,7 +104,7 @@ export const campaignDayCounts = new DurableCollection<DayCount>(
   (c) => c.tenantId,
 );
 declareCollection('job-search:campaign-day', { // ADR 1169 P2
-  owner: 'job-search', description: 'How many applications the agent sent for one person on one UTC day, enforcing the daily cap', tenantKey: 'indexed', pii: ['subjectId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges days before the cutoff day' },
+  owner: 'job-search', description: 'How many applications the agent sent for one person on one UTC day, enforcing the daily cap', tenantKey: 'indexed', pii: ['subjectId'], erasure: 'eraser', eraser: 'eraseSubjectCampaignDays', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges days before the cutoff day' },
 });
 
 const utcDay = (now: number): string => new Date(now).toISOString().slice(0, 10);

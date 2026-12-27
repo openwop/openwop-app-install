@@ -26,6 +26,7 @@ import type { Request, Response } from 'express';
 import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { authorizeOrgScope, launchSubjectOf, requireFeatureEnabled } from '../featureRoute.js';
+import { forwardedPlanExemption, planExemptScopeOfRequest } from '../../host/operatorPlanExemption.js';
 import { AUTO_PROMOTE_TOGGLE, startPromotion } from './promotionService.js';
 import { featureAccessRefusal, type LaunchSubject } from '../../host/workflowFeatureGate.js';
 import { powerPlan } from '../../host/experiments/decide.js';
@@ -182,7 +183,8 @@ export function registerExperimentsRoutes(deps: RouteDeps): void {
       await assertResultsSource(exp.surface.kind, tenantId, launchSubjectOf(req));
       const body = (req.body ?? {}) as { holdoutPct?: unknown };
       const started = await startPromotion({ storage: deps.storage, hostSuite: deps.hostSuite }, tenantId, orgId, exp.experimentId, user.userId,
-        { ...(body.holdoutPct !== undefined ? { holdoutPct: body.holdoutPct } : {}) });
+        { ...(body.holdoutPct !== undefined ? { holdoutPct: body.holdoutPct } : {}) },
+        forwardedPlanExemption(planExemptScopeOfRequest(req, tenantId)));
       res.status(202).json(started);
     } catch (err) { next(err); }
   });

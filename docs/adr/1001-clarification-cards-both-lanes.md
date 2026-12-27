@@ -595,6 +595,15 @@ Corrections the code made to the decisions above, in the inline-correction style
 > loop marks a turn untrusted when any tool ran. The restriction is sticky
 > across rounds: the context is still in the transcript the agent continues
 > from.
+>
+> > **NARROWED 2026-12-21 (ADR 1009 P2, user decision): only OUTSIDE content
+> > counts.** "When any tool ran" is now "when a tool whose `contentOrigin` is
+> > not `workspace` ran" (web research, HTTP fetch, MCP, inbound messages,
+> > imported documents; an unlabelled tool counts as outside), or a provider
+> > web search returned sources. In the first message, only an imported
+> > document (an untrusted knowledge-base chunk) counts; recall, hand-off notes
+> > and context blocks are the workspace's own data and no longer restrict the
+> > question. Still sticky across rounds and across a paused transcript.
 
 > **D3.5 corrected — the fork-start derivation bug was real, not hardening.**
 > The review (and this ADR) called matching on `__resumeKey` "harmless

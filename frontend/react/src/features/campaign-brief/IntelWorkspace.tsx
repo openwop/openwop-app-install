@@ -35,7 +35,7 @@ const sentimentChipClass = (s: VocSentiment): string =>
   s === 'pain' || s === 'objection' ? 'chip--warning' : s === 'praise' ? 'chip--success' : 'chip--accent';
 
 const hookChipClass = (s: HookStatus): string =>
-  s === 'tested' ? 'chip--success' : s === 'retired' ? 'chip--muted' : 'chip--accent';
+  s === 'tested' ? 'chip--success' : s === 'rejected' ? 'chip--danger' : s === 'retired' ? 'chip--muted' : 'chip--accent';
 
 /** Which Strategist job a button opens the chat for (CC-UX-2: the staged draft differs). */
 export type StrategistIntent = 'kernel' | 'research';
@@ -241,7 +241,7 @@ function HookBankSection({ t, orgId, onError, onChanged }: { t: TFn; orgId: stri
               {h.status === 'candidate' ? (
                 <Button variant="secondary" size="sm" onClick={() => { setMetricRef(''); setPromoting(h); }}><CheckIcon size={13} /> {t('intelMarkTested')}</Button>
               ) : null}
-              {h.status !== 'retired' ? (
+              {h.status !== 'retired' && h.status !== 'rejected' ? (
                 <Button variant="quiet" size="sm" onClick={() => void promote(h, 'retired')}>{t('intelRetire')}</Button>
               ) : null}
             </li>

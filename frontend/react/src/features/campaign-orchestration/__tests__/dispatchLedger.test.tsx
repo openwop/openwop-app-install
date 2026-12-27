@@ -21,6 +21,17 @@
  * reds the ORCH-G1 case.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+// ADR 1154 D9 (correction 2026-12-22): the campaign page is always guided, so it
+// reads where the campaign stands (and the brief's personas) on every open.
+vi.mock('../progressClient.js', async (orig) => ({
+  ...(await orig<Record<string, unknown>>()),
+  getCampaignProgress: async (campaignId: string) => ({
+    campaignId, status: 'draft', current: 'plan', next: 'set-goal',
+    steps: ['brief', 'plan', 'create', 'review', 'launch', 'measure'].map((step) => ({ step, state: 'not-started' })),
+    detail: { preflight: { status: 'unknown' }, plans: { status: 'unavailable' }, reviewWindows: { status: 'ok', value: { count: 0 } }, runs: { status: 'ok', value: { count: 0 } } },
+  }),
+  listCampaignLabelOptions: async () => ({ personas: [], stages: [], tones: [] }),
+}));
 vi.mock('../CampaignLedgerSection.js', () => ({ CampaignLedgerSection: () => null })); // own tests: campaignLedgerSection.test.tsx
 vi.mock('../autonomy/AutonomyPolicyPanel.js', () => ({ default: () => null })); // own tests: autonomyPolicyPanel.test.tsx
 vi.mock('../autonomy/VetoWindowsSection.js', () => ({ default: () => null })); // own tests: vetoWindowsSection.test.tsx
@@ -41,6 +52,12 @@ vi.mock('../campaignStudioClient.js', async (orig) => {
   return {
     ...actual,
     getCampaignOwner: vi.fn(async () => ({ owner: null, canAssign: false })),
+    // ADR 1154 D9 (correction 2026-12-22): the always-guided overview reads the campaign workspace ("Decided so far").
+    getCampaignWorkspace: vi.fn(async (id: string) => ({
+      // A neutral row: no budget, goal or channels, so nothing here repeats a fact the case asserts.
+      campaign: { id, tenantId: 't1', orgId: 'org-a', briefId: 'b1', name: 'Workspace row', status: 'draft', channels: [], personaIds: [], createdBy: 'u1', createdAt: '2026-10-01T08:00:00.000Z', updatedAt: '2026-10-01T08:00:00.000Z' },
+      brief: null, productionPlan: null,
+    })),
     listCampaigns: (orgId?: string) => listCampaigns(orgId),
     listDispatches: (campaignId: string) => listDispatches(campaignId),
     listAdChanges: (campaignId: string) => listAdChanges(campaignId),
@@ -81,6 +98,7 @@ function renderCampaigns(): void {
       <Routes>
         <Route path="/campaigns" element={<CampaignStudioPage />} />
         <Route path="/campaign-studio/campaigns/:campaignId" element={<CampaignDetailPage />} />
+        <Route path="/campaign-studio/campaigns/:campaignId/:step" element={<CampaignDetailPage />} />
       </Routes>
     </MemoryRouter>,
   );
@@ -98,11 +116,20 @@ const DISPATCH: AdDispatch = {
   createdAt: '2026-07-02T09:30:00.000Z',
 };
 
+/** ADR 1154 D9 (correction 2026-12-22): the campaign page is always guided, so
+ *  the dispatch ledger and the ad change history are on the Launch step. A row
+ *  opens the campaign's overview; the rail opens Launch from there. */
+async function toLaunchStep(): Promise<void> {
+  const rail = await screen.findByRole('navigation', { name: 'Campaign steps' });
+  fireEvent.click(within(rail).getByRole('link', { name: /Launch/ }));
+}
+
 async function openDetail(): Promise<void> {
   renderCampaigns();
   await act(async () => {});
   fireEvent.click(await screen.findByRole('button', { name: /spring push/i }));
-  await screen.findByText(/Launch|launch/i);
+  await toLaunchStep();
+  await screen.findByText(/Launch state/i);
 }
 
 beforeEach(() => {
@@ -199,8 +226,17 @@ describe('ADS-08 — the change history of a campaign’s ads', () => {
     renderCampaigns();
     await act(async () => {});
     fireEvent.click(await screen.findByRole('button', { name: /spring push/i }));
+    await toLaunchStep();
     return screen.findByTestId('ad-changes');
   }
+
+  // ADR 0952 D10 — a change logged as intended with no result is never shown as done.
+  it('a change with no recorded result says it is not confirmed', async () => {
+    listAdChanges.mockResolvedValue({ truncated: false, campaignsNotRead: 0, changes: [change({ budget: { from: 400, to: 2000 }, fromRecorded: true, unconfirmed: true })] });
+    const panel = await open();
+    expect(within(panel).getByTestId('ad-change-unconfirmed').textContent).toBe('Not confirmed');
+    expect(cells()[0]!.slice(3)).toEqual(['Daily budget changed Not confirmed', '400 a day (minor units)', '2,000 a day (minor units)']);
+  });
 
   it('each row says who, what, the value before and the value after', async () => {
     listAdChanges.mockResolvedValue({ truncated: false, campaignsNotRead: 0, changes: [
@@ -223,6 +259,7 @@ describe('ADS-08 — the change history of a campaign’s ads', () => {
       ['user:ana', 'Meta mc-1', 'Published', '—', '4,000 a day (minor units) · Paused'],
       ['user:ana', 'Meta mc-1', 'Approval requested · to publish', '—', '—'],
     ]);
+    expect(within(panel).queryByTestId('ad-change-unconfirmed'), 'a confirmed change carries no warning').toBeNull();
     expect(within(panel).queryByRole('alert')).toBeNull();
     expect(within(panel).queryByText(/most recent changes/)).toBeNull();
     expect(within(panel).queryByText(/not read/)).toBeNull();
@@ -257,6 +294,7 @@ describe('ADS-08 — the change history of a campaign’s ads', () => {
     renderCampaigns();
     await act(async () => {});
     fireEvent.click(await screen.findByRole('button', { name: /spring push/i }));
+    await toLaunchStep();
     await screen.findByText(/No live ad dispatches yet/);
     expect(screen.queryByTestId('ad-changes')).toBeNull();
     expect(listAdChanges).not.toHaveBeenCalled();

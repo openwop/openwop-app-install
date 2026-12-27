@@ -19,6 +19,7 @@ import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import { listApprovals, type PendingApproval } from '../../../agents/approvalsClient.js';
+import { contentReviewPath } from '../../../agents/contentReviewPath.js';
 import type { Connection } from '../../connections/connectionsClient.js';
 import type { RunListItem } from '../../../client/runsClient.js';
 import { SkeletonRows } from '../../../ui/Skeleton.js';
@@ -69,9 +70,7 @@ export function needsYouItems(
       title: a.cardTitle || a.pageTitle || a.strategyTitle || t('needsApprovalTitle'),
       detail: a.proposal,
       at: a.createdAt,
-      to: a.kind === 'content-publish' && a.orgId && a.pageId
-        ? `/cms/p/${encodeURIComponent(a.orgId)}/${encodeURIComponent(a.pageId)}`
-        : '/inbox',
+      to: contentReviewPath(a) ?? '/inbox',
       action: t('needsActionReview'),
     });
   }

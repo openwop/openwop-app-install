@@ -44,6 +44,7 @@ import { createContentApproval, getApproval, getContentApprovalHandler, repinCon
 import { kindHasRejectSideEffects } from '../src/host/approvalDecision.js';
 import * as cmsService from '../src/features/cms/cmsService.js';
 import type { PendingApproval } from '../src/host/approvalService.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 let BASE: string;
 let server: http.Server;
@@ -438,7 +439,7 @@ describe('the losing concurrent decide is told the truth', () => {
 
     const handler = getContentApprovalHandler();
     expect(handler, 'the CMS feature registers its handler at boot').toBeTruthy();
-    const loser = await handler!(tenantId, appr.approvalId, 'approved', { decidedByUserId: userId });
+    const loser = await handler!(tenantId, appr.approvalId, 'approved', { decider: actor(userId) });
     expect(loser, 'the row exists and the decider is authorized — never a null').toBeTruthy();
     expect(loser!.changed, 'the dispatcher maps this to "Approval already approved."').toBe(false);
     expect(loser!.approval.status).toBe('approved');

@@ -37,7 +37,7 @@
  * Written while a peer's merge train held the shared heavy slot: NOT YET RUN
  * when committed.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -62,7 +62,12 @@ import { compareOrgDeletedSubscribers, planOrgDeletedSubscribers } from '../src/
 import { listOrgDeletedHooks, ORG_DELETE_OWN_CASCADE } from '../src/host/accessControlService.js';
 import '../src/features/orgs/invitationsService.js';
 import { registerWebinarSyncOrgDeletedHook } from '../src/features/webinars/webinarSyncService.js';
+import { registerProposalOrgDeletedHook } from '../src/features/cms/proposalRoutes.js';
+import { registerComponentOrgDeletedHook } from '../src/features/cms/componentService.js';
+import { registerReleaseOrgDeletedHook } from '../src/features/cms/releaseService.js';
+import { registerSiteStateOrgDeletedHook } from '../src/features/publishing/siteStateOrgDelete.js';
 import { registerLegacyMigrationOrgDeletedHook } from '../src/features/cms/pageExperimentsService.js';
+import { registerWorkspaceSsoOrgDeletedHook } from '../src/host/auth/workspaceSso.js';
 import { pruneAbandonedAnonTenants, isLaterThan } from '../src/host/retentionSweepDaemon.js';
 import { buildDataHealthReport } from '../src/features/data-health/service.js';
 import type { RunRecord } from '../src/types.js';
@@ -708,19 +713,24 @@ describe('ADR 1191 — (8) the org-delete subscribers the catalog implies', () =
   });
 
   it('M5: on the committed catalog, deleteOrg plus the REAL registered hooks cover every implied subscriber', async () => {
-    // The real registrations: orgs at module load, webinars and cms through the
+    // The real registrations: orgs at module load, webinars, cms, publishing and workspace sign-on through the
     // functions their features' registerRoutes call.
     registerWebinarSyncOrgDeletedHook();
     registerLegacyMigrationOrgDeletedHook();
+    registerSiteStateOrgDeletedHook();
+    registerReleaseOrgDeletedHook();
+    registerComponentOrgDeletedHook();
+    registerProposalOrgDeletedHook();
+    registerWorkspaceSsoOrgDeletedHook();
     const hooks = listOrgDeletedHooks();
-    expect(hooks.map((h) => h.id)).toEqual(expect.arrayContaining(['orgs.invitations', 'webinars.sync-state', 'cms.experiments-legacy-migration']));
+    expect(hooks.map((h) => h.id)).toEqual(expect.arrayContaining(['orgs.invitations', 'webinars.sync-state', 'cms.experiments-legacy-migration', 'workspace-sso.connection']));
     const here = dirname(fileURLToPath(import.meta.url));
     const catalog = JSON.parse(readFileSync(join(here, '../../../docs/data-catalog.json'), 'utf8')) as { entries: CatalogEntryLike[] };
     const d = compareOrgDeletedSubscribers(catalog.entries, { ownCascade: ORG_DELETE_OWN_CASCADE, hooks });
     expect(d.missing).toEqual([]);
     expect(d.unmapped).toEqual([]);
-    // The three stores whose org link is in the key are covered by it, not diffs.
-    expect(d.coveredByKey.map((u) => u.collection).sort()).toEqual(['experiments:legacy-migration', 'orgs:invite-hashidx', 'webinars:sync-state']);
+    // The four stores whose org link is in the key are covered by it, not diffs.
+    expect(d.coveredByKey.map((u) => u.collection).sort()).toEqual(['auth:workspace-sso', 'experiments:legacy-migration', 'orgs:invite-hashidx', 'webinars:sync-state']);
     expect(d.undeclared).toEqual([]);
     expect(d.diffs).toBe(0);
     expect(d.refuseGuarded).toBeGreaterThan(0);
@@ -728,7 +738,7 @@ describe('ADR 1191 — (8) the org-delete subscribers the catalog implies', () =
     const s = await openStorage('memory://');
     try {
       const health = await buildDataHealthReport({ storage: s });
-      expect(health.checks.find((c) => c.id === 'org-subscribers')).toMatchObject({ code: 'clean', params: expect.objectContaining({ coveredByKey: 3, missing: 0, unmapped: 0 }) });
+      expect(health.checks.find((c) => c.id === 'org-subscribers')).toMatchObject({ code: 'clean', params: expect.objectContaining({ coveredByKey: 4, missing: 0, unmapped: 0 }) });
     } finally { await s.close(); }
   });
 });
@@ -827,6 +837,27 @@ describe('ADR 1191 grade fixes (2026-11-29) — written while a peer train held 
     // A leased record is not handed out again by the sweep meanwhile.
     expect((await sweepTeardownProgress(s, t0 + 1000)).retry).toEqual([]);
     expect(await claimTeardownRetry(s, 'anon:lease', t0 + TEARDOWN_RETRY_LEASE_MS + 1, 'instance-b')).toBe(true);
+  });
+
+  it('TDW-N8: a claimed retry keeps its lease while it runs, renews it per step, and gives it up when it fails', async () => {
+    const t0 = Date.parse('2026-11-29T12:00:00Z');
+    const first = await startTeardownProgress(s, 'anon:n8', 'anon', () => t0);
+    await first.failed();
+    expect(await claimTeardownRetry(s, 'anon:n8', t0 + 1, 'inst-a')).toBe(true);
+    let t = t0 + 2;
+    const run = await startTeardownProgress(s, 'anon:n8', 'anon', () => t, { claimed: true });
+    expect(await readTeardownProgress(s, 'anon:n8', 'anon')).toMatchObject({ status: 'running', leaseOwner: 'inst-a' });
+    expect(await claimTeardownRetry(s, 'anon:n8', t + 1000, 'inst-b')).toBe(false);
+    // A step just before the first lease ends renews it: past the first lease, the claim still holds.
+    t = t0 + TEARDOWN_RETRY_LEASE_MS - 1000;
+    await run.step('sql-tables');
+    expect(await claimTeardownRetry(s, 'anon:n8', t0 + TEARDOWN_RETRY_LEASE_MS + 1000, 'inst-b')).toBe(false);
+    t += 2000;
+    await run.failed();
+    const after = await readTeardownProgress(s, 'anon:n8', 'anon');
+    expect(after).toMatchObject({ status: 'failed' });
+    expect(after?.leaseOwner).toBeUndefined();
+    expect(after?.leaseUntil).toBeUndefined();
   });
 
   it('TDW-6: an anon tenant active again since its teardown started is not retried', async () => {
@@ -1027,6 +1058,44 @@ describe('ADR 1191 grade fixes (2026-11-29) — written while a peer train held 
       expect(teardownTenantRef('anon:x', 'anon')).toBe('anon:x');
     } finally {
       if (prevSession === undefined) delete process.env.OPENWOP_SESSION_SECRET; else process.env.OPENWOP_SESSION_SECRET = prevSession;
+    }
+  });
+
+  it('TDW-N5: after a secret rotation the account record is found under its old key and moved', async () => {
+    const prevRef = process.env.OPENWOP_TEARDOWN_REF_SECRET;
+    const prevOld = process.env.OPENWOP_TEARDOWN_REF_PREVIOUS_SECRET;
+    try {
+      process.env.OPENWOP_TEARDOWN_REF_SECRET = 'secret-before-the-rotation-000';
+      delete process.env.OPENWOP_TEARDOWN_REF_PREVIOUS_SECRET;
+      const first = await startTeardownProgress(s, 'user:rot', 'account');
+      await first.step('owned-workflow-defs');
+      await first.failed();
+      const oldKeys = (await s.kvList(TEARDOWN_PROGRESS_PREFIX)).map((i) => i.key);
+      expect(oldKeys).toHaveLength(1);
+      // Rotated, with no previous secret: the record is not found (the stranding this fixes).
+      process.env.OPENWOP_TEARDOWN_REF_SECRET = 'secret-after-the-rotation-1111';
+      expect(await readTeardownProgress(s, 'user:rot', 'account')).toBeNull();
+      // Rotated, with the previous secret set: found, then moved by the next start.
+      process.env.OPENWOP_TEARDOWN_REF_PREVIOUS_SECRET = 'secret-before-the-rotation-000';
+      expect(await readTeardownProgress(s, 'user:rot', 'account')).toMatchObject({ status: 'failed', attempts: 1 });
+      // A move whose first write fails keeps the old record (review of #7806):
+      // deleting it then would leave no record of an unfinished erasure.
+      const setSpy = vi.spyOn(s, 'kvSet').mockRejectedValueOnce(new Error('kv down'));
+      await startTeardownProgress(s, 'user:rot', 'account');
+      setSpy.mockRestore();
+      expect((await s.kvList(TEARDOWN_PROGRESS_PREFIX)).map((i) => i.key)).toEqual(oldKeys);
+      expect(await readTeardownProgress(s, 'user:rot', 'account')).toMatchObject({ status: 'failed', attempts: 1 });
+      const again = await startTeardownProgress(s, 'user:rot', 'account');
+      const keys = (await s.kvList(TEARDOWN_PROGRESS_PREFIX)).map((i) => i.key);
+      expect(keys).toHaveLength(1);
+      expect(keys[0]).not.toBe(oldKeys[0]);
+      const moved = await readTeardownProgress(s, 'user:rot', 'account');
+      expect(moved).toMatchObject({ status: 'running', attempts: 1, tenant: teardownTenantRef('user:rot', 'account') });
+      expect(moved?.steps.map((x) => x.step)).toEqual(['owned-workflow-defs']);
+      await again.done();
+    } finally {
+      if (prevRef === undefined) delete process.env.OPENWOP_TEARDOWN_REF_SECRET; else process.env.OPENWOP_TEARDOWN_REF_SECRET = prevRef;
+      if (prevOld === undefined) delete process.env.OPENWOP_TEARDOWN_REF_PREVIOUS_SECRET; else process.env.OPENWOP_TEARDOWN_REF_PREVIOUS_SECRET = prevOld;
     }
   });
 

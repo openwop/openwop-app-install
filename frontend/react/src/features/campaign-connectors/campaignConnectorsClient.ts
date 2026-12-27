@@ -149,12 +149,14 @@ export interface PixelConfig {
   /** Google ONLY (ADR 0907 D5): the Ads customer + event → conversion action map. */
   googleCustomerId?: string;
   conversionActions?: Record<string, string>;
+  /** ADR 1289 D10 — the lead conversion's label, for the page's browser event. */
+  leadConversionLabel?: string;
 }
 
 export async function listPixels(orgId: string): Promise<PixelConfig[]> {
   return (await asJson<{ pixels: PixelConfig[] }>(await fetch(`${base}/orgs/${encodeURIComponent(orgId)}/pixels`, fetchOpts({ headers: authedHeaders() })), 'listPixels')).pixels;
 }
-export async function upsertPixel(orgId: string, input: { platform: PixelPlatform; pixelId: string; active?: boolean; googleCustomerId?: string; conversionActions?: Record<string, string> | null }): Promise<PixelConfig> {
+export async function upsertPixel(orgId: string, input: { platform: PixelPlatform; pixelId: string; active?: boolean; googleCustomerId?: string; conversionActions?: Record<string, string> | null; leadConversionLabel?: string | null }): Promise<PixelConfig> {
   return (await asJson<{ pixel: PixelConfig }>(await fetch(`${base}/orgs/${encodeURIComponent(orgId)}/pixels`, fetchOpts({ method: 'PUT', headers: jsonHeaders(), body: JSON.stringify(input) })), 'upsertPixel')).pixel;
 }
 export async function removePixel(orgId: string, platform: PixelPlatform): Promise<void> {

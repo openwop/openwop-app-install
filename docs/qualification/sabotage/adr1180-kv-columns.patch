@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/storage/sqlite/schema.ts
++++ b/backend/typescript/src/storage/sqlite/schema.ts
+@@ -1338,7 +1338,7 @@ export const MIGRATIONS: Record<number, (db: Database) => void> = {
+     // ADR 1221 P2 — `host_ext_kv_ns_expires`, the class sweep's selection index
+     // (`kvExpiredPage` / `kvCountExpired`). Mirrors postgres mig 62, and is a
+     // full index for the same reason. IF NOT EXISTS, so a re-run is a no-op.
+-    db.exec(`CREATE INDEX IF NOT EXISTS host_ext_kv_ns_expires ON host_ext_kv (ns, expires_at);`);
++    db.exec(`CREATE INDEX IF NOT EXISTS host_ext_kv_ns_expires ON host_ext_kv (expires_at, ns);`);
+   },
+   65: (db) => {
+     // Who registered a webhook (ADR 0755 correction 2026-12-23). NULLABLE WITH NO

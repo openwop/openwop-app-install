@@ -45,6 +45,7 @@ import { briefRunTag, startCopyBankRun, COPY_BANK_MAX_PER_FORMAT } from './copyB
 import { untrustedToolError, launchRefusalResult, resolveFeatureAccess, featureUnavailable } from '../../host/agentToolKit.js';
 import { forwardedPlanExemption } from '../../host/operatorPlanExemption.js';
 import { presentOffer } from './offer.js';
+import { kernelForModel } from './briefContext.js';
 
 const log = createLogger('campaign-brief.agent-tools');
 
@@ -178,7 +179,8 @@ export async function runGetBriefTool(input: Record<string, unknown>, scope: Too
         kbCollectionId: b.kbCollectionId ?? null,
         personaIds: b.personaIds,
         channels: b.channels,
-        kernel: b.kernel ?? null,
+        // CMP-06 (ADR 1274 D4) — objections included; the editor's user id is not.
+        kernel: b.kernel ? kernelForModel(b.kernel) : null,
         // ADR 1020 D8 — a stale kernel is not used by generation; say so.
         kernelStale: b.kernelStale === true,
       },
@@ -458,7 +460,7 @@ export async function runSeedsRunTool(deps: StartRunDeps, input: Record<string, 
 
 export function registerCampaignBriefAgentTools(deps: StartRunDeps): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: CAMPAIGN_BRIEF_CREATE_TOOL_ID,
@@ -486,7 +488,7 @@ export function registerCampaignBriefAgentTools(deps: StartRunDeps): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     // ADR 0834 D4 — fetches a model-chosen web address (off-host egress), like http.fetch.
     safeModeApproval: true,
@@ -512,7 +514,7 @@ export function registerCampaignBriefAgentTools(deps: StartRunDeps): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: CAMPAIGN_BRIEF_GET_TOOL_ID,
@@ -533,7 +535,7 @@ export function registerCampaignBriefAgentTools(deps: StartRunDeps): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: CAMPAIGN_BRIEF_VALIDATE_TOOL_ID,
@@ -551,7 +553,7 @@ export function registerCampaignBriefAgentTools(deps: StartRunDeps): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: CAMPAIGN_BRIEF_RESEARCH_RUN_TOOL_ID,
@@ -575,7 +577,7 @@ export function registerCampaignBriefAgentTools(deps: StartRunDeps): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: CAMPAIGN_BRIEF_GENERATE_KERNEL_TOOL_ID,
@@ -596,7 +598,7 @@ export function registerCampaignBriefAgentTools(deps: StartRunDeps): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: CAMPAIGN_BRIEF_COPY_BANK_TOOL_ID,

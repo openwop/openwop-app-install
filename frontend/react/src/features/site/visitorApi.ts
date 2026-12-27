@@ -16,3 +16,17 @@ export function visitorApiBase(): string { return base; }
 
 /** Set once at boot by the site runtime. */
 export function setVisitorApiBase(next: string): void { base = next; }
+
+/** ADR 1349 — on the pages host every page lives under its workspace's prefix
+ *  (`/<orgId>`). The runtime sets it once; `visitorPath` is the page's path as
+ *  the site sees it, with the prefix removed, for page names and analytics. */
+let pathBase = '';
+
+export function setVisitorPathBase(next: string): void {
+  pathBase = next.startsWith('/') && !next.startsWith('//') ? next.replace(/\/+$/, '') : '';
+}
+
+export function visitorPath(pathname: string = window.location.pathname): string {
+  if (!pathBase || (pathname !== pathBase && !pathname.startsWith(`${pathBase}/`))) return pathname;
+  return pathname.slice(pathBase.length) || '/';
+}

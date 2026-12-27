@@ -254,4 +254,12 @@ export const messages = {
   consentReplayTurnOff: "Detener la grabación de sesiones",
   consentReplaySavedOn: "Grabación de sesiones activada.",
   consentReplaySavedOff: "Grabación de sesiones desactivada. Se eliminan las grabaciones de tus visitas.",
+  consentAdsLabel: "Permitir también las cookies de publicidad.",
+  consentAdsHint: "Permite que los socios publicitarios de este sitio, como Google, midan qué anuncios te trajeron aquí y te muestren anuncios adecuados. No se les envía nada si no marcas esta casilla.",
+  consentAdsStateOn: "Las cookies de publicidad están activadas para ti.",
+  consentAdsStateOff: "Las cookies de publicidad están desactivadas para ti.",
+  consentAdsTurnOn: "Permitir las cookies de publicidad",
+  consentAdsTurnOff: "Desactivar las cookies de publicidad",
+  consentAdsSavedOn: "Cookies de publicidad activadas.",
+  consentAdsSavedOff: "Cookies de publicidad desactivadas.",
 } as const;

@@ -169,8 +169,10 @@ function printMigrationRecovery(m, outcome) {
 
 export async function watch({ newRev, prevRev, sha, shiftAt, verdictFile }) {
   const client = monitoringClientFromEnv(process.env, { newRev, prevRev });
-  const thresholds = thresholdsFromEnv();
   const windowMin = Number(env.OPENWOP_CANARY_MIN ?? 15);
+  const fromEnv = thresholdsFromEnv();
+  // A window shorter than the p95 wait must still judge p95 in its final read.
+  const thresholds = { ...fromEnv, p95MinMinutes: Math.min(fromEnv.p95MinMinutes, windowMin) };
   const pollS = Number(env.OPENWOP_CANARY_POLL_S ?? 60);
   const lagS = Number(env.OPENWOP_CANARY_LAG_S ?? 180);
   if (!(windowMin > 0) || !(pollS >= 0) || !(lagS >= 0) || !Number.isFinite(shiftAt)) {
@@ -178,10 +180,13 @@ export async function watch({ newRev, prevRev, sha, shiftAt, verdictFile }) {
     return 2;
   }
   const end = shiftAt + windowMin * 60;
+  // Every verdict line carries its UTC time, so a rollback can be timed from the
+  // deploy log alone (the ADR 1253 phase 2 drill had to use Cloud Run's audit log).
+  const stamp = () => new Date().toISOString().replace(/\.\d+Z$/, 'Z');
   // A breach is a verdict, not an action: the reason goes to the caller, which
   // rolls back through deploy-rollback.sh (or reports, with auto-rollback off).
   const roll = (reason) => {
-    console.log(`  canary    BREACH — ${reason}`);
+    console.log(`  canary    BREACH — ${reason}  [${stamp()}]`);
     if (verdictFile) writeFileSync(verdictFile, reason);
     return 5;
   };
@@ -193,7 +198,7 @@ export async function watch({ newRev, prevRev, sha, shiftAt, verdictFile }) {
     return { error: last?.message ?? 'unreadable' };
   };
   console.log('');
-  console.log(`▶ canary — ${newRev} for ${windowMin} min against ${prevRev}'s baseline (${client.kind})`);
+  console.log(`▶ canary — ${newRev} for ${windowMin} min against ${prevRev}'s baseline (${client.kind})  [${stamp()}]`);
   const base = await readWithRetry(prevRev, shiftAt - windowMin * 60, shiftAt);
   if (base.error) return roll(`canary: the baseline could not be read (${base.error})`);
   const b = base.stats;
@@ -206,7 +211,7 @@ export async function watch({ newRev, prevRev, sha, shiftAt, verdictFile }) {
     const r = await readWithRetry(newRev, shiftAt, t);
     if (r.error) continue;
     const v = judgeCanary({ baseline: b, canary: r.stats, baselineMin: windowMin, canaryMin: Math.max((t - shiftAt) / 60, 1 / 60), thresholds });
-    console.log(`  t+${Math.round((t - shiftAt) / 60)}m     ${r.stats?.requests ?? 0} req, ${r.stats?.r5xx ?? 0} 5xx, p95 ${r.stats?.p95Ms ?? '?'} ms${how(r.stats)}, ${r.stats?.errorLogs ?? 0} error logs${v.healthy ? '' : ` — BREACH: ${v.breaches.join('; ')}`}`);
+    console.log(`  t+${Math.round((t - shiftAt) / 60)}m     ${r.stats?.requests ?? 0} req, ${r.stats?.r5xx ?? 0} 5xx, p95 ${r.stats?.p95Ms ?? '?'} ms${how(r.stats)}, ${r.stats?.errorLogs ?? 0} error logs${v.healthy ? '' : ` — BREACH: ${v.breaches.join('; ')}`}  [${stamp()}]`);
     if (!v.healthy && (r.stats?.requests ?? 0) >= thresholds.minRequests) return roll(`canary breach at t+${Math.round((t - shiftAt) / 60)}m: ${v.breaches.join('; ')}`);
   }
   await sleep((end + lagS - nowS()) * 1000);
@@ -217,7 +222,7 @@ export async function watch({ newRev, prevRev, sha, shiftAt, verdictFile }) {
   console.log(`  window    ${s.requests} req, ${s.r5xx} 5xx, p95 ${s.p95Ms ?? '?'} ms${how(s)}, ${s.errorLogs} error logs`);
   for (const n of v.notes) console.log(`  note      ${n}`);
   if (!v.healthy) return roll(`canary breach: ${v.breaches.join('; ')}`);
-  console.log(`  canary    HEALTHY — ${newRev} keeps 100%`);
+  console.log(`  canary    HEALTHY — ${newRev} keeps 100%  [${stamp()}]`);
   record({ commit: sha, revision: newRev, healthy: true, canary: true });
   return 0;
 }

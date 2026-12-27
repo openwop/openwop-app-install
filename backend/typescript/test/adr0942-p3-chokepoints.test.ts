@@ -67,6 +67,7 @@ import { opaquePrincipal } from '../src/host/runOwner.js';
 import type { WorkflowDefinition } from '../src/executor/types.js';
 import type { RunRecord } from '../src/types.js';
 import { nodes as channelNodes } from '../../../packs/feature.campaign-channels.nodes/index.mjs';
+import { actor } from './helpers/deciderIdentity.js';
 
 const T = 'adr0942-p3';
 let srv: http.Server;
@@ -98,7 +99,7 @@ async function campaignRun(extraMeta: Record<string, unknown> = {}, extra: Parti
 
 const ads = (runId: string) => makeAdsAdapter({ storage, tenantId: T, runId, actingUserId: 'u1', orgId: T });
 const budget = (amount: number) => ({ platform: 'google' as const, adAccountId: '1234567890', campaignId: '9', dailyBudgetMinor: amount });
-const decide = (approvalId: string, decidedBy: string) => claimApproval(deps, { tenantId: T, decidedBy }, approvalId);
+const decide = (approvalId: string, decidedBy: string) => claimApproval(deps, { tenantId: T, decider: actor(decidedBy) }, approvalId);
 const autonomyAudits = async (): Promise<Array<Record<string, unknown>>> =>
   (await listChain(T)).filter((e) => e.kind === 'campaign.autonomy.decision').map((e) => e.payload as Record<string, unknown>);
 
@@ -119,7 +120,7 @@ beforeAll(async () => {
   hostSuite = app.locals.hostSuite as HostAdapterSuite;
   deps = { storage, hostSuite };
   await __resetConnectionsStore();
-  srv = http.createServer((req, res) => { hits++; req.resume(); res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ id: 'x', results: [{ customer: { currencyCode: 'USD' }, resourceName: 'customers/1/campaignBudgets/1', campaign: { campaignBudget: 'customers/1/campaignBudgets/1' } }] })); });
+  srv = http.createServer((req, res) => { hits++; req.resume(); res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ id: 'x', results: [{ customer: { currencyCode: 'USD' }, resourceName: 'customers/1/campaignBudgets/1', campaign: { campaignBudget: 'customers/1/campaignBudgets/1' }, campaignBudget: { amountMicros: '10000000' } }] })); });
   await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
   process.env.OPENWOP_GOOGLE_ADS_API_BASE = `http://127.0.0.1:${(srv.address() as AddressInfo).port}/google`;
   registerProvider({ id: 'google-ads', label: 'google-ads', kind: 'oauth2', authFlow: 'manual', reach: 'openapi', scopes: { read: [] }, refreshable: true, defaultScopes: [], consumerNodes: [], apiHosts: ['127.0.0.1'] });
@@ -334,7 +335,7 @@ describe('ADR 0942 P3 — a campaign run WAITS on its spend approval and resumes
     const [open] = await storage.listOpenInterrupts(run.runId);
     const approvalId = (open?.data as { approvalId?: string } | undefined)?.approvalId;
     if (!approvalId) throw new Error('expected the node to wait on an approval');
-    await rejectApproval(deps, { tenantId: T, decidedBy: 'u-admin-2' }, approvalId);
+    await rejectApproval(deps, { tenantId: T, decider: actor('u-admin-2') }, approvalId);
     await __awaitRunResumeChainForTests(run.runId);
     expect(await getApproval(approvalId)).toMatchObject({ status: 'rejected', decidedBy: 'u-admin-2' });
     // The step fails on the rejection itself, not on an unrelated error.

@@ -6,6 +6,7 @@
  * `createApp()` never calls it, because in-process test apps run test env by
  * design (ADR 0195).
  */
+import { samlTenantStartupError } from './auth/samlEnv.js';
 import { sessionSecretConfigError } from '../middleware/auth.js';
 import { enterprisePosture, productionProfileStartupErrors } from './deployPosture.js';
 import { isAuthorizationEnforced } from './protocolAuthorization.js';
@@ -49,6 +50,8 @@ export function serverStartupErrors(storageDsn: string): string[] {
     ...strictProfileRuleErrors(),
     // ADR 0745 D4 — a deployed service never trusts the conformance harness's OIDC issuer.
     oidcTrustRootStartupError(),
+    // Every SAML user would own a personal-shaped shared tenant.
+    samlTenantStartupError(),
     // ADR 0833 D8 — nor serves the any-subject test-login seam.
     testAuthSeamStartupError(),
     // ADR 0551 P2 — a required durable workspace store on a non-durable DSN.

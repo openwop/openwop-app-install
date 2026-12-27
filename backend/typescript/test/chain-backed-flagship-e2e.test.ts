@@ -327,7 +327,7 @@ describe('(C) campaign-orchestration runs PAST the kernel gate to a finalized ca
           // The dispatch's wait-all resolves itself when the children finish.
           if ((await storage.getInterrupt(open.interruptId))?.kind !== 'approval') continue;
           if (id !== run.runId) childGates.push((await storage.getRun(id))!.workflowId);
-          await __resolveAndResumeForTests(storage, hostSuite, open.interruptId, { decision: 'approved', approved: true });
+          await __resolveAndResumeForTests(storage, hostSuite, open.interruptId, { action: 'approve' });
           await __awaitRunResumeChainForTests(id);
         }
       }
@@ -357,7 +357,7 @@ describe('(C) campaign-orchestration runs PAST the kernel gate to a finalized ca
     expect(outputs.report?.note).toBeUndefined();
     expect(outputs.report?.dimensions?.[0]?.description).toBe('1/1 drafts echo the kernel.');
     expect(outputs.channels?.filter((c) => c.status === 'drafted').map((c) => c.channel)).toEqual(['email_sequence']);
-    expect(outputs.channels?.filter((c) => c.status === 'skipped')).toHaveLength(4);
+    expect(outputs.channels?.filter((c) => c.status === 'skipped')).toHaveLength(5);
 
     // Finalize recorded the campaign for this brief.
     const campaign = await getCampaignByBrief(T, brief.id);

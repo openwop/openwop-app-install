@@ -117,6 +117,21 @@ describe('AN-SP-2 / ANL-UX-2 — the empty state is decided from a WIRE SIGNAL',
   });
 });
 
+describe('ADR 1370 D4 — speed by page', () => {
+  it('shows a rated value per page, and says when there are too few visits', async () => {
+    getSummary.mockResolvedValue({ summary: { ...summary(5),
+      vitals: [{ metric: 'LCP', p75: 1200, rating: 'good', count: 60 }],
+      pageVitals: [{ path: '/p/about', device: 'mobile', visits: 60, metrics: { LCP: { p75: 1200, rating: 'good' }, INP: null, CLS: { p75: 0.3, rating: 'poor' } } }],
+    } });
+    renderPage();
+    const table = await screen.findByRole('table', { name: /speed by page/i });
+    expect(table.textContent).toContain('/p/about');
+    expect(table.textContent).toContain('Phone');
+    expect(table.textContent).toContain('Not enough visits yet');
+    expect(table.textContent).toMatch(/0\.3 · /);
+  });
+});
+
 describe('AN-SP-3 — stale responses never land', () => {
   it('the previous window\'s late summary does not overwrite the new one', async () => {
     let resolveFirst!: (v: Awaited<ReturnType<typeof Client.getSummary>>) => void;

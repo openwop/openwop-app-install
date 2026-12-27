@@ -349,3 +349,39 @@ D7's failed run is the signal; M7 filed `-46`.
   > run.metadata.orgScopeSubject }, org, 'workspace:write')` with no change to its deps. Route
   > lanes (no stored run) already ran `requireOrgScopeFor`; actorless runs stay a no-op, as at
   > the node. "Floor at the seam" stays filed: feasible, not done.
+
+- **The ad-account door (2026-12-23): `publishAd` and `syncAudience`.** Both create something
+  on an ad account the caller names, so there is no campaign to ask about yet. Both now call one
+  check first (`checkAdAccount` in `adsAdapter.ts`), before an approval is opened or anything is
+  sent, dry runs included.
+  - **The rule** is `CP71CD-4`'s, unchanged: an account is held by every org that names it in its
+    sync settings or launched on it. It moved into `orgsHoldingAdAccounts` (`syncService.ts`),
+    which the settings save also asks. campaign-connectors registers it with
+    `setAdsAccountHoldersReader`. No reader, or a read that fails, refuses. An account nobody
+    holds is allowed.
+  - **The acting client** is the run's stamp, else the client of the brief's campaign, else
+    `deps.orgId`. A client org a route authorized must match the brief's.
+  - **When a run has no stamp**, or only the workspace is known, a held account needs a person who
+    may write for its holder, the workspace itself included, and a brief's client needs one who may
+    write for it even when nobody holds the account, because the launch is recorded as that client's: `workspace:write` on the workspace itself (only where the root membership is the
+    tenant-wide authority), or in that client. An
+    actorless run answers for the member who caused it (`orgScopeSubject`); with neither it
+    passes, as on the other run-lane floors.
+  - **The audience approval** names the account's client, carries the acting client in its key,
+    and records everyone who asked. A requester may not approve it while someone else can (the
+    ADR 0905 D3 rule, in `spendEligibility.ts`). This rule does not stop them rejecting it, but
+    a reject needs the same role as an approve. "Someone else" is one person who would pass
+    every check on the row: the role ADR 0068 asks for (`approvals:respond` in the client the
+    row names, or a workspace admin; `memberMayDecide`, the same code) and, when the workspace
+    asks for a spender (ADR 0942 D13), `host:ads:spend`. Two people with one right each do not
+    count. A sole approver is not locked out.
+  - **Where the spender right counts on an audience row:** on the workspace itself or in the
+    client the row names, because workspace staff may run any client's campaign. A right held
+    only in another client does not count. Other spend rows keep D13's rule.
+  - **An account two clients already hold is refused for both.** A settings hold ends when that
+    client removes the account from its settings. A launch hold has no release door: it ends only
+    when 500 later dispatches in the workspace turn the row into a tombstone with no account id
+    (`trimDispatchLedger`). So two clients that both launched on one account stay refused, and
+    production is counted for such accounts before the release.
+  - Witness: `adr1022-ads-ownership-seam` (nodes and adapter) and
+    `adr1022-campaign-performance-org-truth` (route).

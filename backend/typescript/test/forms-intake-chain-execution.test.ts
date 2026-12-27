@@ -15,6 +15,10 @@
  * dropping the intake binding / the `flagged` key from the surface, blanking the node's
  * `sourceSubmissionId`, removing the `all_complete` rule or the port qualification on
  * `file → done`, and re-shaping the `refuse` branch each turn a case red.
+ * ADR 0330 addition A3 (FRM-11), the last describe: `forms-intake.notify-chat` posts
+ * a new response to Slack as the form's title and link, once, with no answer in it, and
+ * skips another form's response. Sabotage: put the answers in the text (reds it);
+ * drop the `onlyFormId` check (reds the other-form half).
  * Ceilings: the run-settle polls (`waitForRun`, the WF-FORM-2 loop) have no hook to
  * await, and an end-to-end chain run needs `createApp`.
  */
@@ -22,6 +26,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { getSetCookies } from './headerCookies.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { upsertOAuthConnection } from '../src/features/connections/connectionsService.js';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
@@ -433,5 +438,87 @@ describe('forms-intake.route-submission — end-to-end (ADR 0246)', () => {
     });
     expect(out.outputs!.willFile).toBe('yes');
     expect(out.outputs!.route).toBe('file');
+  });
+});
+
+describe('forms-intake.notify-chat — a new response posted to Slack (ADR 0330 addition A3)', () => {
+  let slackApi: http.Server;
+  const posts: Array<Record<string, unknown>> = [];
+  const saved = { base: process.env.OPENWOP_SLACK_API_BASE, priv: process.env.OPENWOP_WEBHOOK_ALLOW_PRIVATE, pub: process.env.OPENWOP_PUBLIC_BASE_URL };
+  beforeAll(async () => {
+    slackApi = http.createServer((req, res) => {
+      let raw = '';
+      req.on('data', (c) => (raw += c));
+      req.on('end', () => {
+        posts.push(raw ? JSON.parse(raw) as Record<string, unknown> : {});
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, ts: `17000000${posts.length}.000100`, channel: 'C123' }));
+      });
+    });
+    await new Promise<void>((r) => slackApi.listen(0, '127.0.0.1', r));
+    process.env.OPENWOP_SLACK_API_BASE = `http://127.0.0.1:${(slackApi.address() as AddressInfo).port}`;
+    process.env.OPENWOP_WEBHOOK_ALLOW_PRIVATE = 'true'; // loopback egress in test
+    process.env.OPENWOP_PUBLIC_BASE_URL = 'https://app.example';
+  });
+  afterAll(async () => {
+    for (const [k, v] of [['OPENWOP_SLACK_API_BASE', saved.base], ['OPENWOP_WEBHOOK_ALLOW_PRIVATE', saved.priv], ['OPENWOP_PUBLIC_BASE_URL', saved.pub]] as const) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    await new Promise<void>((r) => slackApi.close(() => r()));
+  });
+
+  async function settled(tenantId: string, bindingId: string, count: number): Promise<RunRecord[]> {
+    let runs: RunRecord[] = [];
+    for (let i = 0; i < 120; i++) {
+      runs = (await storage.listRuns({ tenantId, limit: 50 })).filter((r) => (r.metadata as { hostEvent?: { bindingId?: string } } | undefined)?.hostEvent?.bindingId === bindingId);
+      if (runs.length >= count && runs.every((r) => r.status !== 'pending' && r.status !== 'running')) break;
+      await new Promise((res) => setTimeout(res, 25));
+    }
+    return runs;
+  }
+
+  it("posts the title and link once, with no answer; another form's response is skipped", async () => {
+    const { owner, orgId, tenantId } = await ownerOrg();
+    // The WORKSPACE connection: an event-started run acts for nobody, so a person's
+    // own connection is never used (the form page says so).
+    await upsertOAuthConnection({ tenantId, provider: 'slack', tokens: { accessToken: 'xoxb-TEST', tokenType: 'Bearer', scopes: ['chat:write'] } });
+    const make = async (title: string): Promise<string> => {
+      const f = await owner.post(forg(orgId, '/forms'), { title, fields: [{ key: 'note', label: 'Note', type: 'text', required: true }] });
+      expect(f.status, JSON.stringify(f.body)).toBe(201);
+      expect((await owner.patch(forg(orgId, `/forms/${f.body.formId!}/status`), { status: 'published' })).status).toBe(200);
+      return f.body.formId!;
+    };
+    const watched = await make('Demo request');
+    const other = await make('Other form');
+
+    const found = getChain('forms-intake.notify-chat');
+    expect(found, 'forms-intake.notify-chat must load at boot').toBeTruthy();
+    const expanded = expandChain(found!.chain, { params: { formId: watched, channel: '#leads' } });
+    registerWorkflow(expanded);
+    const { bindingId } = await createHostEventBinding({ tenantId, eventType: 'host.forms.submission.created', workflowId: expanded.workflowId, createdBy: bindingAuthor.get(tenantId)! });
+
+    const before = posts.length;
+    expect((await client().post(pub(watched), { values: { note: 'secret-answer-4471' } })).status).toBe(201);
+    const first = await settled(tenantId, bindingId, 1);
+    expect(first.map((r) => r.status), JSON.stringify(first)).toEqual(['completed']);
+    const mine = posts.slice(before);
+    const notice = (await storage.listEvents(first[0]!.runId)).filter((e) => e.type === 'node.completed').map((e) => [e.nodeId, (e.payload as { outputs?: unknown } | undefined)?.outputs]);
+    expect(mine, JSON.stringify(notice)).toHaveLength(1);
+    expect(mine[0]).toMatchObject({ channel: '#leads', text: `New response: Demo request\nhttps://app.example/forms/${encodeURIComponent(watched)}` });
+    expect(JSON.stringify(mine[0])).not.toContain('secret-answer-4471');
+
+    expect((await client().post(pub(other), { values: { note: 'other-answer' } })).status).toBe(201);
+    const both = await settled(tenantId, bindingId, 2);
+    expect(both.map((r) => r.status)).toEqual(['completed', 'completed']);
+    expect(posts.slice(before)).toHaveLength(1); // the other form's response was skipped
+
+    // A held response (honeypot) is never posted: the notice itself routes skip,
+    // whatever event reaches it.
+    expect((await client().post(pub(watched), { values: { note: 'buy pills', _hp_ref: 'x' } })).status).toBe(201);
+    const held = (await owner.get(forg(orgId, `/forms/${watched}/submissions`))).body.submissions!.find((x) => x.flagged === 'honeypot')!;
+    expect(held).toBeTruthy();
+    const { buildFormsSurface } = await import('../src/features/forms/surface.js');
+    const surface = buildFormsSurface({ tenantId });
+    expect(await surface.responseNotice!({ orgId, formId: watched, submissionId: held.submissionId, onlyFormId: watched })).toEqual({ route: 'skip', text: '' });
   });
 });

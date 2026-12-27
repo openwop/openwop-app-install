@@ -18,6 +18,12 @@ pass the `orgId` of the workspace you are analyzing.
   with a feasibility verdict, pacing, and a confidence band. Amounts use the
   planner's fixed-point convention: **hundredths of a major unit** (cents for
   USD) regardless of currency — not ISO minor units.
+- **`openwop:campaign-intel.compare-splits`** — compare up to 4 budget splits
+  side by side for the same goal: each split's expected conversions, a low–high
+  range, the change against the plan, any platform limit it crosses (reported,
+  never clamped) and the platforms it spends past their recorded history. Use it
+  for "what if we put more into X?" with two or more options. Same amount
+  convention as plan-budget. Quote its figures; never work one out yourself.
 - **`openwop:campaign-intel.pacing`** — the budget-pacing report: per-campaign
   spend vs its planned budget with a band (ok | warning | over), spent
   percentage, and projected monthly spend. Use it for "which campaigns are

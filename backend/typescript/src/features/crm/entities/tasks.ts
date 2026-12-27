@@ -44,8 +44,9 @@ export interface Task {
 
 const tasks = new DurableCollection<Task>('crm:task', (t) => t.taskId, undefined, (t) => t.tenantId);
 declareCollection('crm:task', { // ADR 1169 P2
-  owner: 'crm', description: 'A CRM to-do: title, status, due date, assignee, linked deal, contact or company, and its creator', tenantKey: 'indexed', pii: ['assignee', 'createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the org to-do is kept; a deleted contact, company or deal is unlinked and the task stays' },
-  references: [{ field: 'contactId', target: 'crm:contact', onDelete: 'unlink' }],
+  owner: 'crm', description: 'A CRM to-do: title, status, due date, assignee, linked deal, contact or company, and its creator', tenantKey: 'indexed', pii: ['assignee', 'createdBy'], erasure: 'eraser', eraser: 'eraseCrmTaskAssignees', retention: { kind: 'permanent', reason: 'the org to-do is kept; a deleted contact, company or deal is unlinked and the task stays' },
+  // ADR 1222 D9 — `tasks-crm-unlink` clears both links on a contact or company delete.
+  references: [{ field: 'contactId', target: 'crm:contact', onDelete: 'unlink' }, { field: 'companyId', target: 'crm:company', onDelete: 'unlink' }],
 });
 
 // ADR 0627 D7 (`CRM-25`) — UNLINK-AND-KEEP on the ADR 0580/0283 delete seam,

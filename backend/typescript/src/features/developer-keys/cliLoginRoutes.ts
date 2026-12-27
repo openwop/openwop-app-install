@@ -8,6 +8,7 @@ import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { OpenwopError } from '../../types.js';
 import { tenantOf } from '../featureRoute.js';
 import { clientIp } from '../../host/clientIp.js';
+import { refuseKeyFromWorkspaceSso } from '../../host/recentAuth.js';
 import { appendAudit } from '../../host/auditChainService.js';
 import { createLogger } from '../../observability/logger.js';
 import { assertMayIssueDurableKey, getTenantKeyPolicy, revokeApiKey } from './apiKeyService.js';
@@ -101,6 +102,7 @@ export function registerCliLoginRoutes({ app }: RouteDeps): void {
 
   app.post(`${CLI_LOGIN_PATHS.requests}/:userCode/approve`, wrap(async (req, res) => {
     const subject = requirePerson(req);
+    refuseKeyFromWorkspaceSso(req); // ADR-1345: the CLI's key would outlive the connection
     // ADR 0833 D2 — early and readable; `issueApiKey` refuses again at poll time.
     assertMayIssueDurableKey(subject);
     const tenantId = tenantOf(req);

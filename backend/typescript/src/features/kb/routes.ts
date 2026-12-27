@@ -20,20 +20,24 @@ import {
   collectionQuality,
   getCollection,
   getDocument,
+  documentPassage,
   ingestDocument,
   refreshUrlDocument,
+  documentStructure,
+  correctDocumentText,
   ingestMediaCollection,
   bulkUpdateDocumentLabels,
   updateDocumentLabels,
   listCollections,
   listDocuments,
-  ragQuery, searchDetailed,
+  ragQuery, searchDetailed, searchOrgLibrary,
   resolveRetrievalMode,
   setRetrievalConfig,
   startReindex,
   drainReindex,
   cancelReindex,
   getReindexJob,
+  accessOptions, setCollectionList, setDocumentList,
 } from './kbService.js';
 import { parseDocumentFilter, parseFilterQuery, parseNewLabels } from './documentLabels.js';
 
@@ -106,6 +110,13 @@ const kbCaller = (req: Parameters<typeof requireOrgScope>[0]): SubjectCaller => 
   const subject = callerSubject(req);
   return { ...(subject ? { subject } : {}) };
 };
+
+/** ADR 1285 D3 — an optional brand id for retrieval; anything but a short string is refused. */
+function brandIdOf(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'string' || raw.length > 128) throw new OpenwopError('validation_error', 'brandId must be a brand id.', 400, { field: 'brandId' });
+  return raw;
+}
 
 export function registerKbRoutes(deps: RouteDeps): void {
   const { app } = deps;
@@ -290,8 +301,59 @@ export function registerKbRoutes(deps: RouteDeps): void {
     } catch (err) { next(err); }
   });
 
+  // KNO-06 (ADR 1286) — one passage of a document, where it sits in the text, for a
+  // citation that opens at the passage. The same read as the document itself.
+  app.get(`${BASE}/collections/:collectionId/documents/:documentId/passages/:chunkIndex`, async (req, res, next) => {
+    try {
+      const { orgId, tenantId } = await requireOrgScope(req, 'workspace:read');
+      const raw = String(req.params.chunkIndex);
+      const chunkIndex = /^\d{1,6}$/.test(raw) ? Number(raw) : -1;
+      if (chunkIndex < 0) throw new OpenwopError('validation_error', 'chunkIndex must be a whole number.', 400, { field: 'chunkIndex' });
+      const passage = await documentPassage(tenantId, orgId, req.params.collectionId, req.params.documentId, chunkIndex, kbCaller(req));
+      if (!passage) throw new OpenwopError('not_found', 'Passage not found.', 404, { documentId: req.params.documentId, chunkIndex });
+      res.json(passage);
+    } catch (err) { next(err); }
+  });
+
   // ADR 1250 D2 — folder and tags. The same gates as the other document writes: the mounted
   // subject guard, `workspace:write` in the org, and the managed refusal (in the service).
+  // ADR 1285 (KNO-13) — who may read, and which brands. Access needs the scope that
+  // manages roles; brands are grounding labels and need `workspace:write`, like folders.
+  app.get(`${BASE}/access-options`, async (req, res, next) => {
+    try {
+      const { orgId, tenantId } = await requireOrgScope(req, 'workspace:read');
+      res.json(await accessOptions(tenantId, orgId));
+    } catch (err) { next(err); }
+  });
+  app.put(`${BASE}/collections/:collectionId/access`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await requireOrgScope(req, 'host:members:manage');
+      const raw = (req.body ?? {}) as Record<string, unknown>;
+      res.json({ collection: await setCollectionList(tenantId, orgId, req.params.collectionId, 'restrictedTo', raw.restrictedTo, user.userId, kbCaller(req)) });
+    } catch (err) { next(err); }
+  });
+  app.put(`${BASE}/collections/:collectionId/brands`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await requireOrgScope(req, 'workspace:write');
+      const raw = (req.body ?? {}) as Record<string, unknown>;
+      res.json({ collection: await setCollectionList(tenantId, orgId, req.params.collectionId, 'brands', raw.brands, user.userId, kbCaller(req)) });
+    } catch (err) { next(err); }
+  });
+  app.put(`${BASE}/collections/:collectionId/documents/:documentId/access`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await requireOrgScope(req, 'host:members:manage');
+      const raw = (req.body ?? {}) as Record<string, unknown>;
+      res.json(await setDocumentList(tenantId, orgId, req.params.collectionId, req.params.documentId, 'restrictedTo', raw.restrictedTo, user.userId, kbCaller(req)));
+    } catch (err) { next(err); }
+  });
+  app.put(`${BASE}/collections/:collectionId/documents/:documentId/brands`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await requireOrgScope(req, 'workspace:write');
+      const raw = (req.body ?? {}) as Record<string, unknown>;
+      res.json(await setDocumentList(tenantId, orgId, req.params.collectionId, req.params.documentId, 'brands', raw.brands, user.userId, kbCaller(req)));
+    } catch (err) { next(err); }
+  });
+
   app.patch(`${BASE}/collections/:collectionId/documents/:documentId`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await requireOrgScope(req, 'workspace:write');
@@ -308,6 +370,27 @@ export function registerKbRoutes(deps: RouteDeps): void {
       res.json(await bulkUpdateDocumentLabels(tenantId, orgId, req.params.collectionId, {
         documentIds: raw.documentIds, folder: raw.folder, addTags: raw.addTags, removeTags: raw.removeTags,
       }, kbCaller(req)));
+    } catch (err) { next(err); }
+  });
+
+  // ADR 1283 (KNO-03) — the document's headings, tables and figure-bearing statements,
+  // by page; and a person's corrections to its text (exact passages, against the
+  // revision they read). Read: `workspace:read`; correct: `workspace:write`, like the
+  // other document writes, behind the same mounted subject guard.
+  app.get(`${BASE}/collections/:collectionId/documents/:documentId/structure`, async (req, res, next) => {
+    try {
+      const { orgId, tenantId } = await requireOrgScope(req, 'workspace:read');
+      const structure = await documentStructure(tenantId, orgId, req.params.collectionId, req.params.documentId, kbCaller(req));
+      if (!structure) throw new OpenwopError('not_found', 'Document not found.', 404, { documentId: req.params.documentId });
+      res.json(structure);
+    } catch (err) { next(err); }
+  });
+  app.post(`${BASE}/collections/:collectionId/documents/:documentId/corrections`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await requireOrgScope(req, 'workspace:write');
+      await assertNotManaged(tenantId, orgId, req.params.collectionId);
+      const raw = (req.body ?? {}) as Record<string, unknown>;
+      res.json(await correctDocumentText(tenantId, orgId, req.params.collectionId, req.params.documentId, { edits: raw.edits, expectedRevision: raw.expectedRevision }, user.userId, kbCaller(req)));
     } catch (err) { next(err); }
   });
 
@@ -330,18 +413,35 @@ export function registerKbRoutes(deps: RouteDeps): void {
   });
 
   // ── retrieval ──
+  // ADR 1309 D2 — search the whole library of one org: every collection the caller may
+  // read, ranked together. The caller is passed through, so every gate the collection
+  // search applies applies here too.
+  app.post(`${BASE}/search`, async (req, res, next) => {
+    try {
+      const { orgId, tenantId } = await requireOrgScope(req, 'workspace:read');
+      const body = (req.body ?? {}) as { query?: unknown; topK?: unknown; folder?: unknown; tags?: unknown; brandId?: unknown };
+      const filter = parseDocumentFilter({ folder: body.folder, tags: body.tags });
+      const results = await searchOrgLibrary(tenantId, orgId, body.query, body.topK, kbCaller(req), filter, brandIdOf(body.brandId));
+      res.json({ results });
+    } catch (err) { next(err); }
+  });
+
   app.post(`${BASE}/collections/:collectionId/search`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await requireOrgScope(req, 'workspace:read');
-      const body = (req.body ?? {}) as { query?: unknown; topK?: unknown; mode?: unknown; folder?: unknown; tags?: unknown };
+      const body = (req.body ?? {}) as { query?: unknown; topK?: unknown; mode?: unknown; folder?: unknown; tags?: unknown; brandId?: unknown };
       const filter = parseDocumentFilter({ folder: body.folder, tags: body.tags }); // ADR 1250
+      const brandId = brandIdOf(body.brandId); // ADR 1285 D3
       // Honor the collection's configured retrieval mode (ADR 0113); a request MAY
       // override per-call (e.g. the KB UI previewing a mode before saving).
       const override = body.mode === 'dense' || body.mode === 'hybrid' || body.mode === 'hybrid+rerank' ? body.mode : undefined;
       const col = await getCollection(tenantId, orgId, req.params.collectionId, kbCaller(req));
       const mode = override ?? (col ? resolveRetrievalMode(col) : 'dense');
-      const { hits, embedding, rerank, skippedExpired } = await searchDetailed(tenantId, orgId, req.params.collectionId, body.query, body.topK, mode, kbCaller(req), filter);
-      res.json({ results: hits, embedding, ...(rerank ? { rerank } : {}), ...(skippedExpired ? { skippedExpired } : {}) }); // KNO-10
+      const { hits, embedding, rerank, skippedExpired, skippedRestricted, skippedOtherBrand } = await searchDetailed(tenantId, orgId, req.params.collectionId, body.query, body.topK, mode, kbCaller(req), filter, brandId ? { brandId } : undefined);
+      res.json({
+        results: hits, embedding, ...(rerank ? { rerank } : {}), ...(skippedExpired ? { skippedExpired } : {}), // KNO-10
+        ...(skippedRestricted ? { skippedRestricted } : {}), ...(skippedOtherBrand ? { skippedOtherBrand } : {}), // ADR 1285
+      });
     } catch (err) { next(err); }
   });
 
@@ -363,7 +463,8 @@ export function registerKbRoutes(deps: RouteDeps): void {
   app.post(`${BASE}/collections/:collectionId/rag`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await requireOrgScope(req, 'workspace:read');
-      const body = (req.body ?? {}) as { query?: unknown; topK?: unknown; folder?: unknown; tags?: unknown; minScore?: unknown };
+      const body = (req.body ?? {}) as { query?: unknown; topK?: unknown; folder?: unknown; tags?: unknown; minScore?: unknown; brandId?: unknown };
+      const brandId = brandIdOf(body.brandId); // ADR 1285 D3
       // KNO-08 — an optional relevance floor (0 to 1, on the calibrated relevance),
       // so a caller can ask "would a strict draft find this?" and read the
       // `coverage` this service decides. Absent keeps the route as it was. A value
@@ -376,7 +477,8 @@ export function registerKbRoutes(deps: RouteDeps): void {
         }
         floor = { minScore: body.minScore };
       }
-      res.json(await ragQuery(tenantId, orgId, req.params.collectionId, body.query, body.topK, floor, kbCaller(req), parseDocumentFilter({ folder: body.folder, tags: body.tags })));
+      const ragOpts = floor || brandId ? { ...floor, ...(brandId ? { brandId } : {}) } : undefined;
+      res.json(await ragQuery(tenantId, orgId, req.params.collectionId, body.query, body.topK, ragOpts, kbCaller(req), parseDocumentFilter({ folder: body.folder, tags: body.tags })));
     } catch (err) { next(err); }
   });
 }

@@ -291,7 +291,8 @@
  * <DataTable>: a sticky header on --surface-container in sentence-case label
  * type, 52px body rows (40px compact) in --ink, --app-outline-variant rules
  * between rows only, a hover state layer on every row, tabular figures in
- * end-aligned columns. */
+ * end-aligned columns. A row header (`th` in the body, ADR 1353) is a body
+ * cell in the label weight, in both densities and in the phone cards. */
 :where(body:has(.app-shell, .app-gate)) .data-table { font-size: var(--text-body); }
 :where(body:has(.app-shell, .app-gate)) .data-table thead th {
   block-size: var(--app-list-item-height);
@@ -307,7 +308,8 @@
   color: var(--ink-2);
 }
 :where(body:has(.app-shell, .app-gate)) .data-table thead th.data-th--sortable { padding: 0; }
-:where(body:has(.app-shell, .app-gate)) .data-table tbody td {
+:where(body:has(.app-shell, .app-gate)) .data-table tbody th:where([scope="row"], :not([scope])) { font-weight: var(--app-weight-label); }
+:where(body:has(.app-shell, .app-gate)) .data-table tbody :is(td, th:where([scope="row"], :not([scope]))) {
   block-size: calc(var(--app-list-item-height) - var(--space-1));
   padding: var(--space-2) var(--space-4);
   border-bottom-color: var(--app-outline-variant);
@@ -326,7 +328,7 @@
 :where(body:has(.app-shell, .app-gate)) .data-table--compact { font-size: var(--text-sm); }
 :where(body:has(.app-shell, .app-gate)) .data-table--compact thead th { block-size: calc(var(--app-list-item-height) - var(--space-4)); padding: var(--space-1-5) var(--space-3); }
 :where(body:has(.app-shell, .app-gate)) .data-table--compact thead th.data-th--sortable { padding: 0; }
-:where(body:has(.app-shell, .app-gate)) .data-table--compact tbody td { block-size: calc(var(--app-list-item-height) - var(--space-4)); padding: var(--space-1-5) var(--space-3); }
+:where(body:has(.app-shell, .app-gate)) .data-table--compact tbody :is(td, th:where([scope="row"], :not([scope]))) { block-size: calc(var(--app-list-item-height) - var(--space-4)); padding: var(--space-1-5) var(--space-3); }
 
 /* Sortable header: the button is the whole cell, in the header's label type,
  * with a state layer. */
@@ -397,14 +399,14 @@
   }
   :where(body:has(.app-shell, .app-gate)) .table--stack tbody tr:hover { background: linear-gradient(var(--state-hover), var(--state-hover)), var(--surface-container); }
   :where(body:has(.app-shell, .app-gate)) .table--stack tbody tr.is-selected { background: var(--container-2); }
-  :where(body:has(.app-shell, .app-gate)) .table--stack tbody td {
+  :where(body:has(.app-shell, .app-gate)) .table--stack tbody :is(td, th:where([scope="row"], :not([scope]))) {
     block-size: auto;
     min-block-size: calc(var(--app-list-item-height) - var(--space-3)); /* 44px touch row */
     align-items: center;
     padding: var(--space-1) 0;
     border-bottom: 0; /* the stock DataTable row rule comes after the stock stack rule and won */
   }
-  :where(body:has(.app-shell, .app-gate)) .table--stack tbody td .data-stack-label {
+  :where(body:has(.app-shell, .app-gate)) .table--stack tbody :is(td, th:where([scope="row"], :not([scope]))) .data-stack-label {
     font-size: var(--text-sm);
     font-weight: var(--app-weight-label);
     color: var(--ink-2);

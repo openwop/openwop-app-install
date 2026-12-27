@@ -180,7 +180,7 @@ HTML:
 | `image` | `<figure><img src alt><figcaption>` (media token → serve URL) |
 | `cta` | `<h2>` + `<a>` |
 | `columns` | `<h2>` + a `<ul>`/`<section>` of per-column `<h3>`+`<p>` |
-| `productGrid` | `<ul>` of product name/price/`<a>` (no cart, read-only) |
+| `productGrid` | `<ul>` of product picture, name, text and price (no cart, read-only), plus a store link where the app is served |
 | `form` | `<h2>`/`<p>` label only on the platform origin, where the SPA has the form. On a custom domain, the working form (ADR 0295 correction 2026-12-15) |
 
 It reuses the **same** link-safety predicates and the **same** safe-markdown

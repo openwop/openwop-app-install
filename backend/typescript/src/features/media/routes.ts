@@ -15,6 +15,7 @@
  * write), stamped on the library row and the bytes. An asset owned by a private
  * project the caller cannot read is absent from every route here (dropped from
  * lists, 404 by id), by the serve route's own rule (`assetProjectReader`).
+ *   PUT    /assets/:assetId/sizes       smaller copies of an image (ADR 1370 D2) [workspace:write]
  *   DELETE /assets/:assetId             delete (frees bytes)           [workspace:write]
  *   POST   /assets/:assetId/use         mark used (usage tracking)     [workspace:write]
  *   POST   /assets/:assetId/alt-text    AI alt-text proposal (ADR 0363; +`accessibility` toggle) [workspace:write]
@@ -47,14 +48,14 @@ import {
   createCollection,
   deleteAsset,
   deleteCollection,
-  getAsset,
+  readAssetAs,
   listAssets,
-  listAssetsPage,
   listCollections,
   listCollectionsPage,
   findAssetByContentHash,
   mergeAssetMetadataOnDedup,
   parseFilenameTags,
+  listReadablePage,
   selectAssets,
   autotagAsset,
   generateAltText,
@@ -64,6 +65,8 @@ import {
   viewAsset,
   resolveAssetOwnerSubject,
   setAssetOwnerSubject,
+  setAssetSizes,
+  IMAGE_COPY_WIDTHS,
   assetReadFilter,
   filterReadableAssets,
   type MediaAsset,
@@ -122,8 +125,8 @@ const readFilterOf = (req: Request, tenantId: string): ((a: MediaAsset) => Promi
 
 /** Get one asset the caller may read, else the uniform 404. */
 async function getReadableAsset(req: Request, tenantId: string, orgId: string, assetId: string): Promise<MediaAsset> {
-  const asset = await getAsset(tenantId, orgId, assetId);
-  if (!asset || !(await readFilterOf(req, tenantId)(asset))) throw new OpenwopError('not_found', 'Asset not found.', 404, { assetId });
+  const asset = await readAssetAs(tenantId, orgId, assetId, callerSubject(req));
+  if (!asset) throw new OpenwopError('not_found', 'Asset not found.', 404, { assetId });
   return asset;
 }
 
@@ -319,8 +322,8 @@ export function registerMediaRoutes(deps: RouteDeps): void {
       // caller relies on that), now read from the org's slice instead of the tenant's.
       const paging = pagingOf(req);
       if (paging) {
-        const page = await listAssetsPage(tenantId, orgId, { ...filter, ...paging });
-        res.json({ ...page, assets: (await filterReadableAssets(page.assets, readFilterOf(req, tenantId))).map(viewAsset) }); // ADR 1211 D5.1
+        const page = await listReadablePage(tenantId, orgId, { ...filter, ...paging }, callerSubject(req)); // ADR 1211 D5.1
+        res.json({ ...page, assets: page.assets.map(viewAsset) });
         return;
       }
       res.json({ assets: (await filterReadableAssets(await listAssets(tenantId, orgId, filter), readFilterOf(req, tenantId))).map(viewAsset) }); // ADR 1211 D5.1
@@ -367,6 +370,29 @@ export function registerMediaRoutes(deps: RouteDeps): void {
     }
   });
 
+  // ADR 1370 D2 — the browser that uploads an image also makes its smaller copies. Each
+  // is checked from its own bytes; one that does not fit the image is left out, so the
+  // answer's `sizes` says what was kept.
+  app.put(`${BASE}/assets/:assetId/sizes`, async (req, res, next) => {
+    try {
+      const { orgId, tenantId } = await authorize(req, 'workspace:write');
+      await getReadableAsset(req, tenantId, orgId, req.params.assetId); // ADR 1211 D5.1
+      const raw = (req.body as { sizes?: unknown } | undefined)?.sizes;
+      if (!Array.isArray(raw) || raw.length === 0 || raw.length > IMAGE_COPY_WIDTHS.length) {
+        throw new OpenwopError('validation_error', `\`sizes\` must hold 1 to ${IMAGE_COPY_WIDTHS.length} images.`, 400, { field: 'sizes' });
+      }
+      const offered = raw.map((r) => {
+        const contentBase64 = requireString((r as { contentBase64?: unknown } | null)?.contentBase64, 'contentBase64');
+        return { contentBase64, contentType: validateUpload(contentBase64, requireString((r as { contentType?: unknown }).contentType, 'contentType')).contentType };
+      });
+      const updated = await setAssetSizes(tenantId, orgId, req.params.assetId, offered);
+      if (!updated) throw new OpenwopError('not_found', 'Asset not found.', 404, { assetId: req.params.assetId });
+      res.json(viewAsset(updated));
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.delete(`${BASE}/assets/:assetId`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await authorize(req, 'workspace:write');
@@ -400,7 +426,7 @@ export function registerMediaRoutes(deps: RouteDeps): void {
       await requireFeatureEnabled(req, 'accessibility', 'Accessibility');
       const { user, orgId, tenantId } = await authorize(req, 'workspace:write');
       await getReadableAsset(req, tenantId, orgId, req.params.assetId); // ADR 1211 D5.1
-      const proposal = await generateAltText(tenantId, orgId, req.params.assetId, { actingSubject: user.userId });
+      const proposal = await generateAltText(tenantId, orgId, req.params.assetId, { subject: callerSubject(req), actingSubject: user.userId });
       res.json({ proposal });
     } catch (err) {
       next(err);
@@ -428,13 +454,11 @@ export function registerMediaRoutes(deps: RouteDeps): void {
   app.get(`${BASE}/assets/:assetId/provenance`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await authorize(req, 'workspace:read');
-      const readable = readFilterOf(req, tenantId);
       const asset = await getReadableAsset(req, tenantId, orgId, req.params.assetId); // ADR 1211 D5.1
       const g = asset.lineage?.grounding;
       const verdict = g?.fidelity ? await getVerdict(tenantId, orgId, g.fidelity.verdictId).catch(() => null) : null;
       const sources = await Promise.all((g?.sources ?? []).map(async (src) => {
-        const found = await getAsset(tenantId, orgId, src.assetId);
-        const a = found && (await readable(found)) ? found : null; // ADR 1211 D5.1 — an unreadable source reads `present:false`
+        const a = await readAssetAs(tenantId, orgId, src.assetId, callerSubject(req)); // ADR 1211 D5.1 — an unreadable source reads `present:false`
         return a && (!a.contentHash || a.contentHash === src.sha256) // rows predating the hash facet carry none
           ? { assetId: src.assetId, sha256: src.sha256, present: true, name: a.name, contentType: a.contentType, serveUrl: viewAsset(a).serveUrl }
           : { assetId: src.assetId, sha256: src.sha256, present: false };

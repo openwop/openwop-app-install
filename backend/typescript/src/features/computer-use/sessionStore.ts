@@ -104,7 +104,7 @@ export const sessions = new DurableCollection<CuSession>(
   (s) => s.tenantId,
 );
 declareCollection('computer-use:session', { // ADR 1169 P2
-  owner: 'computer-use', description: 'A computer-use browser session: task, start URL, allowed origins, recorded steps with who decided each, pending action, take-over, apply context, result, the opening user and its run', tenantKey: 'indexed', pii: ['createdBy', 'applyContext.subjectId', 'task', 'startUrl', 'steps', 'pendingAction', 'resultSummary', 'error'], erasure: 'eraser', retention: { kind: 'operational', days: 180 }, references: [{ field: 'runId', target: 'run', onDelete: 'keep' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
+  owner: 'computer-use', description: 'A computer-use browser session: task, start URL, allowed origins, recorded steps with who decided each, pending action, take-over, apply context, result, the opening user and its run', tenantKey: 'indexed', pii: ['createdBy', 'applyContext.subjectId', 'task', 'startUrl', 'steps', 'pendingAction', 'resultSummary', 'error'], erasure: 'eraser', eraser: 'eraseComputerUseSubject', retention: { kind: 'operational', days: 180 }, references: [{ field: 'runId', target: 'run', onDelete: 'keep' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
 });
 
 /** The submit-once key. ADR 0894 D2 — it includes the OPENER and the apply

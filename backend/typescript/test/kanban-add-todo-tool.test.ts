@@ -8,7 +8,8 @@
  * + agent) is dropped, the tz-explicit due-date rule loosens, a filed todo carries
  * a workflow, the dedupe key gains entropy or loses its agent discriminator, the
  * D7 receipt reports To Do for a moved card, or the conversation provenance is
- * dropped on the card or the approval (probes w37g1-td-*). The cross-board
+ * dropped on the card or the approval (probes w37g1-td-*), or the tool stops asking
+ * for `workspace:write` as the board routes do (ADR 0774 D5). The cross-board
  * `cardId` collision (GC-0311-1) case below is protected and also pinned by
  * kanban-deterministic-card.test.ts.
  */
@@ -19,6 +20,7 @@ import type { Storage } from '../src/storage/storage.js';
 import { createAgentToolProvider, builtinAgentToolIds, builtinToolNamespaces } from '../src/host/agentToolProvider.js';
 import { getBoard, subjectBoardId, listCards, moveCard } from '../src/host/kanbanService.js';
 import { createRosterEntry } from '../src/host/rosterService.js';
+import { createMember } from '../src/host/accessControlService.js';
 import { TOOL_GROUNDED_COMMITMENTS } from '../src/host/chatContext.js';
 
 const TENANT = 'default';
@@ -28,6 +30,10 @@ let storage: Storage;
 beforeAll(async () => {
   storage = await openStorage('memory://');
   initHostExtPersistence(storage);
+  // Filing a todo needs `workspace:write`, so every person below is an Editor.
+  for (const subject of ['u-1', 'u-filer', 'u-chain', 'u-twin']) {
+    await createMember({ orgId: TENANT, tenantId: TENANT, displayName: subject, subject, roles: ['editor'] });
+  }
 });
 afterAll(async () => {
   __resetHostExtPersistence();
@@ -109,6 +115,37 @@ describe('ADR 0311 P1 — openwop:kanban.add-todo', () => {
     // …and the retry filed NO duplicate (deterministic id).
     const board = await getBoard(subjectBoardId(TENANT, { kind: 'agent', id: entry.rosterId }));
     expect((await listCards(board!.id)).filter((c) => c.title === 'Already worked on')).toHaveLength(1);
+  });
+
+  describe('filing needs workspace:write, as on the board routes (ADR 0774 D5)', () => {
+    const file = async (tenantId: string, subject: string, extra: { personalTenant?: string } = {}) => {
+      const entry = await createRosterEntry({ tenantId, persona: `Role ${subject}`, agentRef: { agentId: 'user.default.role-todo' } });
+      const provider = createAgentToolProvider({ tenantId, runId: 'run-role', actingUserId: subject, agentProfileId: entry.rosterId, ...extra });
+      const out = await provider.executeTool({ name: TOOL, input: { title: 'Call the venue' } });
+      const board = await getBoard(subjectBoardId(tenantId, { kind: 'agent', id: entry.rosterId }));
+      return { isError: out.isError === true, body: JSON.parse(out.content) as { filed?: boolean; error?: string }, board };
+    };
+
+    it('a Viewer is refused, and no board is created', async () => {
+      await createMember({ orgId: TENANT, tenantId: TENANT, displayName: 'V', subject: 'u-viewer', roles: ['viewer'] });
+      const r = await file(TENANT, 'u-viewer');
+      expect(r).toMatchObject({ isError: true, body: { error: 'forbidden_scope' } });
+      expect(r.board).toBeNull();
+    });
+
+    it('in a shared workspace the workspace role decides: an Editor of one client only is refused, a workspace Editor files', async () => {
+      const ws = 'ws:0b1c2d3e-0000-4000-8000-000000000311';
+      await createMember({ orgId: 'org-client-a', tenantId: ws, displayName: 'C', subject: 'u-client-editor', roles: ['editor'] });
+      await createMember({ orgId: ws, tenantId: ws, displayName: 'E', subject: 'u-ws-editor', roles: ['editor'] });
+      expect(await file(ws, 'u-client-editor')).toMatchObject({ isError: true, body: { error: 'forbidden_scope' }, board: null });
+      expect((await file(ws, 'u-ws-editor')).body.filed).toBe(true);
+    });
+
+    it('the owner of a personal workspace files with no member row; another person there does not', async () => {
+      const own = 'user:adr0311-owner';
+      expect((await file(own, 'u-owner', { personalTenant: own })).body.filed).toBe(true);
+      expect(await file(own, 'u-stranger', { personalTenant: 'user:adr0311-other' })).toMatchObject({ body: { error: 'forbidden_scope' }, board: null });
+    });
   });
 
   it('the P0 scaffold names the three grounding paths (ADR 0311 D1)', () => {

@@ -42,8 +42,11 @@ import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { SYSTEM_SITE_ORG, SYSTEM_SITE_TENANT } from '../src/host/systemSite.js';
-import { createContentApproval, findPendingContentApprovalForPage, getApproval, getContentApprovalHandler, repinContentApproval, resolveApproval } from '../src/host/approvalService.js';
+import { createContentApproval, findPendingContentApprovalForPage, getApproval, getContentApprovalHandler, registerContentApprovalHandler, repinContentApproval, resolveApproval } from '../src/host/approvalService.js';
 import { assertFlatErrorEnvelope } from './helpers/errorEnvelope.js';
+import { actor } from './helpers/deciderIdentity.js';
+import { selfApprovalVerdict } from '../src/host/approvalSelfCheck.js';
+import type { DeciderIdentity } from '../src/host/approvalIdentity.js';
 
 let BASE: string;
 let server: http.Server;
@@ -73,7 +76,8 @@ interface PageRow { pageId: string; title: string; status: string }
 interface Body {
   orgId: string; pageId: string; slug: string; status: string; title: string;
   sections: SectionBody[]; items: ApprovalRow[]; pages: PageRow[];
-  personal: string; sharedSectionId: string;
+  personal: string; sharedSectionId: string; token: string;
+  review: { status: string; decidedBy?: string } | null;
 }
 interface Res { status: number; body: Body }
 interface Client {
@@ -81,12 +85,12 @@ interface Client {
   post: (p: string, b?: unknown) => Promise<Res>;
   patch: (p: string, b?: unknown) => Promise<Res>;
 }
-function client(): Client {
+function client(bearer?: string): Client {
   let cookie = '';
   const call = async (method: string, path: string, body?: unknown): Promise<Res> => {
     const res = await fetch(`${BASE}${path}`, {
       method,
-      headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}) },
+      headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}), ...(bearer ? { authorization: `Bearer ${bearer}` } : {}) },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
     for (const ck of getSetCookies(res.headers) as string[]) { const m = /(__session=[^;]+)/.exec(ck); if (m) cookie = m[1]; }
@@ -421,7 +425,7 @@ describe('MyndHyve B2 — a superadmin decides system-site reviews', () => {
     const row = await pendingFor(c, r.body.pageId);
     const approval = await getApproval(row!.approvalId);
     await expect(getContentApprovalHandler()!(approval!.tenantId, approval!.approvalId, 'approved', {
-      decidedByUserId: 'user:not-a-member', isSuperadmin: true,
+      decider: actor('user:not-a-member'), isSuperadmin: true,
     })).rejects.toMatchObject({ code: 'forbidden_scope' });
     expect((await getApproval(row!.approvalId))?.status).toBe('pending');
   });
@@ -430,9 +434,106 @@ describe('MyndHyve B2 — a superadmin decides system-site reviews', () => {
     const pageId = await asSuperadmin((c) => submittedSystemPage(c, `B2 flag ${n++}`));
     const open = await findPendingContentApprovalForPage(SYSTEM_SITE_TENANT, pageId);
     await expect(getContentApprovalHandler()!(SYSTEM_SITE_TENANT, open!.approvalId, 'approved', {
-      decidedByUserId: 'user:anyone',
+      decider: actor('user:anyone'),
     })).rejects.toMatchObject({ code: 'forbidden_scope' });
   });
+
+  // ADR 1355 — a key has no user of its own. The system site admits it as itself, so it
+  // must also decide as itself. Red when `cmsDeciderOf` resolves a durable user there.
+  type Keys = { person: Client; key: Client; again: Client; id: RegExp };
+  /** A signed-in superadmin, plus a key; `again` is the same requester a second time. */
+  async function withOperatorKey(fn: (k: Keys) => Promise<void>): Promise<void> {
+    const saved = process.env.OPENWOP_API_KEYS;
+    const secret = `system-site-operator-${n++}`;
+    process.env.OPENWOP_API_KEYS = `${secret}:*`;
+    try {
+      await asSuperadmin((person) => fn({ person, key: client(secret), again: client(secret), id: /^bearer:[0-9a-f]{16}$/ }));
+    } finally {
+      if (saved === undefined) delete process.env.OPENWOP_API_KEYS; else process.env.OPENWOP_API_KEYS = saved;
+    }
+  }
+  async function withSelfServiceKey(fn: (k: Keys) => Promise<void>): Promise<void> {
+    const tenantId = `org:syskey-${Date.now()}-${n++}`;
+    const issuer = client();
+    expect((await issuer.post('/host/openwop-app/test/login', { email: `syskey-${n++}@acme.test`, tenantId })).status).toBe(201);
+    const mint = async (): Promise<Client> => {
+      const r = await issuer.post('/host/openwop-app/developer-keys', { name: 'site', scopes: ['*'] });
+      expect(r.status, JSON.stringify(r.body)).toBe(201);
+      return client(r.body.token);
+    };
+    const [key, again] = [await mint(), await mint()];
+    await asSuperadmin(async (person) => {
+      process.env.OPENWOP_SUPERADMIN_TENANTS = `${process.env.OPENWOP_SUPERADMIN_TENANTS},${tenantId}`;
+      await fn({ person, key, again, id: /^apikey:/ });
+    });
+  }
+
+  for (const [label, withKeys] of [['an operator key', withOperatorKey], ['a self-service key', withSelfServiceKey]] as const) {
+    it(`${label} reads and approves a page someone else submitted`, async () => {
+      await withKeys(async ({ person, key, id }) => {
+        const pageId = await submittedSystemPage(person, `Key approve ${n++}`);
+        const open = await key.get(u(SYSTEM_SITE_ORG, `/pages/${pageId}/review`));
+        expect(open.status, JSON.stringify(open.body)).toBe(200);
+        expect(open.body.review?.status).toBe('pending');
+        const approve = await key.post(u(SYSTEM_SITE_ORG, `/pages/${pageId}/approve`));
+        expect(approve.status, JSON.stringify(approve.body)).toBe(200);
+        expect(approve.body.status).toBe('published');
+        const done = await key.get(u(SYSTEM_SITE_ORG, `/pages/${pageId}/review`));
+        expect(done.body.review?.status).toBe('approved');
+        expect(done.body.review?.decidedBy).toMatch(id);
+      });
+    });
+
+    it(`${label} rejects a page someone else submitted`, async () => {
+      await withKeys(async ({ person, key, id }) => {
+        const pageId = await submittedSystemPage(person, `Key reject ${n++}`);
+        const row = await findPendingContentApprovalForPage(SYSTEM_SITE_TENANT, pageId);
+        const reject = await key.post(u(SYSTEM_SITE_ORG, `/pages/${pageId}/reject`), { note: 'not yet' });
+        expect(reject.status, JSON.stringify(reject.body)).toBe(200);
+        expect(reject.body.status).toBe('draft');
+        const decided = await getApproval(row!.approvalId);
+        expect(decided?.status).toBe('rejected');
+        expect(decided?.decidedBy).toMatch(id);
+      });
+    });
+
+    it(`${label} is known as the submitter of its own page, and is one person however often it decides`, async () => {
+      // This proves the IDENTITY, not the route. The self-approval rule never runs on the
+      // system site: `liveEditGateActive` is always false there, so a submitter may approve
+      // their own page even when another approver exists, and adding a member would not
+      // change that. So the rule is called directly below, with the identity the route
+      // built and another approver assumed: it recognises the decider as the submitter.
+      const real = getContentApprovalHandler()!;
+      const seen: DeciderIdentity[] = [];
+      registerContentApprovalHandler((tenantId, approvalId, outcome, opts) => {
+        if (opts.decider) seen.push(opts.decider);
+        return real(tenantId, approvalId, outcome, opts);
+      });
+      try {
+        await withKeys(async ({ key, again, id }) => {
+          const pageId = await submittedSystemPage(key, `Key own ${n++}`);
+          const row = await findPendingContentApprovalForPage(SYSTEM_SITE_TENANT, pageId);
+          expect(row?.submitters).toEqual([expect.stringMatching(id)]);
+          for (const c of [key, again]) {
+            const other = await submittedSystemPage(c, `Key own ${n++}`);
+            const reject = await c.post(u(SYSTEM_SITE_ORG, `/pages/${other}/reject`));
+            expect(reject.status, JSON.stringify(reject.body)).toBe(200);
+          }
+          expect(seen).toHaveLength(2);
+          expect(seen[0]!.ref).toBe(row!.submitters![0]);
+          expect(seen[1]!.person).toBe(seen[0]!.person);
+          for (const decider of seen) {
+            expect(await selfApprovalVerdict({
+              tenantId: SYSTEM_SITE_TENANT, approvalId: row!.approvalId, decider, logTag: 'test',
+              submitters: row!.submitters!, otherApproverExists: async () => true,
+            })).toBe('other_approver');
+          }
+        });
+      } finally {
+        registerContentApprovalHandler(real);
+      }
+    });
+  }
 });
 
 // ── ADR 0593 D1 (CMSA-1) — the FOURTH path to live content ──────────────────

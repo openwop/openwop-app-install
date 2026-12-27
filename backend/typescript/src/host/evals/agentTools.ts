@@ -22,6 +22,7 @@ import { listResolvableSuites } from './packSuites.js';
 import { createAgentEvalRunOnce } from './createEvalRun.js';
 import { isAgentEvalRun } from './agentEvalRun.js';
 import { storedRunId } from './runIds.js';
+import { runUserReader } from '../runClientAccess.js';
 import { agentEvalsToolGate } from './access.js';
 import { OWNER_METADATA_KEY, type RunOwnerStamp } from '../runOwner.js';
 import { createHash } from 'node:crypto';
@@ -36,7 +37,7 @@ const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
 
 export function registerAgentEvalTools(): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted', // suite ids/refs are member-authored text — fenced, not added to the trusted set
+    contentTrust: 'untrusted', contentOrigin: 'workspace', // suite ids/refs are member-authored text — fenced, not added to the trusted set
     effect: 'read',
     def: {
       name: AGENT_EVALS_LIST_SUITES_TOOL_ID,
@@ -63,7 +64,7 @@ export function registerAgentEvalTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted', // echoes a member-supplied suite ref in errors
+    contentTrust: 'untrusted', contentOrigin: 'workspace', // echoes a member-supplied suite ref in errors
     effect: 'write',
     safeModeApproval: { reason: 'Running an eval suite spends model calls on every task and trial.' },
     def: {
@@ -119,7 +120,7 @@ export function registerAgentEvalTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted', // content-free, but suite/task ids are member-authored
+    contentTrust: 'untrusted', contentOrigin: 'workspace', // content-free, but suite/task ids are member-authored
     effect: 'read',
     def: {
       name: AGENT_EVALS_GET_SUMMARY_TOOL_ID,
@@ -133,8 +134,9 @@ export function registerAgentEvalTools(): void {
       if (refused) return fail(refused.error, refused.message);
       const id = storedRunId(str(input.runId), scope.tenantId);
       const run = id ? await hostExtStorage().getRun(id) : null;
-      // Another tenant's run is indistinguishable from an absent one.
-      if (!run || run.tenantId !== scope.tenantId || !isAgentEvalRun(run)) return fail('not_found', 'Eval run not found.');
+      // Another tenant's run, and one for a client or private project this person may
+      // not read (the route's rule, ADR 1121 / 1133), are indistinguishable from an absent one.
+      if (!run || run.tenantId !== scope.tenantId || !isAgentEvalRun(run) || !(await runUserReader(run)(scope.actingUserId))) return fail('not_found', 'Eval run not found.');
       return { content: JSON.stringify({ runId: run.runId, status: run.status, summary: run.metadata?.evalSummary ?? null, error: run.error ?? null }) };
     },
   });

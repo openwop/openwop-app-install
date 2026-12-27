@@ -48,7 +48,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApp } from '../src/index.js';
 import { loadAgentsFromManifest } from '../src/packs/agentLoader.js';
-import { getA2aTask, setA2aPushSink, type A2aPushConfig } from '../src/host/a2aTaskStore.js';
+import { getA2aTask, setA2aPushSink, upsertA2aTask, type A2aPushConfig } from '../src/host/a2aTaskStore.js';
 import { issueApiKey } from '../src/features/developer-keys/apiKeyService.js';
 import { _resetRateLimitState } from '../src/middleware/rateLimit.js';
 
@@ -63,6 +63,7 @@ const OP = 'op1045ab-operator-token';
 const KEY_A = 'ka1045ab-tenant-a-token';
 const KEY_A2 = 'ka2045ab-tenant-a-token';
 const KEY_B = 'kb1045ab-tenant-b-token';
+const KEY_D = 'kd1045ab-default-tenant-token'; // scoped to `default`, not the operator
 const TENANT_A = 'adr1045-tenant-a';
 const TENANT_B = 'adr1045-tenant-b';
 const ENV_KEYS = [
@@ -81,7 +82,7 @@ beforeAll(async () => {
   process.env.OPENWOP_STORAGE_DSN = 'memory://';
   process.env.OPENWOP_A2A_SERVER_ENABLED = 'true';
   process.env.OPENWOP_A2A_DURABLE_TASKS = 'true';
-  process.env.OPENWOP_API_KEYS = `${OP}:*,${KEY_A}:${TENANT_A},${KEY_A2}:${TENANT_A},${KEY_B}:${TENANT_B}`;
+  process.env.OPENWOP_API_KEYS = `${OP}:*,${KEY_A}:${TENANT_A},${KEY_A2}:${TENANT_A},${KEY_B}:${TENANT_B},${KEY_D}:default`;
   process.env.OPENWOP_SESSION_SECRET = 'test-session-secret-at-least-32-characters-long';
   process.env.OPENWOP_RATELIMIT_IP_REQS_PER_MIN = '100000';
   process.env.OPENWOP_A2A_PRINCIPAL_REQS_PER_MIN = '100000';
@@ -192,6 +193,25 @@ describe('ADR 1045 D4 — tenant B cannot see or drive tenant A\'s task', () => 
     expect(pushed).toEqual([]);
     // A still reads its own task.
     expect(((await (await rpc(KEY_A, 'tasks/get', { id: aId })).json()) as RpcBody).result?.id).toBe(aId);
+  });
+
+  it('a record with no tenant is found and resumed by the wildcard operator key only', async () => {
+    const id = 'a2a:adr1045-unbound';
+    await upsertA2aTask({ taskId: id, runId: id, state: 'working', contextId: 'ctx-old', pushConfig: { url: 'https://old.example.com/hook' } });
+    pushed.length = 0;
+    const code = async (r: Promise<Response>) => ((await (await r).json()) as RpcBody).error?.code;
+    for (const key of [KEY_A, KEY_D]) {
+      expect(await code(rpc(key, 'tasks/get', { id })), key.slice(0, 8)).toBe(-32001);
+      expect(await code(send(key, { id })), key.slice(0, 8)).toBe(-32001);
+    }
+    expect((await getA2aTask(id))?.tenantId).toBeUndefined();
+    expect(await code(rpc(OP, 'tasks/get', { id }))).toBeUndefined();
+    expect(await code(send(OP, { id }))).toBeUndefined();
+    const bound = await getA2aTask(id);
+    expect(bound?.tenantId).toBe('default'); // a resume binds it, and carries nothing over
+    expect(bound?.contextId).toBeUndefined();
+    expect(bound?.pushConfig).toBeUndefined();
+    expect(pushed).toEqual([]);
   });
 
   it('the durable-task seams bind the record and refuse a foreign read or push config with 404', async () => {

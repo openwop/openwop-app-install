@@ -28,6 +28,7 @@ import { join, relative } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { generate, checkBundleCatalog } from '../../../scripts/gen-distribution.mjs';
 import { getAgentRegistry } from '../src/executor/agentRegistry.js';
+import { CATALOG_WALK_TIMEOUT_MS } from './helpers/catalogWalkTimeout.js';
 import { resolveSubjectDisplays } from '../src/host/subjectDisplay.js';
 import * as hostAccess from '../src/host/channelAccess.js';
 import * as service from '../src/features/channels/channelService.js';
@@ -112,7 +113,7 @@ describe('catalog — channels left core for the sellable team-collaboration bun
 
   it('the catalog checks clean', () => {
     expect(checkBundleCatalog()).toEqual([]);
-  });
+  }, CATALOG_WALK_TIMEOUT_MS);
 
   it('is not a retired toggle id any more (ADR 0820 §8.2: a retired id has its overrides wiped at boot)', () => {
     const src = readFileSync(join(BE, 'features/index.ts'), 'utf8');

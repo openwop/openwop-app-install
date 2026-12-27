@@ -28,7 +28,7 @@ vi.mock('../PublicPreviewFrame.js', () => ({
 vi.mock('../../../featureToggles/FeatureAccessContext.js', async (importOriginal) => {
   const orig = await importOriginal<Record<string, unknown>>();
   const { makeFeatureAccess } = await import('../../../featureToggles/__testing__/makeFeatureAccess.js');
-  return { ...orig, useFeatureAccess: () => makeFeatureAccess() };
+  return { ...orig, useFeatureAccess: (id: string) => makeFeatureAccess({ enabled: id !== 'comments' }) };
 });
 
 const seams = vi.hoisted(() => ({
@@ -48,6 +48,7 @@ vi.mock('../cmsClient.js', async (importOriginal) => {
     assetUrl: (token: string) => `/asset/${token}`,
     listOrgs: vi.fn(async () => [{ orgId: 'o1', name: 'Org One' }]),
     listPages: vi.fn(async () => []),
+    getDesignPolicy: async () => ({ designersOnly: false, lockStructure: false, mayDesign: true, mayManage: true }),
     getLanguageSettings: vi.fn(async () => {
       if (seams.settingsRejects) throw new Error('boom');
       return { baseLocale: 'en', supportedLocales: ['es'], autoTranslateOnPublish: false };
@@ -201,6 +202,8 @@ describe('CmsLanguageSettings — code-mapped save errors (CMSLU-7)', () => {
     seams.putSettingsError = new CmsApiError('Content localization is not enabled for this tenant.', 'not_found', 404, { feature: 'cms-localization' });
     render(<CmsLanguageSettings orgId="o1" />);
     await waitFor(() => expect(screen.getByLabelText(/new locale/i)).toBeTruthy());
+    // ADR 1370 D5 — where a translation is on the site's own address.
+    expect(screen.getByText(/a page is at \/[a-z-]+\/p\/about/)).toBeTruthy();
     fireEvent.change(screen.getByLabelText(/new locale/i), { target: { value: 'fr' } });
     fireEvent.click(screen.getByRole('button', { name: /add/i }));
     await waitFor(() => expect(screen.getByText(/ask an administrator to turn on/i)).toBeTruthy());

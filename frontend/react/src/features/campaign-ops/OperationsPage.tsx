@@ -18,9 +18,11 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { useTranslation } from 'react-i18next';
 import { useSearchParams } from 'react-router-dom';
 import { onAuthChange } from '../../client/config.js';
+import { planLimitOf, type Refusal } from '../../client/planLimit.js';
 import { Button } from '../../ui/Button.js';
 import { CheckboxField, SelectField, TextareaField, TextField } from '../../ui/Field.js';
 import { Notice } from '../../ui/Notice.js';
+import { RefusalNotice } from '../../ui/Refusal.js';
 import { toast } from '../../ui/toast.js';
 import { StateCard } from '../../ui/StateCard.js';
 import { ConfirmDialog } from '../../ui/ConfirmDialog.js';
@@ -68,6 +70,8 @@ function errorText(e: unknown, t: TFn): string {
 
 // ADR 0957 P0 — its own chunk: it renders nothing unless client reports are on.
 const ClientReportsSection = lazy(() => import('./ClientReportsSection.js').then((m) => ({ default: m.ClientReportsSection })));
+// ADR 1278 (PLT-01) — the client's guided setup, its own chunk.
+const ClientSetupSection = lazy(() => import('./ClientSetupSection.js').then((m) => ({ default: m.ClientSetupSection })));
 // ADR 0958 P3 — files collaborators sent for this client (own chunk; null when external collaborators are off).
 const ClientIntakeSection = lazy(() => import('./ClientIntakeSection.js').then((m) => ({ default: m.ClientIntakeSection })));
 // ADR 0958 P5 — the collaboration audit review (own chunk; agency admins; null when collaborators are off).
@@ -113,7 +117,7 @@ function OperationsInbox(): JSX.Element {
   const [registeredName, setRegisteredName] = useState('');
   // The house-client ADR — "Set up your own business", then the brand-kit offer.
   const [houseBusy, setHouseBusy] = useState(false);
-  const [houseError, setHouseError] = useState('');
+  const [houseError, setHouseError] = useState<Refusal>('');
   const [houseOffer, setHouseOffer] = useState<ClientAccount | null>(null);
   const [brandKitBusy, setBrandKitBusy] = useState(false);
   const [brandKitNote, setBrandKitNote] = useState<{ variant: 'info' | 'error'; text: string } | null>(null);
@@ -243,8 +247,9 @@ function OperationsInbox(): JSX.Element {
       setReloadClients(n => n + 1);
     }).catch((e: unknown) => {
       if (generation !== identityGeneration.current) return;
-      setHouseError(e instanceof CampaignOpsError && e.message ? e.message : t('houseSetupFailed'));
-      if (e instanceof CampaignOpsError && e.status === 403) { setAgencyAdmin(false); setReloadClients(n => n + 1); }
+      const limit = planLimitOf(e);
+      setHouseError(limit ?? (e instanceof CampaignOpsError && e.message ? e.message : t('houseSetupFailed')));
+      if (e instanceof CampaignOpsError && e.status === 403 && !limit) { setAgencyAdmin(false); setReloadClients(n => n + 1); }
     }).finally(() => { if (generation === identityGeneration.current) setHouseBusy(false); });
   };
   // The house-client ADR D2 — a one-time copy of the workspace brand kit; never a link.
@@ -266,7 +271,7 @@ function OperationsInbox(): JSX.Element {
   };
   const houseStatus = <>
     {houseBusy ? <Notice variant="info" announce={t('houseSetupPending')}>{t('houseSetupPending')}</Notice> : null}
-    {houseError ? <Notice variant="error" announce={houseError}>{houseError}</Notice> : null}
+    {houseError ? <RefusalNotice refusal={houseError} /> : null}
     {houseOffer && agencyAdmin ? <Notice variant="success" announce={t('houseReady', { name: houseOffer.displayName })} onDismiss={() => { setHouseOffer(null); setBrandKitNote(null); }} dismissLabel={t('houseBrandKitDismiss')}>
       <span className="u-grid u-gap-2">
         <span>{t('houseReady', { name: houseOffer.displayName })} {t('houseBrandKitHelp')}</span>
@@ -287,12 +292,11 @@ function OperationsInbox(): JSX.Element {
         {registrationLifecycle.operation.error || t('registrationUncertain')}{' '}
         <Button disabled={registrationLifecycle.operation.checking} onClick={registrationLifecycle.recheck}>{t('registrationCheck')}</Button>
       </Notice> : null}
-    {registrationLifecycle.error ? <Notice variant="error" announce={registrationLifecycle.error}>
-      <span>{registrationLifecycle.error}</span>
+    {registrationLifecycle.error ? <RefusalNotice refusal={registrationLifecycle.error}>
       {/* The house-client ADR D4 — the root refusal offers the house client instead. */}
       {registrationLifecycle.errorReason === 'root_org_not_client' && agencyAdmin
         ? <>{' '}<Button size="sm" disabled={houseBusy} onClick={setUpHouse}>{t('setUpHouse')}</Button></> : null}
-    </Notice> : null}
+    </RefusalNotice> : null}
     {houseStatus}
   </>;
 
@@ -373,6 +377,7 @@ function OperationsInbox(): JSX.Element {
               </Suspense>
             )}
           </TabPanel>
+          <Suspense fallback={null}><ClientSetupSection key={`setup-${orgId}`} orgId={orgId} /></Suspense>
           <Suspense fallback={null}><ClientReportsSection key={`reports-${orgId}`} orgId={orgId} /></Suspense>
           <Suspense fallback={null}><ClientIntakeSection key={`intakes-${orgId}`} orgId={orgId} /></Suspense>
           {agencyAdmin && client ? <Suspense fallback={null}><ClientCollaboratorsPanel key={`collaborators-${orgId}`} orgId={orgId} clientStatus={client.status} /></Suspense> : null}

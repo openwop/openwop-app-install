@@ -58,7 +58,7 @@ export function registerFormsAgentTools(): void {
     // as one collected through a template. RFC 0137 phrases the obligation
     // around templates because an RFC can only legislate its own kind — not
     // because hand-authored submissions are safe.
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: FORMS_LIST_FORMS_TOOL_ID,
@@ -91,7 +91,7 @@ export function registerFormsAgentTools(): void {
     // as one collected through a template. RFC 0137 phrases the obligation
     // around templates because an RFC can only legislate its own kind — not
     // because hand-authored submissions are safe.
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'outside',
     effect: 'read',
     def: {
       name: FORMS_LIST_SUBMISSIONS_TOOL_ID,

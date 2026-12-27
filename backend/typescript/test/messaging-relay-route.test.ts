@@ -695,6 +695,41 @@ describe('messaging relay-gateway — tenant scoping (cookie sessions)', () => {
     expect((await a.call('GET', `/connectors/${conn.body.connectorId}/policy`)).status).toBe(200);
     expect(await a.call('POST', '/relay/revoke', { relayId: reg.body.relayId })).toMatchObject({ status: 200, body: { revoked: true } });
   });
+
+  it('saving under an id keeps the row in its workspace: own rows update, the wildcard operator does not move one', async () => {
+    const a = await owner('a');
+    const conn = await a.call('POST', '/connectors', { channel: 'signal', enabled: true });
+    const { connectorId } = conn.body;
+    const own = await a.call('POST', '/connectors', { channel: 'signal', connectorId, enabled: false });
+    expect([own.status, own.body.enabled]).toEqual([200, false]);
+    const custom = await a.call('POST', '/connectors', { channel: 'signal', connectorId: 'my-own-id' });
+    expect([custom.status, custom.body.connectorId]).toEqual([201, 'my-own-id']);
+    const rule = await a.call('POST', '/routing', { pattern: 'one', workflowId: 'wf.x' });
+    expect((await a.call('POST', '/routing', { ruleId: rule.body.ruleId, pattern: 'two', workflowId: 'wf.y' })).status).toBe(201);
+
+    const op = await post('/connectors', OP, { channel: 'signal', connectorId, enabled: true });
+    expect([op.status, op.body.enabled]).toEqual([200, true]);
+    expect((await post('/routing', OP, { ruleId: rule.body.ruleId, pattern: 'three', workflowId: 'wf.z' })).status).toBe(201);
+    expect(await a.call('GET', `/connectors/${connectorId}`)).toMatchObject({ status: 200, body: { enabled: true } });
+    expect((await a.call('GET', '/routing')).body.rules?.map((r) => r.workflowId)).toEqual(['wf.z']);
+  });
+
+  it('two workspaces in one platform conversation: the first keeps its session row', async () => {
+    const a = await owner('a');
+    const b = await owner('b');
+    const send = async (o: typeof a, id: string): Promise<void> => {
+      const reg = await o.call('POST', '/relay/register', { channel: 'signal' });
+      const act = await o.call('POST', '/relay/activate', { relayId: reg.body.relayId, activationCode: reg.body.activationCode });
+      const dev = { 'x-openwop-device-token': act.body.deviceToken as string, 'content-type': 'application/json' };
+      const r = await post('/device/inbound', dev, { platformMessageId: id, conversationId: 'shared', peerId: `peer-${id}`, text: 'hello' });
+      expect([r.status, r.body.accepted], JSON.stringify(r.body)).toEqual([202, true]);
+    };
+    await send(a, 'm1');
+    const before = await a.call('GET', '/sessions/signal:shared');
+    expect(before).toMatchObject({ status: 200, body: { peerId: 'peer-m1' } });
+    await send(b, 'm2');
+    expect((await a.call('GET', '/sessions/signal:shared')).body).toEqual(before.body);
+  });
 });
 });
 
@@ -737,7 +772,7 @@ import { createSelfHttpBridge } from '../src/messaging/bridge.js';
 
 interface Turn { turnId: string; sessionKey: string; tenantId: string; role: string; content: string; at: string }
 /** The JSON bodies the spy fetch captures. */
-interface PostedRun { workflowId?: string; tenantId?: string; inputs: { messages: Array<{ role: string; content: string }> } }
+interface PostedRun { workflowId?: string; tenantId?: string; metadata?: Record<string, unknown>; inputs: { messages: Array<{ role: string; content: string }> } }
 const json = (status: number, body: unknown): Response =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 const isRunsPost = (url: string | URL | Request, init?: RequestInit): boolean => String(url).endsWith('/runs') && init?.method === 'POST';
@@ -791,6 +826,8 @@ describe('messaging bridge — routing wiring (unit)', () => {
     expect(res ? res.runId : undefined).toBe('r-1');
     expect(capturedBody?.workflowId).toBe('wf.routed');
     expect(capturedBody?.tenantId).toBe('t');
+    // ADR 1009 — the run is started from outside the workspace.
+    expect(capturedBody?.metadata).toEqual({ trustBoundary: 'untrusted' });
   });
 
   it('threads prior turns into messages[] (Phase B: chat-style continuity)', async () => {

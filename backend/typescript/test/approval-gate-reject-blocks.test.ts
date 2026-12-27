@@ -52,6 +52,7 @@ import { __resolveAndResumeForTests, __awaitRunResumeChainForTests, resolveAndRe
 import { assertRejectTail } from './support/interruptResolvedDef.js';
 import type { WorkflowDefinition } from '../src/executor/types.js';
 import type { EventRecord, RunRecord } from '../src/types.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 const storage = await openStorage('memory://');
 setEventLogBackend(storage);
@@ -261,7 +262,7 @@ describe('openwop#1692 — quorum reject records interrupt.resolved → node.fai
     expect((await executeRun(storage, run, def)).status).toBe('waiting-approval');
     const [open] = await storage.listOpenInterrupts(run.runId);
 
-    await resolveAndResume(storage, hostSuite, open!.interruptId, { action: 'reject' }, { subjectRef: 'user:alice' });
+    await resolveAndResume(storage, hostSuite, open!.interruptId, { action: 'reject' }, { decider: actor('user:alice') });
     await __awaitRunResumeChainForTests(run.runId);
 
     const final = (await storage.getRun(run.runId))!;

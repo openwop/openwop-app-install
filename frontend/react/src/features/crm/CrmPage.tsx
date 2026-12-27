@@ -12,7 +12,7 @@
 import { ChatPocket } from '../../chat/ChatPocket.js';
 import { Button } from '../../ui/Button.js';
 import { useEffect, useRef } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { PageHeader } from '../../ui/PageHeader.js';
 import { StateCard } from '../../ui/StateCard.js';
@@ -26,6 +26,8 @@ import { ContactsTab } from './ContactsTab.js';
 import { DuplicatesTab } from './DuplicatesTab.js';
 import { CompaniesTab } from './CompaniesTab.js';
 import { DealsTab } from './DealsTab.js';
+import { LeadsTab } from './LeadsTab.js';
+import { LEAD_INTEL_TOGGLE } from './leadClient.js';
 import { TasksTab } from './TasksTab.js';
 import { ReportsTab } from './ReportsTab.js';
 import { GmailSyncTab } from './GmailSyncTab.js';
@@ -38,9 +40,10 @@ import { SignTab } from './SignTab.js';
  *  resolution (gap-analysis §5B / Phase B4), which hid the affordance on any
  *  host that hadn't happened to seed a "sales-execution" roster entry. */
 const SALES_AGENT_ID = 'vendor.openwop-app.crm.agents.sales-ops';
-type Tab = 'contacts' | 'duplicates' | 'companies' | 'deals' | 'tasks' | 'booking' | 'esign' | 'reports' | 'gmailsync';
+type Tab = 'contacts' | 'leads' | 'duplicates' | 'companies' | 'deals' | 'tasks' | 'booking' | 'esign' | 'reports' | 'gmailsync';
 const TABS: { id: Tab; labelKey: string }[] = [
   { id: 'contacts', labelKey: 'tabContacts' },
+  { id: 'leads', labelKey: 'tabLeads' },
   { id: 'duplicates', labelKey: 'tabDuplicates' },
   { id: 'companies', labelKey: 'tabCompanies' },
   { id: 'deals', labelKey: 'tabDeals' },
@@ -62,7 +65,20 @@ export function CrmPage(): JSX.Element {
   // `.catch(() => setOrgs([]))` rendered "No organizations — create an
   // organization first" over a failed read, on the CRM: an operator would
   // reasonably conclude their companies, deals and tasks were gone.
-  const { orgs, orgId, setOrgId, orgsFailed, retry: retryOrgs } = useOrgSelection<Org>(listOrgs, crm.enabled);
+  // ADR 0954 D10 — `?client=` names the client a lead notice is about. It is followed
+  // only when the caller's own list has it: another client's queue is never shown in
+  // its place. Picking a client by hand ends the link.
+  const [params, setParams] = useSearchParams();
+  const linkedClient = params.get('client') ?? '';
+  const leadIntel = useFeatureAccess(LEAD_INTEL_TOGGLE);
+  const { orgs, orgId, setOrgId, orgsFailed, retry: retryOrgs } = useOrgSelection<Org>(listOrgs, crm.enabled, linkedClient);
+  const linkedKnown = linkedClient !== '' && (orgs?.some((o) => o.orgId === linkedClient) ?? false);
+  useEffect(() => { if (linkedKnown) setOrgId(linkedClient); }, [linkedKnown, linkedClient, setOrgId]);
+  const pickOrg = (id: string): void => {
+    setOrgId(id);
+    if (!linkedClient && !params.has('lead')) return;
+    setParams((p) => { const next = new URLSearchParams(p); next.delete('client'); next.delete('lead'); return next; }, { replace: true });
+  };
   // CRM-UX-16 — a record page that deletes its record navigates here with
   // `state.focusTitle`; land focus on the title so the move is announced.
   // Deferred one tick: App.tsx moves focus to <main> on every pathname change
@@ -94,7 +110,7 @@ export function CrmPage(): JSX.Element {
 
   const needsOrg = tab !== 'contacts' && tab !== 'duplicates'; // both are workspace-wide
   const orgPicker = orgs && orgs.length > 0 ? (
-    <select value={orgId} onChange={(e) => setOrgId(e.target.value)} className="u-w-auto" aria-label={t('orgPickerLabel')}>
+    <select value={orgId} onChange={(e) => pickOrg(e.target.value)} className="u-w-auto" aria-label={t('orgPickerLabel')}>
       {orgs.map((o) => <option key={o.orgId} value={o.orgId}>{o.name}</option>)}
     </select>
   ) : undefined;
@@ -121,7 +137,7 @@ export function CrmPage(): JSX.Element {
       />
 
       <Tabs
-        items={TABS.map((tabItem) => ({ id: tabItem.id, label: t(tabItem.labelKey) }))}
+        items={TABS.filter((tabItem) => tabItem.id !== 'leads' || leadIntel.enabled || tab === 'leads').map((tabItem) => ({ id: tabItem.id, label: t(tabItem.labelKey) }))}
         value={tab}
         onChange={setTab}
         label={t('tablistLabel')}
@@ -143,6 +159,10 @@ export function CrmPage(): JSX.Element {
         {needsOrg && (
           <OrgSelectionState orgs={orgs} orgsFailed={orgsFailed} retry={retryOrgs}
             emptyBody={t('orgsEmptyClause')} failedBody={t('orgsFailedClause')}>
+            {tab !== 'leads' ? null
+              : !leadIntel.enabled ? <StateCard title={t('leadsOffTitle')} body={t('leadsOffBody')} />
+              : linkedClient && orgs && !linkedKnown ? <StateCard announce title={t('leadsNoClientTitle')} body={t('leadsNoClientBody')} />
+              : <LeadsTab orgId={linkedKnown ? linkedClient : linkedClient ? '' : orgId} />}
             {tab === 'companies' ? <CompaniesTab orgId={orgId} /> : null}
             {tab === 'deals' ? <DealsTab orgId={orgId} /> : null}
             {tab === 'tasks' ? <TasksTab orgId={orgId} /> : null}

@@ -25,7 +25,7 @@ const posts = new DurableCollection<SocialPost>(
   (p) => p.tenantId,
 );
 declareCollection('social:post', { // ADR 1169 P2
-  owner: 'social-publishing', description: 'A social post of an org: platform, account, connection, caption, link, media, content hash, AI disclosure, schedule, status, version-bound approval and deciding user, publish result and the creating user', tenantKey: 'indexed', pii: ['createdBy', 'approval.decidedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the record of what was published; only a draft or canceled post can be deleted' },
+  owner: 'social-publishing', description: 'A social post of an org: platform, account, connection, caption, link, media, content hash, AI disclosure, schedule, status, version-bound approval and deciding user, publish result and the creating user', tenantKey: 'indexed', pii: ['createdBy', 'approval.decidedBy'], erasure: 'eraser', eraser: 'eraseSocialPublishingSubject', retention: { kind: 'permanent', reason: 'the record of what was published; only a draft or canceled post can be deleted' },
   references: [{ field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'keep' }, { field: 'connectionId', target: 'connections:connection', onDelete: 'keep' }, { field: 'media.mediaAssetId', target: 'media:asset', onDelete: 'keep' }, { field: 'source.runId', target: 'run', onDelete: 'keep' }, { field: 'approval.approvalId', target: 'approval', onDelete: 'keep' }],
 });
 

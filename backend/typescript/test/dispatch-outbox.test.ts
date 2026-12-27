@@ -536,7 +536,10 @@ describe('ADR 0551 P1 — forward migration onto a real pre-outbox database', ()
     // ADR 1200 SEC-7 finding: bumped to 61 (`messaging_routing_rules.workflow_id`
     // becomes nullable, so agent-only routing rules can be stored).
     // ADR 1008 P1: 62 (`envelope_correlations` dropped). P2: 63 (the lockstep
-    // no-op for postgres mig 61).
-    expect(LATEST_SCHEMA_VERSION).toBe(63);
+    // no-op for postgres mig 61). ADR 1221 P2: 64 (`host_ext_kv_ns_expires`).
+    // ADR 0755 correction: 65 (`webhooks.created_by`). ADR 1226 P5a: 66
+    // (`idx_runs_completed`). ADR 1219 P4: 67 (`media_bytes`). MSG-2: 68
+    // (routing-rule target triggers).
+    expect(LATEST_SCHEMA_VERSION).toBe(68);
   });
 });

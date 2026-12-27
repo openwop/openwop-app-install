@@ -19,6 +19,8 @@ export interface ContributedCommand {
   hint: string;
   group: string;
   icon: IconCmp;
+  /** One of many (a page, a record): offered once something is typed. */
+  onSearch?: true;
   /** Runs in place (the palette closes first, then invokes this). */
   run: () => void;
 }

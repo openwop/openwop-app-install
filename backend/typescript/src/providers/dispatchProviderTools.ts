@@ -14,6 +14,7 @@ import type { ToolDef, ToolsRoundRequest, ToolsRoundResult } from './dispatchAnt
 import { createLogger } from '../observability/logger.js';
 import { googleHostToolCallId, type GoogleNativeContent } from './googleToolRoundSession.js';
 import { ThinkBlockSplitter } from './thinkBlockSplitter.js';
+import { noteServedModel } from './servedModelReports.js';
 
 const log = createLogger('providers.tools');
 
@@ -120,6 +121,7 @@ async function openAICompatibleToolsRound(
     throw new Error(`${errPrefix}_${res.status}: ${body.slice(0, 300)}`);
   }
   const data = (await res.json()) as {
+    model?: string;
     choices?: Array<{ message?: { content?: string | null; tool_calls?: OpenAIToolCall[] }; finish_reason?: string }>;
     // ADR 0148 A2 (OQ#3) — OpenAI-compatible providers (MiniMax, OpenAI) report
     // AUTOMATIC prefix-cache hits in `prompt_tokens_details.cached_tokens` (no
@@ -131,6 +133,7 @@ async function openAICompatibleToolsRound(
     // MANAGED path never emits provider.usage, so there it stays internal.
     usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } };
   };
+  noteServedModel(errPrefix, req.model, data.model);
   const choice = data.choices?.[0];
   const toolUses = (choice?.message?.tool_calls ?? [])
     .filter((c) => c.type === 'function')
@@ -204,6 +207,7 @@ async function openAIResponsesToolsRound(req: ToolsRoundRequest): Promise<ToolsR
     throw new Error(`openai_${res.status}: ${body.slice(0, 300)}`);
   }
   const data = (await res.json()) as {
+    model?: string;
     output?: Array<{
       type: string;
       call_id?: string; name?: string; arguments?: string;
@@ -213,6 +217,7 @@ async function openAIResponsesToolsRound(req: ToolsRoundRequest): Promise<ToolsR
     status?: string;
     incomplete_details?: { reason?: string } | null;
   };
+  noteServedModel('openai', req.model, data.model);
   // ADR 1011 — Responses reports a cut-off through `status`, not a finish reason.
   // Any incomplete reason other than a safety stop reads as the output limit, so
   // an unknown one still runs nothing.
@@ -277,6 +282,8 @@ export async function dispatchGoogleToolsRound(req: ToolsRoundRequest, native?: 
   // model thought at its own default on every round.
   const plan = googleThinkingPlan(req.model, false);
   let rung = plan.start;
+  // One value for the request and the outcome log, so the log reports the cap actually sent.
+  const outputCap = (shape: GoogleThinkingShape): number => req.maxTokens ?? (shape === 'none' && plan.isReasoningModel ? 8192 : 4096);
   const startedAt = Date.now();
   const send = (shape: GoogleThinkingShape): Promise<Response> => fetch(url, {
     method: 'POST',
@@ -303,7 +310,7 @@ export async function dispatchGoogleToolsRound(req: ToolsRoundRequest, native?: 
       ],
       generationConfig: {
         // As the chat lane: with no thinkingConfig a reasoning model may spend the cap on thought.
-        maxOutputTokens: req.maxTokens ?? (shape === 'none' && plan.isReasoningModel ? 8192 : 4096),
+        maxOutputTokens: outputCap(shape),
         ...(googleThinkingConfig(shape) ? { thinkingConfig: googleThinkingConfig(shape) } : {}),
       },
     }),
@@ -334,6 +341,7 @@ export async function dispatchGoogleToolsRound(req: ToolsRoundRequest, native?: 
     throw new Error(`google_${res.status}: ${body.slice(0, 300)}`);
   }
   const data = (await res.json()) as {
+    modelVersion?: string;
     candidates?: Array<{
       content?: { role?: string; parts?: GeminiPart[] };
       finishReason?: string;
@@ -342,6 +350,7 @@ export async function dispatchGoogleToolsRound(req: ToolsRoundRequest, native?: 
     }>;
     usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number };
   };
+  noteServedModel('google', req.model, data.modelVersion);
   const refused = ['safety', 'content_filter', 'refusal'].includes((data.candidates?.[0]?.finishReason ?? '').toLowerCase());
   // Validate and stage bounded native parts BEFORE text joining / call projection.
   if (!refused) native?.capture(data.candidates?.[0]?.content);
@@ -364,7 +373,7 @@ export async function dispatchGoogleToolsRound(req: ToolsRoundRequest, native?: 
     provider: 'google',
     native: Boolean(native),
     finishReason: data.candidates?.[0]?.finishReason ?? null,
-    maxTokens: req.maxTokens ?? 4096,
+    maxTokens: outputCap(plan.ladder[rung]!),
     outputTokens: data.usageMetadata?.candidatesTokenCount ?? null,
     // C6 — where a slow round's time goes: hidden thought, a large prompt, or the wait.
     thoughtTokens: data.usageMetadata?.thoughtsTokenCount ?? null,

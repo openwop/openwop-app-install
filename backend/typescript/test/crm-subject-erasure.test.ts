@@ -180,7 +180,7 @@ describe('CRM-2 — the downstream stores a "successful" erasure used to leave b
     await bookings.put({
       bookingId: 'bk:linked', tenantId: T, orgId: 'org1', bookingLinkId: 'lnk1',
       slotStartUtcMs: 1, durationMin: 30, status: 'confirmed',
-      inviteeName: 'Erase Me', inviteeEmail: EMAIL, inviteeNote: 'call me on my mobile',
+      inviteeName: 'Erase Me', inviteeEmail: EMAIL, inviteeNote: 'call me on my mobile', inviteeTimezone: 'Asia/Tokyo',
       contactId, createdAt: 'x', updatedAt: 'x',
     });
     await bookings.put({
@@ -203,6 +203,7 @@ describe('CRM-2 — the downstream stores a "successful" erasure used to leave b
       expect(b!.inviteeEmail, id).toBe(ERASED_VALUE);
       expect(b!.inviteeName, id).toBe(ERASED_VALUE);
       expect(b!.inviteeNote, id).toBeUndefined();
+      expect(b!.inviteeTimezone, id).toBeUndefined();
       expect(b!.status, 'the slot itself is the org calendar and survives').toBe('confirmed');
     }
     const untouched = await bookings.get('bk:someone-else');

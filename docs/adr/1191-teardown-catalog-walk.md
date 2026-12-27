@@ -434,6 +434,17 @@ written while the heavy slot was held: not run when committed.**
 > - **TDW-7.** The account reference is an HMAC-SHA256 keyed by
 >   `OPENWOP_TEARDOWN_REF_SECRET` (else `OPENWOP_SESSION_SECRET`); a host with
 >   neither keeps the plain SHA-256. The `sha256:` label is unchanged.
+>
+>   > **ADDED 2026-12-26 (TDW-N5):** rotating that secret changed every account
+>   > key, so an unfinished account record was stranded under its old key until
+>   > it expired (30 days), and read as unfinished on Data Health. During a
+>   > rotation the operator now sets `OPENWOP_TEARDOWN_REF_PREVIOUS_SECRET` to
+>   > the old secret (the `OPENWOP_ASSET_SIGNING_PREVIOUS_SECRET` precedent).
+>   > `readTeardownProgress` then finds the record under its old key, and the next
+>   > `startTeardownProgress` moves it to the current key and deletes the old copy.
+>   > A plain stable hash was rejected: it would undo TDW-7, since anyone with a
+>   > uid could link it to the record. Witness: `adr1191-teardown-catalog-walk`
+>   > "TDW-N5" (red with the previous-key lookup removed).
 > - **W3WF-2.** Both lanes' compares run under `runUnderWorkerContract(…, {
 >   job: 'teardown-compare' })`.
 > - **W3WF-3.** The `wfreg:` purge is now witnessed: both lanes read the ids

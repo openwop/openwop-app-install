@@ -29,6 +29,8 @@ for s in prune-logs bus-queue bus-report-issue; do printf '#!/usr/bin/env bash\n
 # The release bus: record every call (acquire must name the targets).
 export BUS_LOG="$TMP/bus.log"
 printf "import fs from 'node:fs';\nfs.appendFileSync(process.env.BUS_LOG, process.argv.slice(2).join(' ') + '\\\\n');\n" > "$R/scripts/lib/release-bus.mjs"
+# BUS_REFUSE=<file>: while it exists, an acquire exits 75 like an unattended refusal.
+printf "if (process.env.BUS_REFUSE && fs.existsSync(process.env.BUS_REFUSE) && process.argv[2] === 'acquire') process.exit(75);\n" >> "$R/scripts/lib/release-bus.mjs"
 # heavy.sh: a TRIPWIRE. A deploy that takes the slot fails this test.
 HEAVY_LOG="$TMP/heavy-called"
 cat > "$R/scripts/heavy.sh" <<EOF
@@ -76,7 +78,7 @@ cancel_owned_builds() { :; }
 ROOT="$SRC"; BUS_TARGETS=run:proj/us-central1/svc,hosting:fbp/app
 . "$TMP/lockblk.sh" > "$TMP/lock.out" 2>&1
 git rev-parse --short=7 HEAD > "$TMP/shipped"
-printf 'parent=%s\nprio=%s\n' "\${OPENWOP_RELEASE_BUS_PARENT:-}" "\${OPENWOP_DEPLOY_BUILD_PRIORITY:-}" > "$TMP/deploy-env"
+printf 'parent=%s\nprio=%s\nunattended=%s\n' "\${OPENWOP_RELEASE_BUS_PARENT:-}" "\${OPENWOP_DEPLOY_BUILD_PRIORITY:-}" "\${OPENWOP_DEPLOY_UNATTENDED:-}" > "$TMP/deploy-env"
 exit "\$(cat "$TMP/deploy-rc" 2>/dev/null || echo 0)"
 EOF
 echo "$C0" > "$TMP/live"
@@ -100,11 +102,24 @@ dq
 grep -q "^acquire --id deployq-[^ ]* --kind deploy --targets run:proj/us-central1/svc,hosting:fbp/app" "$BUS_LOG" 2>/dev/null \
   && ok "it queues on the release bus for exactly its own targets" || bad "bus acquire: $(cat "$BUS_LOG" 2>/dev/null)"
 grep -q '^parent=deployq-' "$TMP/deploy-env" && ok "deploy.sh is told not to queue behind its own parent's lease" || bad "deploy.sh parent: $(cat "$TMP/deploy-env")"
+grep -q '^unattended=1$' "$TMP/deploy-env" && ok "deploy.sh runs UNATTENDED (its bus acquire fails closed)" || bad "deploy.sh unattended: $(cat "$TMP/deploy-env")"
 grep -q '^prio=nice$' "$TMP/deploy-env" && ok "deploy.sh's build runs at reduced priority by default" || bad "deploy.sh prio: $(cat "$TMP/deploy-env")"
 [ ! -d "$RUN_LOCK" ] && ok "the local target lock is released after the deploy" || bad "the local target lock was left behind"
 grep -q "held by our parent .*inheriting it" "$TMP/lock.out" 2>/dev/null \
   && ok "deploy.sh, started by deploy-queued, inherits its parent's target lock" || bad "deploy.sh did not inherit the lock: $(cat "$TMP/lock.out" 2>/dev/null)"
 echo "$C1" > "$TMP/live"
+
+# 1b. The bus refuses (unavailable, or the same-target wait hit its bound): nothing
+#     ships, and it is "gave up waiting", not a failed deploy (2026-12-21/22 overlaps).
+CR=$(commit "refused merge"); touch "$TMP/refuse"
+BUS_REFUSE="$TMP/refuse" dq
+[ -z "$(shipped)" ] && ok "a refused bus acquire ships nothing" || bad "a refused acquire shipped '$(shipped)'"
+[ "$(cat "$TMP/dq.rc")" = 0 ] && grep -q "gave up waiting" "$REP/heartbeat.log" && ! grep -q "	$CR	" "$REP/deploy-failed.tsv" 2>/dev/null \
+  && ok "  ...and reads as gave-up-waiting, not a failed deploy" || bad "refusal rc $(cat "$TMP/dq.rc"): $(tail -2 "$REP/heartbeat.log")"
+rm -f "$TMP/refuse"
+dq
+[ "$(shipped)" = "$CR" ] && ok "  ...the next run ships it once the bus clears" || bad "after refusal shipped '$(shipped)', want $CR"
+echo "$CR" > "$TMP/live"
 
 # 2. Already live: nothing ships.
 dq

@@ -20,16 +20,19 @@ import { currentErasureRequest } from '../../../host/subjectErasure.js';
 import { isErasureTombstoned, tombstoneId, tombstoneKeyForms, writeErasureTombstone } from '../../consent/consentService.js';
 import { assertEffectAllowed } from '../../../host/runEffectContext.js';
 import { DurableCollection, hostExtStorage } from '../../../host/hostExtPersistence.js';
+import { mapBounded } from '../../../host/analytics/analyticsFileStore.js';
 import { resolveEffectiveAccess } from '../../../host/accessControlService.js';
 import { resolveLeadTerritory } from '../../../host/leadTerritoryRouting.js';
 import { getNotificationEmitter } from '../../../notifications/emitter.js';
 import { OpenwopError } from '../../../types.js';
 import { createLogger } from '../../../observability/logger.js';
 import { isValidTimeZone, parseHhmm, type WeeklyHours } from '../bookingTime.js';
-import { listActivities, listBookings } from '../crmEntitiesService.js';
-import { getContact } from '../contactsService.js';
-import { getLeadProfile } from './leadStore.js';
-import { getRoutingDecision } from './routing.js';
+import { listActivities, listBookings, type Activity, type Booking } from '../crmEntitiesService.js';
+import { getContact, type Contact } from '../contactsService.js';
+import { getLeadProfile, scanLeadCandidates, type LeadCandidate, type LeadGrade, type LeadProfile } from './leadStore.js';
+import { addBusinessTime } from './businessDeadline.js';
+import { leadUrl } from './leadUrl.js';
+import { getRoutingDecision, type RoutingDecision } from './routing.js';
 import { routeLeadStarter } from './routeRun.js';
 
 const log = createLogger('feature.crm.leadIntel.speedToLead');
@@ -52,7 +55,7 @@ export interface LeadSlaSettings {
 interface StoredSettings extends LeadSlaSettings { publicationPending?: { operation: string; digest: string; subjectHashes: string[] }; publicationDisabled?: boolean }
 const settingsStore = new DurableCollection<StoredSettings>('crm:lead-sla-settings', (s) => `${s.tenantId}::${s.orgId}`, undefined, (s) => s.tenantId);
 declareCollection('crm:lead-sla-settings', { // ADR 1169 P2
-  owner: 'crm', description: 'A client speed-to-lead settings: business hours, escalation mode, agency lead and who last changed them', tenantKey: 'indexed', pii: ['agencyLead', 'updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a setting; kept until changed' },
+  owner: 'crm', description: 'A client speed-to-lead settings: business hours, escalation mode, agency lead and who last changed them', tenantKey: 'indexed', pii: ['agencyLead', 'updatedBy'], erasure: 'eraser', eraser: 'eraseCrmTaskAssignees', retention: { kind: 'permanent', reason: 'a setting; kept until changed' },
 });
 type RungRow = { key: string; tenantId: string; orgId: string; contactId: string; routingEpoch: number; rung: 1 | 2 | 3; runId: string; outcome: string; at: string; nextRunId?: string; nextEpoch?: number; notice?: { recipientHash: string; outcome: string } };
 
@@ -60,7 +63,7 @@ const rungs = new DurableCollection<RungRow>(
   'crm:lead-sla-rung', (r) => r.key, undefined, (r) => r.tenantId,
 );
 declareCollection('crm:lead-sla-rung', { // ADR 1169 P2
-  owner: 'crm', description: 'One speed-to-lead escalation rung fired for a lead routing round, with a hashed notice recipient', tenantKey: 'indexed', pii: ['notice'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no code deletes rungs; an erasure seals a rung whose notice went to the subject' },
+  owner: 'crm', description: 'One speed-to-lead escalation rung fired for a lead routing round, with a hashed notice recipient', tenantKey: 'indexed', pii: ['notice'], erasure: 'eraser', eraser: 'eraseCrmTaskAssignees', retention: { kind: 'permanent', reason: 'no code deletes rungs; an erasure seals a rung whose notice went to the subject' },
 });
 
 const invalid = (field: string, message: string): OpenwopError => new OpenwopError('validation_error', message, 422, { field });
@@ -208,17 +211,131 @@ export async function checkFirstTouch(tenantId: string, orgId: string, contactId
   const decision = await getRoutingDecision(tenantId, orgId, contactId, routingEpoch);
   if (!decision) throw new OpenwopError('not_found', 'Routing record not found.', 404, { contactId, routingEpoch });
   if (!decision.chosen) return { touched: false };
-  const since = decision.decidedAt;
+  const firstTouchAt = firstTouchSince(decision, await listActivities(tenantId, orgId, { contactId }), await listBookings(tenantId, orgId), new Date().toISOString());
+  return firstTouchAt ? { touched: true, firstTouchAt, owner: decision.chosen } : { touched: false, owner: decision.chosen };
+}
+
+/** The one first-touch rule, over rows already read (the clock and the queue). */
+function firstTouchSince(decision: RoutingDecision, activities: readonly Activity[], bookings: readonly Booking[], now: string): string | undefined {
+  const inRound = (at: string): boolean => at >= decision.decidedAt && at <= now;
+  return [
+    ...activities.filter((a) => a.contactId === decision.contactId && a.createdBy === decision.chosen && inRound(a.createdAt)),
+    ...bookings.filter((b) => b.contactId === decision.contactId && b.status !== 'cancelled' && inRound(b.createdAt)),
+  ].map((r) => r.createdAt).sort()[0];
+}
+
+/** ADR 0954 D10 — where one lead stands against its first-touch target.
+ *  `unknown` = there is a target, but its instant could not be worked out. */
+export interface LeadResponse {
+  state: 'overdue' | 'waiting' | 'unassigned' | 'met' | 'no-target' | 'unknown' | 'closed';
+  dueAt?: string;
+  firstTouchAt?: string;
+}
+
+/** The first-touch standing of a client's leads, from the round that assigned each
+ *  one (never a newer round still running). Activities and bookings are read once
+ *  for the whole list, and only when some lead has a round to measure. */
+async function leadResponses(tenantId: string, orgId: string, leads: readonly LeadCandidate[]): Promise<Map<string, LeadResponse>> {
+  const timed = leads.some(({ profile, decision }) => profile.status !== 'closed' && profile.owner && decision?.chosen);
+  const [activities, bookings] = timed
+    ? await Promise.all([listActivities(tenantId, orgId), listBookings(tenantId, orgId)]) : [[], []];
+  const activitiesOf = byContact(activities);
+  const bookingsOf = byContact(bookings);
   const now = new Date().toISOString();
-  const touches: string[] = [];
-  for (const a of await listActivities(tenantId, orgId, { contactId })) {
-    if (a.createdBy === decision.chosen && a.createdAt >= since && a.createdAt <= now) touches.push(a.createdAt);
+  return new Map(leads.map(({ profile: lead, decision }): [string, LeadResponse] => [lead.contactId, ((): LeadResponse => {
+    if (lead.status === 'closed') return { state: 'closed' };
+    if (!lead.owner) return { state: 'unassigned' };
+    if (!decision?.chosen) return { state: 'no-target' };
+    const firstTouchAt = firstTouchSince(decision, activitiesOf.get(lead.contactId) ?? [], bookingsOf.get(lead.contactId) ?? [], now);
+    let dueAt: string | undefined;
+    if (decision.sla) {
+      try {
+        dueAt = new Date(addBusinessTime(Date.parse(decision.sla.assignedAt), decision.sla.firstTouchMinutes, decision.sla.timezone, decision.sla.weeklyHours)).toISOString();
+      } catch (err) {
+        log.warn('lead_response_due_failed', { tenantId, orgId, contactId: lead.contactId, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    if (firstTouchAt) return { state: 'met', firstTouchAt, ...(dueAt ? { dueAt } : {}) };
+    if (!decision.sla) return { state: 'no-target' };
+    if (!dueAt) return { state: 'unknown' };
+    return { state: dueAt <= now ? 'overdue' : 'waiting', dueAt };
+  })()]));
+}
+
+function byContact<T extends { contactId?: string }>(rows: readonly T[]): Map<string, T[]> {
+  const out = new Map<string, T[]>();
+  for (const row of rows) {
+    if (!row.contactId) continue;
+    const mine = out.get(row.contactId);
+    if (mine) mine.push(row); else out.set(row.contactId, [row]);
   }
-  for (const b of await listBookings(tenantId, orgId)) {
-    if (b.contactId === contactId && b.status !== 'cancelled' && b.createdAt >= since && b.createdAt <= now) touches.push(b.createdAt);
+  return out;
+}
+
+/** The queue's groups. Each is capped on its own, so a client with many overdue
+ *  leads still shows the ones nobody owns. */
+export type LeadQueueGroup = 'overdue' | 'unassigned' | 'other';
+export const LEAD_QUEUE_LIMIT = 100;
+/** Contacts read at once: small, because the database pool is. */
+const CONTACT_READS = 4;
+
+export interface QueuedLead { profile: LeadProfile; grade: LeadGrade | null; response: LeadResponse; contact: Contact }
+
+/**
+ * ADR 0954 D10 — a client's queue, in order: at most `limit` leads of each group,
+ * and which groups have more (`capped`). The order comes from the stored rows, so
+ * contacts are read only for the leads returned (and any dead row passed over).
+ * `include` is a lead somebody opened by its link: returned even past the limit.
+ */
+export async function leadQueue(tenantId: string, orgId: string, opts: { include?: string; limit?: number } = {}): Promise<{ leads: QueuedLead[]; capped: LeadQueueGroup[]; limit: number }> {
+  const limit = opts.limit ?? LEAD_QUEUE_LIMIT;
+  const candidates = await scanLeadCandidates(tenantId, orgId);
+  const responses = await leadResponses(tenantId, orgId, candidates);
+  const ranked = candidates
+    .map((c) => ({ ...c, response: responses.get(c.profile.contactId) ?? { state: 'unknown' as const }, score: c.grade?.score, createdAt: c.profile.createdAt }))
+    .sort(compareQueue);
+  const groupOf = (r: { response: LeadResponse }): LeadQueueGroup => (r.response.state === 'overdue' || r.response.state === 'unassigned' ? r.response.state : 'other');
+  const contacts = new Map<string, Contact>();
+  const capped: LeadQueueGroup[] = [];
+  const readContacts = async (rows: typeof ranked): Promise<string[]> => {
+    const read = await mapBounded(rows, CONTACT_READS, (r) => r.readContact());
+    return read.flatMap((contact) => { if (contact) contacts.set(contact.contactId, contact); return contact ? [contact.contactId] : []; });
+  };
+  for (const group of ['overdue', 'unassigned', 'other'] as const) {
+    const rows = ranked.filter((r) => groupOf(r) === group);
+    // One past the limit, so "there are more" means one more real lead.
+    const live: string[] = [];
+    for (let i = 0; i < rows.length && live.length <= limit;) {
+      const batch = rows.slice(i, i + limit + 1 - live.length);
+      i += batch.length;
+      live.push(...await readContacts(batch));
+    }
+    if (live.length > limit) capped.push(group);
+    for (const id of live.slice(limit)) contacts.delete(id);
   }
-  touches.sort();
-  return touches.length > 0 ? { touched: true, firstTouchAt: touches[0]!, owner: decision.chosen } : { touched: false, owner: decision.chosen };
+  const linked = opts.include && !contacts.has(opts.include) ? ranked.filter((r) => r.profile.contactId === opts.include) : [];
+  await readContacts(linked);
+  return {
+    limit, capped,
+    leads: ranked.flatMap(({ profile, grade, response }) => {
+      const contact = contacts.get(profile.contactId);
+      return contact ? [{ profile, grade, response, contact }] : [];
+    }),
+  };
+}
+
+const QUEUE_RANK: Record<LeadResponse['state'], number> = { overdue: 0, waiting: 1, unassigned: 2, unknown: 3, 'no-target': 4, met: 5, closed: 6 };
+
+/** Queue order: overdue first (longest overdue at the top), then the next one due,
+ *  then nobody's leads; inside a group without a due time, the higher score first. */
+export function compareQueue(a: { response: LeadResponse; score?: number; createdAt: string }, b: { response: LeadResponse; score?: number; createdAt: string }): number {
+  const rank = QUEUE_RANK[a.response.state] - QUEUE_RANK[b.response.state];
+  if (rank !== 0) return rank;
+  if (a.response.state === 'overdue' || a.response.state === 'waiting') {
+    const due = (a.response.dueAt ?? '').localeCompare(b.response.dueAt ?? '');
+    if (due !== 0) return due;
+  }
+  return (b.score ?? -1) - (a.score ?? -1) || a.createdAt.localeCompare(b.createdAt);
 }
 
 /** The recorded rung of a round, if it fired. */
@@ -355,7 +472,7 @@ async function finishNotice(row: RungRow): Promise<string> {
     if (!(await matches())) {
       try {
         await getNotificationEmitter().emit({ notificationId: id, tenantId, recipientUserId: recipient!, type: 'crm.lead.sla', priority: rung === 1 ? 'normal' : 'high',
-          ...RUNG_COPY[rung], actionUrl: `/campaign-studio?client=${encodeURIComponent(orgId)}&lead=${encodeURIComponent(contactId)}`,
+          ...RUNG_COPY[rung], actionUrl: leadUrl(orgId, contactId),
           metadata: { kind: 'crm.lead.sla', orgId, contactId, rung },
         });
       } catch (error) {

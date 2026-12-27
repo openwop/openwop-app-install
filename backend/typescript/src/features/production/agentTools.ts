@@ -251,7 +251,7 @@ async function runPlanTool(deps: StartRunDeps, input: Record<string, unknown>, s
  */
 export function registerProductionAgentTools(deps: StartRunDeps): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: PRODUCTION_GET_VENDORS_TOOL_ID,
@@ -272,7 +272,7 @@ export function registerProductionAgentTools(deps: StartRunDeps): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: PRODUCTION_PLAN_TOOL_ID,

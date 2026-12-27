@@ -78,11 +78,13 @@ describe('Google conversion actions (ADR 0907 D5)', () => {
     fireEvent.change(card.getByLabelText(/pixel id/i), { target: { value: 'AW-1' } });
     fireEvent.change(card.getByLabelText(/google ads customer id/i), { target: { value: '123-456-7890' } });
     fireEvent.change(card.getByLabelText(/^conversion actions$/i), { target: { value: 'purchase = customers/1234567890/conversionActions/9\nlead=customers/1234567890/conversionActions/10' } });
+    fireEvent.change(card.getByLabelText(/lead conversion label/i), { target: { value: ' AbC-D_efG12 ' } });
     fireEvent.click(screen.getByRole('button', { name: /save pixel/i }));
     await waitFor(() => expect(upsertPixel).toHaveBeenCalledTimes(1));
     expect(upsertPixel).toHaveBeenCalledWith('org-1', {
       platform: 'google', pixelId: 'AW-1', googleCustomerId: '123-456-7890',
       conversionActions: { purchase: 'customers/1234567890/conversionActions/9', lead: 'customers/1234567890/conversionActions/10' },
+      leadConversionLabel: 'AbC-D_efG12', // ADR 1289 D10
     });
   });
 

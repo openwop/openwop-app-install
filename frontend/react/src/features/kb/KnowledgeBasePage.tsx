@@ -134,8 +134,9 @@ import {
   type SearchHit,
   startReindex, drainReindex, cancelReindex, getReindexJob,
   type EmbeddingProvider, type ReindexJob,
+  setCollectionAccess, setCollectionBrands, setDocumentAccess, setDocumentBrands,
 } from './kbClient.js';
-import { kbActionError, focusFirst } from './kbUiHelpers.js';
+import { deleteCollectionError, kbActionError, focusFirst } from './kbUiHelpers.js';
 import { useKbOrgAccess } from './useKbOrgAccess.js';
 // ADR 0398 P2 — read the tenant's media collections for the "add source" picker (kb→media read).
 import { listCollections as listMediaCollections, type MediaCollection } from '../media/mediaClient.js';
@@ -143,8 +144,12 @@ import { DocumentCard, DocumentRow, type LabelControls } from './KbViews.js';
 import { DocumentFacets, FolderField, LabelChips, TagFields } from './DocumentLabelFields.js';
 import { BulkLabelsDialog, EditLabelsDialog } from './DocumentLabelDialogs.js';
 import { CoverageCheck } from './CoverageCheck.js';
+import { LibrarySearch } from './LibrarySearch.js';
+import { DocumentStructurePanel } from './DocumentStructurePanel.js';
 import { DocumentUsedIn, citingCount, useBriefUse } from './DocumentUsedIn.js';
+import { AccessAndBrands, type AccessTarget } from './AccessAndBrands.js';
 import { DateChips, DatesAttention } from './DocumentDates.js';
+import { CitedPassageCard, MarkedText, passageParam, useCitedPassage } from './CitedPassage.js';
 import {
   LABEL_LIMITS, NO_FACETS, draftHasProblem, draftOf, filterFrom, labelsFrom, matchesFilter, optionsIn,
   type DocumentLabels, type FacetChoice, type LabelChange,
@@ -181,13 +186,15 @@ export function HitSource({ hit, canOpen, onOpen }: { hit: SearchHit; canOpen: b
 /** The document reader body — plain-text child (React-escaped; no innerHTML), with
  *  a preview/show-full toggle. Keyed on the doc id by the caller so `showFull`
  *  resets on doc switch (DL-P-1 / architect review). */
-function DocReader({ text }: { text: string }): JSX.Element {
+function DocReader({ text, mark }: { text: string; mark?: { start: number; end: number } | null }): JSX.Element {
   const { t } = useTranslation('kb');
   const [showFull, setShowFull] = useState(false);
-  const truncated = !showFull && text.length > DOC_PREVIEW_CHARS;
+  // KNO-06 — a cited passage is marked in the text; a mark past the preview shows it all.
+  const valid = mark && mark.start >= 0 && mark.end > mark.start && mark.end <= text.length ? mark : null;
+  const truncated = !showFull && !valid && text.length > DOC_PREVIEW_CHARS;
   return (
     <>
-      <div className="kbase-doc-reader">{truncated ? truncateAtBoundary(text, DOC_PREVIEW_CHARS) : text}</div>
+      <div className="kbase-doc-reader">{valid ? <MarkedText text={text} start={valid.start} end={valid.end} /> : truncated ? truncateAtBoundary(text, DOC_PREVIEW_CHARS) : text}</div>
       {truncated ? (
         <Button variant="secondary" size="sm" className="u-justify-start" onClick={() => setShowFull(true)}>
           {t('showFullDocument', { n: formatNumber(text.length) })}
@@ -482,9 +489,19 @@ export function KnowledgeBasePage(): JSX.Element {
   // Deep-link spine (ADR 0336): the open document rides ?doc= — a reader in the
   // panel renders the doc's already-loaded text (validity: an unknown id reads closed).
   const selectedDocId = searchParams.get('doc') ?? '';
+  // KNO-06 (ADR 1286) — a citation opens the document at its passage: ?passage=<chunk>&fp=<fingerprint>.
+  const passageIndex = passageParam(searchParams.get('passage'));
+  const passageFp = searchParams.get('fp');
   // KNO-12 — the org's briefs, read once, say which documents a kernel was grounded in.
   const briefUse = useBriefUse(orgId);
   const selectedDoc = useMemo(() => docs?.find((d) => d.documentId === selectedDocId) ?? null, [docs, selectedDocId]);
+  /** ADR 1285 — fold a saved restriction or brand list into the rows on screen. */
+  const patchDocument = useCallback((documentId: string, next: AccessTarget) => {
+    setDocumentRead((cur) => (cur?.data ? { ...cur, data: cur.data.map((d) => (d.documentId === documentId ? { ...d, restrictedTo: next.restrictedTo, brands: next.brands } : d)) } : cur));
+  }, []);
+  const patchCollection = useCallback((collectionId: string, next: AccessTarget) => {
+    setCollectionRead((cur) => (cur?.data ? { ...cur, data: cur.data.map((c) => (c.collectionId === collectionId ? { ...c, restrictedTo: next.restrictedTo, brands: next.brands } : c)) } : cur));
+  }, []);
   const selectDoc = useCallback((id: string) => {
     setSearchParams((p) => { const n = new URLSearchParams(p); if (id) n.set('doc', id); else n.delete('doc'); return n; }, { replace: true });
   }, [setSearchParams]);
@@ -498,6 +515,10 @@ export function KnowledgeBasePage(): JSX.Element {
   const docContent = detailRead?.owner === detailOwner ? detailRead.data : null;
   const docLoading = detailRead?.owner === detailOwner && detailRead.loading;
   const docError = detailRead?.owner === detailOwner && detailRead.failed;
+  const cited = useCitedPassage(orgId, selected?.collectionId ?? '', selectedDoc?.documentId ?? '', selectedDoc ? passageIndex : null);
+  const citedMark = cited.read?.kind === 'ready' && cited.read.passage.start !== undefined && cited.read.passage.end !== undefined
+    && docContent?.text.slice(cited.read.passage.start, cited.read.passage.end) === cited.read.passage.text
+    ? { start: cited.read.passage.start, end: cited.read.passage.end } : null;
 
   /**
    * KBX-12 — focus after a destructive action, deferred past the reload.
@@ -631,7 +652,7 @@ export function KnowledgeBasePage(): JSX.Element {
       setPendingFocus('collections'); // KBX-12
       toast.success(t('collectionDeleted', { name })); // KBX-11
     }
-    catch (e) { if (isCurrent()) toast.error(kbActionError(e, 'deleteFailed')); }
+    catch (e) { if (isCurrent()) toast.error(deleteCollectionError(e)); }
   }, [captureOrgAction, orgId, selectedId, selectCollection, loadCollections, setPendingFocus, t]);
 
   const [docUrl, setDocUrl] = useState('');
@@ -971,6 +992,19 @@ export function KnowledgeBasePage(): JSX.Element {
             <Notice variant="info" announce={t('readOnlyNotice')}>{t('readOnlyNotice')}</Notice>
           </div>
         ) : null}
+        {/* ADR 1309 D2 — the default search covers every collection the caller may read. A
+            passage opens its document at that passage, through the citation link's own params. */}
+        {orgId ? (
+          <LibrarySearch key={orgId} orgId={orgId} onOpen={(h) => {
+            setSearchParams((p) => {
+              const n = new URLSearchParams(p);
+              n.set('collection', h.collectionId); n.set('doc', h.documentId); n.delete('fp');
+              if (h.chunkIndex !== null) n.set('passage', String(h.chunkIndex)); else n.delete('passage');
+              return n;
+            }, { replace: true });
+            announce(t('hitOpened', { title: h.title }));
+          }} />
+        ) : null}
         <div className="kbase-layout">
           {/* Collection list — rule 13 rail variant (the Forms precedent): a name
               filter once the UNFILTERED total passes ~3, compact inline zero-match
@@ -1051,6 +1085,7 @@ export function KnowledgeBasePage(): JSX.Element {
                   source, so it is not deletable from here at all. */}
               <div className="u-flex u-items-center u-gap-2 u-wrap">
                 <h2 className="u-fs-16 u-m-0 u-flex-1">{selected.name}</h2>
+                {selected.restrictedTo !== undefined ? <span className="chip chip--muted"><LockIcon size={12} aria-hidden /> {t('accessRestrictedChip')}</span> : null}
                 {selected.managed || !showWrites ? null : (
                   <Button
                     variant="danger"
@@ -1062,6 +1097,19 @@ export function KnowledgeBasePage(): JSX.Element {
                   </Button>
                 )}
               </div>
+              {/* ADR 1285 (KNO-13) — who may read this collection, and its brands. A managed
+                  collection is written by its feature, so it shows the summary only. */}
+              <AccessAndBrands
+                key={`col-access-${selected.collectionId}`}
+                orgId={orgId}
+                kind="collection"
+                value={{ restrictedTo: selected.restrictedTo, brands: selected.brands }}
+                canRestrict={orgAccess.canRestrict && !selected.managed}
+                canEditBrands={orgAccess.canWrite && !selected.managed}
+                saveAccess={(v) => setCollectionAccess(orgId, selected.collectionId, v)}
+                saveBrands={(v) => setCollectionBrands(orgId, selected.collectionId, v)}
+                onSaved={(next) => patchCollection(selected.collectionId, next)}
+              />
 
               {/* KBX-5 — ONE statement of the write lock, above everything it
                   disables. Without it the six controls below were enabled,
@@ -1101,6 +1149,128 @@ export function KnowledgeBasePage(): JSX.Element {
                 : !docs && !docFilter ? <p className="u-label-sm muted u-m-0">{t('facetsLoading')}</p> : null}
               <DocumentFacets choice={facets} onChange={changeFacets} options={labelOptions} />
 
+              {/* Campaign Studio "Knowledge" board (ADR 1267 look): the documents come
+                  first, then what is missing, then search and adding a document. */}
+              {/* Documents — the §4.5 grid/list collection-view canon (rule 11) */}
+              <div className="u-grid u-gap-2">
+                <h2 className="u-fs-16 u-m-0" ref={docsHeadingRef} tabIndex={-1}>{t('documentsHeading')}</h2>
+                {/* KNO-10 — which documents are past, or near, their expiry or review date. */}
+                {docs && !docsFailed ? <DatesAttention documents={docs} nowMs={Date.now()} /> : null}
+                {/* KB-UX-4 — failed above loading above empty. "No documents
+                    yet" is a claim about the collection; a failed read has not
+                    earned it. */}
+                {docsFailed ? (
+                  <StateCard
+                    announce
+                    icon={<FileTextIcon size={20} />}
+                    title={t('loadDocumentsFailed')}
+                    body={t('documentsFailedBody')}
+                    action={<Button variant="secondary" onClick={reloadDocs}>{t('common:retry')}</Button>}
+                  />
+                ) : !docs ? (
+                  <Skeleton />
+                ) : docs.length === 0 ? (
+                  <StateCard icon={<FileTextIcon size={20} />} title={t('noDocumentsTitle')} body={t('noDocuments')} />
+                ) : selectedDoc ? (
+                  <div className="u-grid u-gap-2">
+                    {/* KBX-12 — closing the reader unmounts this very button, so
+                        the close claims a focus target for the effect above. */}
+                    <button type="button" className="inline-link u-fs-13 u-justify-start" onClick={() => { selectDoc(''); setPendingFocus('documents'); }}><ArrowLeftIcon size={13} aria-hidden /> {t('backToDocuments')}</button>
+                    <div className="u-flex u-items-center u-gap-2 u-wrap">
+                      <FileTextIcon size={18} aria-hidden />
+                      <strong className="u-fs-15">{selectedDoc.title}</strong>
+                      <span className="chip chip--muted">{t(`docSource_${selectedDoc.source.kind}`)}</span>
+                      <LabelChips labels={selectedDoc} all />
+                      <DateChips dates={selectedDoc} nowMs={Date.now()} />
+                    </div>
+                    {/* ADR 1285 (KNO-13) — who may read this document, and its brands. */}
+                    <AccessAndBrands
+                      key={`doc-access-${selectedDoc.documentId}`}
+                      orgId={orgId}
+                      kind="document"
+                      value={{ restrictedTo: selectedDoc.restrictedTo, brands: selectedDoc.brands }}
+                      canRestrict={orgAccess.canRestrict && !selected.managed}
+                      canEditBrands={orgAccess.canWrite && !selected.managed}
+                      saveAccess={(v) => setDocumentAccess(orgId, selected.collectionId, selectedDoc.documentId, v)}
+                      saveBrands={(v) => setDocumentBrands(orgId, selected.collectionId, selectedDoc.documentId, v)}
+                      onSaved={(next) => patchDocument(selectedDoc.documentId, next)}
+                    />
+                    <DocumentUsedIn use={briefUse} documentId={selectedDoc.documentId} />
+                    {/* Plain-text child — React auto-escapes; KB content can be fenced-untrusted (ADR 0336, no innerHTML). */}
+                    {docError ? (
+                      <StateCard announce title={t('loadDocumentsFailed')} action={<Button variant="primary" onClick={() => setDocReloadKey((k) => k + 1)}>{t('common:retry')}</Button>} />
+                    ) : docLoading || !docContent ? <Skeleton /> : (
+                      <>
+                        {cited.read ? <CitedPassageCard read={cited.read} fingerprint={passageFp} placed={citedMark !== null} onRetry={cited.retry} /> : null}
+                        <DocReader key={`${selectedDocId}:${passageIndex ?? ''}`} text={docContent.text} mark={citedMark} />
+                        {/* ADR 1283 (KNO-03) — headings, tables and figures by page; corrections. */}
+                        {orgId && selected ? (
+                          <DocumentStructurePanel orgId={orgId} collectionId={selected.collectionId} documentId={selectedDoc.documentId}
+                            canCorrect={orgAccess.canWrite && !selected.managed} onCorrected={() => setDocReloadKey((k) => k + 1)} />
+                        ) : null}
+                      </>
+                    )}
+                  </div>
+                ) : (
+                  <>
+                    <div className="filterbar" role="group" aria-label={t('docFilterGroup')}>
+                      {docs.length > 3 ? (
+                        <input
+                          ref={docFilterRef}
+                          type="search"
+                          className="ui-input filterbar-search"
+                          placeholder={t('docFilterPlaceholder')}
+                          aria-label={t('docFilterAria')}
+                          value={docQuery}
+                          onChange={(e) => setDocQuery(e.target.value)}
+                        />
+                      ) : null}
+                      <ViewToggle value={viewMode} onChange={setViewMode} className="u-ml-auto" />
+                    </div>
+
+                    {canLabel && visibleDocs.length > 0 ? (
+                      <div className="u-flex u-items-center u-gap-2 u-wrap" role="group" aria-label={t('bulkGroup')}>
+                        <Button variant="quiet" size="sm" disabled={accessPending || tickedDocs.length === visibleDocs.length}
+                          onClick={() => setTicked(new Set(visibleDocs.map((d) => d.documentId)))}>{t('selectAllShown', { count: visibleDocs.length })}</Button>
+                        {tickedDocs.length > 0 ? (
+                          <>
+                            <span className="u-label-sm">{t('selectedCount', { count: tickedDocs.length })}</span>
+                            <Button variant="secondary" size="sm" disabled={tickedDocs.length > LABEL_LIMITS.bulkDocuments}
+                              onClick={() => openLabelDialog({ kind: 'many', documents: tickedDocs })}>{t('bulkEditLabels')}</Button>
+                            <Button variant="quiet" size="sm" onClick={() => setTicked(new Set())}>{t('clearSelection')}</Button>
+                            {tickedDocs.length > LABEL_LIMITS.bulkDocuments ? <span className="u-label-sm">{t('bulkTooMany', { max: LABEL_LIMITS.bulkDocuments })}</span> : null}
+                          </>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    {visibleDocs.length === 0 ? (
+                      <StateCard
+                        icon={<FileTextIcon size={20} />}
+                        title={t('docNoMatchTitle')}
+                        body={t(docFilter ? 'docNoMatchFilteredBody' : 'docNoMatchBody')}
+                        action={<Button variant="secondary" onClick={clearDocFilters}>{t(docFilter ? 'clearFacets' : 'clearDocSearch')}</Button>}
+                      />
+                    ) : viewMode === 'grid' ? (
+                      <div className="card-grid">
+                        {visibleDocs.map((d) => (
+                          <DocumentCard key={d.documentId} document={d} usedIn={citingCount(briefUse, d.documentId)} onRemove={(id) => void removeDoc(id)} onOpen={selectDoc} canRemove={!selected.managed && showWrites} removeDisabledReason={lockReason} labelControls={labelControlsFor(d)} onRefresh={(id) => void refreshDoc(id)} refreshing={refreshingDoc === d.documentId} />
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="surface-card list-view">
+                        {visibleDocs.map((d) => (
+                          <DocumentRow key={d.documentId} document={d} usedIn={citingCount(briefUse, d.documentId)} onRemove={(id) => void removeDoc(id)} onOpen={selectDoc} canRemove={!selected.managed && showWrites} removeDisabledReason={lockReason} labelControls={labelControlsFor(d)} onRefresh={(id) => void refreshDoc(id)} refreshing={refreshingDoc === d.documentId} />
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+
+              {/* KNO-08 — what this collection covers, and the gaps, before drafting. */}
+              <CoverageCheck key={`coverage:${orgId}:${selected.collectionId}`} orgId={orgId} collectionId={selected.collectionId} collectionName={selected.name} />
+
               {/* Search */}
               <div className="surface-card u-gap-3">
                 <h2 className="u-fs-16 u-m-0">{t('searchHeading', { name: selected.name })}</h2>
@@ -1109,108 +1279,6 @@ export function KnowledgeBasePage(): JSX.Element {
                     onKeyDown={(e) => { if (e.key === 'Enter') void runSearch(); }} />
                   <Button variant="primary" disabled={searching || !query.trim()} onClick={() => void runSearch()}><SearchIcon /> {searching ? t('common:searching') : t('common:search')}</Button>
                 </div>
-                {/* ADR 0113 — retrieval-mode selector (hybrid lift + local rerank).
-                    CS-UX-3: three sibling labels (one labelable control each) —
-                    nesting all three selects in one <label> mis-associated them. */}
-                {selected.managed || !showWrites ? null : (
-                  <div className="u-flex u-items-center u-gap-2 u-wrap">
-                    <label className="field u-flex u-items-center u-gap-2">
-                      <span className="field-label u-m-0">{t('retrievalModeLabel')}</span>
-                      <select
-                        value={cfgPending.mode ?? selected.retrievalConfig?.mode ?? quality.get(selected.collectionId)?.retrievalMode ?? 'hybrid'}
-                        onChange={(e) => void changeRetrievalMode(e.target.value as RetrievalMode)}
-                        className="u-w-auto"
-                        disabled={accessPending || cfgPending.mode !== undefined}
-                      >
-                        <option value="dense">{t('retrievalModeDense')}</option>
-                        <option value="hybrid">{t('retrievalModeHybrid')}</option>
-                        <option value="hybrid+rerank">{t('retrievalModeRerank')}</option>
-                      </select>
-                    </label>
-                    {(cfgPending.mode ?? selected.retrievalConfig?.mode ?? quality.get(selected.collectionId)?.retrievalMode) === 'hybrid+rerank' ? (
-                      <label className="field u-flex u-items-center u-gap-2">
-                        <span className="field-label u-m-0">{t('rerankerLabel')}</span>
-                        <select
-                          value={cfgPending.rerank ?? selected.retrievalConfig?.rerank?.kind ?? 'local'}
-                          onChange={(e) => void changeReranker(e.target.value as RerankerKind)}
-                          className="u-w-auto"
-                          disabled={accessPending || cfgPending.rerank !== undefined}
-                        >
-                          {(['local', 'connection', 'vertex'] as const).filter(kind => kind === 'local'
-                            || quality.get(selected.collectionId)?.availableRerankers?.includes(kind)
-                            || selected.retrievalConfig?.rerank?.kind === kind).map(kind => (
-                            <option key={kind} value={kind} disabled={kind !== 'local' && !quality.get(selected.collectionId)?.availableRerankers?.includes(kind)}>{t(`reranker_${kind}`)}</option>
-                          ))}
-                        </select>
-                      </label>
-                    ) : null}
-                    {/* ADR 0351 — embedder: local hash vs the tenant's provider
-                        embeddings (degrades to lexical-only when unresolvable).
-                        CS-UX-12: the hint rides a keyboard-discoverable InfoTip,
-                        not an invisible title= attribute. */}
-                    <label className="field u-flex u-items-center u-gap-2">
-                      <span className="field-label u-m-0">{t('embedderLabel')}</span>
-                      <select
-                        value={cfgPending.embedder ?? selected.retrievalConfig?.embedder ?? 'default'}
-                        onChange={(e) => void changeEmbedder(e.target.value as EmbedderMode)}
-                        className="u-w-auto"
-                        disabled={accessPending || cfgPending.embedder !== undefined}
-                      >
-                        <option value="default">{t('embedderDefault')}</option>
-                        <option value="local">{t('embedderLocal')}</option>
-                        <option value="provider">{t('embedderProvider')}</option>
-                      </select>
-                    </label>
-                    <InfoTip label={t('embedderLabel')} text={t('embedderHint')} />
-                    {/* ADR 0904 — provenance: who embeds this collection, and whether the
-                        index on disk matches. Vertex and BYOK Gemini share a model id, so
-                        the funding is named, not just the model. */}
-                    {(() => {
-                      const q = quality.get(selected.collectionId);
-                      if (!q) return null;
-                      return (
-                        <>
-                          {/* ADR 1225 D1 — `keyword` says what the built-in hash does: it
-                              matches words, not meaning. An unresolved provider keeps its
-                              own "unavailable — keyword search only" line. */}
-                          <span className={q.embedder.available ? 'chip' : 'chip chip--muted'}>
-                            {!q.embedder.available
-                              ? t('embedderUnavailable')
-                              : q.embedder.kind === 'keyword'
-                                ? t('embedderKeyword')
-                                : t(`embedderProvenance_${q.embedder.funding}`, { provider: q.embedder.provider, model: q.embedder.model })}
-                          </span>
-                          {q.indexState !== 'current' ? <span className="chip chip--muted">{t(`indexState_${q.indexState}`)}</span> : null}
-                        </>
-                      );
-                    })()}
-                    <label className="field u-flex u-items-center u-gap-2">
-                      <span className="field-label u-m-0">{t('enrichmentLabel')}</span>
-                      <select
-                        value={cfgPending.enrichment ?? selected.retrievalConfig?.enrichment ?? 'off'}
-                        onChange={(e) => void changeEnrichment(e.target.value as EnrichmentMode)}
-                        className="u-w-auto"
-                        disabled={accessPending || cfgPending.enrichment !== undefined}
-                      >
-                        <option value="off">{t('enrichmentOff')}</option>
-                        <option value="heading-path">{t('enrichmentHeadingPath')}</option>
-                        <option value="llm">{t('enrichmentLlm')}</option>
-                      </select>
-                    </label>
-                    <InfoTip label={t('enrichmentLabel')} text={t('enrichmentHint')} />
-                    {/* ADR 0904 D7 — the per-chunk cost on the tenant's own key is shown BEFORE
-                        enabling, and an unavailable key is said, not silently degraded. */}
-                    {(() => {
-                      const q = quality.get(selected.collectionId);
-                      if (!q) return null;
-                      if (q.enrichmentUnavailable) return <span className="chip chip--muted">{t('enrichmentUnavailable')}</span>;
-                      if (typeof q.enrichmentEstimateTokens === 'number' && q.enrichmentEstimateTokens > 0) {
-                        return <span className="u-label-sm">{t('enrichmentLlmEstimate', { tokens: formatNumber(q.enrichmentEstimateTokens) })}</span>;
-                      }
-                      return null;
-                    })()}
-                  </div>
-                )}
                 {/* KB-UX-1 — the states, in the order that keeps each honest.
                     `noMatches` is now reachable ONLY from a RESOLVED empty
                     response; it used to be reachable from a failed one too,
@@ -1315,101 +1383,6 @@ export function KnowledgeBasePage(): JSX.Element {
                 </div>
               )}
 
-              {/* Documents — the §4.5 grid/list collection-view canon (rule 11) */}
-              <div className="u-grid u-gap-2">
-                <h2 className="u-fs-16 u-m-0" ref={docsHeadingRef} tabIndex={-1}>{t('documentsHeading')}</h2>
-                {/* KNO-10 — which documents are past, or near, their expiry or review date. */}
-                {docs && !docsFailed ? <DatesAttention documents={docs} nowMs={Date.now()} /> : null}
-                {/* KB-UX-4 — failed above loading above empty. "No documents
-                    yet" is a claim about the collection; a failed read has not
-                    earned it. */}
-                {docsFailed ? (
-                  <StateCard
-                    announce
-                    icon={<FileTextIcon size={20} />}
-                    title={t('loadDocumentsFailed')}
-                    body={t('documentsFailedBody')}
-                    action={<Button variant="secondary" onClick={reloadDocs}>{t('common:retry')}</Button>}
-                  />
-                ) : !docs ? (
-                  <Skeleton />
-                ) : docs.length === 0 ? (
-                  <StateCard icon={<FileTextIcon size={20} />} title={t('noDocumentsTitle')} body={t('noDocuments')} />
-                ) : selectedDoc ? (
-                  <div className="u-grid u-gap-2">
-                    {/* KBX-12 — closing the reader unmounts this very button, so
-                        the close claims a focus target for the effect above. */}
-                    <button type="button" className="inline-link u-fs-13 u-justify-start" onClick={() => { selectDoc(''); setPendingFocus('documents'); }}><ArrowLeftIcon size={13} aria-hidden /> {t('backToDocuments')}</button>
-                    <div className="u-flex u-items-center u-gap-2 u-wrap">
-                      <FileTextIcon size={18} aria-hidden />
-                      <strong className="u-fs-15">{selectedDoc.title}</strong>
-                      <span className="chip chip--muted">{t(`docSource_${selectedDoc.source.kind}`)}</span>
-                      <LabelChips labels={selectedDoc} all />
-                      <DateChips dates={selectedDoc} nowMs={Date.now()} />
-                    </div>
-                    <DocumentUsedIn use={briefUse} documentId={selectedDoc.documentId} />
-                    {/* Plain-text child — React auto-escapes; KB content can be fenced-untrusted (ADR 0336, no innerHTML). */}
-                    {docError ? (
-                      <StateCard announce title={t('loadDocumentsFailed')} action={<Button variant="primary" onClick={() => setDocReloadKey((k) => k + 1)}>{t('common:retry')}</Button>} />
-                    ) : docLoading || !docContent ? <Skeleton /> : <DocReader key={selectedDocId} text={docContent.text} />}
-                  </div>
-                ) : (
-                  <>
-                    <div className="filterbar" role="group" aria-label={t('docFilterGroup')}>
-                      {docs.length > 3 ? (
-                        <input
-                          ref={docFilterRef}
-                          type="search"
-                          className="ui-input filterbar-search"
-                          placeholder={t('docFilterPlaceholder')}
-                          aria-label={t('docFilterAria')}
-                          value={docQuery}
-                          onChange={(e) => setDocQuery(e.target.value)}
-                        />
-                      ) : null}
-                      <ViewToggle value={viewMode} onChange={setViewMode} className="u-ml-auto" />
-                    </div>
-
-                    {canLabel && visibleDocs.length > 0 ? (
-                      <div className="u-flex u-items-center u-gap-2 u-wrap" role="group" aria-label={t('bulkGroup')}>
-                        <Button variant="quiet" size="sm" disabled={accessPending || tickedDocs.length === visibleDocs.length}
-                          onClick={() => setTicked(new Set(visibleDocs.map((d) => d.documentId)))}>{t('selectAllShown', { count: visibleDocs.length })}</Button>
-                        {tickedDocs.length > 0 ? (
-                          <>
-                            <span className="u-label-sm">{t('selectedCount', { count: tickedDocs.length })}</span>
-                            <Button variant="secondary" size="sm" disabled={tickedDocs.length > LABEL_LIMITS.bulkDocuments}
-                              onClick={() => openLabelDialog({ kind: 'many', documents: tickedDocs })}>{t('bulkEditLabels')}</Button>
-                            <Button variant="quiet" size="sm" onClick={() => setTicked(new Set())}>{t('clearSelection')}</Button>
-                            {tickedDocs.length > LABEL_LIMITS.bulkDocuments ? <span className="u-label-sm">{t('bulkTooMany', { max: LABEL_LIMITS.bulkDocuments })}</span> : null}
-                          </>
-                        ) : null}
-                      </div>
-                    ) : null}
-
-                    {visibleDocs.length === 0 ? (
-                      <StateCard
-                        icon={<FileTextIcon size={20} />}
-                        title={t('docNoMatchTitle')}
-                        body={t(docFilter ? 'docNoMatchFilteredBody' : 'docNoMatchBody')}
-                        action={<Button variant="secondary" onClick={clearDocFilters}>{t(docFilter ? 'clearFacets' : 'clearDocSearch')}</Button>}
-                      />
-                    ) : viewMode === 'grid' ? (
-                      <div className="card-grid">
-                        {visibleDocs.map((d) => (
-                          <DocumentCard key={d.documentId} document={d} usedIn={citingCount(briefUse, d.documentId)} onRemove={(id) => void removeDoc(id)} onOpen={selectDoc} canRemove={!selected.managed && showWrites} removeDisabledReason={lockReason} labelControls={labelControlsFor(d)} onRefresh={(id) => void refreshDoc(id)} refreshing={refreshingDoc === d.documentId} />
-                        ))}
-                      </div>
-                    ) : (
-                      <div className="surface-card list-view">
-                        {visibleDocs.map((d) => (
-                          <DocumentRow key={d.documentId} document={d} usedIn={citingCount(briefUse, d.documentId)} onRemove={(id) => void removeDoc(id)} onOpen={selectDoc} canRemove={!selected.managed && showWrites} removeDisabledReason={lockReason} labelControls={labelControlsFor(d)} onRefresh={(id) => void refreshDoc(id)} refreshing={refreshingDoc === d.documentId} />
-                        ))}
-                      </div>
-                    )}
-                  </>
-                )}
-              </div>
-
               {/* KBX-13 — the reindex gets its own section, BELOW the documents
                   it rebuilds, instead of being the fourth item of the
                   retrieval-mode row inside the card headed "Search “{name}”". A
@@ -1417,32 +1390,140 @@ export function KnowledgeBasePage(): JSX.Element {
                   same class of control as the three cosmetic dropdowns it used to
                   sit beside, and at ≤760px it wrapped under them with no
                   separator saying otherwise. */}
-              {/* KNO-08 — what this collection covers, and the gaps, before drafting. */}
-              <CoverageCheck key={`coverage:${orgId}:${selected.collectionId}`} orgId={orgId} collectionId={selected.collectionId} collectionName={selected.name} />
 
-              {selected.managed ? null : (
-                <ReindexPanel
-                  key={`${orgId}:${selected.collectionId}`}
-                  reindex={reindex}
-                  orgId={orgId}
-                  collectionId={selected.collectionId}
-                  collectionName={selected.name}
-                  currentProvider={selected.embeddingSpec?.provider ?? (selected.retrievalConfig?.embedder === 'provider' ? 'provider-default' : 'local')}
-                  canAct={showReindexControls}
-                  actPending={accessPending}
-                />
-              )}
+              {/* ADR 1309 D1 — the setup-heavy controls (retrieval, index provenance, reindex, sync
+                  sources) sit in one closed section, drawn only for a caller who can use one of
+                  them. A reader sees documents, passages and search, and no setup. */}
+              {showWrites || showReindexControls ? (
+                <details className="surface-card u-gap-3" data-testid="kb-search-settings">
+                  <summary className="u-fs-16">{t('searchSettingsSummary')}</summary>
+                  {/* ADR 0113 — retrieval-mode selector (hybrid lift + local rerank).
+                      CS-UX-3: three sibling labels (one labelable control each) —
+                      nesting all three selects in one <label> mis-associated them. */}
+                  {selected.managed || !showWrites ? null : (
+                    <div className="u-flex u-items-center u-gap-2 u-wrap">
+                      <label className="field u-flex u-items-center u-gap-2">
+                        <span className="field-label u-m-0">{t('retrievalModeLabel')}</span>
+                        <select
+                          value={cfgPending.mode ?? selected.retrievalConfig?.mode ?? quality.get(selected.collectionId)?.retrievalMode ?? 'hybrid'}
+                          onChange={(e) => void changeRetrievalMode(e.target.value as RetrievalMode)}
+                          className="u-w-auto"
+                          disabled={accessPending || cfgPending.mode !== undefined}
+                        >
+                          <option value="dense">{t('retrievalModeDense')}</option>
+                          <option value="hybrid">{t('retrievalModeHybrid')}</option>
+                          <option value="hybrid+rerank">{t('retrievalModeRerank')}</option>
+                        </select>
+                      </label>
+                      {(cfgPending.mode ?? selected.retrievalConfig?.mode ?? quality.get(selected.collectionId)?.retrievalMode) === 'hybrid+rerank' ? (
+                        <label className="field u-flex u-items-center u-gap-2">
+                          <span className="field-label u-m-0">{t('rerankerLabel')}</span>
+                          <select
+                            value={cfgPending.rerank ?? selected.retrievalConfig?.rerank?.kind ?? 'local'}
+                            onChange={(e) => void changeReranker(e.target.value as RerankerKind)}
+                            className="u-w-auto"
+                            disabled={accessPending || cfgPending.rerank !== undefined}
+                          >
+                            {(['local', 'connection', 'vertex'] as const).filter(kind => kind === 'local'
+                              || quality.get(selected.collectionId)?.availableRerankers?.includes(kind)
+                              || selected.retrievalConfig?.rerank?.kind === kind).map(kind => (
+                              <option key={kind} value={kind} disabled={kind !== 'local' && !quality.get(selected.collectionId)?.availableRerankers?.includes(kind)}>{t(`reranker_${kind}`)}</option>
+                            ))}
+                          </select>
+                        </label>
+                      ) : null}
+                      {/* ADR 0351 — embedder: local hash vs the tenant's provider
+                          embeddings (degrades to lexical-only when unresolvable).
+                          CS-UX-12: the hint rides a keyboard-discoverable InfoTip,
+                          not an invisible title= attribute. */}
+                      <label className="field u-flex u-items-center u-gap-2">
+                        <span className="field-label u-m-0">{t('embedderLabel')}</span>
+                        <select
+                          value={cfgPending.embedder ?? selected.retrievalConfig?.embedder ?? 'default'}
+                          onChange={(e) => void changeEmbedder(e.target.value as EmbedderMode)}
+                          className="u-w-auto"
+                          disabled={accessPending || cfgPending.embedder !== undefined}
+                        >
+                          <option value="default">{t('embedderDefault')}</option>
+                          <option value="local">{t('embedderLocal')}</option>
+                          <option value="provider">{t('embedderProvider')}</option>
+                        </select>
+                      </label>
+                      <InfoTip label={t('embedderLabel')} text={t('embedderHint')} />
+                      {/* ADR 0904 — provenance: who embeds this collection, and whether the
+                          index on disk matches. Vertex and BYOK Gemini share a model id, so
+                          the funding is named, not just the model. */}
+                      {(() => {
+                        const q = quality.get(selected.collectionId);
+                        if (!q) return null;
+                        return (
+                          <>
+                            {/* ADR 1225 D1 — `keyword` says what the built-in hash does: it
+                                matches words, not meaning. An unresolved provider keeps its
+                                own "unavailable — keyword search only" line. */}
+                            <span className={q.embedder.available ? 'chip' : 'chip chip--muted'}>
+                              {!q.embedder.available
+                                ? t('embedderUnavailable')
+                                : q.embedder.kind === 'keyword'
+                                  ? t('embedderKeyword')
+                                  : t(`embedderProvenance_${q.embedder.funding}`, { provider: q.embedder.provider, model: q.embedder.model })}
+                            </span>
+                            {q.indexState !== 'current' ? <span className="chip chip--muted">{t(`indexState_${q.indexState}`)}</span> : null}
+                          </>
+                        );
+                      })()}
+                      <label className="field u-flex u-items-center u-gap-2">
+                        <span className="field-label u-m-0">{t('enrichmentLabel')}</span>
+                        <select
+                          value={cfgPending.enrichment ?? selected.retrievalConfig?.enrichment ?? 'off'}
+                          onChange={(e) => void changeEnrichment(e.target.value as EnrichmentMode)}
+                          className="u-w-auto"
+                          disabled={accessPending || cfgPending.enrichment !== undefined}
+                        >
+                          <option value="off">{t('enrichmentOff')}</option>
+                          <option value="heading-path">{t('enrichmentHeadingPath')}</option>
+                          <option value="llm">{t('enrichmentLlm')}</option>
+                        </select>
+                      </label>
+                      <InfoTip label={t('enrichmentLabel')} text={t('enrichmentHint')} />
+                      {/* ADR 0904 D7 — the per-chunk cost on the tenant's own key is shown BEFORE
+                          enabling, and an unavailable key is said, not silently degraded. */}
+                      {(() => {
+                        const q = quality.get(selected.collectionId);
+                        if (!q) return null;
+                        if (q.enrichmentUnavailable) return <span className="chip chip--muted">{t('enrichmentUnavailable')}</span>;
+                        if (typeof q.enrichmentEstimateTokens === 'number' && q.enrichmentEstimateTokens > 0) {
+                          return <span className="u-label-sm">{t('enrichmentLlmEstimate', { tokens: formatNumber(q.enrichmentEstimateTokens) })}</span>;
+                        }
+                        return null;
+                      })()}
+                    </div>
+                  )}
+                {selected.managed ? null : (
+                  <ReindexPanel
+                    key={`${orgId}:${selected.collectionId}`}
+                    reindex={reindex}
+                    orgId={orgId}
+                    collectionId={selected.collectionId}
+                    collectionName={selected.name}
+                    currentProvider={selected.embeddingSpec?.provider ?? (selected.retrievalConfig?.embedder === 'provider' ? 'provider-default' : 'local')}
+                    canAct={showReindexControls}
+                    actPending={accessPending}
+                  />
+                )}
 
-              {/* ADR 0107 — Drive sync sources (self-hides when the toggle is off).
-                  KBX-5 / CT-KBX-3 — the sync runner writes through the same two
-                  functions the lock guards, so a "Sync now" during a reindex fails
-                  with what reads as a Drive/credential problem. Say so first. */}
-              {writesLocked && orgAccess.canWrite ? (
-                <Notice variant="warning">{t('syncPausedNotice')}</Notice>
+                {/* ADR 0107 — Drive sync sources (self-hides when the toggle is off).
+                    KBX-5 / CT-KBX-3 — the sync runner writes through the same two
+                    functions the lock guards, so a "Sync now" during a reindex fails
+                    with what reads as a Drive/credential problem. Say so first. */}
+                {writesLocked && orgAccess.canWrite ? (
+                  <Notice variant="warning">{t('syncPausedNotice')}</Notice>
+                ) : null}
+                {/* ADR 1101 D8 (`KS2UX-1`) — the panel offers writes only to a writer
+                    (disabled, not absent, while access loads), like every sibling here. */}
+                <KnowledgeSyncPanel orgId={orgId} collectionId={selected.collectionId} showWrites={showWrites} writesDisabled={writesDisabled} />
+                </details>
               ) : null}
-              {/* ADR 1101 D8 (`KS2UX-1`) — the panel offers writes only to a writer
-                  (disabled, not absent, while access loads), like every sibling here. */}
-              <KnowledgeSyncPanel orgId={orgId} collectionId={selected.collectionId} showWrites={showWrites} writesDisabled={writesDisabled} />
             </div>
           )}
         </div>

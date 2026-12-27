@@ -3,6 +3,8 @@ export const messages = {
   title: "Guías",
   lede: "Publica un método de campaña una vez, mira qué versión usa cada cliente y actualiza clientes con un plan que alguien aprueba.",
   loading: "Cargando…",
+  notEnabledTitle: "Las guías no están activadas",
+  notEnabledBody: "Pide a un administrador del espacio de trabajo que active las guías de campaña.",
   loadFailedTitle: "No se pudieron cargar tus guías",
   loadFailedBody: "No se cargó nada de lo de abajo. Es una lectura fallida, no una lista vacía.",
   retry: "Reintentar",

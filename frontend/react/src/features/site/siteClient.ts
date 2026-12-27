@@ -25,6 +25,9 @@ export interface PublicPage {
   title: string;
   sections: Section[];
   publishedVersion?: number;
+  /** ADR 1279 (BEH-09) — the page version whose sections this response carries (a
+   *  variant's stored version, else the live page's). Reported with heat. */
+  layoutVersion?: number;
   updatedAt: string;
   redirectedFrom?: string;
   /** ADR 0236 (D1) — present only when a running experiment assigned this

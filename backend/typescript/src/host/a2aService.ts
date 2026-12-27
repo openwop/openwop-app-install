@@ -38,6 +38,7 @@ import {
   upsertA2aTask,
   projectRunStatusToTaskState,
   isTerminalTaskState,
+  type A2aReadMode,
   type A2aTaskRecord,
 } from './a2aTaskStore.js';
 import type { A2a10ErrorName } from './a2aCodec10.js';
@@ -163,12 +164,14 @@ export async function submitMessageTask(
  * Without this, `GetTask` answers whatever the record was stamped with at the
  * last transition the A2A path happened to observe — which is correct only
  * while the run is not advancing, i.e. exactly when nobody is asking. Records
- * with no resolvable run (the 0.3-era `a2a:<agentId>` ids) are returned as
- * stored; the projection has nothing to read.
+ * with no resolvable run (the 0.3-era `a2a:<agentId>` ids), or whose run is in
+ * another tenant, are returned as stored; the projection has nothing to read.
  */
 export async function refreshTaskFromRun(deps: A2aServiceDeps, rec: A2aTaskRecord): Promise<A2aTaskRecord> {
   const run = await deps.storage.getRun(rec.runId);
-  if (!run) return rec;
+  // ADR 1045 D4 — only a run in the record's own tenant is projected, and its
+  // interrupts are not read before this check.
+  if (!run || run.tenantId !== rec.tenantId) return rec;
   const projected = projectRunStatusToTaskState(run.status, await openCredentialInterrupt(deps, run));
   if (projected.state === rec.state && (projected.interruptKind ?? undefined) === rec.interruptKind && projected.statusMessage === rec.statusMessage) return rec;
   return upsertA2aTask({
@@ -194,7 +197,7 @@ export async function readTask(
   deps: A2aServiceDeps,
   principal: A2aPrincipal,
   taskId: string,
-  mode: 'strict' | 'legacy',
+  mode: A2aReadMode,
 ): Promise<A2aTaskRecord | null> {
   const rec = await getA2aTaskFor(taskId, principal.tenantId, mode);
   if (!rec) return null;
@@ -214,7 +217,7 @@ export async function cancelTask(
   deps: A2aServiceDeps,
   principal: A2aPrincipal,
   taskId: string,
-  mode: 'strict' | 'legacy',
+  mode: A2aReadMode,
 ): Promise<A2aServiceResult<A2aTaskRecord>> {
   const rec = await getA2aTaskFor(taskId, principal.tenantId, mode);
   if (!rec) return fail('TASK_NOT_FOUND', `task not found: ${taskId}`);

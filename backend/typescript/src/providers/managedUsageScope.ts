@@ -32,6 +32,7 @@ const RESERVED_PREFIX = 'managed:';
  *   itself. Its row is already per-subject by construction; re-keying it would
  *   be churn with a migration attached, and would drag every personal tenant
  *   into the ADR 0464 erasure surface for no benefit (section 4).
+ *   (`default` counts here only while SAML does not put people in it.)
  * - multi-principal tenant WITH an acting subject goes to a per-subject bucket.
  * - multi-principal tenant WITHOUT one goes to the tenant. An absent subject is
  *   a PERMANENT legal state, not a gap to close: `chat-widget/publicGateway` is

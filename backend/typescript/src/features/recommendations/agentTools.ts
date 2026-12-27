@@ -75,7 +75,7 @@ function fromServiceError(e: unknown): { content: string; isError: true } {
 
 export function registerRecommendationsAgentTools(): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: RECOMMENDATIONS_RESOLVE_TOOL_ID,
@@ -126,7 +126,7 @@ export function registerRecommendationsAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: RECOMMENDATIONS_LIST_PLACEMENTS_TOOL_ID,
@@ -155,7 +155,7 @@ export function registerRecommendationsAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: RECOMMENDATIONS_CREATE_PLACEMENT_TOOL_ID,

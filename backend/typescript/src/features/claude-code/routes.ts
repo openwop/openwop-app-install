@@ -20,6 +20,7 @@ import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { requireFeatureEnabled, tenantOf } from '../featureRoute.js';
 import { clientIp } from '../../host/clientIp.js';
+import { refuseKeyFromWorkspaceSso } from '../../host/recentAuth.js';
 import { VENDOR_ROOT } from '../../middleware/protocolVersion.js';
 import { personalTenantOf } from '../../host/requestSubject.js';
 import { resolveCallerUser } from '../users/usersGuards.js';
@@ -143,6 +144,7 @@ export function registerClaudeCodeRoutes({ app }: RouteDeps): void {
 
   app.post(`${CLAUDE_CODE_BASE}/pair/requests/:userCode/approve`, wrap(async (req, res) => {
     const subject = await requireHuman(req);
+    refuseKeyFromWorkspaceSso(req); // ADR-1345: the device's key would outlive the connection
     // The personal board's two keys, exactly as `/kanban/boards/personal` derives
     // them (ADR 0003 canonical user; the session's personal tenant) — captured here
     // because the MCP tools that use them run with no request (ADR 0785 P3).

@@ -86,8 +86,39 @@ Mount the routes after `interrupts` and `approvals` in `registerAllRoutes.ts`. S
 
 - Listing is scoped to the caller's tenant and eligible orgs.
 - A review is visible only if the caller could view its source record.
+  For a run's interrupt that is the run read rule, plus the approvers the gate names (ADR 1121, correction of 2026-12-22).
 - A decision is accepted only if the caller could resolve the source record.
 - Non-visible review IDs return 404, not 403, to avoid existence leaks.
+
+> **CORRECTED 2026-12-23: the role a decision needs is stated in one place.** "A
+> decision is accepted only if the caller could resolve the source record" left each
+> kind to say what that takes. The rule is now one table,
+> `host/approvalDecideScope.ts`, read by both decide routes:
+>
+> - **In the shared step.** `castApprovalVote` asks, on every member vote, for the
+>   scope the kind names in the client the item belongs to, or in the workspace when it
+>   belongs to no client. A workspace admin decides for every client. It is asked on every
+>   host, whatever its settings.
+> - **Kinds with their own rule keep it.** `'owner'` in the table means the kind's
+>   eligibility check or handler decides. A kind's own check runs first, so separation
+>   of duties still gives its own reason. Separation of duties itself is unchanged.
+> - **At the door.** `/approvals/:id/claim`, `/approvals/:id/reject` and
+>   `/reviews/:id/actions/:action` share `requireApprovalRespond`
+>   (`approvals:respond`). It stands aside for approvers the row names, and for every
+>   kind marked `'owner'`, whose own check then decides. So a role that carries only one
+>   kind's right (a publisher, ADR 0942 D13) decides that kind, and a paired device's
+>   owner, a personal strategy's owner and the platform operator decide theirs. A key
+>   must still declare the scope. When it does not, and the check of a kind marked
+>   `'owner'` refuses it as well, it reads that kind's reason: a paired device's key
+>   can never answer its own prompt, whatever it declares (ADR 0785 D7).
+> - **A contact merge** also needs write access to both contacts, as proposing one does
+>   (ADR 1256 D2).
+> - **A new host kind does not compile** until its author fills in its row.
+>
+> Unchanged: a personal workspace whose owner has no member row, a workspace's own
+> configured key, and the wildcard operator. Quorum rows keep `evaluateQuorum`'s
+> per-vote check, which does not read the client of the item's workflow.
+> Witness: `adr0778-decide-authority.test.ts` § "ADR 0068 correction".
 - The action list is derived from the source-of-truth record after authorization.
 
 ## Phased plan

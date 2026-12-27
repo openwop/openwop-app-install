@@ -1334,6 +1334,54 @@ export const MIGRATIONS: Record<number, (db: Database) => void> = {
     // (ADR 1215 D9: a schema change adds a step to both ladders). Postgres mig
     // 61 drops `envelope_correlations`; SQLite already dropped it in mig 62.
   },
+  64: (db) => {
+    // ADR 1221 P2 — `host_ext_kv_ns_expires`, the class sweep's selection index
+    // (`kvExpiredPage` / `kvCountExpired`). Mirrors postgres mig 62, and is a
+    // full index for the same reason. IF NOT EXISTS, so a re-run is a no-op.
+    db.exec(`CREATE INDEX IF NOT EXISTS host_ext_kv_ns_expires ON host_ext_kv (ns, expires_at);`);
+  },
+  65: (db) => {
+    // Who registered a webhook (ADR 0755 correction 2026-12-23). NULLABLE WITH NO
+    // BACKFILL: nothing recorded it before, and NULL reads as "unknown", which the
+    // operations page shows to an admin. Mirrors postgres mig 63.
+    addColumnIfTableExists(db, 'webhooks', 'created_by', 'TEXT');
+  },
+  66: (db) => {
+    // ADR 1226 P5a — `idx_runs_completed`, for `listRunsCompletedBetween`.
+    // Mirrors postgres mig 64. IF NOT EXISTS, so a re-run is a no-op.
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_runs_completed ON runs (completed_at, run_id);`);
+  },
+  67: (db) => {
+    // ADR 1219 D3 (BLOB-10) — `media_bytes`. Mirrors postgres mig 65; raw bytes
+    // in a BLOB. IF NOT EXISTS, so a re-run is a no-op.
+    db.exec(`CREATE TABLE IF NOT EXISTS media_bytes (
+      tenant_id TEXT NOT NULL,
+      token TEXT NOT NULL,
+      content BLOB NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (tenant_id, token)
+    );`);
+  },
+  68: (db) => {
+    // MSG-2 — a routing rule names a workflow or an agent. Mirrors postgres mig 66.
+    // SQLite cannot add a CHECK in place, and a rebuild with one ABORTS the copy
+    // (and with it the boot) on any existing row that breaks it. Two triggers give
+    // Postgres's NOT VALID instead: inserts and updates are checked, existing rows
+    // are left alone. IF NOT EXISTS, so a re-run is a no-op; skipped when the table
+    // is absent (synthetic forward-pinned DBs in the migration unit tests). A later
+    // rebuild of this table must recreate them.
+    const t = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messaging_routing_rules'`).get();
+    if (!t) return;
+    db.exec(`
+      CREATE TRIGGER IF NOT EXISTS messaging_routing_rules_target_ins BEFORE INSERT ON messaging_routing_rules
+        WHEN NEW.workflow_id IS NULL AND NEW.agent_id IS NULL
+        BEGIN SELECT RAISE(ABORT, 'CHECK constraint failed: messaging_routing_rules_target'); END;
+      CREATE TRIGGER IF NOT EXISTS messaging_routing_rules_target_upd BEFORE UPDATE OF workflow_id, agent_id ON messaging_routing_rules
+        WHEN NEW.workflow_id IS NULL AND NEW.agent_id IS NULL
+        BEGIN SELECT RAISE(ABORT, 'CHECK constraint failed: messaging_routing_rules_target'); END;
+    `);
+  },
 };
 
 /** Highest defined migration — DERIVED from MIGRATIONS, never a hand-bumped cap

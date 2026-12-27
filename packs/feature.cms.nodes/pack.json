@@ -1,7 +1,7 @@
 {
   "name": "feature.cms.nodes",
-  "version": "1.7.0",
-  "description": "CMS feature node pack (write verbs C6) — workflow nodes over the `ctx.features.cms` surface shipped by the CMS feature. Reads: `get-page` (published page resolved for a target locale, exact → language-family → base) and `list-pages`. Generative: `translate-section` (sparse per-locale overlay via the run-scoped ctx.callAI). Governed writes: `create-draft-page` (ADR 0948 P1 — a DRAFT page whose id is derived from the run and node, never an input), `update-section-draft` (DRAFT-only section patch, sanitized like an editor save) and `submit-page` (the SAME approval-gate composition as the editor submit — a node can draft and submit but NEVER publish). Reads are role:action (outputs recorded; replay/fork read the recorded result). The four WRITERS are role:side-effect (ADR 0668 D5, ADR 0948 P1): `create-draft-page`, `update-section-draft` and `submit-page` mutate the pages store and are replay-SERVED; `translate-section` also writes and is additionally NON-DETERMINISTIC (it calls the model), so the generator holds it back from the served set as an ai-invocation-log and it re-executes on replay by design — RFC 0041 §B divergence injection depends on…",
+  "version": "1.11.0",
+  "description": "CMS feature node pack: workflow nodes over the `ctx.features.cms` surface. Reads (role:action, outputs recorded): `get-page` (published, resolved for a locale), `list-pages` (published), `get-draft-page` (raw sections) and `find-pages` (any status, by tag, age or translation state). Writers (role:side-effect, ADR 0668 D5 / ADR 0948 P1 / ADR 1369 D1): `create-draft-page`, `store-draft-pages`, `open-live-draft`, `add-section`, `update-section-draft`, `set-page-seo` and `submit-page` write drafts or queue the human review and are replay-SERVED. `translate-section` calls the model, so it is held back from the served set and re-executes on replay by design (RFC 0041 §B). A node can draft and submit but NEVER publish. A refusal is a node failure with the reason as its code. Full text: README.md.",
   "author": "OpenWOP App",
   "license": "Apache-2.0",
   "keywords": [
@@ -72,6 +72,142 @@
       "version": "1.0.0",
       "label": "CMS Create Draft Page",
       "description": "Creates a DRAFT CMS page (ADR 0948 P1 / ADR 0162) over ctx.features.cms.createDraftPage. Draft-only: it never publishes (submit-page queues the human review). The page id is derived from the run, the node and `key` (`page:<runId>:<nodeId>[:<key>]`), never an input, so a re-delivered call returns the same page and a replay fork is served the recorded output. Running the node again in the same run with a different title, or after the page was published, fails `run_page_exists`. Inputs: orgId, sections:[{type, data}] (type one of hero, richText, image, cta, columns, productGrid, form, pricing, entityList, entityDetail, comparison, faq, quotes, fields, video; sanitized like an editor save), title? (default \"Untitled campaign page\"), slug? (made unique in the org, e.g. `-2`), key? (separates pages drafted by one node in a loop; letters, digits, `-` and `_` only, others dropped). Output: { page: { pageId, slug, status, title } }.",
+      "category": "integration",
+      "role": "side-effect"
+    },
+    {
+      "typeId": "feature.cms.nodes.find-pages",
+      "version": "1.1.0",
+      "label": "CMS Find Pages",
+      "description": "Finds an org's CMS pages of any status (ADR 1369 D1), least recently edited first. Inputs: orgId, status? (draft, in_review, published or archived), tag?, notEditedInDays?, locale? with localeState? (missing, current, outdated or unknown), limit? (1 to 200, default 200). Output: { pages: [{ pageId, slug, title, status, updatedAt, tags, draftOf? }], pageIds, found, truncated } — `truncated` is true when more pages matched than were returned. No section bodies. Also visitsDownByPercent? (live pages with at least 100 visitors in the 28 days before last, and this much fewer in the last 28); given with notEditedInDays, either is enough. `visitsKnown` is false when visits were not kept that long.",
+      "category": "integration",
+      "role": "action"
+    },
+    {
+      "typeId": "feature.cms.nodes.open-live-draft",
+      "version": "1.0.0",
+      "label": "CMS Open Draft of Live Page",
+      "description": "Opens the separate draft of a published page (ADR 1356), or returns the one that is already open. The live page does not change. Inputs: orgId, pageId (the live page). Output: { pageId, draftOf, title, status, created } — `pageId` is the draft's, for the steps that follow. Fails `conflict` when the page is not live or is itself a draft.",
+      "category": "integration",
+      "role": "side-effect"
+    },
+    {
+      "typeId": "feature.cms.nodes.add-section",
+      "version": "1.0.0",
+      "label": "CMS Add Section (draft)",
+      "description": "Adds one section to a DRAFT page, checked and cleaned like an editor save. Inputs: orgId, pageId, type (a CMS section type), data, afterSectionId? (default: the end), key? (separates several sections added by one node). The section id comes from the run and the node, so a second delivery adds nothing. Output: { added, sectionId, pageId }. Fails with `not_found`, `section_not_found`, `page_full` or `validation_error`; never succeeds without the section being there.",
+      "category": "integration",
+      "role": "side-effect"
+    },
+    {
+      "typeId": "feature.cms.nodes.set-page-seo",
+      "version": "1.0.0",
+      "label": "CMS Set Page Search Settings (draft)",
+      "description": "Sets the search title and description of a DRAFT page. Inputs: orgId, pageId, title?, description? (at least one), replace? (default false: a value already there is kept). Output: { titleResult, descriptionResult }, each `set`, `kept` or `none`. Fails `conflict` on a page past draft and on the draft of a live page, because the live page keeps its own settings.",
+      "category": "integration",
+      "role": "side-effect"
+    },
+    {
+      "typeId": "feature.cms.nodes.create-release",
+      "version": "1.1.0",
+      "label": "CMS Create Release",
+      "description": "Starts a site release: several pages that are approved once and go live at the same moment. Inputs: orgId, name. Output: { releaseId, name, state, items, problems }. Its id comes from the run and the node, so a second delivery returns the same release. Fails `host_capability_disabled` when site releases are off. Optional changes, leftOut and checks (from apply-page-edits and run-page-checks) are shown to the reviewer.",
+      "category": "integration",
+      "role": "side-effect"
+    },
+    {
+      "typeId": "feature.cms.nodes.add-to-release",
+      "version": "1.0.0",
+      "label": "CMS Add Pages to Release",
+      "description": "Adds one page (`pageId`) or several (`pageIds`) to a draft release. Inputs: orgId, releaseId, pageId or pageIds, kind? (`page`: the draft changes of a live page; `new-page`; `unpublish`: take a live page down; left out, the first two are chosen from the page). Output: { releaseId, name, state, items, problems }. Fails `conflict` when a page is already in another open release.",
+      "category": "integration",
+      "role": "side-effect"
+    },
+    {
+      "typeId": "feature.cms.nodes.get-release",
+      "version": "1.0.0",
+      "label": "CMS Get Release",
+      "description": "Reads a release. Inputs: orgId, releaseId. Output: { release } with its state, its pages and what stops each one from going live, or null.",
+      "category": "integration",
+      "role": "action"
+    },
+    {
+      "typeId": "feature.cms.nodes.submit-release",
+      "version": "1.0.0",
+      "label": "CMS Submit Release for Review",
+      "description": "Sends a draft release for ONE human review of all its pages. Inputs: orgId, releaseId, at? (launch time, ISO 8601). Output: { releaseId, name, state, items, problems }. It never publishes: a human approves. Fails while a page has a problem.",
+      "category": "integration",
+      "role": "side-effect"
+    },
+    {
+      "typeId": "feature.cms.nodes.run-page-checks",
+      "version": "1.1.0",
+      "label": "CMS Run Page Checks",
+      "description": "Checks a page as it is now, before anyone publishes it: missing alt text, broken links, forms, search settings, translations. Inputs: orgId, pageId. Output: { pageId, version, clear, toFix, warnings, unknown, results: [{ id, level, key, values?, sectionId? }] }. `clear` is true only when nothing needs a fix and every check could be made. Fails `page_not_checked` when none could. With pageIds (a list) instead, the output is { pages: [{ pageId, clear, toFix, warnings, unknown }], clear }.",
+      "category": "integration",
+      "role": "action"
+    },
+    {
+      "typeId": "feature.cms.nodes.list-components",
+      "version": "1.0.0",
+      "label": "CMS List Components",
+      "description": "Lists the organization's published page components. Input: orgId. Output: { components: [{ ref, version, name, fields, variants, data }] }. Pass `data`, with your own words, to add-section with type `component`.",
+      "category": "integration",
+      "role": "action"
+    },
+    {
+      "typeId": "feature.cms.nodes.translate-page",
+      "version": "1.0.0",
+      "label": "CMS Translate Page",
+      "description": "Translates every section of a DRAFT page into several languages with AI. It stores nothing: wire `translations` and `failed` into store-translations. Inputs: orgId, pageId, locales (list), replace? (default false: a translation that is up to date, or that a person may have written, is left alone). Shared sections are left out. Output: { translations: [{ locale, sectionId, data }], kept, failed: [{ locale, sectionId?, reason }] }. One language failing does not stop the others. Fails when nothing could be translated.",
+      "category": "integration",
+      "role": "side-effect"
+    },
+    {
+      "typeId": "feature.cms.nodes.store-translations",
+      "version": "1.0.0",
+      "label": "CMS Store Translations (draft)",
+      "description": "Stores the output of translate-page on a DRAFT page, each under its language, through the same checks as an editor's save. Inputs: orgId, pageId, translations, failed? Output: { translated: [{ locale, sections }], failed, complete }; `failed` covers both steps. Fails when none could be stored.",
+      "category": "integration",
+      "role": "side-effect"
+    },
+    {
+      "typeId": "feature.cms.nodes.suggest-page-edits",
+      "version": "1.0.0",
+      "label": "CMS Suggest Page Edits",
+      "description": "Applies one instruction to each of several LIVE pages with AI, and says why for each. It stores nothing: wire `edits` and `leftOut` into apply-page-edits. Inputs: orgId, pageIds (list, at most 25), instruction. Shared sections are left out. Output: { edits: [{ pageId, title, version, reason, sections: [{ sectionId, data }] }], count, leftOut: [{ pageId, title, reason }] }. `count` is 0 when no page needs a change. Fails when no page could be answered.",
+      "category": "integration",
+      "role": "side-effect"
+    },
+    {
+      "typeId": "feature.cms.nodes.apply-page-edits",
+      "version": "1.0.0",
+      "label": "CMS Apply Page Edits",
+      "description": "Stores the output of suggest-page-edits, each page in the separate draft of its live page. No live page changes. A page whose draft somebody else opened, that is in a release, or that changed since, is left out with the reason. Inputs: orgId, edits, leftOut?. Output: { changes: [{ pageId, title, draftId, reason }], leftOut, pageIds, draftIds }. Fails when no page could be changed.",
+      "category": "integration",
+      "role": "side-effect"
+    },
+    {
+      "typeId": "feature.cms.nodes.outline-pages",
+      "version": "1.0.0",
+      "label": "CMS Outline Pages",
+      "description": "Plans a set of pages from a brief with AI, for a person to approve. It stores nothing. Inputs: orgId, brief, maxPages (default 3, at most 10). Output: { outline: [{ title, purpose, sections: [{ type, about }] }], count }.",
+      "category": "integration",
+      "role": "side-effect"
+    },
+    {
+      "typeId": "feature.cms.nodes.write-pages",
+      "version": "1.0.0",
+      "label": "CMS Write Pages",
+      "description": "Writes the text of each page of an approved outline with AI. It stores nothing: wire `pages` and `leftOut` into store-draft-pages. Inputs: orgId, brief, outline, buttonUrl (optional: where every button goes; the model never writes a link). Output: { pages: [{ key, title, purpose, description, sections }], count, leftOut: [{ pageId, title, reason }] }. Fails when no page could be written.",
+      "category": "integration",
+      "role": "side-effect"
+    },
+    {
+      "typeId": "feature.cms.nodes.store-draft-pages",
+      "version": "1.0.0",
+      "label": "CMS Store Draft Pages",
+      "description": "Stores the pages of write-pages as DRAFT pages. Nothing goes live. Page ids come from the run, so a second delivery makes no second page. Inputs: orgId, pages, leftOut. Output: { changes: [{ pageId, draftId, title, reason }], leftOut, pageIds }. Fails when no page could be stored.",
       "category": "integration",
       "role": "side-effect"
     }

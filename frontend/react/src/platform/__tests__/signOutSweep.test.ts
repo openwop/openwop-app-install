@@ -18,8 +18,10 @@ const SRC = join(import.meta.dirname, '..', '..');
 
 /** MEASURED 2026-11-27: non-test modules that call local/sessionStorage
  *  directly instead of through `platform/storage.ts`. Lower it when you move one
- *  behind the registry; NEVER raise it. */
-const DIRECT_STORAGE_MODULES_CEILING = 53;
+ *  behind the registry; NEVER raise it. 2026-12-22: 54 on main (media saved
+ *  filters and the team-ledger seen marker went direct); both moved behind the
+ *  registry, so 52. */
+const DIRECT_STORAGE_MODULES_CEILING = 52;
 
 beforeEach(() => { localStorage.clear(); sessionStorage.clear(); });
 afterEach(() => { localStorage.clear(); sessionStorage.clear(); vi.restoreAllMocks(); });

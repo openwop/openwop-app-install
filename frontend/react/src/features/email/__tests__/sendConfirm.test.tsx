@@ -233,10 +233,11 @@ describe('email — scheduled sends on the campaign row (ADR 1257, LIF-02)', () 
     renderPage();
     fireEvent.click(await screen.findByRole('button', { name: 'Schedule…' }));
     const input = await screen.findByLabelText(/send at/i);
-    fireEvent.change(input, { target: { value: '2027-01-05T09:30' } });
+    // The field refuses a past time, so a near date here breaks this test once that day has come.
+    fireEvent.change(input, { target: { value: '2099-01-05T09:30' } });
     fireEvent.click(screen.getByRole('button', { name: 'Schedule' }));
     expect(await screen.findByText('That did not work: the time must be at least 10 minutes from now')).toBeTruthy();
-    expect(sched.scheduleCampaign).toHaveBeenCalledWith('org:1', 'c1', new Date('2027-01-05T09:30').toISOString());
+    expect(sched.scheduleCampaign).toHaveBeenCalledWith('org:1', 'c1', new Date('2099-01-05T09:30').toISOString());
     fireEvent.click(screen.getByRole('button', { name: 'Schedule' }));
     await waitFor(() => expect(sched.scheduleCampaign).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(screen.queryByLabelText(/send at/i)).toBeNull());
@@ -253,10 +254,10 @@ describe('email — scheduled sends on the campaign row (ADR 1257, LIF-02)', () 
     expect(screen.getByText(/get it at this time in Asia\/Kolkata/)).toBeTruthy();
     const save = screen.getByRole('button', { name: 'Schedule' }) as HTMLButtonElement;
     expect(save.disabled, 'a date and a time are both needed').toBe(true);
-    fireEvent.change(screen.getByLabelText(/^Date/), { target: { value: '2027-01-05' } });
+    fireEvent.change(screen.getByLabelText(/^Date/), { target: { value: '2099-01-05' } });
     fireEvent.change(screen.getByLabelText(/^Time/), { target: { value: '09:00' } });
     fireEvent.click(save);
-    await waitFor(() => expect(sched.scheduleCampaign).toHaveBeenCalledWith('org:1', 'c1', { kind: 'recipient-local', localDate: '2027-01-05', localTime: '09:00' }));
+    await waitFor(() => expect(sched.scheduleCampaign).toHaveBeenCalledWith('org:1', 'c1', { kind: 'recipient-local', localDate: '2099-01-05', localTime: '09:00' }));
     expect(await screen.findByText(/That did not work: no recipient’s time zone is known/)).toBeTruthy();
   });
 

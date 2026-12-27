@@ -22,7 +22,8 @@ import { filterVisibleCrmRecords, type CrmVisibilityTarget } from '../../host/cr
 import type { User } from '../users/usersService.js';
 import type { Scope } from '../../host/accessControlService.js';
 import { crmMutated } from './emit.js';
-import { createContact, findContactByEmail, getContact, listContacts } from './contactsService.js';
+import { createContact, findContactByEmail, listContacts } from './contactsService.js';
+import { callerLinkValidators, contactRefCheck, contactViewerForRequest } from './contactVisibility.js';
 import {
   assertUnderCap,
   MAX_PER_ORG_ENTITIES,
@@ -30,7 +31,6 @@ import {
   deleteFieldDef,
   listContactFieldDefs,
   listFieldDefs,
-  makeLinkValidators,
   validateCustomFields,
   resolveContactCustomFields,
   ORG_CUSTOM_ENTITIES,
@@ -145,9 +145,9 @@ async function assertTaskIdVisible(ctx: Ctx, taskId: string): Promise<void> {
   if (t) await assertTaskVisible(ctx, t);
 }
 
-/** Link validators bound to this ctx's tenant/org (CRMGAP-11 — the shared
- *  `crmEntitiesService.makeLinkValidators`). */
-const linkValidators = (ctx: Ctx): LinkValidators => makeLinkValidators(ctx.tenantId, ctx.orgId);
+/** Link validators bound to this caller and org (CRMGAP-11; a contact must be one the
+ *  caller can see, ADR 1256 D2). */
+const linkValidators = (req: Request, ctx: Ctx): LinkValidators => callerLinkValidators(() => contactViewerForRequest(req), ctx.tenantId, ctx.orgId);
 
 function num(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
@@ -157,29 +157,28 @@ function num(value: unknown): number | undefined {
  *  existence is checked IN THE ORG (cross-org refs 404-equivalent → rejected);
  *  a tombstoned company is refused even though `getCompany` itself doesn't
  *  filter tombstones (that's a deliberate `listCompanies`-only behavior — see
- *  `crmEntitiesService.tombstoneCompany`'s doc comment). Contacts stay tenant-wide. */
-function refResolvers(ctx: Ctx): CustomFieldRefResolvers {
+ *  `crmEntitiesService.tombstoneCompany`'s doc comment). A contact must be one
+ *  the caller can see, in this row's client or in none (ADR 1256 D2). */
+function refResolvers(req: Request, ctx: Ctx): CustomFieldRefResolvers {
   return {
     company: async (id) => {
       const cmp = await getCompany(ctx.tenantId, ctx.orgId, id);
       return cmp !== null && !cmp.mergedInto;
     },
     deal: async (id) => (await getDeal(ctx.tenantId, ctx.orgId, id)) !== null,
-    contact: async (id) => {
-      const ct = await getContact(id);
-      return ct !== null && ct.tenantId === ctx.tenantId && !ct.mergedInto;
-    },
+    contact: contactRefCheck(() => contactViewerForRequest(req), ctx.tenantId, ctx.orgId),
   };
 }
 
 /** Validate a customFields map against the org's field defs (Phase 3). On create
  *  (`requireAll`) every required field must be present; on patch, absent ⇒ leave.
- *  `defs` (CRMGAP-6): a bulk caller (the import route) passes its ONE pre-loop
+ *  `opts.current`: the row's own values, on a patch.
+ *  `opts.defs` (CRMGAP-6): a bulk caller (the import route) passes its ONE pre-loop
  *  `listFieldDefs` fetch here instead of paying it again per row. */
-async function resolveCustomFields(ctx: Ctx, entityType: CustomEntity, raw: unknown, requireAll: boolean, defs?: FieldDef[]): Promise<Record<string, string | number | boolean> | undefined> {
+async function resolveCustomFields(req: Request, ctx: Ctx, entityType: CustomEntity, raw: unknown, requireAll: boolean, opts: { defs?: FieldDef[] | undefined; current?: Record<string, unknown> | undefined } = {}): Promise<Record<string, string | number | boolean> | undefined> {
   if (raw === undefined && !requireAll) return undefined;
   const provided = isFieldMap(raw) ? raw : {};
-  return validateCustomFields(ctx.tenantId, ctx.orgId, entityType, provided, { requireAll, ...(defs ? { defs } : {}), refResolvers: refResolvers(ctx) });
+  return validateCustomFields(ctx.tenantId, ctx.orgId, entityType, provided, { requireAll, ...(opts.defs ? { defs: opts.defs } : {}), current: opts.current, refResolvers: refResolvers(req, ctx) });
 }
 
 export function registerCrmOrgRoutes(deps: RouteDeps): void {
@@ -263,7 +262,7 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
     try {
       const ctx = await authorize(req, 'workspace:write');
       const body = (req.body ?? {}) as Record<string, unknown>;
-      const customFields = await resolveCustomFields(ctx, 'company', body.customFields, true);
+      const customFields = await resolveCustomFields(req, ctx, 'company', body.customFields, true);
       const company = await createCompany({
         tenantId: ctx.tenantId,
         orgId: ctx.orgId,
@@ -364,7 +363,7 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
       if ('size' in body) patch.size = body.size === null ? null : typeof body.size === 'number' ? body.size : undefined;
       if ('revenue' in body) patch.revenue = body.revenue === null ? null : typeof body.revenue === 'number' ? body.revenue : undefined;
       if (body.tags !== undefined) patch.tags = body.tags;
-      const cf = await resolveCustomFields(ctx, 'company', 'customFields' in body ? body.customFields : undefined, false);
+      const cf = await resolveCustomFields(req, ctx, 'company', 'customFields' in body ? body.customFields : undefined, false, { current: existing.customFields });
       if (cf !== undefined) patch.customFields = cf;
       const updated = await updateCompany(ctx.tenantId, ctx.orgId, req.params.companyId, patch, { actor: ctx.user.userId });
       if (!updated) throw new OpenwopError('not_found', 'Company not found.', 404, { companyId: req.params.companyId });
@@ -416,7 +415,7 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
       const body = (req.body ?? {}) as Record<string, unknown>;
       // Wave 2 — a new deal may link a companyId, but only one the caller can see.
       await assertLinkedVisible(ctx.tenantId, ctx.orgId, ctx.user.userId, { ...(optionalString(body.companyId) ? { companyId: String(body.companyId) } : {}) });
-      const customFields = await resolveCustomFields(ctx, 'deal', body.customFields, true);
+      const customFields = await resolveCustomFields(req, ctx, 'deal', body.customFields, true);
       const deal = await createDeal({
         tenantId: ctx.tenantId,
         orgId: ctx.orgId,
@@ -433,7 +432,7 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
         ...(customFields ? { customFields } : {}),
         createdBy: ctx.user.userId,
         actor: ctx.user.userId,
-        ...linkValidators(ctx),
+        ...linkValidators(req, ctx),
       });
       res.status(201).json(deal);
     } catch (err) {
@@ -486,12 +485,12 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
       if ('owner' in body) patch.owner = body.owner === null ? null : optionalString(body.owner) ?? null;
       if ('closeDate' in body) patch.closeDate = body.closeDate;
       if ('status' in body) patch.status = body.status;
-      const cf = await resolveCustomFields(ctx, 'deal', 'customFields' in body ? body.customFields : undefined, false);
+      const cf = await resolveCustomFields(req, ctx, 'deal', 'customFields' in body ? body.customFields : undefined, false, { current: existing.customFields });
       if (cf !== undefined) patch.customFields = cf;
       // ADR 0627 D2 — `updated` / `stage-changed` / `won|lost` are decided on the
       // LANDED row inside `updateDeal` (a re-PATCH of the same stage/status is
       // not a transition — this handler used to re-emit `won` on every PATCH).
-      const updated = await updateDeal(ctx.tenantId, ctx.orgId, req.params.dealId, patch, linkValidators(ctx), ctx.user.userId);
+      const updated = await updateDeal(ctx.tenantId, ctx.orgId, req.params.dealId, patch, linkValidators(req, ctx), ctx.user.userId);
       if (!updated) throw new OpenwopError('not_found', 'Deal not found.', 404, { dealId: req.params.dealId });
       res.json(updated);
     } catch (err) {
@@ -599,7 +598,7 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
         ...(optionalString(body.contactId) ? { contactId: String(body.contactId) } : {}),
         ...(optionalString(body.companyId) ? { companyId: String(body.companyId) } : {}),
         createdBy: ctx.user.userId,
-        validators: linkValidators(ctx),
+        validators: linkValidators(req, ctx),
       });
       res.status(201).json(task);
     } catch (err) {
@@ -682,7 +681,7 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
         ...(optionalString(body.contactId) ? { contactId: String(body.contactId) } : {}),
         ...(optionalString(body.companyId) ? { companyId: String(body.companyId) } : {}),
         createdBy: ctx.user.userId,
-        validators: linkValidators(ctx),
+        validators: linkValidators(req, ctx),
       });
       res.status(201).json(activity);
     } catch (err) {
@@ -818,7 +817,7 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
             // Honor the org's custom-field defs on import too (code-review #2) —
             // a row missing a required field becomes a per-row error, not a
             // silent bypass of the validation the direct create enforces.
-            const customFields = await resolveCustomFields(ctx, 'company', row.customFields, true, companyFieldDefs);
+            const customFields = await resolveCustomFields(req, ctx, 'company', row.customFields, true, { defs: companyFieldDefs });
             // ADR 0627 D2 — per-row SILENT; the ONE `imported` event below carries `count`.
             if (!dryRun) await createCompany({
               tenantId: ctx.tenantId, orgId: ctx.orgId, name: row.name, domain: row.domain, industry: row.industry, tags: row.tags,
@@ -829,7 +828,7 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
             if (typeof row.name !== 'string' || !row.name.trim()) { errors.push({ index: i, message: 'name is required' }); continue; }
             // Contact defs are tenant-scoped (ADR 0213 §2) — honor them on import
             // the same way the direct create/routes path does (code-review #2 precedent).
-            const customFields = await resolveContactCustomFields(ctx.tenantId, row.customFields, true, contactFieldDefs);
+            const customFields = await resolveContactCustomFields(ctx.tenantId, row.customFields, true, contactRefCheck(() => contactViewerForRequest(req), ctx.tenantId, ctx.orgId), { defs: contactFieldDefs });
             // ADR 0627 D2 — per-row SILENT (a 1000-row import must not start 1000
             // `route-new-lead` runs); the ONE `contact.imported` below carries `count`.
             if (dryRun) {

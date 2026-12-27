@@ -38,8 +38,9 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '../../ui/Button.js';
 import { Notice } from '../../ui/Notice.js';
 import { announce } from '../../ui/announce.js';
-import { recordChoice, replayOfferedFor } from './visitorConsent.js';
+import { advertisingOfferedFor, recordChoice, replayOfferedFor } from './visitorConsent.js';
 import { useVisitorConsent } from './useVisitorConsent.js';
+import { syncAdClick } from './adClick.js';
 import { PRIVACY_HREF } from '../../brand/privacyHref.js';
 import { BUILTIN_PRIVACY_PATH, CONSENT_CLEARANCE, CONSENT_FOOTER, PRIVACY_CHOICES_ANCHOR, type ConsentClearance, type ConsentFooterMode } from '../../brand/consentOptions.js';
 
@@ -52,6 +53,11 @@ import { BUILTIN_PRIVACY_PATH, CONSENT_CLEARANCE, CONSENT_FOOTER, PRIVACY_CHOICE
 export function VisitorConsentBanner({ orgId, privacyHref = PRIVACY_HREF, clearance = CONSENT_CLEARANCE, footer = CONSENT_FOOTER }: { orgId: string; privacyHref?: string | null; clearance?: ConsentClearance; footer?: ConsentFooterMode }): JSX.Element | null {
   const { t } = useTranslation('site');
   const { regime, choice } = useVisitorConsent(orgId);
+  // ADR 1289 D9 — on the app's own pages (the site runtime does this on custom
+  // domains): keep the ad click this address carries under an advertising yes, and
+  // delete what was kept on a refusal, on load and whenever the choice changes.
+  const adChoice = choice?.advertising;
+  useEffect(() => { if (orgId) syncAdClick(orgId); }, [orgId, regime, adChoice]);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -67,6 +73,11 @@ export function VisitorConsentBanner({ orgId, privacyHref = PRIVACY_HREF, cleara
   // that offers it. "Accept" never ticks it (Q2: always its own tick, in every region).
   const replayOffered = replayOfferedFor(orgId);
   const [replayTicked, setReplayTicked] = useState(false);
+  // ADR 1289 D2 — the same rules for advertising, only on a site that runs an ad tag.
+  const adsHintId = useId();
+  const adsBoxId = useId();
+  const adsOffered = advertisingOfferedFor(orgId);
+  const [adsTicked, setAdsTicked] = useState(false);
 
   // The footer control's container is created HERE, inside PublicShell's existing
   // footer, so the entry chunk (PublicShell) carries no slot of its own — the
@@ -89,7 +100,8 @@ export function VisitorConsentBanner({ orgId, privacyHref = PRIVACY_HREF, cleara
 
   // ADR 0951 — a site that offers recording asks a visitor who has not chosen yet,
   // in any regime: recording is explicit opt-in everywhere.
-  const asking = !choice && (regime === 'opt-in' || (replayOffered && regime === 'opt-out'));
+  // ADR 1289 — so does a site that runs an ad tag: advertising is explicit opt-in everywhere.
+  const asking = !choice && (regime === 'opt-in' || ((replayOffered || adsOffered) && regime === 'opt-out'));
   const shown = asking || open;
 
   // Keep the end of the page and any focused control clear of the pinned region.
@@ -153,12 +165,12 @@ export function VisitorConsentBanner({ orgId, privacyHref = PRIVACY_HREF, cleara
   // The lane is unavailable AND nothing was ever chosen: there is nothing to show.
   if (!orgId || ((regime === undefined || regime === null) && !choice)) return null;
 
-  const choose = async (analytics: boolean, replay?: boolean, saved?: string): Promise<void> => {
+  const choose = async (analytics: boolean, extra: { replay?: boolean; advertising?: boolean } = {}, saved?: string): Promise<void> => {
     if (busy) return; // `aria-disabled`, not `disabled`: a disabled button drops focus
     setBusy(true);
     setFailed(false);
     try {
-      await recordChoice(orgId, analytics, replay !== undefined ? { replay } : {});
+      await recordChoice(orgId, analytics, extra);
       setOpen(false);
       announce(saved ?? t(analytics ? 'consentSavedOn' : 'consentSavedOff'));
       const back = returnFocusRef.current;
@@ -182,6 +194,7 @@ export function VisitorConsentBanner({ orgId, privacyHref = PRIVACY_HREF, cleara
 
   const current = choice ? choice.analytics : regime === 'opt-out';
   const currentReplay = choice?.replay === true;
+  const currentAds = choice?.advertising === true;
   const changing = !asking;
   // While asking: Accept records analytics plus the recording tick as it stands;
   // Reject refuses both. While changing: the analytics button leaves the
@@ -191,7 +204,10 @@ export function VisitorConsentBanner({ orgId, privacyHref = PRIVACY_HREF, cleara
       key={String(analytics)}
       variant="secondary"
       aria-disabled={busy || undefined}
-      onClick={() => void choose(analytics, changing || !replayOffered ? undefined : analytics && replayTicked)}
+      onClick={() => void choose(analytics, changing ? {} : {
+        ...(replayOffered ? { replay: analytics && replayTicked } : {}),
+        ...(adsOffered ? { advertising: analytics && adsTicked } : {}),
+      })}
     >
       {t(analytics ? 'consentAccept' : 'consentReject')}
     </Button>
@@ -201,9 +217,19 @@ export function VisitorConsentBanner({ orgId, privacyHref = PRIVACY_HREF, cleara
       key="replay"
       variant="secondary"
       aria-disabled={busy || undefined}
-      onClick={() => void choose(current, !currentReplay, t(currentReplay ? 'consentReplaySavedOff' : 'consentReplaySavedOn'))}
+      onClick={() => void choose(current, { replay: !currentReplay }, t(currentReplay ? 'consentReplaySavedOff' : 'consentReplaySavedOn'))}
     >
       {t(currentReplay ? 'consentReplayTurnOff' : 'consentReplayTurnOn')}
+    </Button>
+  );
+  const adsButton = (
+    <Button
+      key="advertising"
+      variant="secondary"
+      aria-disabled={busy || undefined}
+      onClick={() => void choose(current, { advertising: !currentAds }, t(currentAds ? 'consentAdsSavedOff' : 'consentAdsSavedOn'))}
+    >
+      {t(currentAds ? 'consentAdsTurnOff' : 'consentAdsTurnOn')}
     </Button>
   );
   const region = shown ? (
@@ -232,9 +258,21 @@ export function VisitorConsentBanner({ orgId, privacyHref = PRIVACY_HREF, cleara
             </span>
           </div>
         ) : null}
+        {adsOffered && changing ? (
+          <p className="visitor-consent__state">{t(currentAds ? 'consentAdsStateOn' : 'consentAdsStateOff')}</p>
+        ) : null}
+        {adsOffered && !changing ? (
+          <div className="visitor-consent__replay">
+            <input id={adsBoxId} type="checkbox" checked={adsTicked} onChange={(e) => setAdsTicked(e.target.checked)} aria-describedby={adsHintId} />
+            <span>
+              <label htmlFor={adsBoxId} className="visitor-consent__replay-label">{t('consentAdsLabel')}</label>{' '}
+              <span id={adsHintId}>{t('consentAdsHint')}</span>
+            </span>
+          </div>
+        ) : null}
         {failed ? <Notice variant="error" announce={t('consentFailed')}>{t('consentFailed')}</Notice> : null}
         <div className="visitor-consent__actions">
-          {changing ? [choiceButton(!current), ...(replayOffered ? [replayButton] : [])] : [choiceButton(true), choiceButton(false)]}
+          {changing ? [choiceButton(!current), ...(replayOffered ? [replayButton] : []), ...(adsOffered ? [adsButton] : [])] : [choiceButton(true), choiceButton(false)]}
           {changing ? (
             <Button variant="quiet" className="visitor-consent__close" onClick={() => { setOpen(false); setFailed(false); footerBtnRef.current?.focus(); }}>{t('consentClose')}</Button>
           ) : null}

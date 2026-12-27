@@ -186,6 +186,8 @@ describe('public booking — a busy calendar is not a taken time (ADR 0402, 2026
   it('says to try again, and keeps the time and the details', async () => {
     await claimRefusedWith('calendar_busy');
     expect(await screen.findByText(/busy right now.*try again/i)).toBeTruthy();
+    // The confirmation email shows the time in the zone the visitor picked it in.
+    expect(claimSlot).toHaveBeenCalledWith('intro', expect.objectContaining({ inviteeTimezone: 'America/New_York' }));
     expect(screen.queryByText(/no longer available/i)).toBeNull();
     expect((screen.getByLabelText(/your name/i) as HTMLInputElement).value).toBe('Ada');
   });

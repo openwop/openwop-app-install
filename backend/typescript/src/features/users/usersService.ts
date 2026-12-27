@@ -20,8 +20,9 @@
  * disabled — historical replay must not break when identity changes.
  */
 
+import { isWorkspaceSsoPrincipal } from '../../host/auth/workspaceSsoPrincipal.js';
 import { declareCollection } from '../../host/dataCatalog.js';
-import { createHash } from 'node:crypto';
+import { durableUserIdFor, personalTenantForSubject } from '../../host/oidcSubjectHome.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { OpenwopError } from '../../types.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
@@ -46,7 +47,19 @@ export const USER_SOURCES: readonly UserSource[] = ['oidc', 'password', 'saml', 
  *  Review S1: provenance comes from the LANE that wrote the address, never from
  *  a request body's `source` — `createUser` takes it explicitly and defaults to
  *  `'self'` (fail-closed) when a caller omits it. */
-export type EmailProvenance = 'idp' | 'admin' | 'self';
+export type EmailProvenance = 'idp' | 'admin' | 'workspace-idp' | 'self';
+
+/** ADR-1345 D3 — the sources that VOUCH for an address. An allowlist: a source
+ *  nobody has judged (a new one, a corrupt one) vouches for nothing. The host's
+ *  own identity provider and a workspace admin do; the person (`self`) and a
+ *  workspace's own provider (`workspace-idp`) do not. */
+const VOUCHING_PROVENANCE: ReadonlySet<EmailProvenance> = new Set(['idp', 'admin']);
+
+/** ADR-1345 D3 — a person of a workspace's own provider never carries a vouched
+ *  address, whichever lane writes it: the admin who chose the provider would
+ *  otherwise vouch for the same claim by hand. */
+const provenanceFor = (principalId: string, claimed: EmailProvenance): EmailProvenance =>
+  claimed !== 'self' && isWorkspaceSsoPrincipal(principalId) ? 'workspace-idp' : claimed;
 
 /** Review S2 — a row with NO provenance reads as `'self'`, the fail-closed
  *  meaning. App migration 20 (`backfillEmailProvenance`) stamps every legacy
@@ -55,14 +68,14 @@ export type EmailProvenance = 'idp' | 'admin' | 'self';
 export const effectiveEmailProvenance = (u: Pick<User, 'emailProvenance'>): EmailProvenance => u.emailProvenance ?? 'self';
 
 /**
- * ADR 0833 D9 — is the row's email VOUCHED FOR (by the IdP or a workspace
- * admin), not merely self-asserted? The ONE predicate behind every "verified
+ * ADR 0833 D9 — is the row's email VOUCHED FOR (by the host's IdP or a workspace
+ * admin), not merely asserted by the person or by a workspace's own provider? The ONE predicate behind every "verified
  * email" decision: the invitation accept/decline gate and the profile's
  * `emailVerified` flag, which used to derive it from `source` instead — so an
  * OIDC user who typed someone else's address showed as verified.
  */
 export function isEmailVouched(u: Pick<User, 'email' | 'emailProvenance'>): boolean {
-  return Boolean(u.email) && effectiveEmailProvenance(u) !== 'self';
+  return Boolean(u.email) && VOUCHING_PROVENANCE.has(effectiveEmailProvenance(u));
 }
 
 export interface User {
@@ -267,6 +280,14 @@ export async function getUser(userId: string): Promise<User | null> {
   return store.get(userId);
 }
 
+/** ADR 1355 — the `oidc:` id on a person's OWN user row, when the row is filed in that
+ *  id's own home. Any other scheme, or a row filed elsewhere, pairs with nothing: the
+ *  same string can be a different person there. */
+export function ownOidcIdOf(user: User | null | undefined): string | undefined {
+  const id = user?.principalId;
+  return id?.startsWith('oidc:') && personalTenantForSubject(id) === user?.tenantId ? id : undefined;
+}
+
 /** Look a user up by the auth join key `(tenantId, principalId)`.
  *
  *  USERS-3: this is an AUTH HOT PATH (every `upsertFromPrincipal` — i.e. every
@@ -300,7 +321,7 @@ export async function getUserByPrincipal(tenantId: string, principalId: string):
  *  test, because a duplicated hash silently diverges the day this format changes
  *  — and it would diverge into a test that passes while proving nothing. */
 export function userIdFor(tenantId: string, principalId: string): string {
-  return `user:${createHash('sha256').update(`${tenantId}:${principalId}`).digest('hex').slice(0, 32)}`;
+  return durableUserIdFor(tenantId, principalId);
 }
 
 /**
@@ -342,7 +363,7 @@ export async function createUser(input: {
     updatedAt: now,
     ...(input.externalId ? { externalId: input.externalId } : {}),
     ...(input.idpEntityId ? { idpEntityId: input.idpEntityId } : {}),
-    ...(input.email ? { email: input.email, emailProvenance: input.emailProvenance ?? 'self' } : {}),
+    ...(input.email ? { email: input.email, emailProvenance: provenanceFor(input.principalId, input.emailProvenance ?? 'self') } : {}),
     ...(input.displayName ? { displayName: input.displayName } : {}),
   };
   await store.put(user);
@@ -380,15 +401,20 @@ export async function upsertFromPrincipal(input: {
   displayName?: string;
   groups?: string[];
   source?: UserSource;
+  /** ADR-1345 D3 — WHOSE provider asserted `email`, stated by the calling lane.
+   *  Omitted ⇒ `'idp'`, the host's own (every caller before ADR-1345). */
+  emailProvenance?: 'idp' | 'workspace-idp';
 }): Promise<User> {
+  // Every caller of THIS funnel is an identity-provider lane (see the
+  // `emailProvenance` docblock), so an email here is provider-asserted.
+  const provenance = provenanceFor(input.principalId, input.emailProvenance ?? 'idp');
   const existing = await getUserByPrincipal(input.tenantId, input.principalId);
   if (!existing) {
-    // Every caller of THIS funnel is an identity-provider lane (see the
-    // `emailProvenance` docblock), so an email here is IdP-asserted.
+    const { emailProvenance: _lane, ...rest } = input;
     return createUser({
-      ...input,
+      ...rest,
       source: input.source ?? 'oidc',
-      ...(input.email !== undefined ? { emailProvenance: 'idp' as const } : {}),
+      ...(input.email !== undefined ? { emailProvenance: provenance } : {}),
     });
   }
   // ADR 0833 D3 (review B3) — CAS, never a blind `put`: a login racing a
@@ -397,14 +423,14 @@ export async function upsertFromPrincipal(input: {
   const written = await swapUserRow(existing.userId, (row) => {
     // Nothing differs ⇒ no write (grade-code `USERS2-CD-3`): this runs on every
     // SSO login and shared-tenant `/me`, and a needless swap can contend.
-    if ((input.email === undefined || (row.email === input.email && row.emailProvenance === 'idp'))
+    if ((input.email === undefined || (row.email === input.email && row.emailProvenance === provenance))
       && (input.displayName === undefined || row.displayName === input.displayName)
       && (input.groups === undefined || JSON.stringify(row.groups) === JSON.stringify(input.groups))
       && (input.source === undefined || row.source === input.source)) return null;
     const next: User = { ...row };
     // ADR 0622 D7 — an email on this lane was asserted by the identity provider
     // (SAML ACS, SCIM re-provision, the OIDC/test-seam bind); never by the user.
-    if (input.email !== undefined) { next.email = input.email; next.emailProvenance = 'idp'; }
+    if (input.email !== undefined) { next.email = input.email; next.emailProvenance = provenance; }
     if (input.displayName !== undefined) next.displayName = input.displayName;
     if (input.groups !== undefined) next.groups = input.groups;
     if (input.source !== undefined) next.source = input.source;
@@ -438,7 +464,7 @@ export async function updateUser(
   if (patch.idpEntityId) next.idpEntityId = patch.idpEntityId;
   if (patch.email !== undefined) {
     if (patch.email === null || patch.email === '') { delete next.email; delete next.emailProvenance; }
-    else { next.email = patch.email; next.emailProvenance = patch.emailProvenance ?? 'admin'; }
+    else { next.email = patch.email; next.emailProvenance = provenanceFor(existing.principalId, patch.emailProvenance ?? 'admin'); }
   }
   if (patch.displayName !== undefined) {
     if (patch.displayName === null || patch.displayName === '') delete next.displayName;

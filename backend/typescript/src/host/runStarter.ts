@@ -84,6 +84,10 @@ export async function startWorkflowRun(
      *  Stamped onto the reserved `run.metadata.orgScopeSubject` after the strip;
      *  it narrows which orgs the run's surfaces may reach and grants nothing. */
     orgScopeSubject?: string;
+    /** ADR 1211 D5.1 — `orgScopeSubject` started THIS run by their own action (pressed
+     *  Run, approved it), so it may open the project files they can open. Never set it
+     *  for whoever set up a trigger or a schedule. */
+    orgScopeSubjectStartedRun?: true;
     /** ADR 0879 D7 (grade-code CH2CD-1) — the causing person's OWN personal tenant
      *  (`req.personalTenant`), stamped onto the reserved `run.metadata.personalTenant`
      *  after the strip. Read by req-less tenant gates for the implicit personal-owner
@@ -94,6 +98,11 @@ export async function startWorkflowRun(
      *  exemption it still holds (`forwardedPlanExemption`); stamped onto the
      *  reserved `run.metadata.planExempt` after the strip. Daemons never pass it. */
     planExempt?: true;
+    /** ADR 1108 D7 — for a run with NO actor: the operator's personal tenant, stamped
+     *  onto the reserved `run.metadata.planExemptPersonalTenant` only with `planExempt`.
+     *  The exemption's re-check reads it and nothing else does, so unlike
+     *  `personalTenant` it never makes the run pass a tenant gate as the owner. */
+    planExemptPersonalTenant?: string;
   },
 ): Promise<string | null> {
   const { storage, hostSuite } = deps;
@@ -123,6 +132,7 @@ export async function startWorkflowRun(
   const planSubject = launchPlanExemptSubject({
     tenantId: input.tenantId,
     ...(input.personalTenant ? { personalTenant: input.personalTenant } : {}),
+    ...(input.planExemptPersonalTenant ? { planExemptPersonalTenant: input.planExemptPersonalTenant } : {}),
     ...(input.planExempt === true ? { planExempt: true } : {}),
   });
   const wf = await resolveLaunchWorkflow(hostSuite.workflowCatalog, input.tenantId, input.workflowId, { launch: input.launch ?? 'published', ...(planSubject.planExempt ? { subject: planSubject } : {}) });
@@ -176,8 +186,10 @@ export async function startWorkflowRun(
       ...stripReservedRunMetadata(input.metadata),
       launchResolved: wf.launchResolved,
       ...(input.orgScopeSubject ? { orgScopeSubject: input.orgScopeSubject } : {}),
+      ...(input.orgScopeSubject && input.orgScopeSubjectStartedRun === true ? { orgScopeSubjectStartedRun: true } : {}),
       ...(input.personalTenant ? { personalTenant: input.personalTenant } : {}),
       ...(input.planExempt === true ? { planExempt: true } : {}),
+      ...(input.planExempt === true && input.planExemptPersonalTenant ? { planExemptPersonalTenant: input.planExemptPersonalTenant } : {}),
     },
     configurable: input.configurable ?? {},
     createdAt: now,

@@ -38,6 +38,7 @@ import { type Scope } from '../../host/accessControlService.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { getProject } from '../projects/projectsService.js';
 import { startWorkflowRun } from '../../host/runStarter.js';
+import { forwardedPlanExemption, planExemptScopeOfRequest } from '../../host/operatorPlanExemption.js';
 import { PODCASTS_GENERATE_ID, PODCASTS_INGEST_ID } from './generateWorkflow.js';
 import { episodeAccess, filterReadableEpisodes, generateTargetAccess, ingestTargetAccess, orgAllows, PODCASTS_AI_INGEST_TOGGLE } from './podcastsAccess.js';
 import { resolveMediaAsset } from '../../host/inMemorySurfaces.js';
@@ -186,7 +187,7 @@ export function registerPodcastsRoutes(deps: RouteDeps): void {
           runId,
           inputs: { episodeId: episode.id },
           metadata: { actingUserId, podcastEpisode: { episodeId: episode.id, notebookId: episode.notebookId } },
-          ...(req.personalTenant ? { personalTenant: req.personalTenant } : {}),
+          ...forwardedPlanExemption(planExemptScopeOfRequest(req, tenantOf(req))), // ADR 1108 (carries `personalTenant`)
         },
       );
     } finally {

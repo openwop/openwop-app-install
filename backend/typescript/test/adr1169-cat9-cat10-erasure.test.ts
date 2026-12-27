@@ -79,6 +79,27 @@ async function raw(ns: string): Promise<ReadonlyArray<{ key: string; value: stri
 }
 
 describe('ADR 1169/1170 CAT-10 — host config stores re-attribute the actor', () => {
+  it('webhooks: the registrant is erased, the webhook keeps delivering', async () => {
+    const T = uniq('t-hook'); const T2 = uniq('t-hook-other');
+    const hook = async (tenantId: string, createdBy?: string): Promise<string> => {
+      const subscriptionId = uniq('wh');
+      await hostExtStorage().insertWebhook({ subscriptionId, tenantId, url: 'https://hooks.example.com/in?k=v', events: ['run.completed'], secret: 'whsec-cat10', createdAt: new Date().toISOString(), ...(createdBy ? { createdBy } : {}) });
+      return subscriptionId;
+    };
+    const mine = await hook(T, SUBJECT); const rawKey = await hook(T, RAW); const bobs = await hook(T, BOB); const old = await hook(T); const elsewhere = await hook(T2, SUBJECT);
+
+    const section = (await exported(T, SUBJECT)).webhooks;
+    expect(section).toHaveLength(2);
+    expect(JSON.stringify(section)).not.toMatch(/whsec-cat10|hooks\.example\.com/);
+
+    await erase(T, SUBJECT);
+
+    const by = async (id: string): Promise<string | undefined> => (await hostExtStorage().getWebhook(id))?.createdBy;
+    expect(await Promise.all([mine, rawKey, bobs, old, elsewhere].map(by))).toEqual([ERASED, ERASED, BOB, undefined, SUBJECT]);
+    // The delivery fan-out still selects it.
+    expect((await hostExtStorage().listWebhooks({ tenantId: T, eventType: 'run.completed' })).map((w) => w.subscriptionId)).toContain(mine);
+  }, 60_000);
+
   it('agent tool allowlist, governance, custom domains, host-event bindings, headless AI default, A2A tasks', async () => {
     const T = uniq('t-cat10'); const T2 = uniq('t-cat10-other');
     await upsertAgentToolAllowlistOverride(T, 'agent-a', { toolAllowlist: [], note: `asked for by ${EMAIL}`, updatedBy: RAW });
@@ -138,8 +159,8 @@ describe('ADR 1169/1170 CAT-10 — host config stores re-attribute the actor', (
     await revokePack({ packName: packB, version: '1.0.0', by: BOB, reason: 'bob revoked' });
     await tombstonePack(packC, RAW);
     await setSiteConfig({ enabled: false }, SUBJECT);
-    await setActiveWorkspace(SUBJECT, T);
-    await setActiveWorkspace(BOB, T);
+    await setActiveWorkspace(SUBJECT, T, 'switch');
+    await setActiveWorkspace(BOB, T, 'switch');
 
     const before = await exported(T, SUBJECT);
     expect(before.packRevocations).toEqual([expect.objectContaining({ packName: packA, revokedBy: SUBJECT })]);
@@ -171,7 +192,7 @@ describe('ADR 1169/1170 CAT-10 — host config stores re-attribute the actor', (
     await tombstonePack(packT, admin);
     await setSiteConfig({ enabled: true }, admin);
     const carol = uniq('user:carol');
-    await setActiveWorkspace(carol, OPERATOR);
+    await setActiveWorkspace(carol, OPERATOR, 'switch');
 
     // Tenant A's admin names the operator and a member of another workspace.
     const fromA = await exported(A, admin);

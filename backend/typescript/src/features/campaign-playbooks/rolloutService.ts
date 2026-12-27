@@ -25,7 +25,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { assertOrgScope, hasDistinctScopeHolder } from '../../host/accessControlService.js';
-import { canonicalDecider } from '../../host/delegatedSubject.js';
+import { selfApprovalRefusal, selfApprovalVerdict } from '../../host/approvalSelfCheck.js';
+import type { DeciderIdentity } from '../../host/approvalIdentity.js';
 import { createPlaybookRolloutApprovalOnce, getApproval, registerPlaybookRolloutApprovalHandler, resolveApproval, type PendingApproval } from '../../host/approvalService.js';
 import { appendAudit } from '../../host/auditChainService.js';
 import { diffEntries, type ConfigEntryDiff } from '../../host/configDomains.js';
@@ -91,7 +92,7 @@ export interface PlaybookRollout {
 
 const rollouts = new DurableCollection<PlaybookRollout>('campaign-playbooks:rollout', (r) => r.key, undefined, (r) => r.tenantId);
 declareCollection('campaign-playbooks:rollout', { // ADR 1169 P2
-  owner: 'campaign-playbooks', description: 'A playbook version rollout: target plan and hash, status, approval, rings, halt state, per org target status and the requesting, deciding and applying users', tenantKey: 'indexed', pii: ['requestedBy', 'decidedBy', 'targets'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no delete path in code' },
+  owner: 'campaign-playbooks', description: 'A playbook version rollout: target plan and hash, status, approval, rings, halt state, per org target status and the requesting, deciding and applying users', tenantKey: 'indexed', pii: ['requestedBy', 'decidedBy', 'targets'], erasure: 'eraser', eraser: 'eraseCampaignPlaybooksSubject', retention: { kind: 'permanent', reason: 'no delete path in code' },
 });
 const rolloutKey = (tenantId: string, rolloutId: string): string => `${tenantId}::${rolloutId}`;
 export const rolloutApprovalIdOf = (tenantId: string, rolloutId: string): string =>
@@ -259,12 +260,13 @@ async function decideRollout(
   tenantId: string,
   approvalId: string,
   outcome: 'approved' | 'rejected',
-  opts: { decidedByUserId?: string; note?: string },
+  opts: { decider: DeciderIdentity | undefined; note?: string },
 ): Promise<{ approval: PendingApproval; changed: boolean } | null> {
   const approval = await getApproval(approvalId);
   if (!approval || approval.tenantId !== tenantId || approval.kind !== 'playbook-rollout') return null;
-  const decidedBy = opts.decidedByUserId;
-  if (!decidedBy) throw new OpenwopError('forbidden_scope', 'A signed-in member is required to decide an approval.', 403, {});
+  const decider = opts.decider;
+  const decidedBy = decider?.ref;
+  if (!decider || !decidedBy) throw new OpenwopError('forbidden_scope', 'A signed-in member is required to decide an approval.', 403, {});
   if (!(await isAgencyAdminUser(tenantId, decidedBy))) {
     throw new OpenwopError('forbidden_scope', 'Only an agency admin can decide a playbook rollout.', 403, { requiredScope: 'host:members:manage' });
   }
@@ -275,12 +277,11 @@ async function decideRollout(
   }
   if (outcome === 'approved' && approval.status === 'pending') {
     // Separation of duties: the requester may not approve while another agency admin can.
-    const requester = await canonicalDecider(tenantId, rollout.requestedBy);
-    const decider = await canonicalDecider(tenantId, decidedBy);
-    if ((!requester || !decider || requester === decider)
-      && await hasDistinctScopeHolder(tenantId, 'host:members:manage', requester ?? rollout.requestedBy, { orgId: tenantId })) {
-      throw new OpenwopError('forbidden', 'You requested this rollout, so another agency admin has to approve it.', 403, { reason: 'separation-of-duties' });
-    }
+    const verdict = await selfApprovalVerdict({
+      tenantId, approvalId, decider, submitters: [rollout.requestedBy], logTag: 'playbook_rollout',
+      otherApproverExists: (self, exclude) => hasDistinctScopeHolder(tenantId, 'host:members:manage', self, { orgId: tenantId, alsoExclude: exclude }),
+    });
+    if (verdict !== 'allowed') throw selfApprovalRefusal(verdict, 'You requested this rollout, so another agency admin has to approve it.');
     // Approve what you saw: the plan must still hash the same.
     const now = await planRollout(tenantId, rollout.playbookId, rollout.toVersion, rollout.plan.map((t) => t.orgId)).catch(() => null);
     if (!now || now.planHash !== rollout.planHash) {

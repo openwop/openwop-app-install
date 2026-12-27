@@ -142,6 +142,15 @@ interface TurnAttribution {
 - **No wire change.** RFC 0109 `agent.model` is untouched, and this store is never served on a
   run or turn read.
 
+> **ADDED 2026-12-23 (#7474):** the exchange also writes one host event before the reply's turn,
+> `openwop-app.conversation.model-served` `{conversationId, provider, model, servedModel, speakerId?}`.
+> `model` is what this host asked for; `servedModel` is the id the PROVIDER's answer named (Gemini
+> `modelVersion`, OpenAI `model`, Anthropic `message.model`), kept only when it has the shape of a
+> model id. The receipt under the reply reads it. It is best-effort: absent when the provider named
+> none, and never written for the managed tier, whose model is not exposed. It is not part of this
+> store, which still records what was asked for, nor of a recorded provider result, so a replay is
+> unchanged.
+
 ### D2 — A rating is attributed by the server when it is recorded, and only then
 
 `POST …/chat/messages/:messageId/feedback` keeps its contract: a visibility-gated, per-user rating

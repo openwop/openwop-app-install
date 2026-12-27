@@ -40,6 +40,8 @@ import { processScheduledSends, isScheduledSendSweepRunning, runScheduledSend } 
 import { dueIndex, eraseScheduleSubject, getSchedule, recipientDueAt, recordTestSend, scheduleCampaign, scheduleReadiness, schedules } from '../src/features/email/scheduledSends.js';
 import { zonedWallTimeToInstant } from '../src/host/localClock.js';
 import { buildFeatureSurfaces } from '../src/host/featureSurfaces.js';
+import { createAgentToolProvider } from '../src/host/agentToolProvider.js';
+import { EMAIL_SCHEDULE_TOOL_ID } from '../src/features/email/agentTools.js';
 
 let BASE = '';
 let closeApp: () => Promise<void>;
@@ -806,6 +808,44 @@ describe('ADR 1257 — scheduled sends', () => {
     expect(out).toMatchObject({ schedule: { kind: 'recipient-local', localDate: D, localTime: '09:00', at: new Date(utc(D, '00:00')).toISOString() } });
     await processScheduledSends(utc(D, '00:00') + 1_000);
     expect(who(t.delivered)).toEqual(['a', 'b', 'tok']);
+  });
+
+  /*
+   * ADR 1257 (user decision 2026-12-20) — the copywriter's `openwop:email.schedule` chat tool
+   * IS the surface above: the route's org + write predicate, then `schedule` with the acting
+   * person. Without a person it refuses before anything is scheduled, even on a campaign that
+   * is otherwise ready, so a missing actor can never be filled in with someone else.
+   */
+  it('chat tool: openwop:email.schedule schedules through the same surface, as the acting person only', async () => {
+    const t = await ready();
+    const at = later(30);
+    const input = { orgId: t.orgId, campaignId: t.campaignId, at };
+    const call = async (actingUserId?: string, extra: Record<string, unknown> = {}) => {
+      const r = await createAgentToolProvider({ tenantId: t.tenantId, runId: `run-${n++}`, ...(actingUserId ? { actingUserId } : {}) }).executeTool({ name: EMAIL_SCHEDULE_TOOL_ID, input: { ...input, ...extra } });
+      return { isError: r.isError === true, body: JSON.parse(r.content) as Record<string, unknown> };
+    };
+    // No person on the turn: refused as such, and nothing is scheduled (the admin's test send is on record).
+    const none = await call();
+    expect(none).toMatchObject({ isError: true, body: { error: 'acting_user_required' } });
+    expect(await getSchedule(t.tenantId, t.orgId, t.campaignId)).toBeNull();
+    // A viewer, even with a test send of their own, is stopped by the route's write predicate.
+    const viewer = client(); const viewerId = await signup(viewer, t.tenantId);
+    const acl = await import('../src/host/accessControlService.js');
+    await acl.createMember({ tenantId: t.tenantId, orgId: t.orgId, displayName: 'V', subject: viewerId, roles: ['viewer'] });
+    await recordTestSend(t.tenantId, t.orgId, t.campaignId, viewerId);
+    expect(await call(viewerId)).toMatchObject({ isError: true, body: { error: 'forbidden' } });
+    // The surface's own guards: the editor has not test-sent this version; too soon is refused.
+    expect((await call(t.editorId)).body).toMatchObject({ error: 'test_send_required' });
+    expect((await call(t.adminId, { at: later(5) })).body).toMatchObject({ error: 'schedule_too_soon' });
+    expect(await getSchedule(t.tenantId, t.orgId, t.campaignId)).toBeNull();
+    // The acting admin schedules it; the same call again converges.
+    const ok = await call(t.adminId);
+    expect(ok.isError, JSON.stringify(ok.body)).toBe(false);
+    expect(ok.body).toMatchObject({ campaignId: t.campaignId, schedule: { state: 'scheduled', kind: 'at', at } });
+    expect(await call(t.adminId)).toMatchObject({ isError: false, body: { existing: true } });
+    expect((await getSchedule(t.tenantId, t.orgId, t.campaignId))?.scheduledBy).toBe(t.adminId);
+    await processScheduledSends(Date.parse(at) + 1_000);
+    expect([...new Set(t.actors)], 'the acting person’s own connection').toEqual([t.adminId]);
   });
 
   it('recipient-local: the earliest recipient’s time must still be 10 minutes away; a provider failure holds it as for a set time', async () => {

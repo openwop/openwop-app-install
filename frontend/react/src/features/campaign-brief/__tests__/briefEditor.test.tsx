@@ -37,6 +37,8 @@ const createPersona = vi.fn<typeof C.createPersona>();
 const getBriefSeeds = vi.fn<typeof C.getBriefSeeds>();
 const startBriefSeeds = vi.fn<typeof C.startBriefSeeds>();
 const applyBriefSeeds = vi.fn<typeof C.applyBriefSeeds>();
+const putKernel = vi.fn<typeof C.putKernel>();
+const findCampaignForBrief = vi.fn<typeof C.findCampaignForBrief>();
 
 vi.mock('../../kb/kbClient.js', () => ({ listCollections: vi.fn(async () => []) }));
 vi.mock('../campaignBriefClient.js', async (orig) => {
@@ -53,11 +55,12 @@ vi.mock('../campaignBriefClient.js', async (orig) => {
     saveBriefDraft: (...a: Parameters<typeof C.saveBriefDraft>) => saveBriefDraft(...a),
     discardBriefDraft: (...a: Parameters<typeof C.discardBriefDraft>) => discardBriefDraft(...a),
     createPersona: (...a: Parameters<typeof C.createPersona>) => createPersona(...a),
+    putKernel: (...a: Parameters<typeof C.putKernel>) => putKernel(...a),
     validateBriefById: (...a: Parameters<typeof C.validateBriefById>) => validateBriefById(...a),
     listPersonas: vi.fn(async () => []),
     listOrgs: vi.fn(async () => [{ orgId: 'org-1', name: 'Acme' }]),
     listBrands: vi.fn(async () => []),
-    findCampaignForBrief: vi.fn(async () => null),
+    findCampaignForBrief: (...a: Parameters<typeof C.findCampaignForBrief>) => findCampaignForBrief(...a),
     getPendingKernelRun: vi.fn(async () => null),
     deleteBrief: vi.fn(async () => {}),
     duplicateBrief: vi.fn(async () => { throw new Error('duplicate not exercised here'); }),
@@ -69,6 +72,8 @@ vi.mock('../../../chat/EmbeddedChatPanel.js', () => ({
   EmbeddedChatPanel: ({ agentId }: { agentId: string }) => <div data-testid="embedded-chat">{agentId}</div>,
 }));
 
+import { announce, currentAnnouncements } from '../../../ui/announce.js';
+import { toast } from '../../../ui/toast.js';
 import { CampaignBriefPage } from '../CampaignBriefPage.js';
 import { BRIEF_STRATEGIST_AGENT } from '../campaignBriefClient.js';
 import { BriefStepEditor } from '../BriefStepEditor.js';
@@ -99,12 +104,13 @@ const objective = (): HTMLTextAreaElement => screen.getByLabelText('Objective') 
 beforeEach(() => {
   listBriefs.mockReset(); getBrief.mockReset(); validateBriefById.mockReset(); updateBrief.mockReset();
   validateBriefById.mockResolvedValue({ valid: true, issues: [], enabledChannels: [] } as unknown as Awaited<ReturnType<typeof C.validateBriefById>>);
-  saveBriefDraft.mockReset(); discardBriefDraft.mockReset(); createPersona.mockReset();
+  saveBriefDraft.mockReset(); discardBriefDraft.mockReset(); createPersona.mockReset(); putKernel.mockReset();
   saveBriefDraft.mockImplementation(async (id, fields) => ({ ...CONFIRMED, id, draft: { fields: fields as NonNullable<CampaignBrief['draft']>['fields'], baseVersion: 1, savedAt: SAVED_AT } }));
   updateBrief.mockImplementation(async (_id, patch) => { const { draft: _d, ...rest } = patch; return { ...BRIEF, ...(rest as unknown as Partial<CampaignBrief>) }; });
   discardBriefDraft.mockResolvedValue(BRIEF);
   getBriefSeeds.mockReset(); startBriefSeeds.mockReset(); applyBriefSeeds.mockReset();
   getBriefSeeds.mockResolvedValue({ lastRun: null, version: 1 });
+  findCampaignForBrief.mockReset(); findCampaignForBrief.mockResolvedValue(null);
 });
 afterEach(cleanup);
 
@@ -361,5 +367,154 @@ describe('Start from a source (ADR 1272)', () => {
     fireEvent.change(screen.getByLabelText('Web address'), { target: { value: 'https://bakery.example/about' } });
     fireEvent.click(start);
     await waitFor(() => expect(startBriefSeeds).toHaveBeenCalledWith('brief-1', { url: 'https://bakery.example/about' }));
+  });
+
+  it.each([
+    ['is seen running, then fails', ['running', 'failed'], 'Reading the source failed. No proposals were made. raw'],
+    ['has failed by the first refresh', ['failed'], 'Reading the source failed. No proposals were made. raw'],
+    ['is cancelled', ['running', 'cancelled'], 'Reading the source was stopped. No proposals were made.'],
+    ['finishes', ['running', 'completed'], 'The source was read. The proposals are below.'],
+  ])('a read that %s: the off-screen status says so, once, instead of "Reading the source"', async (_name, statuses, text) => {
+    const run = (status: string) => ({ version: 1, lastRun: { runId: 'r-4', status, createdAt: '2026-12-23T10:00:00.000Z', ...(status === 'failed' ? { error: { code: 'generation_failed', message: 'raw' } } : {}) } });
+    getBriefSeeds.mockResolvedValueOnce({ version: 1, lastRun: null });
+    for (const status of statuses.slice(0, -1)) getBriefSeeds.mockResolvedValueOnce(run(status));
+    getBriefSeeds.mockResolvedValue(run(statuses[statuses.length - 1]!));
+    announce(''); // nothing left from another test
+    const said: string[] = [];
+    startBriefSeeds.mockResolvedValue({ runId: 'r-4', reused: false });
+    vi.mocked(toast.success).mockImplementationOnce((m) => { said.push(m); announce(m); return 0; }); // what the real toast does
+    await openBrief(BRIEF);
+    fireEvent.change(await screen.findByLabelText('Web address'), { target: { value: 'https://bakery.example/about' } });
+    fireEvent.click(screen.getByRole('button', { name: /Read and propose/ }));
+    await waitFor(() => expect(currentAnnouncements().polite).toContain(text), { timeout: 8_000 });
+    expect(screen.getByText('Last read').closest('[aria-live]'), 'said a second time').toBeNull();
+    expect(said.join()).toContain('Reading the source. Proposals appear here');
+  }, 12_000);
+
+  it.each([
+    ['provider_timed_out', 'Google', 'Google is not answering right now. Try again in a few minutes.'],
+    ['provider_unavailable', 'Google', 'Google is not answering right now. Try again in a few minutes.'],
+    ['provider_unavailable', undefined, 'The AI provider is not answering right now. Try again in a few minutes.'],
+  ])('a read the provider failed (%s, named %s) says who is not answering', async (code, provider, text) => {
+    getBriefSeeds.mockResolvedValue({ version: 1, lastRun: { runId: 'r-6', status: 'failed', createdAt: '2026-12-23T10:00:00.000Z', error: { code, message: 'Provider 5xx.', ...(provider ? { provider } : {}) } } });
+    await openBrief(BRIEF);
+    expect(await screen.findByText(text)).toBeTruthy();
+    expect(screen.queryByText('Provider 5xx.')).toBeNull();
+  });
+
+  it('a failure from an earlier visit is not announced', async () => {
+    getBriefSeeds.mockResolvedValue({ version: 1, lastRun: { runId: 'r-5', status: 'failed', createdAt: '2026-12-22T10:00:00.000Z', error: { code: 'generation_failed', message: 'An earlier failure' } } });
+    const before = currentAnnouncements().polite;
+    await openBrief(BRIEF);
+    await screen.findByText('An earlier failure');
+    expect(currentAnnouncements().polite).toBe(before);
+  });
+});
+
+// CMP-06 (ADR 1274 D2) — the messaging kernel written by hand: it is sent with the
+// brief version and the kernel the person started from, a conflict keeps what was
+// typed, and the fields every channel needs must be filled before it can be saved.
+describe('BriefEditor — the messaging kernel edited by hand (CMP-06)', () => {
+  const field = (name: string | RegExp): HTMLInputElement => screen.getByLabelText(name) as HTMLInputElement;
+
+  it('sends the edit with the version and the kernel it began from; empty objection pairs are dropped', async () => {
+    putKernel.mockImplementation(async () => ({ ...CONFIRMED, kernel: { ...KERNEL, headline: 'Ice cold, all day.' } }));
+    await openBrief(CONFIRMED);
+    fireEvent.click(screen.getByRole('button', { name: /^edit$/i }));
+    expect(field('Headline').value).toBe('Cold water all day.');
+    fireEvent.change(field('Headline'), { target: { value: '  Ice cold, all day. ' } });
+    fireEvent.click(screen.getByRole('button', { name: /add an objection/i }));
+    fireEvent.change(field('Objection 1'), { target: { value: 'Too heavy' } });
+    fireEvent.change(field('Response to objection 1'), { target: { value: 'It weighs 300 g.' } });
+    fireEvent.click(screen.getByRole('button', { name: /add an objection/i }));
+    fireEvent.change(field('Objection 2'), { target: { value: 'No answer given' } });
+    fireEvent.click(screen.getByRole('button', { name: /save core message/i }));
+    await waitFor(() => expect(putKernel).toHaveBeenCalledTimes(1));
+    const [id, body] = putKernel.mock.calls[0]!;
+    expect(id).toBe('brief-1');
+    expect(body).toEqual({
+      kernel: { headline: 'Ice cold, all day.', supportingStatement: 'One bottle.', proofPoints: ['24 h cold'], primaryCta: 'Learn more', secondaryCta: '', tone: 'plain',
+        objections: [{ objection: 'Too heavy', response: 'It weighs 300 g.' }] },
+      expectedVersion: 1, expectedKernelAt: KERNEL.generatedAt,
+    });
+    await waitFor(() => expect(screen.queryByRole('button', { name: /save core message/i })).toBeNull());
+  });
+
+  it('a 409 from the route is said on screen as a conflict, and the typed text stays in the form', async () => {
+    // The REAL client call, against the route's 409: its mapping to a conflict is part of this.
+    const real = await vi.importActual<typeof C>('../campaignBriefClient.js');
+    putKernel.mockImplementation(real.putKernel);
+    await openBrief(CONFIRMED);
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ code: 'conflict', message: 'The brief changed.' }), { status: 409, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      fireEvent.click(screen.getByRole('button', { name: /^edit$/i }));
+      fireEvent.change(field('Headline'), { target: { value: 'Mine' } });
+      fireEvent.click(screen.getByRole('button', { name: /save core message/i }));
+      expect(await screen.findByText(/changed while you were editing/i)).toBeTruthy();
+      expect(field('Headline').value).toBe('Mine');
+      const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+      expect(url).toMatch(/\/briefs\/brief-1\/kernel$/);
+      expect(init.method).toBe('PUT');
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('any other refusal is a plain failure, not a conflict', async () => {
+    putKernel.mockRejectedValue(new Error('boom'));
+    await openBrief(CONFIRMED);
+    fireEvent.click(screen.getByRole('button', { name: /^edit$/i }));
+    fireEvent.click(screen.getByRole('button', { name: /save core message/i }));
+    expect(await screen.findByText(/could not be saved/i)).toBeTruthy();
+    expect(screen.queryByText(/changed while you were editing/i)).toBeNull();
+  });
+
+  it('a required field left empty blocks the save and is named', async () => {
+    await openBrief(CONFIRMED);
+    fireEvent.click(screen.getByRole('button', { name: /^edit$/i }));
+    fireEvent.change(field('Headline'), { target: { value: '  ' } });
+    fireEvent.change(field('Core message proof points'), { target: { value: '\n' } });
+    expect((screen.getByRole('button', { name: /save core message/i }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText('Still needed: Headline, Core message proof points.')).toBeTruthy();
+  });
+
+  it('shows the objections and says a hand-written kernel was written by hand', async () => {
+    await openBrief({ ...CONFIRMED, kernel: { ...KERNEL, editedBy: 'u-1', objections: [{ objection: 'Too heavy', response: 'It weighs 300 g.' }] } });
+    expect(screen.getByText('Too heavy')).toBeTruthy();
+    expect(screen.getByText('It weighs 300 g.')).toBeTruthy();
+    expect(screen.getByText(/written by hand/i)).toBeTruthy();
+  });
+
+  it('with no kernel yet, one can be written from scratch (expectedKernelAt null)', async () => {
+    putKernel.mockImplementation(async () => CONFIRMED);
+    await openBrief(BRIEF);
+    fireEvent.click(screen.getByRole('button', { name: /write it yourself/i }));
+    fireEvent.change(field('Headline'), { target: { value: 'H' } });
+    fireEvent.change(field('Supporting statement'), { target: { value: 'S' } });
+    fireEvent.change(field('Core message proof points'), { target: { value: 'P1\nP2' } });
+    fireEvent.change(field('CTA'), { target: { value: 'Buy' } });
+    fireEvent.change(field('Tone'), { target: { value: 'warm' } });
+    fireEvent.click(screen.getByRole('button', { name: /save core message/i }));
+    await waitFor(() => expect(putKernel).toHaveBeenCalledTimes(1));
+    expect(putKernel.mock.calls[0]![1]).toMatchObject({ kernel: { proofPoints: ['P1', 'P2'], objections: [] }, expectedVersion: 1, expectedKernelAt: null });
+  });
+});
+
+// Found on the 2026-12-22 production walk: since ADR 0941 every brief has a
+// DRAFT campaign from ignition, so the chip said "Finalized" on a campaign that
+// never was. It claims Finalized only when the campaign has `finalizedAt`.
+describe('BriefEditor — the linked-campaign chip says Finalized only when it is', () => {
+  it('a draft campaign shows a neutral chip, still linking to the campaign', async () => {
+    findCampaignForBrief.mockResolvedValue({ id: 'camp-1', name: 'Spring launch', finalized: false });
+    await openBrief(BRIEF);
+    const chip = await screen.findByRole('link', { name: 'Campaign → Spring launch' });
+    expect(chip.getAttribute('href')).toBe('/campaign-studio/campaigns/camp-1');
+    expect(screen.queryByText(/Finalized →/)).toBeNull();
+  });
+
+  it('a finalized campaign shows Finalized', async () => {
+    findCampaignForBrief.mockResolvedValue({ id: 'camp-1', name: 'Spring launch', finalized: true });
+    await openBrief(CONFIRMED);
+    const chip = await screen.findByRole('link', { name: 'Finalized → Spring launch' });
+    expect(chip.getAttribute('href')).toBe('/campaign-studio/campaigns/camp-1');
   });
 });

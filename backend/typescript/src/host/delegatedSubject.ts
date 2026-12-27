@@ -42,6 +42,12 @@ export function registerDelegationLookup(fn: DelegationLookup): void {
   lookup = fn;
 }
 
+/** Test-only (ADR 1237 P2): the registered lookup, so a warm worker can put back
+ *  the real one (apiKeyService registers it at import) after a file replaced it. */
+export function __delegationLookupForTests(): DelegationLookup | undefined {
+  return lookup;
+}
+
 export function isDelegatedSubject(subject: string | undefined): subject is string {
   return typeof subject === 'string' && subject.startsWith(DELEGATED_SUBJECT_PREFIX);
 }
@@ -75,6 +81,32 @@ export async function canonicalDecider(tenantId: string, subject: string): Promi
   if (!isDelegatedSubject(subject)) return subject;
   const d = await delegationOf(subject);
   return d && d.tenantId === tenantId ? d.issuer : null;
+}
+
+/**
+ * ADR 1355 — who issued a key named on a STORED row, for the refuse direction only.
+ * Unlike {@link canonicalDecider} it still answers for a revoked or expired key: a
+ * key that no longer works did not stop being its issuer's, and a row it submitted
+ * must stay decidable by someone else. It grants nothing. `null` when the record is
+ * gone, is another tenant's, or was issued by a key.
+ */
+export type KeyIssuerLookup = (id: string) => Promise<{ issuer: string; tenantId: string } | null>;
+let keyIssuerLookup: KeyIssuerLookup | undefined;
+
+export function registerKeyIssuerLookup(fn: KeyIssuerLookup): void {
+  keyIssuerLookup = fn;
+}
+
+export async function issuerOfStoredKey(tenantId: string, subject: string): Promise<string | null> {
+  const live = await canonicalDecider(tenantId, subject);
+  if (live !== null || !keyIssuerLookup) return live;
+  try {
+    const rec = await keyIssuerLookup(subject.slice(DELEGATED_SUBJECT_PREFIX.length));
+    return rec && rec.tenantId === tenantId && !isDelegatedSubject(rec.issuer) ? rec.issuer : null;
+  } catch (err) {
+    log.error('key issuer lookup failed — failing closed', { error: err instanceof Error ? err.message : String(err) });
+    return null;
+  }
 }
 
 /**

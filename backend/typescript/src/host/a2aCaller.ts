@@ -34,6 +34,9 @@ export interface A2aCaller {
   tenantId: string;
   /** The authenticated principal id. Never a placeholder. */
   principalId: string;
+  /** Set only for a wildcard operator key with no tenant bound to the request;
+   *  a key scoped to the `default` tenant is not the operator. */
+  operator?: true;
 }
 
 /** The operator tenant a wildcard key acts in (`host/requestSubject.ts` `tenantOf`). */
@@ -58,7 +61,7 @@ export function resolveA2aCaller(req: Request): A2aCaller {
     return { tenantId: bound, principalId: principal.principalId };
   }
   if ((principal.tenants ?? []).includes('*')) {
-    return { tenantId: WILDCARD_OPERATOR_TENANT, principalId: principal.principalId };
+    return { tenantId: WILDCARD_OPERATOR_TENANT, principalId: principal.principalId, operator: true };
   }
   throw new OpenwopError('forbidden', 'The A2A server could not bind a tenant for this principal.', 403, { reason: 'no_tenant_binding' });
 }
@@ -84,8 +87,9 @@ const SCOPE_BY_METHOD: Readonly<Record<string, EnforcedProtocolScope | null>> = 
   [A2A_10_METHODS.cancelTask]: 'runs:cancel',
   [A2A_10_METHODS.createPushConfig]: 'webhooks:manage',
   [A2A_10_METHODS.deletePushConfig]: 'webhooks:manage',
-  [A2A_10_METHODS.getPushConfig]: 'runs:read',
-  [A2A_10_METHODS.listPushConfigs]: 'runs:read',
+  // Reading a push target is reading a webhook's address: `GET /webhooks` takes this scope too.
+  [A2A_10_METHODS.getPushConfig]: 'webhooks:manage',
+  [A2A_10_METHODS.listPushConfigs]: 'webhooks:manage',
   [A2A_10_METHODS.getExtendedCard]: null,
 };
 

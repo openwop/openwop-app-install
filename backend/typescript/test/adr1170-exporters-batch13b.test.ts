@@ -19,15 +19,16 @@
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { initInMemorySurfaces } from '../src/host/inMemorySurfaces.js';
 import { DurableCollection, initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { openStorage } from '../src/storage/index.js';
 import { registeredSubjectExporterIds, subjectExportCoverage } from '../src/host/subjectExport.js';
-import { exportCampaignOpsSubject, registerCampaignOpsErasure } from '../src/features/campaign-ops/erasure.js';
+import { eraseCampaignOpsSubject, exportCampaignOpsSubject, registerCampaignOpsErasure } from '../src/features/campaign-ops/erasure.js';
 import { exportCampaignVariantSetSubject, registerVariantSetErasure } from '../src/features/campaign-orchestration/variants/erasure.js';
 import { exportCampaignConversions, registerCampaignConnectorsErasure } from '../src/features/campaign-connectors/erasure.js';
 import { hashEmail } from '../src/features/campaign-connectors/pixelService.js';
+import { ERASED_USER_REF } from '../src/host/subjectErasureRedaction.js';
 
 type Row = Record<string, unknown>;
 const coll = (name: string, key: (r: Row) => string, tenanted = true): DurableCollection<Row> =>
@@ -47,7 +48,7 @@ const AT = '2026-11-01T00:00:00.000Z';
 const flat = (s: Record<string, readonly unknown[]>): string => JSON.stringify(s);
 
 describe('ADR 1170 P2 — exporter batch 13b', () => {
-  it('1. campaign ops: all twelve helper stores, only A, others masked, one tenant', async () => {
+  it('1. campaign ops: all thirteen helper stores, only A, others masked, one tenant', async () => {
     const { T, T2, A, B } = seed();
     const k2 = (r: Row): string => `${r.tenantId}::${r.orgId}`;
     const k3 = (id: string) => (r: Row): string => `${r.tenantId}::${r.orgId}::${r[id]}`;
@@ -81,6 +82,9 @@ describe('ADR 1170 P2 — exporter batch 13b', () => {
       { tenantId: T2, orgId: 'org-a', jobId: 'job-x', changeSetId: 'cs', approvedChangeSetHash: 'h', approvalId: 'ap', actingUserId: A, status: 'finished', steps: [], createdAt: AT, updatedAt: AT },
     ]);
 
+    // Data A+ (#7407 review) — the agency member who reviewed an intake.
+    const intakeRows = coll('campaign-ops:intake', (r) => String(r.key));
+    await put(intakeRows, each((t, who, tag) => ({ key: `${t}::org-a::in-${tag}`, intakeId: `in-${tag}`, tenantId: t, orgId: 'org-a', campaignId: 'c', grantId: `grant-${tag}`, collaboratorId: `col-${tag}`, files: [{ fileId: 'f', name: 'secret-file.png' }], rights: { credit: 'secret-credit' }, note: 'secret-note', status: 'accepted', submittedAt: AT, reviewedBy: who, reviewedAt: AT, updatedAt: AT })));
     const s = await exportCampaignOpsSubject(T, A);
     expect(s.campaignClientsCreated).toEqual([{ orgId: 'org-a', displayName: 'Client a', createdAt: AT }]);
     expect(s.campaignAssetsCreated).toEqual([{ orgId: 'org-a', assetId: 'as-a', label: 'Asset a', destination: 'cms', createdAt: AT }]);
@@ -107,9 +111,33 @@ describe('ADR 1170 P2 — exporter batch 13b', () => {
       { orgId: 'org-a', jobId: 'job-b', changeSetId: 'cs', actedAs: false, createdAt: AT, resolutions: [{ assetId: 's2', action: 'retry', at: AT, note: 'A note' }] },
     ]));
     expect(s.campaignJobs).toHaveLength(2);
+    expect(s.campaignIntakesReviewed).toEqual([{ intakeId: 'in-a', orgId: 'org-a', status: 'accepted', reviewedAt: AT }]);
     const text = flat(s);
     for (const bad of [B, 'B says', 'org-x', 'as-x', 'cs-x', 'ap-x', 'bd-x', 'def-x', 'rep-x', 'np-x', 'kb-x', 'rq-x', 'job-x', 'grant-', 'byok:secret-ref', 'idem-secret', 'secretSnapshot', 'secret-locator', 'agent text', 'appr-', 'col-']) expect(text, bad).not.toContain(bad);
     expect(await exportCampaignOpsSubject(T, 'user:nobody')).toEqual({});
+    for (const bad of ['secret-file', 'secret-credit', 'secret-note']) expect(text, bad).not.toContain(bad);
+
+    // Erasure: A's review is tombstoned; B's review and A's in the other tenant stay.
+    await eraseCampaignOpsSubject(T, A);
+    expect((await intakeRows.get(`${T}::org-a::in-a`))?.reviewedBy).toBe(ERASED_USER_REF);
+    expect((await intakeRows.get(`${T}::org-a::in-b`))?.reviewedBy).toBe(B);
+    expect((await intakeRows.get(`${T2}::org-a::in-x`))?.reviewedBy).toBe(A);
+    expect((await exportCampaignOpsSubject(T, A)).campaignIntakesReviewed ?? []).toEqual([]);
+
+    // A write lost to a concurrent change (twice: the retry loses too) fails the
+    // erasure instead of reporting success with the id left on the row.
+    await intakeRows.put({ key: `${T}::org-a::in-race`, intakeId: 'in-race', tenantId: T, orgId: 'org-a', campaignId: 'c', grantId: 'g', collaboratorId: 'col', files: [], rights: {}, status: 'rejected', submittedAt: AT, reviewedBy: A, reviewedAt: AT, updatedAt: AT });
+    const proto = Object.getPrototypeOf(intakeRows) as { compareAndSwap: (...a: unknown[]) => Promise<boolean> };
+    const real = proto.compareAndSwap;
+    const spy = vi.spyOn(proto, 'compareAndSwap').mockImplementation(async function (this: { name?: string }, ...args: unknown[]) {
+      const next = args[1] as Row | undefined;
+      if (next && next.intakeId === 'in-race') return false;
+      return real.apply(this, args);
+    });
+    try {
+      await expect(eraseCampaignOpsSubject(T, A)).rejects.toThrow(/eraseIntakeReviewers|changed during erasure/);
+    } finally { spy.mockRestore(); }
+    expect((await intakeRows.get(`${T}::org-a::in-race`))?.reviewedBy).toBe(A);
   });
 
   it('2. campaign variant sets: set versions, campaigns and campaign version actors', async () => {

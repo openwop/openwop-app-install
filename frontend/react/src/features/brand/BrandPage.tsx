@@ -29,6 +29,8 @@ import {
 } from './brandClient.js';
 import { BrandVisualRulesDialog } from './BrandVisualRulesDialog.js';
 import { BrandCheckDialog } from './BrandCheckDialog.js';
+import { BrandImportDialog } from './BrandImportDialog.js';
+import { BrandSummary } from './BrandSummary.js';
 
 type TFn = ReturnType<typeof useTranslation>['t'];
 
@@ -50,6 +52,7 @@ export function BrandPage(): JSX.Element {
   const [editing, setEditing] = useState<Brand | 'new' | null>(null);
   const [visualRulesFor, setVisualRulesFor] = useState<Brand | null>(null); // BRD-01
   const [checkFor, setCheckFor] = useState<Brand | null>(null); // BRD-05
+  const [importFor, setImportFor] = useState<Brand | null>(null); // BRD-02
   const [confirmDelete, setConfirmDelete] = useState<Brand | null>(null);
 
   // UX-01 (gap-closure plan S07 / audit) — only the NEWEST read may settle the
@@ -128,6 +131,11 @@ export function BrandPage(): JSX.Element {
       && (!statusFilter || b.status === statusFilter));
   }, [brands, query, statusFilter]);
   const clearFilters = useCallback(() => { setQuery(''); setStatusFilter(''); }, []);
+  // The brand shown at a glance (the Campaign Studio "Brand" board): the one picked,
+  // else the first active brand in view, else the first in view.
+  const [shownId, setShownId] = useState<string | null>(null);
+  const shown = useMemo(() => visibleBrands.find((b) => b.id === shownId)
+    ?? visibleBrands.find((b) => b.status === 'active') ?? visibleBrands[0] ?? null, [visibleBrands, shownId]);
 
   if (disabled) {
     return (
@@ -201,14 +209,32 @@ export function BrandPage(): JSX.Element {
       ) : visibleBrands.length === 0 ? (
         <StateCard icon={<MegaphoneIcon size={22} />} title={t('noMatchTitle')} body={t('noMatchBody')} action={<Button variant="secondary" size="sm" onClick={clearFilters}>{t('clearFilters')}</Button>} />
       ) : (
-        <ul className="surface-card list-view u-list-none u-m-0">
-          {visibleBrands.map((b) => (
-            <BrandRow key={b.id} brand={b} t={t} onEdit={() => setEditing(b)} onVisualRules={() => setVisualRulesFor(b)} onCheck={() => setCheckFor(b)} onDelete={() => setConfirmDelete(b)} />
-          ))}
-        </ul>
+        <>
+          {visibleBrands.length > 1 ? (
+            <div className="brand-summary__picker">
+              <SelectField label={t('summaryPick')} value={shown?.id ?? ''} onChange={(e) => setShownId(e.target.value)}>
+                {visibleBrands.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+              </SelectField>
+            </div>
+          ) : null}
+          {shown ? (
+            <BrandSummary brand={shown} onEdit={() => setEditing(shown)} onVisualRules={() => setVisualRulesFor(shown)}
+              onCheck={() => setCheckFor(shown)} onImport={() => setImportFor(shown)} />
+          ) : null}
+          <h2 className="brand-summary__list-title">{t('summaryAllBrands')}</h2>
+          <ul className="surface-card list-view u-list-none u-m-0">
+            {visibleBrands.map((b) => (
+              <BrandRow key={b.id} brand={b} t={t} onEdit={() => setEditing(b)} onDelete={() => setConfirmDelete(b)} />
+            ))}
+          </ul>
+        </>
       )}
 
       {checkFor ? <BrandCheckDialog brand={checkFor} onClose={() => setCheckFor(null)} /> : null}
+      {importFor ? (
+        <BrandImportDialog brand={importFor} onClose={() => setImportFor(null)}
+          onBrandChanged={(next) => setBrands((cur) => (cur ? cur.map((b) => (b.id === next.id ? next : b)) : cur))} />
+      ) : null}
 
       {visualRulesFor ? (
         <BrandVisualRulesDialog
@@ -253,7 +279,7 @@ export function BrandPage(): JSX.Element {
   );
 }
 
-function BrandRow({ brand, t, onEdit, onVisualRules, onCheck, onDelete }: { brand: Brand; t: TFn; onEdit: () => void; onVisualRules: () => void; onCheck: () => void; onDelete: () => void }): JSX.Element {
+function BrandRow({ brand, t, onEdit, onDelete }: { brand: Brand; t: TFn; onEdit: () => void; onDelete: () => void }): JSX.Element {
   const banned = brand.keyPhrases.bannedPhrases.length;
   const channels = brand.channelVoiceRules.length;
   return (
@@ -273,10 +299,8 @@ function BrandRow({ brand, t, onEdit, onVisualRules, onCheck, onDelete }: { bran
         {banned > 0 ? <span className="chip chip--danger">{t('bannedChip', { count: banned })}</span> : null}
         {channels > 0 ? <span className="chip chip--accent">{t('channelsChip', { count: channels })}</span> : null}
       </div>
-      {/* BRD-01 — the visual rules have their own save (and their own authority check). */}
-      <Button variant="secondary" size="sm" onClick={onVisualRules}>{t('visualOpen')}</Button>
-      {/* BRD-05 — try a draft against this brand's rules; a read, nothing is saved. */}
-      <Button variant="secondary" size="sm" onClick={onCheck}>{t('checkOpen')}</Button>
+      {/* Visual rules (BRD-01), Check a draft (BRD-05) and Import rules (BRD-02)
+          open from the brand summary above, for the brand it shows. */}
       <Button variant="quiet" size="sm" aria-label={t('common:delete')} onClick={onDelete}><TrashIcon size={15} /></Button>
     </li>
   );

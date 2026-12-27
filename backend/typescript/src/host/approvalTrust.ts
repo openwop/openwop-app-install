@@ -17,9 +17,10 @@ import type { Storage } from '../storage/storage.js';
 
 export const RUN_UNTRUSTED_CONTEXT_KEY = 'openwop-app.untrustedContext';
 
-/** Atomic and write-once: repeat marks and concurrent nodes cannot race. */
+/** Always writes `true`, whatever the key held before, in one atomic merge. A repeat
+ *  mark writes the same value, so concurrent nodes cannot race. */
 export async function markRunUntrustedContext(storage: Pick<Storage, 'mergeRunMetadata'>, runId: string): Promise<void> {
-  await storage.mergeRunMetadata(runId, { [RUN_UNTRUSTED_CONTEXT_KEY]: true }, { ifAbsentKey: RUN_UNTRUSTED_CONTEXT_KEY });
+  await storage.mergeRunMetadata(runId, { [RUN_UNTRUSTED_CONTEXT_KEY]: true });
 }
 
 /** True for a run that consumed untrusted content, or one an external caller

@@ -292,7 +292,7 @@ resolvable ≥ 263. That number is a floor, raised as hints land.
 |---|---|---|
 | P1 | Report-only scan, nightly job, stored report, Data Health check, `rowKey` field | this PR |
 | P1 review | Pass budget + rotating cursor, fan-out 4, runs after the sweep, lease + done-on-success marker, tenant-free samples | this PR |
-| P2 | Declare `rowKey` for the 20 targets; raise the resolvable floor | follow-up |
+| P2 | Declare `rowKey` for the 20 targets; raise the resolvable floor | **partly implemented 2026-12-25**: 11 of 20 hinted (`campaign-orchestration:campaign`, `chat:conversation` and `roster` before this; `brand:brand`, `campaign-brief:brief`, `knowledge-sync:source`, `podcast-episode-profile`, `podcast-speaker-profile`, `podcasts:show`, `priority-matrix:list`, `strategy:record` now). Floor 260 → 371 (measured). Left on purpose: eight keyed `tenant:org:id` or longer (`campaign-brief:ad-angle`, `campaign-intel:spend-cap`, `creative-briefs:brief`, `kb:collection`, `kb:document`, `chat:tool-summary`, `chatwidget:config`, `chatwidget:thread`), which a `tenant-id` hint would mis-parse and need a composite `rowKey` kind; and `agent-profile`, whose key goes through `agentStorageId` |
 | P3 | SPA strings for the `orphans` check | follow-up |
 | REF-2 | Delete engine honouring `onDelete` | separate ADR |
 | REF-8 | Cleanup of what the scan finds; raise `found` to `attention` | separate ADR |

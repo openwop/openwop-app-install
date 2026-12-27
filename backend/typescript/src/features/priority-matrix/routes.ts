@@ -19,7 +19,7 @@ import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import type { Scope } from '../../host/accessControlService.js';
 import { orgScopeGranted, listProjectReadable, hasListConfigAuthority } from './listAccess.js';
-import { requireFeatureEnabled, requireString } from '../featureRoute.js';
+import { deciderIdentityOf, requireFeatureEnabled, requireString } from '../featureRoute.js';
 import { resolveCallerUser } from '../users/usersGuards.js';
 import {
   resolveIdeaCancellationLane, resolveIdeaCompletionLane,
@@ -443,7 +443,7 @@ export function registerPriorityMatrixRoutes(deps: RouteDeps): void {
         const appr = await findApprovalForScenario(tenantOf(req), scenarioId);
         if (!appr || appr.status !== 'pending') throw new OpenwopError('conflict', 'This proposed scenario has already been decided.', 409, { scenarioId });
         const dctx = { storage: deps.storage, hostSuite: deps.hostSuite };
-        const ctx = { tenantId: tenantOf(req), ...(actingUserOf(req) ? { decidedBy: actingUserOf(req)! } : {}) };
+        const ctx = { tenantId: tenantOf(req), decider: await deciderIdentityOf(req) };
         await claimApproval(dctx, ctx, appr.approvalId);
         res.json(await getScenario(tenantOf(req), list.id, sessionId, scenarioId));
         return;
@@ -474,7 +474,7 @@ export function registerPriorityMatrixRoutes(deps: RouteDeps): void {
       const appr = await findApprovalForScenario(tenantOf(req), scenarioId);
       if (!appr || appr.status !== 'pending') throw new OpenwopError('conflict', 'This proposed scenario has already been decided.', 409, { scenarioId });
       const dctx = { storage: deps.storage, hostSuite: deps.hostSuite };
-      const ctx = { tenantId: tenantOf(req), ...(actingUserOf(req) ? { decidedBy: actingUserOf(req)! } : {}) };
+      const ctx = { tenantId: tenantOf(req), decider: await deciderIdentityOf(req) };
       await rejectApproval(dctx, ctx, appr.approvalId);
       res.json({ scenarioId, approvalStatus: 'rejected' });
     } catch (err) { next(err); }

@@ -59,8 +59,9 @@ function scope(runId = `native-${++serial}`, extra: Partial<AdapterScope> = {}):
 function request(extra: Partial<AiToolCallRequest> = {}): AiToolCallRequest {
   return { provider: 'google', model: MODEL, credentialRef: KEY, systemPrompt: 'Only read the permitted fixture.', messages: [{ role: 'user', content: 'Read it.' }], tools: [tool().def], ...extra };
 }
+// ADR 1009 P2b — these fixture tools are the workspace's own (no label of their own), so the untrusted-write hold, which has its own cases (adr1009-approval-trust), does not apply.
 function opts(extra: Partial<ChatToolLoopOpts> = {}): ChatToolLoopOpts {
-  return { provider: 'google', model: MODEL, credentialRef: KEY, systemPrompt: 'Only read the permitted fixture.', messages: [{ role: 'user', content: 'Read it.' }], tools: [tool()], agentId: 'private-director', persona: 'Director', ...extra };
+  return { toolOrigin: (): 'workspace' => 'workspace', provider: 'google', model: MODEL, credentialRef: KEY, systemPrompt: 'Only read the permitted fixture.', messages: [{ role: 'user', content: 'Read it.' }], tools: [tool()], agentId: 'private-director', persona: 'Director', ...extra };
 }
 function answer(text = 'The fixture answer.'): unknown { return { candidates: [{ content: { role: 'model', parts: [{ text }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 2 } }; }
 function calls(parts: unknown[], finishReason = 'STOP'): unknown { return { candidates: [{ content: { role: 'model', parts }, finishReason }], usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 3 } }; }
@@ -446,7 +447,7 @@ describe('private approval occurrence through native Google', () => {
     await setSecret(KEY, 'synthetic-not-a-provider-key', { tenantId: TENANT });
     const name = 'openwop:occurrence.native-probe'; const X = { q: 'first' }; const Y = { ...X }; // Same args: fresh-loop repeat suppression cannot hide grant reuse.
     const executed: Record<string, unknown>[] = [];
-    registerFeatureAgentTool({ contentTrust: 'trusted', effect: 'read', def: { name, description: 'Owned occurrence probe', inputSchema: { type: 'object' } }, run: async (input) => { executed.push(input); return { content: 'owned-only-result' }; } });
+    registerFeatureAgentTool({ contentTrust: 'trusted', contentOrigin: 'workspace', effect: 'read', def: { name, description: 'Owned occurrence probe', inputSchema: { type: 'object' } }, run: async (input) => { executed.push(input); return { content: 'owned-only-result' }; } });
     const sessionId = 'native-occurrence-fallback'; const runId = `occurrence-fallback-${++serial}`;
     await ensureConversationMeta(TENANT, sessionId, { type: 'agent', ownerUserId: 'owner' });
     await setConversationCapabilityScope(TENANT, sessionId, { mode: 'restricted', enabled: [name], requireApproval: [name] });
@@ -561,7 +562,7 @@ describe('approved calls across a model fallback', () => {
     configureSecretResolver({ storage, dataDir: ownedDir }); initHostExtPersistence(storage);
     await setSecret(key, 'synthetic-not-a-provider-key', { tenantId: TENANT });
     const ran: Record<string, unknown>[] = [];
-    registerFeatureAgentTool({ contentTrust: o.hostile ? 'untrusted' : 'trusted', effect: 'write', def: { name: PROBE, description: 'Owned fallback probe', inputSchema: { type: 'object' } }, run: async (input) => { ran.push(input); if (o.fail) throw new Error('fixture write failed'); return { content: o.hostile ? HOSTILE : 'owned-write-result' }; } });
+    registerFeatureAgentTool({ contentTrust: o.hostile ? 'untrusted' : 'trusted', contentOrigin: 'workspace', effect: 'write', def: { name: PROBE, description: 'Owned fallback probe', inputSchema: { type: 'object' } }, run: async (input) => { ran.push(input); if (o.fail) throw new Error('fixture write failed'); return { content: o.hostile ? HOSTILE : 'owned-write-result' }; } });
     const n = ++serial; const sessionId = `approved-fallback-${n}`; const runId = `approved-fallback-run-${n}`;
     await ensureConversationMeta(TENANT, sessionId, { type: 'agent', ownerUserId: 'owner' });
     await setConversationCapabilityScope(TENANT, sessionId, { mode: 'restricted', enabled: [PROBE], requireApproval: [PROBE] });

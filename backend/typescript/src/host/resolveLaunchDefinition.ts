@@ -11,10 +11,15 @@
  * hash, substitute the published revision row. A missing row (pruned — the
  * published revision is prune-spared, so only manual interference) falls back
  * to head, honestly stamped `launchResolved: 'head'`.
+ *
+ * A host-driver workflow (`isHostDriverWorkflowId`) has no published revision to
+ * choose: the host writes the one definition it runs, so its launch is always the
+ * head and a pin on its ownership row is not read.
  */
 
 import type { WorkflowDefinition } from '../executor/types.js';
 import { getOwned, isWorkflowForeignTo } from './workflowOwnership.js';
+import { isHostDriverWorkflowId } from './workflowId.js';
 import { getRevision } from './workflowRevisions.js';
 import { revisionHashOf } from './definitionHash.js';
 import { createLogger } from '../observability/logger.js';
@@ -81,7 +86,7 @@ export async function resolveLaunchWorkflow(
   // wildcard `operator` exemption is an OWNERSHIP exemption only; the plan
   // exemption is `subject.planExempt` (the listed operator, `toggleSubjectOf`).
   await assertWorkflowFeatureLaunchable(tenantId, workflowId, wf.definition, opts.subject);
-  if (opts.launch === 'draft') return { workflowId, definition: wf.definition, launchResolved: 'head' };
+  if (opts.launch === 'draft' || isHostDriverWorkflowId(workflowId)) return { workflowId, definition: wf.definition, launchResolved: 'head' };
   // The published pin is a LAUNCH SEMANTIC, not a security boundary (ADR 0474
   // P1b decision F4) — so an unreadable ownership/revision store degrades to
   // the head, it never blocks the launch. Concretely: executor-arm tests (and

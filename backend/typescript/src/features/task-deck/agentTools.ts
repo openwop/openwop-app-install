@@ -16,7 +16,7 @@ export const TASKS_DECK_TOOL_ID = 'openwop:tasks.deck';
 
 export function registerTaskDeckAgentTools(storage: Storage, catalog: Parameters<typeof buildOwnedTaskDeck>[1]): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: TASKS_DECK_TOOL_ID,

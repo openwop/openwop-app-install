@@ -380,7 +380,7 @@ const STRIPE_RECURRING: Record<string, { interval: string; count: number }> = {
 export async function createStripeSubscription(
   charge: StorefrontCharge,
   input: { email?: string; unitPrice: number; currency: string; interval: string; productName: string; metadata: Record<string, string> },
-): Promise<{ subscriptionId: string; customerId: string }> {
+): Promise<{ subscriptionId: string; customerId: string; status: string }> {
   const key = charge.key;
   const cust = await stripeRequest(key, 'POST', '/v1/customers', input.email ? { email: input.email } : {});
   const customerId = typeof cust.id === 'string' ? cust.id : '';
@@ -407,7 +407,7 @@ export async function createStripeSubscription(
   const body = await stripeRequest(key, 'POST', '/v1/subscriptions', params, subKey);
   const subscriptionId = typeof body.id === 'string' ? body.id : '';
   if (!subscriptionId) throw new OpenwopError('internal_error', 'Stripe returned a subscription without id.', 502, { provider: 'stripe' });
-  return { subscriptionId, customerId };
+  return { subscriptionId, customerId, status: typeof body.status === 'string' ? body.status : '' };
 }
 
 /** Issue a REAL Stripe refund for a payment intent (D4 — the refund last mile).

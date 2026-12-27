@@ -74,6 +74,7 @@ function client() {
   };
   return {
     get: <T>(p: string) => call<T>('GET', p),
+    patch: <T>(p: string, b?: unknown) => call<T>('PATCH', p, b),
     post: <T>(p: string, b?: unknown) => call<T>('POST', p, b),
     del: <T>(p: string) => call<T>('DELETE', p),
   };
@@ -283,5 +284,69 @@ describe('ADR 0295 P3 — per-domain rate limit', () => {
     } finally {
       delete process.env.OPENWOP_CUSTOM_DOMAIN_REQS_PER_MIN;
     }
+  });
+});
+
+// ADR-1315 D2 — with publishing gated on approval, a redirect may not move visitors
+// to another site. A live domain of the same org is not another site; a claimed but
+// unverified one is.
+describe('ADR-1315 P1 — a redirect to an address outside the site', () => {
+  it('is refused while the approval gate is on, directly or through another redirect, except to the org\'s own live domain', async () => {
+    await __resetCustomDomains();
+    const { user, orgId, tenantId } = await marketer();
+    const live = await addDomain({ tenantId, orgId, createdBy: 'u', hostname: 'own.acme.test' });
+    await verifyDomain(tenantId, orgId, 'own.acme.test', async () => [[live.verificationToken]]);
+    await addDomain({ tenantId, orgId, createdBy: 'u', hostname: 'claimed.acme.test' });
+    interface RuleBody { redirectId: string; target: unknown; details?: { reason?: string } }
+    const path = `/host/openwop-app/cms/orgs/${encodeURIComponent(orgId)}/redirects`;
+    const add = (fromPath: string, target: unknown): Promise<Res<RuleBody>> => user.post<RuleBody>(path, { fromPath, target });
+    const outcome = (r: Res<RuleBody>): unknown[] => [r.status, r.body.details?.reason];
+    const gate = getToggleDefault('cms-approval-gate')!;
+
+    expect((await add('/out', { url: 'https://partner.example/' })).status).toBe(201); // gate off
+    // A url on the org's own domain that names its own path is a loop, live or claimed.
+    expect(outcome(await add('/self', { url: 'https://own.acme.test/self/' }))).toEqual([400, 'redirect_loop']);
+    expect(outcome(await add('/self', { url: 'https://claimed.acme.test/self' }))).toEqual([400, 'redirect_loop']);
+    await saveConfig({ ...gate, status: 'on' }, 'test');
+    try {
+      expect(outcome(await add('/a', { url: 'https://partner.example/' }))).toEqual([409, 'outside_target_gated']);
+      expect(outcome(await add('/a', { path: '/out' }))).toEqual([409, 'outside_target_gated']);
+      expect(outcome(await add('/a', { url: 'https://claimed.acme.test/x' }))).toEqual([409, 'outside_target_gated']);
+      expect(outcome(await add('/a', { url: 'https://own.acme.test:8443/x' }))).toEqual([409, 'outside_target_gated']);
+      expect((await add('/a', { url: 'https://own.acme.test/x' })).status).toBe(201);
+      expect((await add('/b', { path: '/y' })).status).toBe(201);
+      // A query keeps the address as entered; it does not hide where the visitor ends up.
+      expect(outcome(await add('/c', { url: 'https://own.acme.test/out?x=1' }))).toEqual([409, 'outside_target_gated']);
+    } finally {
+      await saveConfig({ ...gate, status: 'off' }, 'test');
+    }
+  });
+
+  // Sabotage: flatten an address that has a query → red (the query is lost).
+  it('an address on the org\'s own domain keeps its query: added, chained and after a rename, and still cannot loop', async () => {
+    await __resetCustomDomains();
+    const { user, orgId, tenantId } = await marketer();
+    await addDomain({ tenantId, orgId, createdBy: 'u', hostname: 'own.acme.test' });
+    interface Row { fromPath?: string; target?: unknown; details?: { reason?: string }; redirects?: Row[] }
+    const base = `/host/openwop-app/cms/orgs/${encodeURIComponent(orgId)}`;
+    const add = (fromPath: string, target: unknown): Promise<Res<Row>> => user.post<Row>(`${base}/redirects`, { fromPath, target });
+    const targets = async (): Promise<Record<string, unknown>> =>
+      Object.fromEntries((await user.get<Row>(`${base}/redirects`)).body.redirects!.filter((r) => r.fromPath).map((r) => [r.fromPath, r.target]));
+    const page = (await user.post<{ pageId: string }>(`${base}/pages`, { title: 'Offer', slug: 'offer' })).body;
+    expect((await user.post(`${base}/pages/${encodeURIComponent(page.pageId)}/publish`)).status).toBe(200);
+
+    expect((await add('/ad', { url: 'https://own.acme.test/p/offer?utm_source=x#buy' })).body.target).toEqual({ url: 'https://own.acme.test/p/offer?utm_source=x#buy' });
+    expect((await add('/plain', { url: 'https://own.acme.test/p/offer' })).body.target).toEqual({ page: page.pageId });
+    // The address gains a rule later, and a new rule goes through one: the query stays.
+    expect((await add('/q', { url: 'https://own.acme.test/mid?x=1' })).status).toBe(201);
+    expect((await add('/mid', { path: '/end' })).status).toBe(201);
+    expect((await add('/r', { path: '/q' })).body.target).toEqual({ url: 'https://own.acme.test/mid?x=1' });
+    const loop = await add('/end', { path: '/q' });
+    expect([loop.status, loop.body.details?.reason]).toEqual([400, 'redirect_loop']);
+    expect((await user.patch(`${base}/pages/${encodeURIComponent(page.pageId)}`, { slug: 'deal' })).status).toBe(200);
+    expect(await targets()).toEqual({
+      '/ad': { url: 'https://own.acme.test/p/deal?utm_source=x#buy' }, '/plain': { page: page.pageId },
+      '/q': { url: 'https://own.acme.test/mid?x=1' }, '/r': { url: 'https://own.acme.test/mid?x=1' }, '/mid': { path: '/end' },
+    });
   });
 });

@@ -14,6 +14,7 @@ import { eraseSpendCapCreators, spendCapsCreatedBy } from './spendCaps.js';
 import { erasePlanCreators, plansNamingSubject } from './reallocation.js';
 import { eraseUtmGovernanceActors, utmGovernanceActorRows } from './utmGovernance.js';
 import { attributionSettingsSavedBy, eraseAttributionSettingsActors } from './attributionSettings.js';
+import { erasePredictionCreators, predictionsCreatedBy } from './predictions.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 
 // Census wave F — each is an editor's member id, tombstoned by the eraser below.
@@ -30,6 +31,7 @@ export async function eraseCampaignIntelSubject(tenantId: string, subjectKey: st
   rowsTouched += (await guard.row(() => erasePlanCreators(tenantId, forms, ERASED_USER_REF), 'erasePlanCreators')) ?? 0;
   rowsTouched += (await guard.row(() => eraseUtmGovernanceActors(tenantId, forms, ERASED_USER_REF), 'eraseUtmGovernanceActors')) ?? 0;
   rowsTouched += (await guard.row(() => eraseAttributionSettingsActors(tenantId, forms, ERASED_USER_REF), 'eraseAttributionSettingsActors')) ?? 0;
+  rowsTouched += (await guard.row(() => erasePredictionCreators(tenantId, forms, ERASED_USER_REF), 'erasePredictionCreators')) ?? 0;
   guard.done();
   return { rowsTouched };
 }
@@ -42,6 +44,7 @@ export async function eraseCampaignIntelSubject(tenantId: string, subjectKey: st
  *    (proposer, withdrawer, submitter); other people are `other-participant`.
  *  - `utmPoliciesSaved` / `utmAliasesCreated`: the UTM governance they set.
  *  - `attributionSettingsSaved`: the attribution settings they last saved.
+ *  - `predictionsSaved`: each budget plan or forecast they saved (ADR 1305).
  * Read only.
  */
 export async function exportCampaignIntelSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
@@ -51,12 +54,14 @@ export async function exportCampaignIntelSubject(tenantId: string, subjectKey: s
   const planRows = await plansNamingSubject(tenantId, forms);
   const utm = await utmGovernanceActorRows(tenantId, forms);
   const attribution = await attributionSettingsSavedBy(tenantId, forms);
+  const saved = await predictionsCreatedBy(tenantId, forms);
   return {
     ...(capsRows.length ? { spendCapsCreated: capsRows } : {}),
     ...(planRows.length ? { reallocationPlans: planRows } : {}),
     ...(utm.policies.length ? { utmPoliciesSaved: utm.policies } : {}),
     ...(utm.aliases.length ? { utmAliasesCreated: utm.aliases } : {}),
     ...(attribution.length ? { attributionSettingsSaved: attribution } : {}),
+    ...(saved.length ? { predictionsSaved: saved } : {}),
   };
 }
 

@@ -26,6 +26,9 @@ import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { getSetCookies } from './headerCookies.js';
 import { createApp } from '../src/index.js';
+import { storeMediaAsset, type BundleScope } from '../src/host/inMemorySurfaces.js';
+import { createProject, setProjectVisibility } from '../src/features/projects/projectsService.js';
+import { buildEntitiesSurface } from '../src/features/entities/surface.js';
 import { createOrg, createWorkspace, createMember, resolveEffectiveAccess, resolveSubjectScopesUnion, resolveTenantLevelScopes } from '../src/host/accessControlService.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
@@ -38,7 +41,8 @@ let WS = '';
 let n = 0;
 
 interface Body { error?: string; message?: string; user?: { userId: string } }
-interface Client { userId: string; post: (p: string, b?: unknown) => Promise<{ status: number; body: Body | undefined }> }
+type Send = (p: string, b?: unknown) => Promise<{ status: number; body: Body | undefined }>;
+interface Client { userId: string; post: Send; patch: Send }
 
 /** The scope refusal itself — not a 403 from some other gate. */
 function expectMissingScope(r: { status: number; body: Body | undefined }, scope: string, why: string): void {
@@ -62,7 +66,7 @@ async function loginTo(tenantId: string, who: string): Promise<Client> {
   expect(r.status, JSON.stringify(r.body)).toBe(201);
   const userId = r.body?.user?.userId;
   if (!userId) throw new Error(`test login returned no user: ${JSON.stringify(r.body)}`);
-  return { userId, post: (p, b) => call('POST', p, b) };
+  return { userId, post: (p, b) => call('POST', p, b), patch: (p, b) => call('PATCH', p, b) };
 }
 
 beforeAll(async () => {
@@ -119,6 +123,45 @@ describe('ENTC-1 — a VIEWER must not pass the entities write/admin gates', () 
     await createMember({ orgId: WS, tenantId: WS, displayName: 'V3', subject: viewer.userId, roles: ['viewer'] });
     const r = await viewer.post(`${BASE}/types/${typeName}/entities`, { values: { title: 'x' } });
     expectMissingScope(r, 'workspace:write', `a viewer wrote an entity row: ${JSON.stringify(r.body)}`);
+  });
+});
+
+// ADR 1367 D3 / ADR 1211 D5.1: a live record shows its pictures to everyone. Sabotage: drop
+// `mayShowPicture` from any of the five writers, or the org rule from `subjectReadsAsset`.
+describe('a record shows only a picture its writer can open', () => {
+  it('refuses another organisation\'s picture on create, save, import and in a run, and keeps what is there', async () => {
+    const admin = await loginTo(WS, 'pic-admin');
+    await createMember({ orgId: WS, tenantId: WS, displayName: 'PA', subject: admin.userId, roles: ['admin'] });
+    const editor = await loginTo(WS, 'pic-editor');
+    await createMember({ orgId: WS, tenantId: WS, displayName: 'PE', subject: editor.userId, roles: ['editor'] });
+    const other = (await createOrg({ tenantId: WS, createdBy: admin.userId, name: `Pics_${n++}` })).orgId;
+    const picture = async (orgId: string, ownerSubject?: { kind: 'project'; id: string }): Promise<string> => (await storeMediaAsset(WS, { owner: { orgId, ...(ownerSubject ? { ownerSubject } : {}) }, contentBase64: 'AAAA', contentType: 'image/png' })).token;
+    const [theirs, ours] = [await picture(other), await picture(WS)];
+    const type = `${BASE}/types/pic_${n}`;
+    const made = await admin.post(`${BASE}/types`, { name: `pic_${n}`, fields: [{ key: 'title', label: 'Title', type: 'string' }, { key: 'photo', label: 'Photo', type: 'media' }] });
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    const refused = (r: { status: number; body: Body | undefined }, what: string): void => expect([r.status, r.body?.message], what).toEqual([404, 'Media asset not found.']);
+    refused(await editor.post(`${type}/entities`, { values: { title: 'x', photo: theirs } }), 'create');
+    expect((await editor.post(`${type}/entities`, { entityId: 'mine', values: { title: 'x', photo: ours } })).status).toBe(201);
+    refused(await editor.patch(`${type}/entities/mine`, { values: { photo: theirs } }), 'save');
+    const imported = await editor.post(`${type}/import`, { ndjson: JSON.stringify({ values: { title: 'x', photo: theirs } }) });
+    expect(imported.body).toMatchObject({ created: 0, errors: [{ line: 1, message: 'Media asset not found.' }] });
+    const run = buildEntitiesSurface({ tenantId: WS, runId: 'r1', actingUserId: editor.userId } as BundleScope);
+    const typeName = type.split('/').pop();
+    await expect(run.create!({ typeName, values: { title: 'x', photo: theirs } })).rejects.toThrow('Media asset not found.');
+    await expect(run.update!({ typeName, entityId: 'mine', values: { photo: theirs } })).rejects.toThrow('Media asset not found.');
+    // A run nobody started: whoever set up its trigger limits the organization and opens no private project.
+    const inRun = (who: Partial<BundleScope>, photo: string): Promise<unknown> => buildEntitiesSurface({ tenantId: WS, runId: 'r2', ...who } as BundleScope).create!({ typeName, values: { title: 'x', photo } });
+    const hidden = (await createProject(WS, WS, { name: `Hidden_${n}` }, admin.userId)).id;
+    await setProjectVisibility(WS, hidden, 'private');
+    const secret = await picture(WS, { kind: 'project', id: hidden });
+    for (const [who, photo] of [[{}, theirs], [{}, secret], [{ orgScopeSubject: editor.userId }, theirs], [{ orgScopeSubject: admin.userId }, secret]] as const) {
+      await expect(inRun(who, photo), JSON.stringify(who)).rejects.toThrow('Media asset not found.');
+    }
+    for (const [who, photo] of [[{}, ours], [{ orgScopeSubject: admin.userId }, theirs], [{ actingUserId: admin.userId }, secret]] as const) await inRun(who, photo);
+    // Someone who can open it may show it, and a later save by someone else keeps it.
+    expect((await admin.patch(`${type}/entities/mine`, { values: { photo: theirs } })).status).toBe(200);
+    expect((await editor.patch(`${type}/entities/mine`, { values: { title: 'y', photo: theirs } })).status).toBe(200);
   });
 });
 

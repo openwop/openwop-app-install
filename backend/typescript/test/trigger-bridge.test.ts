@@ -77,6 +77,14 @@ describe('trigger-bridge service (pure, RFC 0083 §C)', () => {
     expect(a.state).toBe('active');
   });
 
+  it('registerSubscription refuses an id that another tenant\'s row holds, and leaves that row as it was', async () => {
+    const theirs = await registerSubscription({ subscriptionId: 'sub-held', tenantId: 't1', source: 'queue' });
+    await expect(registerSubscription({ subscriptionId: 'sub-held', tenantId: 't2', source: 'queue' }))
+      .rejects.toMatchObject({ code: 'conflict', httpStatus: 409, details: { subscriptionId: 'sub-held' } });
+    expect(await getSubscription('sub-held')).toEqual(theirs);
+    expect(await listSubscriptions('t2')).toHaveLength(0);
+  });
+
   it('delivers, recording a delivered attempt + the run causationId handle', async () => {
     await registerSubscription({ subscriptionId: 'sub-1', tenantId: 't1', source: 'queue' });
     const res = await deliver({ subscriptionId: 'sub-1', dedupKey: 'k1', fire: async () => 'run-A' });

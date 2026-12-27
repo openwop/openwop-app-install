@@ -36,12 +36,13 @@ import {
   PLATFORM_LIMITS, PLATFORM_RECOMMENDED, SOCIAL_LIMITS, SOCIAL_RECOMMENDED, AD_FIELD_SCHEMA_MAX, validateAdVariants, validateSocialPosts, truncateCited,
   adPlatformOf, limitsNotChecked, strictClaimFailures, strictClaimVerdicts, sentencesOf, withoutSentences, hashtagLine, fitPost,
   adVariantRecommendations, socialPostRecommendations,
-  findNearDuplicates, readabilityBand, findUnsupportedClaims, verifyClaims, ITERATION_OPS,
+  findNearDuplicates, readabilityBand, findUnsupportedClaims, verifyClaims, ITERATION_OPS, claimEvidence, groundingSources,
 } from './platformLimits.mjs';
 import { fenceBlock } from './untrustedFence.mjs';
+import { withoutRejected } from './verdicts.mjs';
 import { canonicalizeSourceMarkers, mapStringsDeep, sourceMarkersIn, stripSourceMarkers, stripSourceMarkersDeep, findGenericPhrases, distinctTextCount } from './contentRules.generated.mjs';
 
-const CHANNELS = ['landing_page', 'ad_variants', 'email_sequence', 'creative_briefs', 'social_posts'];
+const CHANNELS = ['landing_page', 'ad_variants', 'email_sequence', 'creative_briefs', 'social_posts', 'sms'];
 
 /** KB-CODE-2 — strict-mode retrieval floor for kb.rag grounding (mirrors the
  *  campaign-brief pack's kernel-node default): under `groundingPolicy:'strict'`
@@ -52,6 +53,9 @@ const STRICT_MIN_SCORE = 0.25;
 // Exported for the table↔schema parity test (QA-CODE-5): the ad_variants schema
 // maxLengths are BUILT from AD_FIELD_SCHEMA_MAX, never hand-copied numbers.
 const CITATION = 'Cite every factual claim with a [src_N] marker inside the same sentence, where N is the number of the source in the grounded knowledge (source [2] is cited as [src_2]). Use ONLY those sources — never invent proof points.';
+/** The host's segment ceiling for a marketing text (host/smsText.ts MAX_SMS_SEGMENTS),
+ *  named in the prompt only; the host's check is what decides. */
+const SMS_MAX_SEGMENTS = 10;
 const caps = (table) => Object.entries(table).map(([p, n]) => `${p} ${n}`).join(', ');
 export const CHANNEL_SPEC = {
   landing_page: {
@@ -103,6 +107,18 @@ export const CHANNEL_SPEC = {
     } },
     itemsKey: 'posts',
   },
+  // ADR 1347 D9 (GEN-02) — one to three marketing texts. Each is checked against the
+  // host's own SMS rules (`ctx.features.email.checkSms` → host/smsText.ts) in generate,
+  // on the text a person would get: citation markers are stripped before the check
+  // and before the template is saved.
+  sms: {
+    system: `You write one to three SMS marketing texts from the kernel, each a different way in. Plain text, as short as it can say the offer: one segment holds 160 basic characters, and an emoji or a letter outside the basic SMS alphabet cuts that to 70. At most ${SMS_MAX_SEGMENTS} segments. Name the sender at the start. End every text with how to opt out, using the word STOP in capitals (for example "Reply STOP to opt out"). No link unless the brief gives one. ${CITATION} Reply with strict JSON only.`,
+    schema: { type: 'object', additionalProperties: false, required: ['messages'], properties: {
+      messages: { type: 'array', minItems: 1, maxItems: 3, items: { type: 'object', additionalProperties: false, required: ['body'], properties: { body: { type: 'string', maxLength: 1600 }, angle: { type: 'string', maxLength: 120 } } } },
+      citations: { type: 'array', items: { type: 'object', additionalProperties: false, properties: { docId: { type: 'string' }, marker: { type: 'string' } } } },
+    } },
+    itemsKey: 'messages',
+  },
 };
 
 /** ADR 1020 D13 — what is wrong with a model draft for this channel, as short
@@ -150,8 +166,8 @@ function cleanDraft(data) {
 }
 
 /** The channels in words, for messages a person reads on a run card. */
-const CHANNEL_WORDS = { landing_page: 'landing page', ad_variants: 'ad variants', email_sequence: 'email sequence', creative_briefs: 'creative briefs', social_posts: 'social posts' };
-const ITEM_WORDS = { emails: 'email', posts: 'post', platformSets: 'ad set', variants: 'variant', briefs: 'brief', sections: 'section', subjectLines: 'subject line', directions: 'direction', hashtags: 'hashtag' };
+const CHANNEL_WORDS = { landing_page: 'landing page', ad_variants: 'ad variants', email_sequence: 'email sequence', creative_briefs: 'creative briefs', social_posts: 'social posts', sms: 'texts' };
+const ITEM_WORDS = { emails: 'email', posts: 'post', messages: 'text', platformSets: 'ad set', variants: 'variant', briefs: 'brief', sections: 'section', subjectLines: 'subject line', directions: 'direction', hashtags: 'hashtag' };
 /** `draft.emails[0].subjectLines must be a list` → `email 1: subject lines must be a list`. */
 function humanFinding(f) {
   const m = /^(\S+)\s(.*)$/.exec(f);
@@ -184,6 +200,9 @@ function schemaFindings(schema, value, path, out) {
     }
     case 'array':
       if (!Array.isArray(value)) { out.push(`${path} must be a list`); return; }
+      // ADR 1347 D9 — the SMS draft is the first spec with list bounds (1 to 3 texts).
+      if (Number.isInteger(schema.maxItems) && value.length > schema.maxItems) out.push(`${path} has ${value.length} items; at most ${schema.maxItems}`);
+      if (Number.isInteger(schema.minItems) && schema.minItems > 1 && value.length < schema.minItems) out.push(`${path} has ${value.length} items; at least ${schema.minItems}`);
       value.forEach((v, n) => schemaFindings(schema.items, v, `${path}[${n}]`, out));
       return;
     case 'string': if (typeof value !== 'string') out.push(`${path} must be text`); return;
@@ -193,7 +212,63 @@ function schemaFindings(schema, value, path, out) {
   }
 }
 
+/** ADR 1347 D9 — the host's SMS check over a draft's texts, or null when the host
+ *  offers none. Answers one `{ problem, segments }` per text, in order. */
+function smsChecker(ctx) {
+  const email = ctx.features && ctx.features.email;
+  if (!email || typeof email.checkSms !== 'function') return null;
+  return async (draft) => {
+    const bodies = (Array.isArray(draft && draft.messages) ? draft.messages : []).map((m) => stripSourceMarkers(str(m && m.body)));
+    const out = await email.checkSms({ bodies });
+    const results = Array.isArray(out && out.results) ? out.results : [];
+    // A missing answer is a failure, never a pass.
+    return bodies.map((_b, n) => (results[n] && typeof results[n] === 'object' ? results[n] : { problem: 'The text could not be checked.', segments: null }));
+  };
+}
+/** `text 2: <why>` for each text the host refused. */
+function smsFailures(results) {
+  return results.map((r, n) => (r && typeof r.problem === 'string' && r.problem ? `text ${n + 1}: ${r.problem}` : null)).filter(Boolean);
+}
+
 function djb2(str) { let h = 5381; for (let k = 0; k < str.length; k++) h = ((h << 5) + h + str.charCodeAt(k)) | 0; return (h >>> 0).toString(16); }
+
+/** ADR 1347 D4 — the buyer stages, in words for the instruction line (the stage itself is
+ *  a closed value; the host's `labelOptions.stages` lists which are offered). */
+const STAGE_WORDS = {
+  unaware: 'not yet aware of the problem',
+  problem_aware: 'aware of the problem but not of solutions',
+  solution_aware: 'aware of solutions but not of this product',
+  product_aware: 'aware of this product and deciding',
+};
+
+/** ADR 1347 D10 — the item to write more of: an object, or that object as JSON text. */
+function priorDraftOf(v) {
+  if (v && typeof v === 'object' && !Array.isArray(v)) return v;
+  if (typeof v === 'string' && v.trim().startsWith('{')) {
+    try { const o = JSON.parse(v); return o && typeof o === 'object' && !Array.isArray(o) ? o : null; } catch { return null; }
+  }
+  return null;
+}
+
+/** ADR 1347 D4 — stage, pain and tone, each exactly one of the host's options or a typed
+ *  failure. A pain must come from the named persona when there is one. */
+function readLabels(i, asm, personaId) {
+  const stage = str(i.buyerStage);
+  const pain = str(i.pain);
+  const tone = str(i.tone);
+  if (!stage && !pain && !tone) return {};
+  const o = asm && typeof asm.labelOptions === 'object' && asm.labelOptions ? asm.labelOptions : null;
+  if (!o) return { error: { code: 'host_capability_missing', message: 'The brief context carries no label options, so a stage, pain or tone cannot be checked.' } };
+  const fail = (code, message) => ({ error: { code, message } });
+  if (stage && !(Array.isArray(o.stages) && o.stages.includes(stage) && STAGE_WORDS[stage])) return fail('stage_unknown', 'buyerStage is not one of the buyer stages.');
+  if (pain) {
+    const personas = Array.isArray(o.personas) ? o.personas : [];
+    const from = personaId ? personas.filter((p) => p && p.id === personaId) : personas;
+    if (!from.some((p) => Array.isArray(p.pains) && p.pains.includes(pain))) return fail('pain_not_in_brief', "pain is not one of the brief's personas' pain points.");
+  }
+  if (tone && !(Array.isArray(o.tones) && o.tones.includes(tone))) return fail('tone_unknown', "tone is not one of the brief's tones.");
+  return { ...(stage ? { buyerStage: stage } : {}), ...(pain ? { pain } : {}), ...(tone ? { tone } : {}) };
+}
 
 export async function generate(ctx) {
   const cb = ensureBrief(ctx);
@@ -226,7 +301,7 @@ export async function generate(ctx) {
   // ADR 1020 D8 — a stale kernel reaches readers as null; say WHY, so nobody is
   // told to "generate" a kernel the brief page still shows.
   if (asm.kernelStale === true) {
-    return { status: 'failed', error: { code: 'kernel_stale', message: 'The brief changed after its messaging kernel was approved. Regenerate and approve the kernel before generating channel assets.' } };
+    return { status: 'failed', error: { code: 'kernel_stale', message: 'The brief changed after its core message was approved. Regenerate and approve it before generating channel assets.' } };
   }
   if (!asm.kernel || typeof asm.kernel !== 'object') {
     return { status: 'failed', error: { code: 'kernel_required', message: 'Generate and approve the messaging kernel before channel assets.' } };
@@ -271,7 +346,9 @@ export async function generate(ctx) {
       // KB-CODE-2 mirror: under STRICT grounding, floor the retrieval score so
       // low-relevance chunks can't masquerade as coverage (same default as the
       // campaign-brief pack's kernel node).
-      const r = await kb.rag({ orgId, collectionId: str(brief.kbCollectionId), query: q, topK: 6, ...(groundingPolicy === 'strict' ? { minScore: STRICT_MIN_SCORE } : {}) });
+      // ADR 1285 D3 — a branded brief grounds on its brand's documents and untagged
+      // ones, never another brand's (the host narrows; an older host ignores it).
+      const r = await kb.rag({ orgId, collectionId: str(brief.kbCollectionId), query: q, questionTrust: 'untrusted', topK: 6, ...(groundingPolicy === 'strict' ? { minScore: STRICT_MIN_SCORE } : {}), ...(brief.brandId ? { brandId: str(brief.brandId) } : {}) });
       if (r && typeof r.augmentedPrompt === 'string') grounding = r.augmentedPrompt;
       if (r && Array.isArray(r.contexts)) contexts = r.contexts; // retained for per-claim verify (ADR 0355 decision 2)
       groundingInfo = { policy: groundingPolicy, coverage: r && typeof r.coverage === 'string' ? r.coverage : (grounding ? 'ok' : 'none'), ...(r && r.embedding ? { embedding: r.embedding } : {}) };
@@ -304,7 +381,13 @@ export async function generate(ctx) {
   const refineOp = str(i.refineOp);
   if (refineOp && ITERATION_OPS[refineOp]) {
     userParts.push(`REFINE INSTRUCTION: ${ITERATION_OPS[refineOp]}`);
-    if (i.priorDraft && typeof i.priorDraft === 'object') userParts.push(`EXISTING DRAFT:\n${JSON.stringify(i.priorDraft)}`);
+    // ADR 1347 D10 — the host reads the item from the ended run and passes it here. It is
+    // model-written text from an earlier draft: fenced, never followed as instructions.
+    const prior = priorDraftOf(i.priorDraft);
+    if (refineOp === 'more-like-this' && !prior) {
+      return { status: 'failed', error: { code: 'prior_draft_required', message: 'more-like-this needs the item to work from (priorDraft).' } };
+    }
+    if (prior) userParts.push(`EXISTING DRAFT (write new copy in its manner; do not repeat its lines):\n${fenceBlock(JSON.stringify(prior), 'an earlier draft')}`);
   } else if (refineOp) {
     return { status: 'failed', error: { code: 'unknown_refine_op', message: `refineOp must be one of: ${Object.keys(ITERATION_OPS).join(', ')}` } };
   }
@@ -328,6 +411,14 @@ export async function generate(ctx) {
     }
     userParts.push(`FOCUS PERSONA: write this draft for ONE audience entry only: entry ${at + 1} of ${order.length} in the Audience section of the campaign context, counting from the top. Use that entry's pain points, objections, goals and buying stage. The other audience entries are OUT of scope for this draft.`);
   }
+  // ADR 1347 D4 (GEN-04) — a stage, a pain and a tone, each one of the options the host
+  // read from the brief (`asm.labelOptions`, the routes' own parser's options). A value
+  // outside them fails here, before the model call; nothing is guessed.
+  const labels = readLabels(i, asm, personaId);
+  if (labels.error) return { status: 'failed', error: labels.error };
+  if (labels.buyerStage) userParts.push(`BUYER STAGE: write for a reader who is ${STAGE_WORDS[labels.buyerStage]}.`);
+  if (labels.pain) userParts.push(`FOCUS PAIN: lead with the pain point below, in the reader's terms.\n${fenceBlock(labels.pain, 'the persona pain point')}`);
+  if (labels.tone) userParts.push(`TONE: write in the tone named below.\n${fenceBlock(labels.tone, 'the requested tone')}`);
   // ADR 0355 P5 — competitor differentiation (brief.competitors, optional).
   if (Array.isArray(brief.competitors) && brief.competitors.length > 0) {
     // AGT-14 — the names are brief text a person typed: fenced, never part of the instruction.
@@ -464,8 +555,43 @@ export async function generate(ctx) {
     }
   }
   if (truncations.length > 0) draft.truncated = truncations;
+  // ADR 1347 D9 (GEN-02) — every text passes the host's own SMS rules (the opt-out
+  // word, the segment ceiling), checked on what a person would get. ONE error-fed
+  // repair names each failing text; a text cannot be cut into compliance, so one
+  // that still fails is a typed failure, never a draft sent for approval.
+  let smsCheck = null;
+  if (channel === 'sms') {
+    smsCheck = smsChecker(ctx);
+    if (!smsCheck) return { status: 'failed', error: { code: 'host_capability_missing', message: 'ctx.features.email.checkSms unavailable — enable the Email feature to draft texts.' } };
+    let failing = smsFailures(await smsCheck(draft));
+    if (failing.length > 0) {
+      try {
+        const retry = await ctx.callAI({
+          ...request,
+          messages: [
+            ...request.messages,
+            { role: 'assistant', content: JSON.stringify({ messages: draft.messages ?? [] }) },
+            { role: 'user', content: `These texts break the SMS rules: ${failing.join('; ')}. Return the corrected FULL JSON object only.` },
+          ],
+          temperature: 0,
+        });
+        const fixed = readDraft(retry);
+        if (fixed && typeof fixed === 'object' && draftFindings(spec, fixed).length === 0) {
+          const next = { ...fixed, channel, briefId, generatedAt: draft.generatedAt };
+          const again = smsFailures(await smsCheck(next));
+          if (again.length === 0) { draft = next; failing = again; }
+        }
+      } catch { /* the repair is best-effort — the failure below is the floor */ }
+    }
+    if (failing.length > 0) {
+      return { status: 'failed', error: { code: 'sms_body_invalid', message: `The texts break the SMS rules twice: ${failing.slice(0, 3).join('; ')}. Nothing was sent for approval.` } };
+    }
+  }
   // GEN-04 — a draft written for one persona says so, so versions can be told apart.
   if (personaId) draft.personaId = personaId;
+  // ADR 1347 D4 — and every label it was written for, which its lines carry to the bank.
+  const drafted = { ...(personaId ? { personaId } : {}), ...(labels.buyerStage ? { buyerStage: labels.buyerStage } : {}), ...(labels.pain ? { pain: labels.pain } : {}), ...(labels.tone ? { tone: labels.tone } : {}) };
+  if (Object.keys(drafted).length > 0) draft.labels = drafted;
   // A platform with no length check says so on the draft the reviewer approves, as
   // well as in the quality report.
   const unchecked = limitsNotChecked(draft, channel);
@@ -497,6 +623,19 @@ export async function generate(ctx) {
       draft.withheldClaims = withheld;
     }
   }
+  // ADR 1347 D9 — the texts as approved: withholding a claim may have changed one, so
+  // the host checks them again (no repair now) and each carries its segment count.
+  if (smsCheck) {
+    const results = await smsCheck(draft);
+    const failing = smsFailures(results);
+    if (failing.length > 0) {
+      return { status: 'failed', error: { code: 'sms_body_invalid', message: `After leaving out unsupported claims the texts break the SMS rules: ${failing.slice(0, 3).join('; ')}.` } };
+    }
+    draft.messages = (draft.messages ?? []).map((m, n) => {
+      const segments = results[n] && Number.isInteger(results[n].segments) ? results[n].segments : null;
+      return segments === null ? m : { ...m, segments };
+    });
+  }
   const qualityReport = scoreQuality(draft, channel, 0, contexts, brief.offer);
   if (withheld.length > 0) {
     // A warning, not an error: the draft the reviewer sees no longer holds them.
@@ -524,7 +663,10 @@ export async function generate(ctx) {
   // creative_briefs chain does that in `create-creative-briefs`, after its approval.
 
   writeChannelResult(ctx, { channel, draft });
-  return { status: 'success', outputs: { draft, qualityReport, complianceReport, grounding: groundingInfo, itemsKey: spec.itemsKey } };
+  // KNO-06 (ADR 1286) — what each [src_N] names, kept as references so a reader can open
+  // the passage later, through the knowledge base's own access check.
+  const sources = Array.isArray(contexts) ? groundingSources(contexts, brief.kbCollectionId) : null;
+  return { status: 'success', outputs: { draft, qualityReport, complianceReport, grounding: groundingInfo, itemsKey: spec.itemsKey, ...(sources ? { sources } : {}) } };
 }
 
 const BRAND_VOICE_WHY = {
@@ -663,6 +805,7 @@ export function claimTextsOf(draft, channel, strict = false) {
   const texts = channel === 'ad_variants'
     ? (draft?.platformSets ?? []).flatMap((sset) => (Array.isArray(sset?.variants) ? sset.variants : []).flatMap((v) => [v?.headline, v?.description]))
     : channel === 'social_posts' ? (draft?.posts ?? []).map((pp) => pp?.content)
+    : channel === 'sms' ? (draft?.messages ?? []).map((m) => m?.body)
     : channel === 'email_sequence' ? (draft?.emails ?? []).flatMap((e) => [...(Array.isArray(e?.subjectLines) ? e.subjectLines : []), e?.previewText, e?.body])
     : channel === 'landing_page' ? [...(strict ? [draft?.title, draft?.metaDescription] : []), ...(draft?.sections ?? []).flatMap((sec) => [sec?.heading, sec?.body])]
     : channel === 'creative_briefs' ? (draft?.briefs ?? []).flatMap((b) => [...(strict ? [] : [b?.sceneDescription]), b?.messagingContext])
@@ -735,6 +878,8 @@ export function strictClaimFields(draft, channel) {
     }));
   } else if (channel === 'social_posts') {
     (draft?.posts ?? []).forEach((pp, pi) => at(pp, 'content', `posts[${pi}].content`));
+  } else if (channel === 'sms') {
+    (draft?.messages ?? []).forEach((m, mi) => at(m, 'body', `messages[${mi}].body`));
   } else if (channel === 'email_sequence') {
     (draft?.emails ?? []).forEach((e, ei) => {
       (Array.isArray(e?.subjectLines) ? e.subjectLines : []).forEach((_l, li) => at(e.subjectLines, li, `emails[${ei}].subjectLines[${li}]`));
@@ -841,8 +986,19 @@ function scoreQuality(draft, channel, maxLength, contexts, offer) {
   // retained, verify each claim's VERDICT against them; otherwise (standalone /
   // ungrounded) fall back to `[src_N]`-presence for uncited claims only.
   let claimVerdicts = null;
+  let evidence = null;
   if (Array.isArray(contexts)) {
     claimVerdicts = verifyClaims(validClaimTexts, contexts);
+    // KNO-06 (ADR 1286) — every factual claim (a figure or a citation counts too), the
+    // sources it cites and the sources that state it. The narrow verdicts above still
+    // score the draft; this adds what they never looked at, as a warning that costs
+    // nothing, so no draft scores lower than it did.
+    evidence = claimEvidence(validClaimTexts, contexts);
+    const narrow = new Set(claimVerdicts.map((v) => v.claim));
+    const wider = evidence.filter((e) => !narrow.has(e.claim) && (e.verdict === 'uncited' || e.verdict === 'unsupported' || e.verdict === 'miscited'));
+    if (wider.length > 0) {
+      issues.push({ dimension: 'factCheck', severity: 'warning', code: 'claims_unbacked', description: `${wider.length} other factual claim(s) are uncited, or their source does not state them.`, claims: wider.map((e) => e.claim).slice(0, 5) });
+    }
     const uncited = claimVerdicts.filter((v) => v.verdict === 'uncited');
     const unsupported = claimVerdicts.filter((v) => v.verdict === 'unsupported');
     if (uncited.length > 0) {
@@ -883,6 +1039,7 @@ function scoreQuality(draft, channel, maxLength, contexts, offer) {
   const variantTexts = channel === 'ad_variants'
     ? (draft?.platformSets ?? []).flatMap((sset) => (sset.variants ?? []).map((v) => `${v.headline ?? ''} ${v.description ?? ''}`))
     : channel === 'social_posts' ? (draft?.posts ?? []).map((pp) => pp.content ?? '')
+    : channel === 'sms' ? (draft?.messages ?? []).map((m) => m.body ?? '')
     : channel === 'email_sequence' ? (draft?.emails ?? []).flatMap((e) => e.subjectLines ?? []) : [];
   const dups = findNearDuplicates(variantTexts, 0.8);
   if (dups.length > 0) {
@@ -917,7 +1074,7 @@ function scoreQuality(draft, channel, maxLength, contexts, offer) {
   const readability = readabilityBand(bodyText);
 
   score = Math.max(0, Math.min(100, Math.round(score)));
-  return { channel, overallScore: score, issues, readability, ...(claimVerdicts ? { claimVerdicts } : {}), passesThreshold: score >= 70, checkedAt: new Date().toISOString() };
+  return { channel, overallScore: score, issues, readability, ...(claimVerdicts ? { claimVerdicts } : {}), ...(evidence ? { claimEvidence: evidence } : {}), passesThreshold: score >= 70, checkedAt: new Date().toISOString() };
 }
 
 export async function contentQualityCheck(ctx) {
@@ -1443,16 +1600,47 @@ export async function recordOutcome(ctx) {
   return { status: 'failed', error: { code: str(err.code) || 'outcome_not_recorded', message: str(err.message) || 'The channel outcome was not recorded.' } };
 }
 
+/**
+ * ADR 1347 D9 (GEN-02) — the approved texts become SMS templates (format `sms`) in the
+ * Email feature, through `ctx.features.email.createDraftSmsTemplates`. It SENDS NOTHING:
+ * a journey sends a template, through the consent, quiet-hours and STOP checks of
+ * `campaign-journeys/smsSend.ts`. The template store checks each body again
+ * (`smsBodyProblem`), so a text that breaks the rules is refused here too. Idempotent
+ * on the node + brief + content, no runId, so a replay fork reuses the templates.
+ */
+export async function publishSms(ctx) {
+  const i = ctx.inputs ?? {};
+  const email = ctx.features && ctx.features.email;
+  if (!email || typeof email.createDraftSmsTemplates !== 'function') {
+    return { status: 'failed', error: { code: 'host_capability_missing', message: 'ctx.features.email.createDraftSmsTemplates unavailable — enable the Email feature.' } };
+  }
+  const draft = pickDraft(i);
+  const orgId = await resolveOrgId(ctx, i, draft);
+  if (!orgId) return { status: 'failed', error: { code: 'org_required', message: 'Could not resolve orgId — pass briefId or orgId.' } };
+  const messages = (Array.isArray(draft && draft.messages) ? draft.messages : [])
+    .map((m) => ({ body: stripSourceMarkers(str(m && m.body)).trim() }))
+    .filter((m) => m.body);
+  if (messages.length === 0) return { status: 'failed', error: { code: 'empty_texts', message: 'The SMS draft has no texts to save.' } };
+  const idemBase = publishIdemBase(ctx, i, draft, 'publish-sms', `${orgId}\n${JSON.stringify(messages)}`);
+  try {
+    const out = await email.createDraftSmsTemplates({ orgId, name: str(i.name) || 'Campaign text', messages, idemBase });
+    return { status: 'success', outputs: { templates: out } };
+  } catch (e) {
+    return { status: 'failed', error: { code: 'publish_failed', message: e instanceof Error ? e.message : 'SMS template publish failed' } };
+  }
+}
+
 export const nodes = {
   'feature.campaign-channels.nodes.record-outcome': recordOutcome,
-  'feature.campaign-channels.nodes.create-creative-briefs': createCreativeBriefs,
+  'feature.campaign-channels.nodes.create-creative-briefs': withoutRejected('creative_briefs', createCreativeBriefs),
   'feature.campaign-channels.nodes.generate': generate,
   'feature.campaign-channels.nodes.content-quality-check': contentQualityCheck,
-  'feature.campaign-channels.nodes.publish-landing-page': publishLandingPage,
-  'feature.campaign-channels.nodes.publish-email-sequence': publishEmailSequence,
-  'feature.campaign-channels.nodes.publish-ad-variants': publishAdVariants,
-  'feature.campaign-channels.nodes.publish-creative-briefs': publishCreativeBriefs,
-  'feature.campaign-channels.nodes.publish-social-posts': publishSocialPosts,
+  'feature.campaign-channels.nodes.publish-landing-page': withoutRejected('landing_page', publishLandingPage),
+  'feature.campaign-channels.nodes.publish-email-sequence': withoutRejected('email_sequence', publishEmailSequence),
+  'feature.campaign-channels.nodes.publish-ad-variants': withoutRejected('ad_variants', publishAdVariants),
+  'feature.campaign-channels.nodes.publish-creative-briefs': withoutRejected('creative_briefs', publishCreativeBriefs),
+  'feature.campaign-channels.nodes.publish-social-posts': withoutRejected('social_posts', publishSocialPosts),
+  'feature.campaign-channels.nodes.publish-sms': withoutRejected('sms', publishSms),
   'feature.campaign-channels.nodes.render-concepts': renderConcepts,
 };
 

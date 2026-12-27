@@ -43,6 +43,7 @@ export const messages = {
   missing_landing_page_cms: "a landing page precisa de CMS",
   missing_email_sequence_email: "a sequência de e-mails precisa de E-mail",
   missing_social_posts_documents: "os posts sociais precisam de Documentos",
+  missing_sms_email: "as mensagens de texto precisam de Email",
   missing_creative_briefs_creative_briefs: "os briefings criativos precisam de Briefings criativos",
   // ADR 1154 D8 — go live (the launch run).
   goLiveTitle: "Lançar",
@@ -64,6 +65,7 @@ export const messages = {
   goLiveChannel_email_sequence: "E-mails",
   goLiveChannel_creative_briefs: "Briefings criativos",
   goLiveChannel_social_posts: "Posts sociais",
+  goLiveChannel_sms: "Mensagens de texto",
   goLivePlanLabel: "O que o lançamento vai fazer",
   goLiveAds_one: "Ativa {{n}} campanha de anúncios pausada após a aprovação do gasto.",
   goLiveAds_other: "Ativa {{n}} campanhas de anúncios pausadas após a aprovação do gasto.",
@@ -74,6 +76,7 @@ export const messages = {
   goLiveDoes_email_sequence: "Enviado para revisão de envio. Aprovar envia o e-mail.",
   goLiveDoes_creative_briefs: "Já está na página de briefings criativos.",
   goLiveDoes_social_posts: "Fica como documento para você publicar.",
+  goLiveDoes_sms: "Ficam como modelos de SMS. Uma jornada os envia.",
   goLiveDoes_ad_variants: "O texto dos anúncios é um documento, porque não há conta de anúncios conectada.",
   goLiveStateUnknown: "não há revisão registrada para este canal",
   goLiveApprovals: "As aprovações de gasto, páginas e e-mails aparecem na sua caixa de entrada.",

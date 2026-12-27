@@ -19,16 +19,16 @@ import { personalTenantOf } from '../../../host/requestSubject.js';
 import { checkEntitlement } from '../../../host/entitlementSeam.js';
 import { requireFeatureEnabled, requireOrgScope, tenantOf } from '../../featureRoute.js';
 import { resolveCallerUser } from '../../users/usersGuards.js';
-import { claimContactForClient, contactViewerForRequest } from '../contactVisibility.js';
+import { canSeeContact, claimContactForClient, contactViewerForRequest } from '../contactVisibility.js';
 import { LEAD_INTEL_TOGGLE } from './constants.js';
 import { admitLeadDispatch } from './runAdmission.js';
 import { getAssessmentForRun } from './assessment.js';
 import { latestRoutingPolicy, saveRoutingPolicy } from './routingPolicy.js';
 import { getRoutingDecision } from './routing.js';
-import { getSlaSettings, saveSlaSettings } from './speedToLead.js';
+import { getSlaSettings, leadQueue, saveSlaSettings } from './speedToLead.js';
 import { activateModel, listModelVersions, resolveActiveModel, saveModelVersion } from './modelStore.js';
 import {
-  bindLead, getLeadGrade, getLeadProfile, LEAD_SOURCES, listLeadGrades, listLeadProfiles, type LeadSource,
+  bindLead, getLeadGrade, getLeadProfile, LEAD_SOURCES, type LeadSource,
 } from './leadStore.js';
 import { explainGrade } from './grading.js';
 import { planExemptStampOf } from '../../../host/operatorPlanExemption.js';
@@ -81,13 +81,20 @@ export function registerLeadIntelRoutes(deps: RouteDeps): void {
   app.get(BASE, async (req, res, next) => {
     try {
       const { tenantId, orgId } = await authorizeLeadClient(req, 'workspace:read');
-      const [profiles, grades] = await Promise.all([listLeadProfiles(tenantId, orgId), listLeadGrades(tenantId, orgId)]);
-      const gradeOf = new Map(grades.map((g) => [g.contactId, g]));
+      const viewer = await contactViewerForRequest(req);
+      const include = typeof req.query.lead === 'string' ? req.query.lead : undefined;
+      const queue = await leadQueue(tenantId, orgId, { ...(include ? { include } : {}) });
       res.json({
-        leads: profiles.map((p) => {
-          const g = gradeOf.get(p.contactId);
-          return { ...p, grade: g?.band !== undefined ? { band: g.band, score: g.score, modelId: g.modelId, modelVersion: g.modelVersion, computedAt: g.computedAt, truncated: g.truncated === true } : null };
-        }),
+        // ADR 0954 D10 — the contact's name follows the contact rule, not the
+        // lead's: a caller who may not see the contact gets the lead without one.
+        leads: queue.leads.map(({ profile, grade: g, response, contact }) => ({
+          ...profile,
+          contact: canSeeContact(viewer, contact) ? { name: contact.name, ...(contact.company ? { company: contact.company } : {}) } : null,
+          response,
+          grade: g?.band !== undefined ? { band: g.band, score: g.score, modelId: g.modelId, modelVersion: g.modelVersion, computedAt: g.computedAt, truncated: g.truncated === true } : null,
+        })),
+        capped: queue.capped,
+        limit: queue.limit,
       });
     } catch (err) { next(err); }
   });

@@ -47,3 +47,46 @@ describe('AB-R2-1 — authoring failures offer a retry; filtered content never d
     expect(screen.queryByRole('button')).toBeNull();
   });
 });
+
+describe('ErrorCard — the free tier could not answer', () => {
+  it('names only the free tier, and offers a retry', () => {
+    const { container } = render(<ErrorCard error={{ code: 'internal_error', message: 'Conversation reply failed: minimax_503: MiniMax-M3 is overloaded', reason: 'managed_unavailable' }} onRetry={vi.fn()} />);
+    expect(screen.getByText('The free tier could not answer')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /retry/i })).toBeTruthy();
+    expect(container.textContent).not.toMatch(/minimax|overloaded/i);
+  });
+});
+
+describe('ErrorCard — the free tier cannot serve this request, or is not offered here', () => {
+  it.each([
+    ['internal_error', 'Conversation reply failed: The free tier could not take this request. Try a shorter message, or add your own API key.'],
+    ['internal_error', 'Agent tool turn failed: Free tier not configured on this server.'],
+    ['managed_request_refused', 'The free tier could not take this request. Try a shorter message, or add your own API key.'],
+    ['managed_not_offered', 'Tool calling is not available on this managed tier.'],
+  ])('%s: "%s" is shown as it is, with no retry', (code, message) => {
+    const { container } = render(<ErrorCard error={{ code, message }} onRetry={vi.fn()} />);
+    expect(screen.getByText(message)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /retry/i })).toBeNull();
+    expect(container.textContent).not.toContain('Try again in a minute');
+  });
+});
+
+describe('ErrorCard — the models that were really called', () => {
+  const upstream = { code: 'internal_error', message: 'Conversation reply failed: google_503: busy (google/a, then google/b)' };
+  it('names every one, in order, when the friendly detail does not', () => {
+    render(<ErrorCard error={{ ...upstream, modelsCalled: ['google/a', 'google/b'] }} />);
+    expect(screen.getByText('Models called, in order: google/a, google/b')).toBeTruthy();
+  });
+  it('names a single one, and nothing when none was called', () => {
+    render(<ErrorCard error={{ ...upstream, modelsCalled: ['google/a'] }} />);
+    expect(screen.getByText('Model called: google/a')).toBeTruthy();
+    cleanup();
+    render(<ErrorCard error={upstream} />);
+    expect(screen.queryByText(/called/)).toBeNull();
+  });
+  it('is not repeated when the detail already names them', () => {
+    render(<ErrorCard error={{ code: 'internal_error', message: 'Agent tool turn failed: Provider 5xx. (google/a)', modelsCalled: ['google/a'] }} />);
+    expect(screen.getByText(/Provider 5xx\. \(google\/a\)/)).toBeTruthy();
+    expect(screen.queryByText(/Model called/)).toBeNull();
+  });
+});

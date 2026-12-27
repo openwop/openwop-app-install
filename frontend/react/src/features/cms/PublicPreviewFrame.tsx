@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { relaySearchKey } from './frameSections.js';
 
 /**
  * Renders `children` inside an isolated <iframe> that links the app's OWN
@@ -43,6 +44,7 @@ export function PublicPreviewFrame({ children, title, onDocument }: {
     if (doc.getElementById('cms-pv-stylesheets')) { setMount(doc.body); onDocument?.(doc); return; }
     const marker = doc.createElement('meta'); marker.id = 'cms-pv-stylesheets'; doc.head.appendChild(marker);
     document.querySelectorAll('link[rel="stylesheet"], style').forEach((n) => doc.head.appendChild(n.cloneNode(true)));
+    relaySearchKey(doc);
     doc.body.className = 'cms-public-page';
     doc.body.style.margin = '0';
     setMount(doc.body);

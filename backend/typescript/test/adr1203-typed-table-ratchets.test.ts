@@ -53,10 +53,14 @@ const NO_TYPED_TABLE_WALK: Readonly<Record<string, string>> = {
   'routes/account.ts': 'Tenant teardown: as `host/retentionSweepDaemon.ts`.',
   'host/storageGrowthGauge.ts': 'Namespace growth (ADR 1221 P6): measures rows and bytes per host_ext_kv namespace. A typed table is its own table, so its size is measured per table, which comes with the first DOC-9 table; none is in production.',
   'host/kvAgeOut.ts': 'Not applicable: key-value age-out is replaced by `TypedTable.purgeBefore` (D5).',
+  'host/retentionClassSweep.ts': 'Class sweep (ADR 1221 P3): deletes expired `host_ext_kv` rows by namespace. A typed table ages out through `TypedTable.purgeBefore` (D5), and a class for one comes with the first DOC-9 table; none is in production.',
+  'host/orphanCleanup.ts': 'Orphan cleanup (ADR 1222 D5): reads and deletes `host_ext_kv` rows of references the data catalog declares. The catalog has no typed table yet (see `host/dataCatalog.ts`), so none can be cleaned here; that comes with the first DOC-9 table. Orphan cleanup (ADR 1222 P7b): deletes or unlinks the `host_ext_kv` rows the orphan scan found, reading `hostExtNamespaceIndexed` to delete through the marker. A typed table\'s reference to another typed table (`onDelete` not `keep`) is a database foreign key and cannot dangle (`storage/typedTable.ts`). Its references into `host_ext_kv` stay catalog-only, so cleaning them means reading typed rows here; that comes with the first DOC-9 table, and none is in production. Added 2026-12-25 when #7644 landed without this answer.',
   'host/storeShape.ts': 'Store measurement: `surfaceRowStats` gains typed tables with the first DOC-9 table.',
   'host/dataCatalog.ts': 'Data catalog: `table:<name>` entries (`store: "table"`) come with the first DOC-9 table.',
   'proofline/collect.ts': 'Host manifest (ADR 1237): reports the collection registry; a typed-table section and its kit rule come with the first DOC-9 table (none is registered in production). This row comes off when that table lands.',
+  'host/hostExtIndexes.ts': 'Not applicable: builds and drops the declared `hek_i_*` indexes of `host_ext_kv` (ADR 1220 D3); a typed table gets its indexes from its numbered migration (D2).',
   'host/backfill/kvNamespaceBackfill.ts': 'Not applicable: stamps `ns`/`tenant_id` on `host_ext_kv`; a typed table has tenant_id NOT NULL from its first row.',
+  'host/tenantIndexAgreement.ts': 'Not applicable: compares `host_ext_kv` rows by their `tenant_id` stamp with the `hostextidx:` markers of indexed collections (ADR 1220 D5 / P10); a typed table keeps no markers, since it has tenant_id NOT NULL and reads by that column. Added 2026-12-26 when #7765 landed without this answer.',
 };
 
 function importsFromHostExtPersistence(text: string): string[] {

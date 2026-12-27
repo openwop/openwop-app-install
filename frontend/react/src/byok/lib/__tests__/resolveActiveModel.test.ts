@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { resolveActiveModel, getProvider, PROVIDERS } from '../providers.js';
+import { resolveActiveModel, retiredModelOf, getProvider, PROVIDERS } from '../providers.js';
 
 /**
  * Regression guard for the "composer controls vanish after a catalog refresh" bug:
@@ -57,5 +57,19 @@ describe('resolveActiveModel — stale-model fallback', () => {
       expect(got, p.id).not.toBeNull();
       expect(p.models.some((m) => m.id === got?.id), p.id).toBe(true); // a REAL catalog model
     }
+  });
+});
+
+describe('retiredModelOf — a saved model that left the catalog', () => {
+  it('names a model we removed', () => {
+    expect(retiredModelOf('google', 'gemini-3.5-flash')).toEqual({ id: 'gemini-3.5-flash', label: 'Gemini 3.5 Flash' });
+  });
+
+  it('is null for a current model, for an id the user typed, and under another provider', () => {
+    expect(retiredModelOf('google', getProvider('google').models[0]!.id)).toBeNull();
+    expect(retiredModelOf('openai', 'ft:gpt-5.4-mini:acme:name:id')).toBeNull();
+    expect(retiredModelOf('google', 'gemini-9-experimental')).toBeNull();
+    expect(retiredModelOf('openai', 'gemini-3.5-flash')).toBeNull();
+    expect(retiredModelOf('not-a-provider', 'gemini-3.5-flash')).toBeNull();
   });
 });

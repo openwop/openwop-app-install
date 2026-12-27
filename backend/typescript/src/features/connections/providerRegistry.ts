@@ -873,3 +873,16 @@ export function registerProvider(manifest: ProviderManifest, opts: { packName?: 
   registry.set(manifest.id, manifest);
   if (opts.packName) packOwner.set(manifest.id, opts.packName);
 }
+
+/** Test-only (ADR 1237 P2): snapshot the live registry, its pack owners and the recorded
+ *  refusals; the returned function puts them back exactly. Safe for packs and operator
+ *  servers: each is registered by a boot, so the next file's `createApp` does it again. */
+export function __snapshotProviders(): () => void {
+  const saved = [...registry], owners = [...packOwner], refused = [...refusals];
+  return () => {
+    registry.clear(); packOwner.clear(); refusals.clear();
+    for (const [id, manifest] of saved) registry.set(id, manifest);
+    for (const [id, pack] of owners) packOwner.set(id, pack);
+    for (const [key, refusal] of refused) refusals.set(key, refusal);
+  };
+}

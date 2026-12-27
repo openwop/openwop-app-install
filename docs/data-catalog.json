@@ -1,10 +1,10 @@
 {
   "version": 1,
   "summary": {
-    "namespaces": 625,
-    "declared": 625,
+    "namespaces": 644,
+    "declared": 644,
     "undeclared": 0,
-    "withPii": 366
+    "withPii": 377
   },
   "entries": [
     {
@@ -390,6 +390,7 @@
           "livingPersonaAckBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseAdvisoryBoardSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until the owner deletes the board"
@@ -437,6 +438,7 @@
           "draft"
         ],
         "erasure": "eraser",
+        "eraser": "eraseAgentDraftStashForSubject",
         "retention": {
           "kind": "permanent",
           "reason": "one row per user, overwritten on re-stash and deleted on consume or dismiss; no age-out"
@@ -485,6 +487,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseAgentDeploymentPolicySubject",
         "retention": {
           "kind": "permanent",
           "reason": "one row per agent; a delete, or the delete of its user agent, leaves a tombstone so the revision never restarts"
@@ -717,6 +720,7 @@
           "ownerPrincipal"
         ],
         "erasure": "eraser",
+        "eraser": "eraseAmbientWorkGraphSubject",
         "retention": {
           "kind": "permanent",
           "reason": "a pause lasts until the person lifts it; an erasure tombstone is kept so the next sweep does not mine the person's runs again"
@@ -738,6 +742,7 @@
           "exampleRunIds"
         ],
         "erasure": "eraser",
+        "eraser": "eraseAmbientWorkGraphSubject",
         "retention": {
           "kind": "permanent",
           "reason": "refreshed by each sweep and kept until the owner's erasure or forget; no age-out"
@@ -758,7 +763,7 @@
       "indexed": true,
       "declaration": {
         "owner": "analytics",
-        "description": "One analytics beacon event of an org: type, path, referrer, session key, UTM and click ids, email click token, experiment stamp, daily visitor hash and props",
+        "description": "One analytics beacon event of an org: type, path, referrer, session key, UTM and click ids, email click token, experiment stamp, daily visitor hash, device class and country (ADR 1276) and props",
         "tenantKey": "indexed",
         "pii": [
           "sessionKey",
@@ -767,12 +772,280 @@
           "owx",
           "path",
           "referrer",
-          "props"
+          "props",
+          "device",
+          "country"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectAnalytics",
         "retention": {
           "kind": "permanent",
           "reason": "no fixed window in code; a tenant confidential-pii retention policy, when set, purges events older than it"
+        }
+      }
+    },
+    {
+      "namespace": "analytics:event-definition",
+      "declared": true,
+      "owner": "analytics",
+      "indexed": true,
+      "declaration": {
+        "owner": "analytics",
+        "description": "One version of a workspace's definition of an event it tracks: a name, a category, a description and property names with types",
+        "tenantKey": "indexed",
+        "pii": [],
+        "erasure": "not-subject-keyed",
+        "retention": {
+          "kind": "permanent",
+          "reason": "versions of a workspace's tracking plan; removed with the workspace"
+        },
+        "schema": {
+          "type": "object",
+          "required": [
+            "id",
+            "tenantId",
+            "orgId",
+            "nameKey",
+            "name",
+            "category",
+            "props",
+            "version",
+            "status",
+            "createdAt"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "orgId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "nameKey": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100
+            },
+            "category": {
+              "enum": [
+                "page",
+                "form",
+                "purchase",
+                "ad",
+                "customer-data",
+                "custom"
+              ]
+            },
+            "description": {
+              "type": "string",
+              "maxLength": 500
+            },
+            "props": {
+              "type": "array",
+              "maxItems": 20,
+              "items": {
+                "type": "object",
+                "required": [
+                  "name",
+                  "type",
+                  "required"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "type": {
+                    "enum": [
+                      "string",
+                      "number",
+                      "boolean"
+                    ]
+                  },
+                  "required": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            },
+            "version": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "status": {
+              "enum": [
+                "active",
+                "retired"
+              ]
+            },
+            "createdAt": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "namespace": "analytics:event-definition-settings",
+      "declared": true,
+      "owner": "analytics",
+      "indexed": true,
+      "declaration": {
+        "owner": "analytics",
+        "description": "Whether a workspace's site intake refuses events its event list does not cover",
+        "tenantKey": "indexed",
+        "pii": [],
+        "erasure": "not-subject-keyed",
+        "retention": {
+          "kind": "permanent",
+          "reason": "a workspace setting; removed with the workspace"
+        },
+        "schema": {
+          "type": "object",
+          "required": [
+            "id",
+            "tenantId",
+            "orgId",
+            "strict",
+            "updatedAt"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "orgId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "strict": {
+              "type": "boolean"
+            },
+            "updatedAt": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "namespace": "analytics:event-observation-daily",
+      "declared": true,
+      "owner": "analytics",
+      "indexed": true,
+      "declaration": {
+        "owner": "analytics",
+        "description": "Per day, how many events of a name a site sent that its event list did not cover (unlisted, retired or not matching), with the names of the properties at fault; no visitor field and no property value",
+        "tenantKey": "indexed",
+        "pii": [],
+        "erasure": "not-subject-keyed",
+        "retention": {
+          "kind": "operational",
+          "days": 90
+        },
+        "schema": {
+          "type": "object",
+          "required": [
+            "id",
+            "tenantId",
+            "orgId",
+            "nameKey",
+            "name",
+            "day",
+            "dayStart",
+            "unlisted",
+            "retired",
+            "mismatch",
+            "refused",
+            "updatedAt"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "orgId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "nameKey": {
+              "type": "string",
+              "minLength": 1
+            },
+            "name": {
+              "type": "string",
+              "maxLength": 100
+            },
+            "day": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+            },
+            "dayStart": {
+              "type": "string",
+              "minLength": 1
+            },
+            "unlisted": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "retired": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "mismatch": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "refused": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "lastMissing": {
+              "type": "array",
+              "maxItems": 20,
+              "items": {
+                "type": "string",
+                "maxLength": 64
+              }
+            },
+            "lastWrongType": {
+              "type": "array",
+              "maxItems": 20,
+              "items": {
+                "type": "string",
+                "maxLength": 64
+              }
+            },
+            "updatedAt": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
         }
       }
     },
@@ -831,6 +1104,129 @@
             "updatedAt": {
               "type": "string",
               "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "namespace": "analytics:form-daily",
+      "declared": true,
+      "owner": "analytics",
+      "indexed": true,
+      "declaration": {
+        "owner": "analytics",
+        "description": "A daily form-analysis aggregate for one form and device: views, starts, browser-seen sends, and per field the reaches, focused-time buckets, returns, deletions, errors and leaves, with no visitor field and no typed value",
+        "tenantKey": "indexed",
+        "pii": [],
+        "erasure": "not-subject-keyed",
+        "retention": {
+          "kind": "operational",
+          "days": 396
+        },
+        "schema": {
+          "type": "object",
+          "required": [
+            "tenantId",
+            "orgId",
+            "formId",
+            "device",
+            "day",
+            "dayStart",
+            "views",
+            "started",
+            "submitted",
+            "fields",
+            "updatedAt"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "orgId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "formId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "device": {
+              "type": "string",
+              "enum": [
+                "mobile",
+                "tablet",
+                "desktop"
+              ]
+            },
+            "day": {
+              "type": "string",
+              "minLength": 10
+            },
+            "dayStart": {
+              "type": "string",
+              "minLength": 10
+            },
+            "views": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "started": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "submitted": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "fields": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "required": [
+                  "reached",
+                  "time",
+                  "returns",
+                  "deletes",
+                  "errors",
+                  "leftAt"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "reached": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "time": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  },
+                  "returns": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "deletes": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "errors": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "leftAt": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              }
+            },
+            "updatedAt": {
+              "type": "string"
             }
           }
         }
@@ -901,6 +1297,7 @@
           "contactId"
         ],
         "erasure": "eraser",
+        "eraser": "identityLinkEraser",
         "retention": {
           "kind": "permanent",
           "reason": "no fixed window in code; a tenant confidential-pii retention policy, when set, purges links older than it"
@@ -939,6 +1336,7 @@
           "pageIds"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectReplays",
         "retention": {
           "kind": "event",
           "days": 30
@@ -1028,6 +1426,7 @@
           "viewer"
         ],
         "erasure": "eraser",
+        "eraser": "eraseReplayMemberSubject",
         "retention": {
           "kind": "scratch",
           "hours": 1
@@ -1047,6 +1446,7 @@
           "subjectHash"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectReplays",
         "retention": {
           "kind": "operational",
           "days": 31
@@ -1073,6 +1473,7 @@
           "rows"
         ],
         "erasure": "eraser",
+        "eraser": "eraseReplayToggleWriteSubject",
         "retention": {
           "kind": "scratch",
           "hours": 1
@@ -1151,6 +1552,7 @@
           "owner"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSyncBindingSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until unbound; deleted with the canvas"
@@ -1540,6 +1942,7 @@
           "source"
         ],
         "erasure": "eraser",
+        "eraser": "eraseAssistantSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the commitment"
@@ -1610,6 +2013,7 @@
           "source"
         ],
         "erasure": "eraser",
+        "eraser": "eraseAssistantSubject",
         "retention": {
           "kind": "permanent",
           "reason": "the product has no delete path; removed by tenant teardown"
@@ -1631,6 +2035,7 @@
           "transcriptKbDocId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseAssistantSubject",
         "retention": {
           "kind": "permanent",
           "reason": "the product has no delete path; removed by tenant teardown"
@@ -1675,6 +2080,7 @@
           "notes"
         ],
         "erasure": "eraser",
+        "eraser": "eraseAssistantSubject",
         "retention": {
           "kind": "permanent",
           "reason": "the product has no delete path; removed by subject erasure or tenant teardown"
@@ -1697,6 +2103,110 @@
         "retention": {
           "kind": "permanent",
           "reason": "kept until the subject is reactivated or erased"
+        }
+      }
+    },
+    {
+      "namespace": "auth:workspace-sso",
+      "declared": true,
+      "owner": "host",
+      "indexed": true,
+      "declaration": {
+        "owner": "host",
+        "description": "A workspace's own SAML sign-on connection: the provider's address, entity id and public signing certificates, whether it is on, and who added it",
+        "tenantKey": "indexed",
+        "pii": [
+          "createdBy"
+        ],
+        "erasure": "eraser",
+        "eraser": "eraseOperatorAttributionSubject",
+        "retention": {
+          "kind": "permanent",
+          "reason": "kept until the connection or its workspace is deleted"
+        },
+        "schema": {
+          "type": "object",
+          "required": [
+            "connectionId",
+            "tenantId",
+            "displayName",
+            "status",
+            "saml",
+            "assumeMfa",
+            "trust",
+            "createdBy",
+            "createdAt",
+            "updatedAt"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "connectionId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "displayName": {
+              "type": "string",
+              "minLength": 1
+            },
+            "status": {
+              "enum": [
+                "draft",
+                "on",
+                "off"
+              ]
+            },
+            "saml": {
+              "type": "object",
+              "required": [
+                "ssoUrl",
+                "idpEntityId",
+                "certs"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "ssoUrl": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "idpEntityId": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "certs": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 2,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            },
+            "assumeMfa": {
+              "type": "boolean"
+            },
+            "trust": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "createdBy": {
+              "type": "string",
+              "minLength": 1
+            },
+            "createdAt": {
+              "type": "string",
+              "minLength": 1
+            },
+            "updatedAt": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
         }
       }
     },
@@ -1870,6 +2380,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectBiMetrics",
         "retention": {
           "kind": "permanent",
           "reason": "org configuration, kept until a manager deletes the metric; erasure re-attributes the creator"
@@ -2050,6 +2561,7 @@
           "changes"
         ],
         "erasure": "eraser",
+        "eraser": "eraseBrandSubject",
         "retention": {
           "kind": "permanent",
           "reason": "append-only audit trail, capped at the newest 500 rows per brand"
@@ -2072,11 +2584,16 @@
         "owner": "brand",
         "description": "One brand of an org: identity, voice profile, positioning, key phrases, channel voice rules, governance (with the allowed editors), creative locks and an optional parent brand",
         "tenantKey": "id-prefix",
+        "rowKey": {
+          "kind": "tenant-id",
+          "separator": "::"
+        },
         "pii": [
           "createdBy",
           "governance.allowedEditors"
         ],
         "erasure": "eraser",
+        "eraser": "eraseBrandSubject",
         "retention": {
           "kind": "permanent",
           "reason": "org configuration, kept until the brand is deleted"
@@ -2103,6 +2620,7 @@
           "attestedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseBrandSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept while the brand uses the font; deleted with the font or the brand"
@@ -2114,6 +2632,168 @@
             "onDelete": "cascade"
           }
         ]
+      }
+    },
+    {
+      "namespace": "brand:rule-proposal",
+      "declared": true,
+      "owner": "brand",
+      "indexed": false,
+      "declaration": {
+        "owner": "brand",
+        "description": "One brand rule an import proposed from a guide or website, with the passage it quotes, waiting for or holding a person's decision",
+        "tenantKey": "id-prefix",
+        "pii": [
+          "createdBy",
+          "decidedBy",
+          "quote",
+          "value"
+        ],
+        "erasure": "eraser",
+        "eraser": "eraseBrandSubject",
+        "retention": {
+          "kind": "permanent",
+          "reason": "kept with its brand for the review record, capped at the newest 400 rows per brand (oldest decided first); deleted with the brand"
+        },
+        "references": [
+          {
+            "field": "brandId",
+            "target": "brand:brand",
+            "onDelete": "cascade"
+          }
+        ],
+        "schema": {
+          "type": "object",
+          "required": [
+            "id",
+            "tenantId",
+            "orgId",
+            "brandId",
+            "importId",
+            "field",
+            "value",
+            "quote",
+            "source",
+            "status",
+            "createdBy",
+            "createdAt"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "orgId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "brandId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "importId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "field": {
+              "enum": [
+                "voiceProfile.voice",
+                "voiceProfile.guidelines",
+                "voiceProfile.formalityLevel",
+                "voiceProfile.samplePhrases",
+                "voiceProfile.avoidPhrases",
+                "positioning.tagline",
+                "positioning.elevatorPitch",
+                "positioning.competitiveFrame",
+                "positioning.differentiators",
+                "keyPhrases.approvedTaglines",
+                "keyPhrases.valuePropositions",
+                "keyPhrases.productDescriptors",
+                "keyPhrases.bannedPhrases"
+              ]
+            },
+            "value": {
+              "type": [
+                "string",
+                "number"
+              ]
+            },
+            "quote": {
+              "type": "string"
+            },
+            "source": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "required": [
+                    "kind",
+                    "url"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "url"
+                    },
+                    "url": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "title": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "kind",
+                    "name"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "file"
+                    },
+                    "name": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
+              ]
+            },
+            "status": {
+              "enum": [
+                "pending",
+                "deciding",
+                "accepted",
+                "rejected"
+              ]
+            },
+            "createdBy": {
+              "type": "string",
+              "minLength": 1
+            },
+            "createdAt": {
+              "type": "string",
+              "minLength": 1
+            },
+            "decidedBy": {
+              "type": "string"
+            },
+            "decidedAt": {
+              "type": "string"
+            },
+            "alreadyPresent": {
+              "type": "boolean"
+            }
+          }
+        }
       }
     },
     {
@@ -2129,6 +2809,7 @@
           "setBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseBrandSubject",
         "retention": {
           "kind": "permanent",
           "reason": "one row per workspace, kept until changed or its brand is deleted"
@@ -2155,6 +2836,7 @@
           "userId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseBuilderPairSubject",
         "retention": {
           "kind": "scratch",
           "hours": 24
@@ -2196,6 +2878,7 @@
           "keys"
         ],
         "erasure": "eraser",
+        "eraser": "eraseBuilderPairSubject",
         "retention": {
           "kind": "scratch",
           "hours": 24
@@ -2227,6 +2910,7 @@
           "requestedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseBuilderPairSubject",
         "retention": {
           "kind": "scratch",
           "hours": 24
@@ -2278,6 +2962,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCadMeshSubject",
         "retention": {
           "kind": "permanent",
           "reason": "no delete path exists; capped at 100 distinct meshes per tenant and removed only by tenant teardown"
@@ -2304,6 +2989,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignBriefSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the angle or its brief"
@@ -2326,10 +3012,15 @@
         "owner": "campaign-brief",
         "description": "A campaign brief of an org: name, objective, brand, persona ids, knowledge collection, competitors, product, channels, messaging, budget, UTM schema, status, kernel and the creating user",
         "tenantKey": "id-prefix",
+        "rowKey": {
+          "kind": "tenant-id",
+          "separator": "::"
+        },
         "pii": [
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignBriefSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the brief, which also deletes its revisions, evidence, angles and targeting packs"
@@ -2349,6 +3040,7 @@
           "actor"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignBriefSubject",
         "retention": {
           "kind": "permanent",
           "reason": "the newest 50 revisions per brief are kept; older ones and every revision of a deleted brief are deleted"
@@ -2369,12 +3061,14 @@
       "indexed": false,
       "declaration": {
         "owner": "campaign-brief",
-        "description": "An org hook bank entry: hook text, format, optional source angle or brief, status, metric ref and the creating user",
+        "description": "An org hook bank entry: hook text, format, optional source angle or brief, status, metric ref, a reviewer's rejection with its reason and note, the persona, stage, pain and tone its draft was written for, and the creating and rejecting users",
         "tenantKey": "id-prefix",
         "pii": [
-          "createdBy"
+          "createdBy",
+          "decidedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignBriefSubject",
         "retention": {
           "kind": "permanent",
           "reason": "never deleted; a hook is retired by status and survives the deletion of its brief and angle"
@@ -2406,6 +3100,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignBriefSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the persona; briefs that list it keep the id"
@@ -2425,6 +3120,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignBriefSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the pack or its brief"
@@ -2445,12 +3141,13 @@
       "indexed": false,
       "declaration": {
         "owner": "campaign-brief",
-        "description": "A voice of customer quote extracted for a brief, with its source document locator, theme, sentiment, persona hint and the creating user",
+        "description": "A voice of customer quote, or a competitor or market finding, saved for a brief with its source document locator, theme, sentiment, persona hint, summary, read and expiry dates and the creating user",
         "tenantKey": "id-prefix",
         "pii": [
           "createdBy",
           "quote",
-          "personaHint"
+          "personaHint",
+          "summary"
         ],
         "erasure": "tenant-only",
         "retention": {
@@ -2530,6 +3227,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignConversions",
         "retention": {
           "kind": "permanent",
           "reason": "one row per tenant, org and platform, overwritten in place and never deleted"
@@ -2561,6 +3259,7 @@
           "pageUrl"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignConversions",
         "retention": {
           "kind": "permanent",
           "reason": "no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it, and a send time consent drop deletes the row"
@@ -2733,6 +3432,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignIntelSubject",
         "retention": {
           "kind": "permanent",
           "reason": "one row per org, overwritten in place and never deleted"
@@ -2788,6 +3488,147 @@
       }
     },
     {
+      "namespace": "campaign-intel:prediction",
+      "declared": true,
+      "owner": "campaign-intel",
+      "indexed": false,
+      "declaration": {
+        "owner": "campaign-intel",
+        "description": "A saved budget plan or forecast of an org, optionally for one campaign: the goal or horizon it was asked for, the result the planner computed then, its assumption codes, currency, the history dates read, the window predicted, and the creating user",
+        "tenantKey": "id-prefix",
+        "pii": [
+          "createdBy"
+        ],
+        "erasure": "eraser",
+        "eraser": "eraseCampaignIntelSubject",
+        "retention": {
+          "kind": "operational",
+          "days": 400
+        },
+        "references": [
+          {
+            "field": "campaignId",
+            "target": "campaign-orchestration:campaign",
+            "onDelete": "cascade"
+          }
+        ],
+        "schema": {
+          "type": "object",
+          "required": [
+            "key",
+            "predictionId",
+            "tenantId",
+            "orgId",
+            "kind",
+            "inputs",
+            "result",
+            "assumptions",
+            "currency",
+            "historyFrom",
+            "historyTo",
+            "windowStart",
+            "windowEnd",
+            "createdBy",
+            "createdAt"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "key": {
+              "type": "string",
+              "minLength": 1
+            },
+            "predictionId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "orgId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "campaignId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "kind": {
+              "enum": [
+                "budget-plan",
+                "forecast"
+              ]
+            },
+            "inputs": {
+              "type": "object"
+            },
+            "result": {
+              "type": [
+                "object",
+                "array"
+              ]
+            },
+            "assumptions": {
+              "type": "array",
+              "maxItems": 10,
+              "items": {
+                "type": "object",
+                "required": [
+                  "code"
+                ],
+                "properties": {
+                  "code": {
+                    "enum": [
+                      "recent_average",
+                      "no_seasonality",
+                      "budget_unchanged",
+                      "platform_reported_conversions",
+                      "too_little_history",
+                      "fatigue_detected"
+                    ]
+                  },
+                  "params": {
+                    "type": "object"
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "currency": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "historyFrom": {
+              "type": "string",
+              "minLength": 1
+            },
+            "historyTo": {
+              "type": "string",
+              "minLength": 1
+            },
+            "windowStart": {
+              "type": "string",
+              "minLength": 1
+            },
+            "windowEnd": {
+              "type": "string",
+              "minLength": 1
+            },
+            "createdBy": {
+              "type": "string",
+              "minLength": 1
+            },
+            "createdAt": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    {
       "namespace": "campaign-intel:realloc-plan",
       "declared": true,
       "owner": "campaign-intel",
@@ -2802,6 +3643,7 @@
           "approvalBinding"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignIntelSubject",
         "retention": {
           "kind": "permanent",
           "reason": "at most 200 plans per org: the oldest terminal plans past that are deleted, and open plans are never trimmed"
@@ -2821,6 +3663,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignIntelSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the cap or its campaign is deleted"
@@ -2847,6 +3690,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignIntelSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the alias"
@@ -2866,6 +3710,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignIntelSubject",
         "retention": {
           "kind": "permanent",
           "reason": "one row per org, overwritten in place and never deleted"
@@ -2886,10 +3731,18 @@
           "copiedFromContactId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseJourneyEnrollmentSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until an operator resets the enrollment, an unmerge removes a copy, or the contact is erased"
-        }
+        },
+        "references": [
+          {
+            "field": "contactId",
+            "target": "crm:contact",
+            "onDelete": "keep"
+          }
+        ]
       }
     },
     {
@@ -2905,6 +3758,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseJourneySendPolicySubject",
         "retention": {
           "kind": "permanent",
           "reason": "one row per org, overwritten in place and never deleted"
@@ -2924,6 +3778,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignOpsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the binding"
@@ -2944,6 +3799,7 @@
           "approverId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignOpsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "replaced when re-sent, and deleted when the link is revoked or the client is archived"
@@ -2963,6 +3819,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignOpsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user removes the asset, which also deletes its claim"
@@ -3006,6 +3863,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignOpsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "never deleted outside the demo seed; a losing duplicate deletes its own row"
@@ -3042,6 +3900,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignOpsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until the client is deleted, which frees the house slot and deletes its autonomy bindings"
@@ -3064,6 +3923,7 @@
           "revokedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignOpsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "read only to adopt it into an external collaborator, then deleted; the subject eraser runs that adoption first"
@@ -3100,6 +3960,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignOpsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "one row per client, deleted when the client memory is purged"
@@ -3120,6 +3981,7 @@
           "writesAs"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignOpsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "never deleted"
@@ -3139,6 +4001,7 @@
           "decidedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignOpsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until the client memory is purged"
@@ -3179,6 +4042,7 @@
           "reviewedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseExternalCollaboratorSubject",
         "retention": {
           "kind": "permanent",
           "reason": "the row stays as the record; the external collaborator eraser redacts or deletes it"
@@ -3198,6 +4062,7 @@
           "contentBase64"
         ],
         "erasure": "eraser",
+        "eraser": "eraseExternalCollaboratorSubject",
         "retention": {
           "kind": "permanent",
           "reason": "held until review: accept and withdraw delete the bytes, and a reject purges them 30 days later unless the tenant is on legal hold"
@@ -3225,6 +4090,7 @@
           "steps"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignOpsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "never deleted outside the demo seed"
@@ -3246,6 +4112,7 @@
           "withdrawnBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignOpsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "never deleted; a report is withdrawn by status"
@@ -3266,6 +4133,7 @@
           "audience"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignOpsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "never deleted"
@@ -3286,6 +4154,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignOpsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "deleted when the link is dropped or its collaborator is erased"
@@ -3309,9 +4178,67 @@
           "previous"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignOpsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "never deleted outside the demo seed; an edit keeps up to 20 earlier versions in the row"
+        }
+      }
+    },
+    {
+      "namespace": "campaign-orchestration:ad-upload-report",
+      "declared": true,
+      "owner": "campaign-orchestration",
+      "indexed": false,
+      "declaration": {
+        "owner": "campaign-orchestration",
+        "description": "That a member of the workspace reported a manual ad upload file for one platform as imported cleanly: the platform, the member and the time. One row per workspace and platform.",
+        "tenantKey": "id-prefix",
+        "pii": [
+          "reportedBy"
+        ],
+        "erasure": "eraser",
+        "eraser": "eraseCampaignVariantSetSubject",
+        "retention": {
+          "kind": "operational",
+          "days": 730
+        },
+        "schema": {
+          "type": "object",
+          "required": [
+            "key",
+            "tenantId",
+            "platform",
+            "reportedBy",
+            "reportedAt"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "key": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "platform": {
+              "enum": [
+                "google",
+                "meta",
+                "tiktok",
+                "linkedin"
+              ]
+            },
+            "reportedBy": {
+              "type": "string",
+              "minLength": 1
+            },
+            "reportedAt": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
         }
       }
     },
@@ -3353,7 +4280,8 @@
         "rowKey": {
           "kind": "tenant-id",
           "separator": "::"
-        }
+        },
+        "retiredField": "retired"
       }
     },
     {
@@ -3460,6 +4388,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignVariantSetSubject",
         "retention": {
           "kind": "permanent",
           "reason": "at most 100 versions per set, refused beyond that; every version is deleted with the campaign"
@@ -3486,6 +4415,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignPlaybooksSubject",
         "retention": {
           "kind": "permanent",
           "reason": "no delete path in code"
@@ -3522,6 +4452,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignPlaybooksSubject",
         "retention": {
           "kind": "permanent",
           "reason": "no delete path in code"
@@ -3543,6 +4474,7 @@
           "pendingUpgrade"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignPlaybooksSubject",
         "retention": {
           "kind": "permanent",
           "reason": "no delete path in code"
@@ -3581,6 +4513,7 @@
           "targets"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignPlaybooksSubject",
         "retention": {
           "kind": "permanent",
           "reason": "no delete path in code"
@@ -3600,6 +4533,7 @@
           "publishedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignPlaybooksSubject",
         "retention": {
           "kind": "permanent",
           "reason": "no delete path in code; published versions are immutable"
@@ -3669,12 +4603,24 @@
           {
             "field": "ownerSubject.id",
             "target": "projects:project",
-            "onDelete": "cascade"
+            "onDelete": "cascade",
+            "when": {
+              "field": "ownerSubject.kind",
+              "in": [
+                "project"
+              ]
+            }
           },
           {
             "field": "ownerSubject.id",
             "target": "roster",
-            "onDelete": "keep"
+            "onDelete": "keep",
+            "when": {
+              "field": "ownerSubject.kind",
+              "in": [
+                "agent"
+              ]
+            }
           }
         ]
       }
@@ -3764,6 +4710,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCapabilityFirewallSubject",
         "retention": {
           "kind": "permanent",
           "reason": "tenant security configuration, one row per tenant, replaced on each save"
@@ -3819,6 +4766,7 @@
           "payload"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCdpCollectedEvents",
         "retention": {
           "kind": "permanent",
           "reason": "no fixed window in code; a tenant confidential-pii retention policy, when set, purges events older than it, and a delete leaves a tombstone row"
@@ -3840,10 +4788,18 @@
           "contactId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmSubject",
         "retention": {
           "kind": "permanent",
           "reason": "a derived index kept in step with its contact; a stale key is deleted on reindex and an erasure deletes the rows"
-        }
+        },
+        "references": [
+          {
+            "field": "contactId",
+            "target": "crm:contact",
+            "onDelete": "cascade"
+          }
+        ]
       }
     },
     {
@@ -4046,6 +5002,7 @@
           "memberIds"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSegmentSnapshotSubject",
         "retention": {
           "kind": "permanent",
           "reason": "overwritten each pass while the segment is watched; no delete path"
@@ -4066,6 +5023,7 @@
           "visitorHash"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCdpCollectedEvents",
         "retention": {
           "kind": "permanent",
           "reason": "follows its collected event; a delete leaves a deleted marker row"
@@ -4085,6 +5043,7 @@
           "subjectHashes"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCdpCollectedEvents",
         "retention": {
           "kind": "permanent",
           "reason": "a receipt never expires; a delete leaves it in state deleted as a fence"
@@ -4139,6 +5098,7 @@
           "threadKey"
         ],
         "erasure": "eraser",
+        "eraser": "eraseChannelIngressSubject",
         "retention": {
           "kind": "permanent",
           "reason": "deleted with its thread or its conversation (ADR 1169 RI-9)"
@@ -4171,6 +5131,7 @@
           "chatId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseChannelIngressSubject",
         "retention": {
           "kind": "permanent",
           "reason": "capped at 100 per lane, least recently seen evicted; deleted on approve, dismiss or lane revoke"
@@ -4200,6 +5161,7 @@
           "senderId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseChannelIngressSubject",
         "retention": {
           "kind": "permanent",
           "reason": "deleted once the reply is sent or given up; no time limit"
@@ -4221,6 +5183,7 @@
           "label"
         ],
         "erasure": "eraser",
+        "eraser": "eraseChannelIngressSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until the approval or the lane is revoked"
@@ -4248,6 +5211,7 @@
           "senderId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseChannelIngressSubject",
         "retention": {
           "kind": "permanent",
           "reason": "uncapped; deleted with the sender by subject erasure or with its thread"
@@ -4274,6 +5238,7 @@
           "botHandle"
         ],
         "erasure": "eraser",
+        "eraser": "eraseChannelIngressSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until the lane connection or relay device is revoked"
@@ -4302,6 +5267,7 @@
           "chatId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseChannelIngressSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept when the lane is revoked; deleted with its conversation (ADR 1169 RI-9), by subject erasure or by tenant teardown"
@@ -4583,6 +5549,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseChatWidgetConfigSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the widget"
@@ -4708,6 +5675,7 @@
           "workflowTasks"
         ],
         "erasure": "eraser",
+        "eraser": "eraseClaudeCodeSubjectKey",
         "retention": {
           "kind": "permanent",
           "reason": "kept after revoke, marked revoked; deleted by subject erasure or tenant teardown"
@@ -4730,6 +5698,7 @@
           "label"
         ],
         "erasure": "eraser",
+        "eraser": "eraseClaudeCodeSubjectKey",
         "retention": {
           "kind": "scratch",
           "hours": 24
@@ -4798,6 +5767,7 @@
           "result"
         ],
         "erasure": "eraser",
+        "eraser": "eraseClaudeCodeSubjectKey",
         "retention": {
           "kind": "operational",
           "days": 90
@@ -4824,9 +5794,232 @@
           "subject"
         ],
         "erasure": "eraser",
+        "eraser": "eraseClaudeCodeSubjectKey",
         "retention": {
           "kind": "operational",
           "days": 30
+        }
+      }
+    },
+    {
+      "namespace": "cms:component",
+      "declared": true,
+      "owner": "cms",
+      "indexed": true,
+      "declaration": {
+        "owner": "cms",
+        "description": "A page component an organisation arranged on screen: its parts, fields and looks, and the people who made and last changed it",
+        "tenantKey": "field",
+        "pii": [
+          "createdBy",
+          "updatedBy"
+        ],
+        "erasure": "eraser",
+        "eraser": "eraseCmsSubject",
+        "retention": {
+          "kind": "permanent",
+          "reason": "pages draw it; removed by a person or with its organisation"
+        },
+        "references": [
+          {
+            "field": "orgId",
+            "target": "access-orgs",
+            "onDelete": "cascade"
+          }
+        ],
+        "schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "componentId",
+            "tenantId",
+            "orgId",
+            "name",
+            "version",
+            "revision",
+            "design",
+            "createdBy",
+            "updatedBy",
+            "createdAt",
+            "updatedAt"
+          ],
+          "properties": {
+            "componentId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "orgId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "retired": {
+              "const": true
+            },
+            "version": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "design": {
+              "type": "object"
+            },
+            "createdBy": {
+              "type": "string",
+              "minLength": 1
+            },
+            "updatedBy": {
+              "type": "string",
+              "minLength": 1
+            },
+            "createdAt": {
+              "type": "string",
+              "minLength": 1
+            },
+            "updatedAt": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "namespace": "cms:componentversion",
+      "declared": true,
+      "owner": "cms",
+      "indexed": true,
+      "declaration": {
+        "owner": "cms",
+        "description": "One published version of a page component, never changed after it is written, and the person who published it",
+        "tenantKey": "field",
+        "pii": [
+          "publishedBy"
+        ],
+        "erasure": "eraser",
+        "eraser": "eraseCmsSubject",
+        "retention": {
+          "kind": "permanent",
+          "reason": "pages and page history draw it; removed with its organisation"
+        },
+        "references": [
+          {
+            "field": "orgId",
+            "target": "access-orgs",
+            "onDelete": "cascade"
+          }
+        ],
+        "schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "versionId",
+            "componentId",
+            "tenantId",
+            "orgId",
+            "version",
+            "design",
+            "publishedBy",
+            "publishedAt"
+          ],
+          "properties": {
+            "versionId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "componentId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "orgId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "version": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "design": {
+              "type": "object"
+            },
+            "publishedBy": {
+              "type": "string",
+              "minLength": 1
+            },
+            "publishedAt": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "namespace": "cms:designpolicy",
+      "declared": true,
+      "owner": "host",
+      "indexed": false,
+      "declaration": {
+        "owner": "host",
+        "description": "Whether one organisation keeps page design to its designers",
+        "tenantKey": "field",
+        "pii": [],
+        "erasure": "not-subject-keyed",
+        "retention": {
+          "kind": "permanent",
+          "reason": "one row per organisation, removed with it"
+        },
+        "references": [
+          {
+            "field": "orgId",
+            "target": "access-orgs",
+            "onDelete": "cascade"
+          }
+        ],
+        "schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "orgId",
+            "tenantId",
+            "designersOnly",
+            "lockStructure",
+            "updatedAt"
+          ],
+          "properties": {
+            "orgId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "designersOnly": {
+              "type": "boolean"
+            },
+            "lockStructure": {
+              "type": "boolean"
+            },
+            "updatedAt": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
         }
       }
     },
@@ -4864,6 +6057,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCmsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until the grant is cleared; deleted when the member is erased"
@@ -4904,6 +6098,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCmsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "a contracted rollback mirror nothing writes; every boot imports its rows into the experiment engine and deletes them"
@@ -4923,6 +6118,7 @@
           "publishedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCmsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "the newest 50 non-baseline versions per page are kept; every version of a deleted page is deleted"
@@ -4937,19 +6133,464 @@
       }
     },
     {
+      "namespace": "cms:proposal",
+      "declared": true,
+      "owner": "cms",
+      "indexed": true,
+      "declaration": {
+        "owner": "cms",
+        "description": "Changes the assistant suggested for one page, waiting for the person who asked to accept or refuse them: the old and new text and that person",
+        "tenantKey": "field",
+        "pii": [
+          "userId"
+        ],
+        "erasure": "eraser",
+        "eraser": "eraseCmsSubject",
+        "retention": {
+          "kind": "operational",
+          "days": 7
+        },
+        "references": [
+          {
+            "field": "orgId",
+            "target": "access-orgs",
+            "onDelete": "cascade"
+          }
+        ],
+        "schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "proposalId",
+            "tenantId",
+            "orgId",
+            "pageId",
+            "userId",
+            "summary",
+            "items",
+            "createdAt",
+            "expiresAt"
+          ],
+          "properties": {
+            "proposalId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "orgId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "pageId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "userId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "agentId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "summary": {
+              "type": "string"
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
+            },
+            "createdAt": {
+              "type": "string",
+              "minLength": 1
+            },
+            "expiresAt": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    {
       "namespace": "cms:redirect",
+      "declared": true,
+      "owner": "cms",
+      "indexed": true,
+      "declaration": {
+        "owner": "cms",
+        "description": "A redirect of an org: from a renamed page's old slug to the current one, or from an old path to a page, a path or an https address, with who added it",
+        "tenantKey": "indexed",
+        "pii": [
+          "createdBy"
+        ],
+        "erasure": "eraser",
+        "eraser": "eraseCmsSubject",
+        "retention": {
+          "kind": "permanent",
+          "reason": "kept until a person deletes it, a slug change replaces it, or the page it names is deleted"
+        }
+      }
+    },
+    {
+      "namespace": "cms:release",
+      "declared": true,
+      "owner": "cms",
+      "indexed": true,
+      "declaration": {
+        "owner": "cms",
+        "description": "A set of page changes that go live together: its name, state, items, schedule and the people who made, sent and launched it",
+        "tenantKey": "field",
+        "pii": [
+          "createdBy",
+          "updatedBy",
+          "submittedBy",
+          "publishedBy"
+        ],
+        "erasure": "eraser",
+        "eraser": "eraseCmsSubject",
+        "retention": {
+          "kind": "permanent",
+          "reason": "the record of what went live and when; removed with its organisation"
+        },
+        "references": [
+          {
+            "field": "orgId",
+            "target": "access-orgs",
+            "onDelete": "cascade"
+          }
+        ],
+        "schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "releaseId",
+            "tenantId",
+            "orgId",
+            "name",
+            "version",
+            "state",
+            "items",
+            "createdBy",
+            "updatedBy",
+            "createdAt",
+            "updatedAt"
+          ],
+          "properties": {
+            "releaseId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "orgId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "version": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "state": {
+              "enum": [
+                "draft",
+                "in_review",
+                "approved",
+                "scheduled",
+                "switching",
+                "live",
+                "undone",
+                "failed"
+              ]
+            },
+            "items": {
+              "type": "array",
+              "maxItems": 50,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "kind",
+                  "pageId",
+                  "title"
+                ],
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "page",
+                      "new-page",
+                      "unpublish"
+                    ]
+                  },
+                  "pageId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "title": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "look": {
+              "type": "object"
+            },
+            "about": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "changes",
+                "leftOut"
+              ],
+              "properties": {
+                "changes": {
+                  "type": "array",
+                  "maxItems": 50
+                },
+                "leftOut": {
+                  "type": "array",
+                  "maxItems": 50
+                }
+              }
+            },
+            "contentHash": {
+              "type": "string",
+              "minLength": 1
+            },
+            "approvedHash": {
+              "type": "string",
+              "minLength": 1
+            },
+            "scheduledAt": {
+              "type": "string",
+              "minLength": 1
+            },
+            "returnTo": {
+              "enum": [
+                "draft",
+                "in_review",
+                "approved",
+                "scheduled",
+                "switching",
+                "live",
+                "undone",
+                "failed"
+              ]
+            },
+            "undoOf": {
+              "type": "string",
+              "minLength": 1
+            },
+            "note": {
+              "type": "string"
+            },
+            "liveAt": {
+              "type": "string",
+              "minLength": 1
+            },
+            "createdBy": {
+              "type": "string",
+              "minLength": 1
+            },
+            "updatedBy": {
+              "type": "string",
+              "minLength": 1
+            },
+            "submittedBy": {
+              "type": "string",
+              "minLength": 1
+            },
+            "publishedBy": {
+              "type": "string",
+              "minLength": 1
+            },
+            "createdAt": {
+              "type": "string",
+              "minLength": 1
+            },
+            "updatedAt": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "namespace": "cms:releaseitem",
+      "declared": true,
+      "owner": "cms",
+      "indexed": true,
+      "declaration": {
+        "owner": "cms",
+        "description": "One page of a release as it was reviewed, and as it was before",
+        "tenantKey": "field",
+        "pii": [
+          "by"
+        ],
+        "erasure": "eraser",
+        "eraser": "eraseCmsSubject",
+        "retention": {
+          "kind": "permanent",
+          "reason": "kept so a release can be undone; the sweep removes it 90 days after the release ended"
+        },
+        "references": [
+          {
+            "field": "orgId",
+            "target": "access-orgs",
+            "onDelete": "cascade"
+          }
+        ],
+        "schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "itemId",
+            "releaseId",
+            "tenantId",
+            "orgId",
+            "kind",
+            "pageId",
+            "baseVersion",
+            "content",
+            "by",
+            "at"
+          ],
+          "properties": {
+            "itemId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "releaseId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "orgId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "kind": {
+              "enum": [
+                "page",
+                "new-page",
+                "unpublish"
+              ]
+            },
+            "pageId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "baseVersion": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "draftId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "draftVersion": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "content": {
+              "type": "object",
+              "required": [
+                "title",
+                "sections"
+              ],
+              "properties": {
+                "title": {
+                  "type": "string"
+                },
+                "sections": {
+                  "type": "array"
+                }
+              }
+            },
+            "replacedStatus": {
+              "type": "string",
+              "minLength": 1
+            },
+            "settledVersion": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "by": {
+              "type": "string",
+              "minLength": 1
+            },
+            "at": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "namespace": "cms:releasetimer",
       "declared": true,
       "owner": "cms",
       "indexed": false,
       "declaration": {
         "owner": "cms",
-        "description": "A slug redirect of an org from an old page slug to the current one",
+        "description": "When a release needs attention next: its launch time, a stopped launch to finish, or kept content to remove",
         "tenantKey": "field",
         "pii": [],
         "erasure": "not-subject-keyed",
         "retention": {
           "kind": "permanent",
-          "reason": "kept until a slug change or the page delete removes it"
+          "reason": "removed by the sweep once there is nothing left to do"
+        },
+        "references": [
+          {
+            "field": "orgId",
+            "target": "access-orgs",
+            "onDelete": "cascade"
+          }
+        ],
+        "schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "releaseId",
+            "tenantId",
+            "orgId",
+            "at"
+          ],
+          "properties": {
+            "releaseId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "orgId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "at": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
         }
       }
     },
@@ -5001,6 +6642,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCmsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the shared section"
@@ -5419,6 +7061,7 @@
           "resolvedOnBehalfOf"
         ],
         "erasure": "eraser",
+        "eraser": "commentsEraser",
         "retention": {
           "kind": "permanent",
           "reason": "no fixed window; the operator's confidential-pii retention window deletes threads not touched within it"
@@ -5427,37 +7070,83 @@
           {
             "field": "resourceId",
             "target": "cms:page",
-            "onDelete": "cascade"
+            "onDelete": "cascade",
+            "when": {
+              "field": "resourceType",
+              "in": [
+                "cms_page"
+              ]
+            }
           },
           {
             "field": "resourceId",
             "target": "kb:collection",
-            "onDelete": "cascade"
+            "onDelete": "cascade",
+            "when": {
+              "field": "resourceType",
+              "in": [
+                "kb_collection"
+              ]
+            }
           },
           {
             "field": "resourceId",
             "target": "chat:conversation",
-            "onDelete": "cascade"
+            "onDelete": "cascade",
+            "when": {
+              "field": "resourceType",
+              "in": [
+                "chat_message"
+              ]
+            },
+            "idBefore": "#"
           },
           {
             "field": "resourceId",
             "target": "priority-matrix:list",
-            "onDelete": "cascade"
+            "onDelete": "cascade",
+            "when": {
+              "field": "resourceType",
+              "in": [
+                "priority_idea"
+              ]
+            },
+            "idBefore": "#"
           },
           {
             "field": "resourceId",
             "target": "canvas",
-            "onDelete": "cascade"
+            "onDelete": "cascade",
+            "when": {
+              "field": "resourceType",
+              "in": [
+                "canvas_document",
+                "canvas_slides"
+              ]
+            },
+            "idBefore": "#"
           },
           {
             "field": "resourceId",
             "target": "creative-briefs:brief",
-            "onDelete": "cascade"
+            "onDelete": "cascade",
+            "when": {
+              "field": "resourceType",
+              "in": [
+                "creative_brief"
+              ]
+            }
           },
           {
             "field": "resourceId",
             "target": "media:asset",
-            "onDelete": "cascade"
+            "onDelete": "cascade",
+            "when": {
+              "field": "resourceType",
+              "in": [
+                "media_asset"
+              ]
+            }
           },
           {
             "field": "parentId",
@@ -5536,6 +7225,7 @@
           "by"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCommerceConnectSubject",
         "retention": {
           "kind": "permanent",
           "reason": "one row per pack name, overwritten by the next dissolution and never deleted; erasure anonymizes the operator id"
@@ -5606,6 +7296,7 @@
           "stateMeta.by"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCommerceConnectSubject",
         "retention": {
           "kind": "permanent",
           "reason": "the live listing; deleted when the seller releases it and kept when dissolved; erasure anonymizes the operator id in stateMeta"
@@ -5746,6 +7437,7 @@
           "userId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCommerce",
         "retention": {
           "kind": "permanent",
           "reason": "no TTL; cleared at checkout and deleted on subject erasure"
@@ -5802,10 +7494,18 @@
           "source"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCommerce",
         "retention": {
           "kind": "permanent",
           "reason": "a financial record kept for tax law and never deleted by a route; erasure and the guest-shipping retention pass anonymize the shipping address, but createdBy is not scrubbed"
-        }
+        },
+        "references": [
+          {
+            "field": "contactId",
+            "target": "crm:contact",
+            "onDelete": "keep"
+          }
+        ]
       }
     },
     {
@@ -5911,7 +7611,8 @@
           "contactId",
           "createdBy"
         ],
-        "erasure": "tenant-only",
+        "erasure": "eraser",
+        "eraser": "eraseCommerce",
         "retention": {
           "kind": "permanent",
           "reason": "no delete path; canceled rows are kept, including when the product is deleted"
@@ -5972,6 +7673,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCommerce",
         "retention": {
           "kind": "permanent",
           "reason": "a money record; deleted only when a refund claim moved no money"
@@ -6010,6 +7712,7 @@
           "paymentMethodId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCommerce",
         "retention": {
           "kind": "permanent",
           "reason": "no TTL; deleted when its CRM contact is deleted or on subject erasure"
@@ -6053,6 +7756,7 @@
           "actor"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCommerce",
         "retention": {
           "kind": "permanent",
           "reason": "the stock audit trail; no delete path"
@@ -6090,6 +7794,7 @@
           "intentMandate"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectUcpPurchases",
         "retention": {
           "kind": "permanent",
           "reason": "an org spend record kept for the spend cap and disputes; erasure and the confidential-pii retention window redact the person but keep the row"
@@ -6135,6 +7840,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSalesCommissionsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a manager deletes it, which is refused while it has approved or paid statements; erasure clears a rep assignment and anonymizes the authors"
@@ -6170,6 +7876,7 @@
           "submittedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSalesCommissionsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "approved and paid statements are payout records kept for audit; drafts are deleted with their plan; erasure anonymizes and re-keys in place"
@@ -6206,6 +7913,7 @@
           "statementId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSalesCommissionsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept while its statement holds the deal; released when a draft is recomputed, rejected or deleted with its plan"
@@ -6297,6 +8005,7 @@
           "subject"
         ],
         "erasure": "eraser",
+        "eraser": "eraseComputerUseSubject",
         "retention": {
           "kind": "permanent",
           "reason": "one row per person, overwritten by each attach and deleted on detach or subject erasure"
@@ -6347,6 +8056,7 @@
           "error"
         ],
         "erasure": "eraser",
+        "eraser": "eraseComputerUseSubject",
         "retention": {
           "kind": "operational",
           "days": 180
@@ -6380,6 +8090,7 @@
           "externalSubject"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectConnections",
         "retention": {
           "kind": "permanent",
           "reason": "kept until the connection is revoked or deleted"
@@ -6483,6 +8194,7 @@
           "channelId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectConnections",
         "retention": {
           "kind": "permanent",
           "reason": "kept until unpaired; deleted when its connection is revoked or erased"
@@ -6509,6 +8221,7 @@
           "userId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectConnections",
         "retention": {
           "kind": "scratch",
           "hours": 1
@@ -6528,6 +8241,7 @@
           "userId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectConnections",
         "retention": {
           "kind": "permanent",
           "reason": "no fixed window; deleted once the secret removal succeeds, or an hour after write when its connection still exists"
@@ -6547,6 +8261,7 @@
           "subjectKey"
         ],
         "erasure": "eraser",
+        "eraser": "eraseClientChannelGrants",
         "retention": {
           "kind": "permanent",
           "reason": "kept until changed or the subject is erased"
@@ -6600,6 +8315,7 @@
           "subjectKey"
         ],
         "erasure": "eraser",
+        "eraser": "consentSubjectEraser",
         "retention": {
           "kind": "permanent",
           "reason": "kept as proof of consent until it changes or the subject is erased"
@@ -6619,6 +8335,7 @@
           "subjectKey"
         ],
         "erasure": "eraser",
+        "eraser": "eraseTopicOptOuts",
         "retention": {
           "kind": "permanent",
           "reason": "kept until the subject opts back in, is erased, or the topic is deleted"
@@ -6676,6 +8393,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCreativeBriefsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "org creative record, kept until the brief is deleted"
@@ -6702,6 +8420,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCreativeBriefsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "one row per client org, kept until changed"
@@ -6721,6 +8440,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCreativeBriefsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "capped per brief; deleted with the render, the brief or its composed media asset"
@@ -6752,6 +8472,7 @@
           "capturedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCreativeBriefsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "revision history, capped at the newest 50 per brief and deleted with the brief"
@@ -6798,6 +8519,7 @@
           "promptSnippet"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCreativeVideoSubject",
         "retention": {
           "kind": "permanent",
           "reason": "the replay anchor and spend record of a generation; no age-out is registered"
@@ -6817,6 +8539,11 @@
             "field": "orgId",
             "target": "access-orgs",
             "onDelete": "refuse"
+          },
+          {
+            "field": "ownerSubject.id",
+            "target": "projects:project",
+            "onDelete": "keep"
           }
         ]
       }
@@ -6834,6 +8561,7 @@
           "userId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCreativeVideoSubject",
         "retention": {
           "kind": "permanent",
           "reason": "the standing attestation a workflow run relies on; superseded by a new text version, deleted on subject erasure"
@@ -6894,6 +8622,11 @@
             "field": "contactId",
             "target": "crm:contact",
             "onDelete": "unlink"
+          },
+          {
+            "field": "companyId",
+            "target": "crm:company",
+            "onDelete": "unlink"
           }
         ]
       }
@@ -6911,9 +8644,11 @@
           "inviteeName",
           "inviteeEmail",
           "inviteeNote",
+          "inviteeTimezone",
           "cancelReason"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmSubject",
         "retention": {
           "kind": "permanent",
           "reason": "the org calendar record; removed when its booking link is deleted, and an erasure scrubs the invitee"
@@ -6942,6 +8677,7 @@
           "slug"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmTaskAssignees",
         "retention": {
           "kind": "permanent",
           "reason": "kept until deleted; an erasure anonymizes the owner and creator and re-slugs the link"
@@ -6961,6 +8697,7 @@
           "slug"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmTaskAssignees",
         "retention": {
           "kind": "permanent",
           "reason": "lives as long as its booking link; released when the link is deleted or its owner is erased"
@@ -7007,6 +8744,7 @@
           "actor"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmTaskAssignees",
         "retention": {
           "kind": "permanent",
           "reason": "the substrate an unmerge replays; no code deletes it"
@@ -7047,6 +8785,7 @@
           "title"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmSubject",
         "retention": {
           "kind": "permanent",
           "reason": "no fixed window in code; a tenant retention policy, when set, purges contacts untouched past it, and an erasure anonymizes the row"
@@ -7066,6 +8805,7 @@
           "claimId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmSubject",
         "retention": {
           "kind": "permanent",
           "reason": "follows the contact holding the address; released on delete or merge, deleted on erasure"
@@ -7147,6 +8887,7 @@
           "userId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept while the sync is enabled; deleted with its job when removed or the user is erased"
@@ -7167,10 +8908,18 @@
           "qualificationReads"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept with the lead; closed and stripped when the contact is deleted or erased"
-        }
+        },
+        "references": [
+          {
+            "field": "contactId",
+            "target": "crm:contact",
+            "onDelete": "keep"
+          }
+        ]
       }
     },
     {
@@ -7186,6 +8935,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmTaskAssignees",
         "retention": {
           "kind": "permanent",
           "reason": "versions are immutable history; an erasure redacts the author"
@@ -7205,6 +8955,7 @@
           "activatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmTaskAssignees",
         "retention": {
           "kind": "permanent",
           "reason": "one pointer per client; an erasure redacts the activator"
@@ -7226,10 +8977,18 @@
           "routingHistory"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmTaskAssignees",
         "retention": {
           "kind": "permanent",
           "reason": "kept with the lead; closed into a fence when the contact is deleted or erased"
-        }
+        },
+        "references": [
+          {
+            "field": "contactId",
+            "target": "crm:contact",
+            "onDelete": "keep"
+          }
+        ]
       }
     },
     {
@@ -7245,10 +9004,18 @@
           "statedSubmissions"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept with the lead; closed and stripped of stated answers when the contact is deleted or erased"
-        }
+        },
+        "references": [
+          {
+            "field": "contactId",
+            "target": "crm:contact",
+            "onDelete": "keep"
+          }
+        ]
       }
     },
     {
@@ -7265,6 +9032,7 @@
           "rules"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmTaskAssignees",
         "retention": {
           "kind": "permanent",
           "reason": "policy versions are kept as history; an erasure removes the subject from rules and authorship"
@@ -7284,6 +9052,7 @@
           "poolId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmTaskAssignees",
         "retention": {
           "kind": "permanent",
           "reason": "routing state; an erasure deletes the owner capacity pools"
@@ -7303,6 +9072,7 @@
           "notice"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmTaskAssignees",
         "retention": {
           "kind": "permanent",
           "reason": "no code deletes rungs; an erasure seals a rung whose notice went to the subject"
@@ -7323,6 +9093,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmTaskAssignees",
         "retention": {
           "kind": "permanent",
           "reason": "a setting; kept until changed"
@@ -7345,6 +9116,7 @@
           "actor"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmSubject",
         "retention": {
           "kind": "permanent",
           "reason": "the substrate an unmerge replays; an erasure tombstones the filled fields and identifiers"
@@ -7381,6 +9153,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmTaskAssignees",
         "retention": {
           "kind": "permanent",
           "reason": "workspace configuration; kept until deleted"
@@ -7417,6 +9190,7 @@
           "key"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmSubject",
         "retention": {
           "kind": "operational",
           "days": 2
@@ -7436,6 +9210,7 @@
           "resumedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmTaskAssignees",
         "retention": {
           "kind": "permanent",
           "reason": "one row per sender org; kept until changed"
@@ -7474,6 +9249,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmSubject",
         "retention": {
           "kind": "permanent",
           "reason": "the org legal record of the transaction; an erasure scrubs signer and requester identity"
@@ -7493,6 +9269,7 @@
           "typedName"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmSubject",
         "retention": {
           "kind": "permanent",
           "reason": "the evidence a signature happened; an erasure removes the typed name"
@@ -7529,6 +9306,7 @@
           "boundBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmTaskAssignees",
         "retention": {
           "kind": "permanent",
           "reason": "kept until unbound; dropped when its connection is revoked"
@@ -7579,6 +9357,7 @@
           "actor"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmTaskAssignees",
         "retention": {
           "kind": "permanent",
           "reason": "append-only history; kept when the deal is deleted"
@@ -7608,6 +9387,7 @@
           "actor"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmSubject",
         "retention": {
           "kind": "permanent",
           "reason": "the record that honours a refusal; an erasure keeps the address and removes the note and actor"
@@ -7645,6 +9425,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCrmTaskAssignees",
         "retention": {
           "kind": "permanent",
           "reason": "the org to-do is kept; a deleted contact, company or deal is unlinked and the task stays"
@@ -7653,6 +9434,11 @@
           {
             "field": "contactId",
             "target": "crm:contact",
+            "onDelete": "unlink"
+          },
+          {
+            "field": "companyId",
+            "target": "crm:company",
             "onDelete": "unlink"
           }
         ]
@@ -7672,6 +9458,7 @@
           "memberSubjectIds"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectTerritories",
         "retention": {
           "kind": "permanent",
           "reason": "kept with its model; deleted when an archived model is purged"
@@ -7746,6 +9533,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectTerritories",
         "retention": {
           "kind": "permanent",
           "reason": "kept until an archived model is purged; an erasure redacts the author"
@@ -7765,6 +9553,7 @@
           "repSplits"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectTerritories",
         "retention": {
           "kind": "permanent",
           "reason": "kept with its model; an erasure anonymizes the rep split"
@@ -7791,6 +9580,7 @@
           "filter"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectTerritories",
         "retention": {
           "kind": "permanent",
           "reason": "kept with its model; an erasure rewrites filter literals naming the subject"
@@ -7835,6 +9625,7 @@
           "ownerUserId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCsmSubject",
         "retention": {
           "kind": "permanent",
           "reason": "commercial history kept until a user deletes the account; the retention purger only redacts an aged typed owner"
@@ -7898,6 +9689,7 @@
           "subject"
         ],
         "erasure": "eraser",
+        "eraser": "eraseDashboard",
         "retention": {
           "kind": "permanent",
           "reason": "one row per user per workspace, overwritten on save and deleted on subject erasure"
@@ -7924,6 +9716,7 @@
           "subject"
         ],
         "erasure": "eraser",
+        "eraser": "eraseDashboard",
         "retention": {
           "kind": "permanent",
           "reason": "one row per user per workspace, overwritten on save and deleted on subject erasure"
@@ -7944,6 +9737,7 @@
           "text"
         ],
         "erasure": "eraser",
+        "eraser": "eraseDashboard",
         "retention": {
           "kind": "permanent",
           "reason": "one row per user per workspace, overwritten on save and deleted on subject erasure"
@@ -8040,6 +9834,7 @@
           "decidedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectDealers",
         "retention": {
           "kind": "permanent",
           "reason": "business record, kept until its dealer is deleted"
@@ -8128,6 +9923,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseDeveloperKeysForSubject",
         "retention": {
           "kind": "permanent",
           "reason": "one row per workspace, kept until changed"
@@ -8150,6 +9946,7 @@
           "lastUsedAgent"
         ],
         "erasure": "eraser",
+        "eraser": "eraseDeveloperKeysForSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept while active; a revoked or expired key is deleted after 90 days (OPENWOP_API_KEY_RETENTION_DAYS)"
@@ -8169,6 +9966,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseDiscoverySubject",
         "retention": {
           "kind": "permanent",
           "reason": "merchant configuration kept until a user deletes the collection"
@@ -8229,6 +10027,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseDiscoverySubject",
         "retention": {
           "kind": "permanent",
           "reason": "merchant configuration kept until a user deletes the rule; a rule whose pinned products are all deleted is deactivated, not deleted"
@@ -8292,6 +10091,7 @@
           "provenance"
         ],
         "erasure": "eraser",
+        "eraser": "eraseDocumentSubject",
         "retention": {
           "kind": "permanent",
           "reason": "org content, kept until the document is deleted"
@@ -8323,6 +10123,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseDocumentSubject",
         "retention": {
           "kind": "permanent",
           "reason": "org content, kept until the template is deleted"
@@ -8343,6 +10144,7 @@
           "producedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseDocumentSubject",
         "retention": {
           "kind": "permanent",
           "reason": "the current and approved versions are kept with the document; older versions are aged out by the operator retention window"
@@ -8455,6 +10257,7 @@
           "contactId"
         ],
         "erasure": "eraser",
+        "eraser": "emailEraser",
         "retention": {
           "kind": "permanent",
           "reason": "opens and clicks are purged by a tenant confidential-pii retention policy when set; unsubscribes are kept forever as the opt-out record"
@@ -8474,6 +10277,7 @@
           "contactId"
         ],
         "erasure": "eraser",
+        "eraser": "emailEraser",
         "retention": {
           "kind": "permanent",
           "reason": "opens and clicks are purged by a tenant confidential-pii retention policy when set; unsubscribes are kept forever like the events they copy"
@@ -8512,6 +10316,7 @@
           "claimedBySession"
         ],
         "erasure": "eraser",
+        "eraser": "emailEraser",
         "retention": {
           "kind": "permanent",
           "reason": "click and open tokens are purged by a tenant confidential-pii retention policy when set; unsubscribe and preferences tokens are kept forever because they back the live opt-out links"
@@ -8728,10 +10533,18 @@
           "contactId"
         ],
         "erasure": "eraser",
+        "eraser": "emailEraser",
         "retention": {
           "kind": "permanent",
           "reason": "no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it"
-        }
+        },
+        "references": [
+          {
+            "field": "contactId",
+            "target": "crm:contact",
+            "onDelete": "keep"
+          }
+        ]
       }
     },
     {
@@ -8768,6 +10581,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseEmailSettingsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "one row per org, overwritten in place"
@@ -8788,6 +10602,7 @@
           "email"
         ],
         "erasure": "eraser",
+        "eraser": "emailEraser",
         "retention": {
           "kind": "permanent",
           "reason": "no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it; any success signal or hard suppression resets the streak"
@@ -9430,6 +11245,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseEnvironmentsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "a snapshot an environment runs is never purged; dormant ones are aged out by the operator retention window"
@@ -9483,6 +11299,7 @@
           "raterSubject"
         ],
         "erasure": "eraser",
+        "eraser": "eraseArenaRaterSubject",
         "retention": {
           "kind": "permanent",
           "reason": "the verdict ledger the standings are fitted over; no age-out is registered"
@@ -9839,18 +11656,81 @@
       }
     },
     {
+      "namespace": "forms:alert-mail",
+      "declared": true,
+      "owner": "forms",
+      "indexed": true,
+      "declaration": {
+        "owner": "forms",
+        "description": "The submission ids of one form and hour that were given a response-alert email, to cap the emails per hour",
+        "tenantKey": "indexed",
+        "pii": [],
+        "erasure": "not-subject-keyed",
+        "retention": {
+          "kind": "scratch",
+          "hours": 24
+        },
+        "references": [
+          {
+            "field": "formId",
+            "target": "forms:def",
+            "onDelete": "cascade"
+          }
+        ],
+        "schema": {
+          "type": "object",
+          "required": [
+            "key",
+            "tenantId",
+            "formId",
+            "hour",
+            "ids"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "key": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "formId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "hour": {
+              "type": "string",
+              "minLength": 13,
+              "maxLength": 13
+            },
+            "ids": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    {
       "namespace": "forms:def",
       "declared": true,
       "owner": "forms",
       "indexed": true,
       "declaration": {
         "owner": "forms",
-        "description": "A form definition of an org: title, status, fields, endings, routing flags, opt-in field, intake binding, template origin and the creating user",
+        "description": "A form definition of an org: title, status, fields, endings, page displays, routing flags, opt-in field, intake binding, template origin, the creating user and the members told about new responses",
         "tenantKey": "indexed",
         "pii": [
-          "createdBy"
+          "createdBy",
+          "alertUserIds"
         ],
         "erasure": "eraser",
+        "eraser": "eraseFormDefinitionsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the form"
@@ -9864,6 +11744,11 @@
           {
             "field": "intakeBinding.listId",
             "target": "priority-matrix:list",
+            "onDelete": "keep"
+          },
+          {
+            "field": "displays.pages.pageIds",
+            "target": "cms:page",
             "onDelete": "keep"
           }
         ]
@@ -9908,6 +11793,7 @@
           "releasedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseFormsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it"
@@ -9944,6 +11830,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseFunnelsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the funnel"
@@ -10038,7 +11925,7 @@
       "indexed": true,
       "declaration": {
         "owner": "funnels",
-        "description": "One funnel day of derived per-step views, completions, unattributed completions, orders and revenue, rebuilt from events and orders",
+        "description": "One funnel day of derived per-step views, completions (also split by device class and source word), unattributed completions, orders and revenue, rebuilt from events and orders",
         "tenantKey": "indexed",
         "pii": [],
         "erasure": "not-subject-keyed",
@@ -10058,6 +11945,106 @@
             "onDelete": "refuse"
           }
         ]
+      }
+    },
+    {
+      "namespace": "funnels:visit",
+      "declared": true,
+      "owner": "funnels",
+      "indexed": false,
+      "declaration": {
+        "owner": "funnels",
+        "description": "A consented visitor's place in one funnel: the step reached, the link tags and the form submission ids per step, kept 30 days to offer \"continue where you stopped\"",
+        "tenantKey": "id-prefix",
+        "rowKey": {
+          "kind": "tenant-id",
+          "separator": ":"
+        },
+        "pii": [
+          "subject",
+          "visitorKey",
+          "submissions"
+        ],
+        "erasure": "eraser",
+        "eraser": "eraseFunnelVisitSubject",
+        "retention": {
+          "kind": "operational",
+          "days": 30
+        },
+        "references": [
+          {
+            "field": "funnelId",
+            "target": "funnels:funnel",
+            "onDelete": "cascade"
+          }
+        ],
+        "schema": {
+          "type": "object",
+          "required": [
+            "key",
+            "tenantId",
+            "funnelId",
+            "subject",
+            "visitorKey",
+            "stepId",
+            "submissions",
+            "utm",
+            "updatedAt",
+            "expiresAt"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "key": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "funnelId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "subject": {
+              "type": "string",
+              "minLength": 1
+            },
+            "visitorKey": {
+              "type": "string",
+              "minLength": 1
+            },
+            "stepId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "submissions": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "maxProperties": 50
+            },
+            "utm": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "maxLength": 200
+              },
+              "maxProperties": 6
+            },
+            "updatedAt": {
+              "type": "string",
+              "minLength": 1
+            },
+            "expiresAt": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
       }
     },
     {
@@ -10283,6 +12270,7 @@
           "principalUserId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseInsightsSuiteSubject",
         "retention": {
           "kind": "permanent",
           "reason": "one row per tenant, overwritten in place; deleted by subject erasure of its principal"
@@ -10333,6 +12321,7 @@
           "value"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectAnswers",
         "retention": {
           "kind": "permanent",
           "reason": "no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it since the answer was last used or confirmed"
@@ -10376,6 +12365,7 @@
           "campaignId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectAttestations",
         "retention": {
           "kind": "permanent",
           "reason": "frozen evidence with no delete path; revocation keeps the row, and erasure replaces the issuer and grantor ids and revokes it, but does not scrub campaignId"
@@ -10419,6 +12409,7 @@
           "subjectId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectCampaignDays",
         "retention": {
           "kind": "permanent",
           "reason": "no fixed window in code; a tenant confidential-pii retention policy, when set, purges days before the cutoff day"
@@ -10438,6 +12429,7 @@
           "subjectId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectCampaignQueue",
         "retention": {
           "kind": "permanent",
           "reason": "no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it"
@@ -10484,6 +12476,7 @@
           "approvedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectDrafts",
         "retention": {
           "kind": "permanent",
           "reason": "no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it"
@@ -10511,6 +12504,7 @@
           "dealId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectFollowUps",
         "retention": {
           "kind": "permanent",
           "reason": "no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it"
@@ -10539,6 +12533,7 @@
           "blockedListings"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectParked",
         "retention": {
           "kind": "permanent",
           "reason": "deleted when the person answers the question or is erased"
@@ -10577,6 +12572,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectSteering",
         "retention": {
           "kind": "permanent",
           "reason": "one row per person, overwritten in place; deleted when the person is erased"
@@ -10819,6 +12815,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseKbSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the collection, which deletes its documents and derived rows"
@@ -10856,6 +12853,7 @@
           "title"
         ],
         "erasure": "eraser",
+        "eraser": "eraseKbSubject",
         "retention": {
           "kind": "permanent",
           "reason": "the newest 20 revisions per document are kept; deleted with the document"
@@ -10883,6 +12881,7 @@
           "text"
         ],
         "erasure": "eraser",
+        "eraser": "eraseKbSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the document or its collection; erasure deletes subject-keyed documents and replaces the creator id elsewhere"
@@ -10983,6 +12982,7 @@
           "vector"
         ],
         "erasure": "eraser",
+        "eraser": "eraseKbSubject",
         "retention": {
           "kind": "permanent",
           "reason": "deleted with its document; a tenant confidential-pii retention policy, when set, purges orphaned rows"
@@ -11044,10 +13044,15 @@
         "owner": "knowledge-sync",
         "description": "A folder sync binding of an org: the connection and provider folder, the target KB collection, cadence, media opt-in, status and pause reason, its scheduler job, the last run summary and error, and the creating user every pass must act as",
         "tenantKey": "id-prefix",
+        "rowKey": {
+          "kind": "tenant-id",
+          "separator": ":"
+        },
         "pii": [
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseKnowledgeSyncSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user removes the sync source"
@@ -11269,6 +13274,7 @@
           "lineage.prompt"
         ],
         "erasure": "eraser",
+        "eraser": "eraseMediaSubject",
         "retention": {
           "kind": "permanent",
           "reason": "library assets are kept until the owner deletes them"
@@ -11306,7 +13312,13 @@
           {
             "field": "ownerSubject.id",
             "target": "projects:project",
-            "onDelete": "keep"
+            "onDelete": "keep",
+            "when": {
+              "field": "ownerSubject.kind",
+              "in": [
+                "project"
+              ]
+            }
           }
         ]
       }
@@ -11324,6 +13336,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseMediaSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until the org deletes it; its assets are rehomed to uncategorized"
@@ -11409,6 +13422,7 @@
           "grantedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseExtractionGrants",
         "retention": {
           "kind": "permanent",
           "reason": "one row per subject, overwritten on grant or revoke; deleted by subject erasure"
@@ -11582,6 +13596,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseRouterConfigSubject",
         "retention": {
           "kind": "permanent",
           "reason": "one row per workspace, overwritten in place; legacy per-org rows are never deleted"
@@ -11603,6 +13618,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseNavigationSettingsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "one row per workspace and per personalizing user, overwritten in place; a user layer is deleted by subject erasure"
@@ -11684,6 +13700,7 @@
           "mutedConversations"
         ],
         "erasure": "eraser",
+        "eraser": "eraseNotificationPreferencesSubject",
         "retention": {
           "kind": "permanent",
           "reason": "one row per user, overwritten on save and deleted on subject erasure"
@@ -11707,6 +13724,41 @@
         "retention": {
           "kind": "permanent",
           "reason": "a setting; kept until changed or the person is erased"
+        }
+      }
+    },
+    {
+      "namespace": "operations:webhook-registrant-notice",
+      "declared": true,
+      "owner": "operations",
+      "indexed": true,
+      "declaration": {
+        "owner": "operations",
+        "description": "Marks that a workspace's admins were told once about webhooks whose registrant was never recorded",
+        "tenantKey": "indexed",
+        "pii": [],
+        "erasure": "not-subject-keyed",
+        "retention": {
+          "kind": "permanent",
+          "reason": "the notice is sent once per workspace, so the marker lives as long as the workspace"
+        },
+        "schema": {
+          "type": "object",
+          "required": [
+            "tenantId",
+            "sentAt"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "sentAt": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
         }
       }
     },
@@ -11875,6 +13927,7 @@
           "descriptionOverride"
         ],
         "erasure": "eraser",
+        "eraser": "erasePodcastsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the episode"
@@ -11922,10 +13975,15 @@
         "owner": "podcasts",
         "description": "A reusable podcast show format of an org: outline and transcript models, segment count, language, standing briefing and the cast it uses",
         "tenantKey": "id-prefix",
+        "rowKey": {
+          "kind": "tenant-id",
+          "separator": ":"
+        },
         "pii": [
           "defaultBriefing"
         ],
         "erasure": "eraser",
+        "eraser": "erasePodcastsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the profile"
@@ -11948,10 +14006,15 @@
         "owner": "podcasts",
         "description": "A reusable podcast cast of an org: one to four speakers with names, voices, backstories and personalities, and the voicing provider and model",
         "tenantKey": "id-prefix",
+        "rowKey": {
+          "kind": "tenant-id",
+          "separator": ":"
+        },
         "pii": [
           "speakers"
         ],
         "erasure": "eraser",
+        "eraser": "erasePodcastsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the profile"
@@ -11967,6 +14030,10 @@
         "owner": "podcasts",
         "description": "A public podcast channel of an org: slug, title, author, description, language, image, category, owner name and email, directory links, feed guid, publish state and the creating user",
         "tenantKey": "id-prefix",
+        "rowKey": {
+          "kind": "tenant-id",
+          "separator": ":"
+        },
         "pii": [
           "createdBy",
           "ownerEmail",
@@ -11974,6 +14041,7 @@
           "author"
         ],
         "erasure": "eraser",
+        "eraser": "erasePodcastsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the show; erasure scrubs the person and keeps the channel"
@@ -12000,6 +14068,7 @@
           "ownerUserId"
         ],
         "erasure": "eraser",
+        "eraser": "erasePortabilitySubject",
         "retention": {
           "kind": "permanent",
           "reason": "import is idempotent by content, so a claim is never released"
@@ -12015,11 +14084,16 @@
         "owner": "priority-matrix",
         "description": "A priority list of an org: name, kanban board, criteria set, voting mode and aggregation, voter weights by user and the creating user",
         "tenantKey": "id-prefix",
+        "rowKey": {
+          "kind": "tenant-id",
+          "separator": "::"
+        },
         "pii": [
           "createdBy",
           "voterWeights"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectPriorityMatrix",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the list"
@@ -12039,6 +14113,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectPriorityMatrix",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user removes the peer"
@@ -12058,6 +14133,7 @@
           "setBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectPriorityMatrix",
         "retention": {
           "kind": "permanent",
           "reason": "kept until its idea or list is deleted"
@@ -12089,6 +14165,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectPriorityMatrix",
         "retention": {
           "kind": "permanent",
           "reason": "kept until its idea or list is deleted"
@@ -12120,6 +14197,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectPriorityMatrix",
         "retention": {
           "kind": "permanent",
           "reason": "kept until its list is deleted"
@@ -12146,6 +14224,7 @@
           "voterId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectPriorityMatrix",
         "retention": {
           "kind": "permanent",
           "reason": "kept until its idea or list is deleted"
@@ -12177,6 +14256,7 @@
           "addedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectPriorityMatrix",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user removes it or its idea or list is deleted"
@@ -12215,6 +14295,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectPriorityMatrix",
         "retention": {
           "kind": "permanent",
           "reason": "kept until its idea or list is deleted"
@@ -12252,6 +14333,7 @@
           "voterId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectPriorityMatrix",
         "retention": {
           "kind": "permanent",
           "reason": "capped at the newest 100 per idea and deleted with its idea or list; no age-out"
@@ -12284,6 +14366,7 @@
           "recommendations"
         ],
         "erasure": "eraser",
+        "eraser": "eraseProductionSubject",
         "retention": {
           "kind": "permanent",
           "reason": "never deleted outside tenant teardown"
@@ -12317,6 +14400,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseProductionSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the vendor; subject erasure anonymizes the creator and a matching contact email, never the vendor"
@@ -12360,6 +14444,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "profileEraser",
         "retention": {
           "kind": "permanent",
           "reason": "no fixed window in code; a tenant confidential-pii retention policy, when set, purges profiles not updated within it"
@@ -12407,6 +14492,7 @@
           "memberSubject"
         ],
         "erasure": "eraser",
+        "eraser": "eraseWorkspaceShare",
         "retention": {
           "kind": "permanent",
           "reason": "kept until the person un-shares, or their profile is erased or purged"
@@ -12435,6 +14521,7 @@
           "text"
         ],
         "erasure": "eraser",
+        "eraser": "eraseClientThreadSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until its project or collaborator is deleted or erased"
@@ -12473,6 +14560,7 @@
           "decidedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseMemoryProposals",
         "retention": {
           "kind": "permanent",
           "reason": "the newest 50 decided proposals per project are kept, pending ones until decided; deleted with the project"
@@ -12501,6 +14589,7 @@
           "charter"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectProjects",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the project"
@@ -12566,6 +14655,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "erasePromotions",
         "retention": {
           "kind": "permanent",
           "reason": "the org pricing record; deleted only by the merchant or the demo seed"
@@ -12598,6 +14688,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectPromptEntries",
         "retention": {
           "kind": "permanent",
           "reason": "kept until its owner deletes it; a private entry is deleted with its creator by the subject eraser"
@@ -12625,6 +14716,7 @@
           "variables"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectPromptEntries",
         "retention": {
           "kind": "permanent",
           "reason": "kept while its entry exists; deleted with the entry"
@@ -12668,6 +14760,7 @@
           "owner.principal"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectProposals",
         "retention": {
           "kind": "permanent",
           "reason": "the workspace record of a proposed automation; no delete path or age-out exists"
@@ -12740,6 +14833,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "erasePublishingSeoSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until its page is deleted (the cms page-lifecycle seam deletes it)"
@@ -12800,6 +14894,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseRecommendationsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until the merchant deletes it"
@@ -13010,6 +15105,7 @@
           "prompt"
         ],
         "erasure": "eraser",
+        "eraser": "eraseScheduledChatsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until deleted; an erased creator or deleted agent pauses the chat rather than deleting it"
@@ -13079,17 +15175,29 @@
           {
             "field": "ownerSubject.id",
             "target": "projects:project",
-            "onDelete": "cascade"
+            "onDelete": "cascade",
+            "when": {
+              "field": "ownerSubject.kind",
+              "in": [
+                "project"
+              ]
+            }
           },
           {
             "field": "ownerSubject.id",
             "target": "roster",
-            "onDelete": "keep"
+            "onDelete": "keep",
+            "when": {
+              "field": "ownerSubject.kind",
+              "in": [
+                "agent"
+              ]
+            }
           },
           {
             "field": "workflowId",
             "target": "wfreg",
-            "onDelete": "keep"
+            "onDelete": "refuse"
           }
         ]
       }
@@ -13143,6 +15251,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseServiceDeskIntakeConfigSubject",
         "retention": {
           "kind": "permanent",
           "reason": "one row per tenant, kept until changed"
@@ -13245,6 +15354,7 @@
           "id"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSettingsSubject",
         "retention": {
           "kind": "operational",
           "days": 90
@@ -13265,6 +15375,7 @@
           "id"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSettingsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "one row per user, kept until the user is erased"
@@ -13310,6 +15421,7 @@
           "recipientEmailHash"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSharingSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept while the link is live; aged out 30 days after it is revoked or expires"
@@ -13334,6 +15446,7 @@
         "tenantKey": "indexed",
         "pii": [],
         "erasure": "eraser",
+        "eraser": "eraseSharingRecipientSubject",
         "retention": {
           "kind": "operational",
           "days": 31
@@ -13358,6 +15471,7 @@
         "tenantKey": "indexed",
         "pii": [],
         "erasure": "eraser",
+        "eraser": "eraseSharingRecipientSubject",
         "retention": {
           "kind": "scratch",
           "hours": 25
@@ -13398,24 +15512,94 @@
       "indexed": false,
       "declaration": {
         "owner": "host",
-        "description": "Which brand a workspace public site uses for its theme, and who set it",
+        "description": "The look of a workspace public site: its brand, layout choices, unpublished draft and the last 20 looks, and who set each",
         "tenantKey": "id-prefix",
         "pii": [
-          "updatedBy"
+          "updatedBy",
+          "draft.updatedBy",
+          "history"
         ],
         "erasure": "eraser",
         "eraser": "eraseSubjectSiteBrand",
         "retention": {
           "kind": "permanent",
-          "reason": "workspace configuration, kept until cleared"
+          "reason": "workspace configuration, removed with its organisation"
         },
         "references": [
+          {
+            "field": "orgId",
+            "target": "access-orgs",
+            "onDelete": "cascade"
+          },
           {
             "field": "brandId",
             "target": "brand:brand",
             "onDelete": "keep"
           }
         ]
+      }
+    },
+    {
+      "namespace": "site:state",
+      "declared": true,
+      "owner": "host",
+      "indexed": false,
+      "declaration": {
+        "owner": "host",
+        "description": "How many times one organisation's public site has changed, used to refresh cached pages",
+        "tenantKey": "field",
+        "pii": [],
+        "erasure": "not-subject-keyed",
+        "retention": {
+          "kind": "permanent",
+          "reason": "one row per organisation, removed with it"
+        },
+        "references": [
+          {
+            "field": "orgId",
+            "target": "access-orgs",
+            "onDelete": "cascade"
+          }
+        ],
+        "schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "orgId",
+            "tenantId",
+            "contentSeq",
+            "updatedAt"
+          ],
+          "properties": {
+            "orgId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "contentSeq": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "updatedAt": {
+              "type": "string",
+              "minLength": 1
+            },
+            "switchedReleaseId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "settling": {
+              "type": "boolean"
+            },
+            "switchFence": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
       }
     },
     {
@@ -13432,6 +15616,7 @@
           "approval.decidedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSocialPublishingSubject",
         "retention": {
           "kind": "permanent",
           "reason": "the record of what was published; only a draft or canceled post can be deleted"
@@ -13478,6 +15663,7 @@
           "ownerUserId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectStrategy",
         "retention": {
           "kind": "permanent",
           "reason": "one row per tenant, overwritten in place"
@@ -13499,6 +15685,7 @@
           "note"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectStrategy",
         "retention": {
           "kind": "permanent",
           "reason": "the newest 200 per key result are kept; deleted when the strategy is hard-deleted"
@@ -13521,6 +15708,10 @@
         "owner": "strategy",
         "description": "A strategy: narrative summary and rationale, objectives and key results, initiatives and their owners, horizon, status, links, the owner, the accountable executive and the creating user",
         "tenantKey": "id-prefix",
+        "rowKey": {
+          "kind": "tenant-id",
+          "separator": "::"
+        },
         "pii": [
           "createdBy",
           "ownerUserId",
@@ -13530,6 +15721,7 @@
           "accountableExecutive"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectStrategy",
         "retention": {
           "kind": "permanent",
           "reason": "long-lived planning data; delete archives, and only a hard delete removes the row"
@@ -13550,6 +15742,7 @@
           "snapshot"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectStrategy",
         "retention": {
           "kind": "permanent",
           "reason": "the newest 50 per strategy are kept; deleted when the strategy is hard-deleted"
@@ -13578,6 +15771,7 @@
           "note"
         ],
         "erasure": "eraser",
+        "eraser": "eraseApprovalHandoffSubject",
         "retention": {
           "kind": "permanent",
           "reason": "no delete path: a handoff row stays after its review is decided; a new handoff replaces it"
@@ -13770,6 +15964,7 @@
           "decidedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseTeamLedgerSubject",
         "retention": {
           "kind": "permanent",
           "reason": "the version log of the ledger; deleted with the ledger when its project is deleted"
@@ -13847,6 +16042,7 @@
           "ownerSubject"
         ],
         "erasure": "eraser",
+        "eraser": "eraseTeamLedgerSubject",
         "retention": {
           "kind": "permanent",
           "reason": "one row per project; deleted with the project"
@@ -13890,6 +16086,7 @@
           "subject"
         ],
         "erasure": "eraser",
+        "eraser": "eraseTeamLedgerSubject",
         "retention": {
           "kind": "permanent",
           "reason": "one row per person and ledger; deleted with the ledger or when the person is erased"
@@ -13951,6 +16148,7 @@
           "authorUserId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSuggesterQueueSubject",
         "retention": {
           "kind": "operational",
           "days": 7
@@ -13975,6 +16173,7 @@
           "suggestedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSuggestionSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until the project is deleted; erasure blanks the person's text and decider identity"
@@ -14125,6 +16324,7 @@
           "key"
         ],
         "erasure": "eraser",
+        "eraser": "eraseTutorialProgressForSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until the learner is erased"
@@ -14362,6 +16562,7 @@
           "subject"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectVoiceSessions",
         "retention": {
           "kind": "permanent",
           "reason": "no age-out: a call that is never closed keeps its row until the opener is erased or the tenant is torn down"
@@ -14394,6 +16595,7 @@
           "key"
         ],
         "erasure": "eraser",
+        "eraser": "eraseWalkthroughProgressForSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until the user is erased; legacy tenant rows have no person"
@@ -14480,6 +16682,7 @@
           "key"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectPendingPushes",
         "retention": {
           "kind": "permanent",
           "reason": "no fixed window in code; deleted when drained, and a tenant confidential-pii retention policy, when set, purges rows older than it"
@@ -14530,6 +16733,7 @@
           "attestedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseWhatsAppAttestationSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until an admin revokes it"
@@ -14550,6 +16754,7 @@
           "recipient"
         ],
         "erasure": "eraser",
+        "eraser": "eraseWhatsAppSubject",
         "retention": {
           "kind": "operational",
           "days": 30
@@ -14577,6 +16782,7 @@
           "recipientLast4"
         ],
         "erasure": "eraser",
+        "eraser": "eraseWhatsAppSubject",
         "retention": {
           "kind": "operational",
           "days": 30
@@ -14605,6 +16811,7 @@
           "providerSid"
         ],
         "erasure": "eraser",
+        "eraser": "eraseWhatsAppSubject",
         "retention": {
           "kind": "operational",
           "days": 400
@@ -14631,6 +16838,7 @@
           "idemKey"
         ],
         "erasure": "eraser",
+        "eraser": "eraseWhatsAppSubject",
         "retention": {
           "kind": "operational",
           "days": 400
@@ -15211,7 +17419,7 @@
         "external:analytics-files",
         "sql:analytics_event_outbox"
       ],
-      "description": "The tenant's analytics outbox rows, then its Parquet files under analytics/events/tenant=<tenant>/ in every store this install exported to (ADR 1192)"
+      "description": "The tenant's analytics outbox rows, then its Parquet files under analytics/events/tenant=<tenant>/ and its daily rollups under analytics/rollups/tenant=<tenant>/ in every store this install exported to (ADR 1192, ADR 1226 D3)"
     },
     {
       "id": "assistant",

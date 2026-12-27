@@ -94,4 +94,5 @@ export const messages = {
   cliDeny: 'Negar',
   cliApproved: '“{{label}}” está conectado. A chave dele está na lista acima.',
   cliDenied: 'O login de “{{label}}” foi negado.',
+  workspaceOnlyNotice: 'Você entrou pelo login próprio deste espaço de trabalho, então não pode criar uma chave de API nem conectar um dispositivo. Peça a um proprietário ou administrador que entre diretamente.',
 };

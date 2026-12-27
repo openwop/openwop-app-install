@@ -1,6 +1,6 @@
 {
   "name": "feature.forms.nodes",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "kind": "node",
   "description": "Forms feature node pack — read nodes over the ctx.features.forms surface shipped by the Forms feature package. list-forms reads an org's forms; list-submissions reads a form's captured submissions; get-submission reads one submission's values + intake binding (the forms→priority-matrix bridge).",
   "author": "OpenWOP App",
@@ -31,6 +31,15 @@
       "version": "1.1.0",
       "label": "Forms: Get Submission",
       "description": "Reads one submission's values + the form's intake binding over ctx.features.forms. Tenant+org+form-guarded. The forms→priority-matrix bridge (ADR 0247). ADR 0584: emits `flagged` and answers `willFile:'no'` for a QUARANTINED submission, so a held row is never filed as intake.",
+      "category": "integration",
+      "role": "action",
+      "capabilities": []
+    },
+    {
+      "typeId": "feature.forms.nodes.response-notice",
+      "version": "1.0.0",
+      "label": "Forms: Response Notice",
+      "description": "The chat line about one new response (ADR 0330 addition A3, FRM-11): the form's title and a link to it, never an answer or a name. config.formId names the form; another form's response, or a held one, answers route 'skip'; no such submission answers 'refuse'. Tenant+org+form-guarded over ctx.features.forms.",
       "category": "integration",
       "role": "action",
       "capabilities": []

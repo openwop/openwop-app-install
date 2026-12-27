@@ -24,6 +24,8 @@ import { setTransactionalEmailTransport } from '../../host/transactionalEmail.js
 import { brokeredTransactionalEmailReady, sendBrokeredTransactionalEmail } from './brokeredProvider.js';
 import { registerEmailPlaybookContent } from './playbookContent.js';
 import { emailDemo } from './demoSeeders.js';
+import { registerEmailClientSetupCheck } from './clientSetupCheck.js';
+import { registerEmailExperimentSurface } from './experimentSurface.js';
 
 export const emailFeature: BackendFeature = {
   id: 'email',
@@ -31,6 +33,9 @@ export const emailFeature: BackendFeature = {
   registerRoutes: (deps) => {
     registerEmailPlaybookContent(); // ADR 0959 D5 — this feature owns its playbook content kind
     registerEmailRoutes(deps);
+    // ADR 1278 (PLT-01) — this feature's area of the client guided setup.
+    registerEmailClientSetupCheck();
+    registerEmailExperimentSurface(); // ADR 0955 D9 — the `email.campaign` experiment adapter
     // ADR 1257 D4 — the minute sweep that sends scheduled campaigns. Started for
     // every boot; each run re-checks the toggle per workspace.
     startScheduledSendSweep();
@@ -71,6 +76,7 @@ export const emailFeature: BackendFeature = {
         ...(email.fromName !== undefined ? { fromName: email.fromName } : {}),
         ...(email.replyTo !== undefined ? { replyTo: email.replyTo } : {}),
         ...(email.listUnsubscribe ? { listUnsubscribe: email.listUnsubscribe } : {}),
+        ...(email.attachments ? { attachments: email.attachments } : {}),
       });
     }, (context) => brokeredTransactionalEmailReady(context));
   },
@@ -78,8 +84,9 @@ export const emailFeature: BackendFeature = {
   // backs the feature.email.nodes pack + the copywriter agent.
   // ADR 0848 D2 — `createDraftCampaign` WRITES a template + a campaign; its HTTP twin is
   // `workspace:write`, so the ADR 0832 floor holds a run to the same tier. The three
-  // reads keep the default `workspace:read`.
-  surface: { id: 'email', build: buildEmailSurface, orgPolicy: { methodScopes: { createDraftCampaign: 'workspace:write', submitForReview: 'workspace:write', schedule: 'workspace:write' } } },
+  // reads keep the default `workspace:read`. ADR 1347 D9 — `createDraftSmsTemplates`
+  // writes templates the same way, so it takes the same tier; `checkSms` is a read.
+  surface: { id: 'email', build: buildEmailSurface, orgPolicy: { methodScopes: { createDraftCampaign: 'workspace:write', createDraftSmsTemplates: 'workspace:write', submitForReview: 'workspace:write', schedule: 'workspace:write' } } },
   toggleDefault: {
     id: 'email',
     label: 'Email Marketing',

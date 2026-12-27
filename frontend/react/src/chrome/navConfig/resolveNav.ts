@@ -11,6 +11,7 @@
  */
 import type { FeatureNav, FeatureRoute, FeatureTier } from '../featureTypes.js';
 import { navGroups, groupRank, type NavGroup } from '../features.js';
+import { visibleHubRoutes } from '../hubProjection.js';
 import {
   EMPTY_ADOPTER_MENU, EMPTY_MENU_CONFIG,
   type AdopterHeaderDef, type AdopterItemOverride, type AdopterMenuConfig, type HeaderDef, type ItemOverride, type MenuConfig,
@@ -45,6 +46,11 @@ export interface ResolveNavInput {
   tenant?: MenuConfig;
   user?: MenuConfig;
   access: AccessPredicate;
+  /** ADR 0419 — whether a feature is LOCKED for the caller (toggle on, plan does
+   *  not entitle it). Omitted ⇒ nothing is locked. A locked entry still shows
+   *  (with a lock that upsells), but it never SUBSUMES another entry: see the
+   *  inverse gate in `resolveNav`. */
+  locked?: AccessPredicate;
   /** Caller authority projected into navigation. Omit for declared/default
    *  catalogs and tests that intentionally inspect the complete manifest. */
   authority?: NavAuthority;
@@ -146,8 +152,28 @@ function applyHeaderOverrides(groups: NavGroup[], headers: Map<string, HeaderDef
 /**
  * Resolve the effective navigation. Pure: no DOM / cookie / network access.
  */
-export function resolveNav({ features, adopter = EMPTY_ADOPTER_MENU, tenant = EMPTY_MENU_CONFIG, user = EMPTY_MENU_CONFIG, access, authority }: ResolveNavInput): ResolvedNav {
+export function resolveNav({ features, adopter = EMPTY_ADOPTER_MENU, tenant = EMPTY_MENU_CONFIG, user = EMPTY_MENU_CONFIG, access, locked = () => false, authority }: ResolveNavInput): ResolvedNav {
   const merged = effectiveMenuConfig(adopter, tenant, user);
+  // ADR 1154 D9 (correction 2026-12-22) — a console entry with
+  // `requiresHubMember` shows only while its console has a tab the caller can see.
+  const hasHubMember = (f: FeatureRoute): boolean =>
+    !f.nav?.requiresHubMember
+    || visibleHubRoutes(features, access, authority ? authority.admin : true, f.nav.requiresHubMember).length > 0;
+  // An entry the caller can actually open: toggle on, not locked, allowed by
+  // authority, and (for a console) not empty.
+  const usable = (f: FeatureRoute): boolean =>
+    !!f.nav && authorityAllows(f, authority)
+    && (!f.nav.featureId || (access(f.nav.featureId) && !locked(f.nav.featureId)))
+    && hasHubMember(f);
+  // The inverse gate hides an entry only when the entry that subsumes it is
+  // usable. Before this, a LOCKED Campaign Studio entry (plan without Marketing)
+  // still hid Operations and Playbooks, which no bundle sells, so they could not
+  // be reached from the menu at all.
+  const subsumed = (featureId: string): boolean => {
+    const replacers = features.filter((r) => r.nav?.featureId === featureId);
+    if (replacers.length === 0) return access(featureId) && !locked(featureId);
+    return replacers.some(usable);
+  };
   const knownHeaderIds = new Set(merged.headers.map((h) => h.id));
 
   const effective: FeatureRoute[] = [];
@@ -162,7 +188,9 @@ export function resolveNav({ features, adopter = EMPTY_ADOPTER_MENU, tenant = EM
     // 1b. inverse gate (ADR 0144) — hide an item that a DIFFERENT enabled feature
     //     has subsumed (the Access Hub collapsing the Access & data entries). A
     //     positive "hide when X is on" check; the route still resolves.
-    if (f.nav.hiddenWhenFeature && access(f.nav.hiddenWhenFeature)) continue;
+    if (f.nav.hiddenWhenFeature && subsumed(f.nav.hiddenWhenFeature)) continue;
+    // 1c. ADR 1154 D9 — a console entry with no visible tab is not shown.
+    if (!hasHubMember(f)) continue;
 
     const ov = merged.items[f.path] ?? {};
     // 2. hide override — applies to every entry except the ADR 1106 D1 lock set.

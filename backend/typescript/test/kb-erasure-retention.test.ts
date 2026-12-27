@@ -300,7 +300,7 @@ describe('KB-3 — the retention purger reclaims DERIVED residue, never live kno
   });
 
   it('KB-8: a sweep during an in-flight upsert does not reclaim the doc\'s cache rows', async () => {
-    // `upsertDocument` is a delete-then-re-ingest. Between the two the document row is
+    // A replace used to delete the row and write it again, and between the two the row was
     // GONE, which to an orphan scan is indistinguishable from "deleted" — so a sweep
     // landing in that window reclaimed every cache row and the next hydrate re-embedded
     // the whole document at provider cost, the outcome the purger's docblock claims to

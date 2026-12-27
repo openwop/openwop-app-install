@@ -25,8 +25,11 @@
  *      demotion cascade dropped; the inviter row taken from act-as;
  *      `disableSchedulesActingAs` a no-op; trigger not refusing a paused job;
  *      re-registration re-arming it; `jobActorIsInactive` never true
+ *  Groups  `groupCountsFor` without its organization check, or any one reader asking the
+ *      tenant and the id only; the member-id check dropped from the POST or the PATCH route
  *  D5  role-set equality no-op removed (rename fires roles-changed); saml subject not redacted
  */
+import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -36,7 +39,8 @@ import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { __hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { getSetCookies } from './headerCookies.js';
 import {
-  createGroup, createMember, createOrg, deleteMember, getMember, hasDistinctScopeHolder, isWorkspaceMember, resolveTenantLevelScopes, resolveSubjectScopesUnion, updateMember,
+  createGroup, createMember, createOrg, deleteMember, getMember, getMembersWithRole, hasDistinctScopeHolder, holdsOwnerRoleInTenant, isWorkspaceMember, listGroups,
+  listSharedTenantOwners, relationshipRoles, resolveEffectiveAccess, resolveTenantLevelScopes, resolveSubjectScopesUnion, rolesHeldInTenant, updateMember,
 } from '../src/host/accessControlService.js';
 import { getJob, jobActorIsInactive, registerJob, updateJob } from '../src/host/schedulingService.js';
 import { registerSessionAuthority } from '../src/host/sessionAuthority.js';
@@ -348,6 +352,105 @@ describe('ADR 0815 D3 — identity is not edited in place; updates neither resur
       expect(await getMember(m.memberId), `interleaving ${i} resurrected the row`).toBeNull();
       expect(await isWorkspaceMember(subject, WS)).toBe(false);
     }
+  });
+});
+
+describe('groups belong to one organization', () => {
+  /** A shared workspace with clients A and B. `other` is a viewer at the root and in A, and holds `role` in B. */
+  async function twoClients(role: 'admin' | 'owner') {
+    const f = await fixture('viewer');
+    const { ws, owner, otherMember } = f;
+    const row = async (orgId: string, displayName: string, roles: string[], subject?: string) =>
+      createMember({ orgId, tenantId: ws, displayName, roles, ...(subject ? { subject } : {}) });
+    const org = async (name: string): Promise<string> => {
+      const r = await owner.post(`${H}/orgs`, { name });
+      expect(r.status, JSON.stringify(r.body)).toBe(201);
+      return r.body.orgId!;
+    };
+    const a = await org('A'); const b = await org('B');
+    const subject = otherMember.subject!;
+    return { ...f, a, b, subject, row, inA: await row(a, 'v', ['viewer'], subject), inB: await row(b, 'v', [role], subject) };
+  }
+  const rolesIn = async (ws: string, subject: string, orgId: string): Promise<string[]> => (await resolveEffectiveAccess(ws, { subject, orgId })).roles.slice().sort();
+
+  it.each(['admin', 'owner'] as const)('an %s adds only members of the organization, and every other id gets one answer', async (role) => {
+    const { ws, a, b, other, otherMember, subject, inA, inB, row } = await twoClients(role);
+    const made = await other.post(groupsPath(b), { name: 'Team', roles: [role], memberIds: [inB.memberId] });
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    const path = `${groupsPath(b)}/${made.body.groupId}`;
+    const answers = new Set<string>();
+    for (const id of [otherMember.memberId, inA.memberId, 'mbr-nobody']) {
+      for (const r of [
+        await other.post(groupsPath(b), { name: 'More', roles: [role], memberIds: [inB.memberId, id] }),
+        await other.patch(path, { memberIds: [inB.memberId, id] }),
+      ]) {
+        expect(r.status, JSON.stringify(r.body)).toBe(400);
+        expect(reasonOf(r)).toBe('not_a_member');
+        expect(JSON.stringify(r.body)).not.toContain(id);
+        answers.add(JSON.stringify(r.body.details));
+      }
+    }
+    expect(answers.size).toBe(1);
+    expect((await listGroups(ws, b)).map((g) => g.memberIds)).toEqual([[inB.memberId]]);
+    expect(await rolesIn(ws, subject, ws)).toEqual(['viewer']);
+    expect(await rolesIn(ws, subject, a)).toEqual(['viewer']);
+    // Another member of B is added, and gets the role in B.
+    const peer = await row(b, 'Peer', ['viewer'], 'user:r815-peer');
+    expect((await other.patch(path, { memberIds: [inB.memberId, peer.memberId] })).status).toBe(200);
+    expect(await rolesIn(ws, 'user:r815-peer', b)).toEqual([role, 'viewer'].sort());
+  });
+
+  it('a group at the workspace root works as before', async () => {
+    const { owner, ws, otherMember } = await fixture('viewer');
+    expect((await owner.post(groupsPath(ws), { name: 'Editors', roles: ['editor'], memberIds: [otherMember.memberId] })).status).toBe(201);
+    expect(await rolesIn(ws, otherMember.subject!, ws)).toEqual(['editor', 'viewer']);
+    expect((await resolveSubjectScopesUnion(ws, otherMember.subject!)).scopes).toContain('workspace:write');
+  });
+
+  it('a stored group counts only for members of its own organization, in every reader', async () => {
+    const { owner, ws, a, b, ownerMember, otherMember, subject, inA, inB } = await twoClients('admin');
+    const mixed = [otherMember.memberId, inA.memberId, inB.memberId];
+    const g = await createGroup({ orgId: b, tenantId: ws, name: 'Older', roles: ['owner'], memberIds: mixed });
+    expect(await rolesIn(ws, subject, ws)).toEqual(['viewer']);
+    expect(await rolesIn(ws, subject, a)).toEqual(['viewer']);
+    expect(await rolesIn(ws, subject, b)).toEqual(['admin', 'owner']);
+    expect(await relationshipRoles(otherMember.memberId)).toEqual(['viewer']);
+    expect((await relationshipRoles(inB.memberId)).sort()).toEqual(['admin', 'owner']);
+    expect(await getMembersWithRole(ws, a, 'owner')).not.toContain(subject);
+    expect(await getMembersWithRole(ws, b, 'owner')).toContain(subject);
+    expect((await resolveSubjectScopesUnion(ws, subject)).scopes).not.toContain('host:org:manage');
+    expect(await hasDistinctScopeHolder(ws, 'host:members:manage', ownerMember.subject!)).toBe(false);
+    // Saving it from the screen, which sends every id back, drops the ones that do not belong.
+    const saved = await owner.patch(`${groupsPath(b)}/${g.groupId}`, { memberIds: mixed });
+    expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+    expect((await listGroups(ws, b)).map((x) => x.memberIds)).toEqual([[inB.memberId]]);
+  });
+
+  it('the same in a tenant without a workspace root, where an owner of any organization counts for all of it', async () => {
+    const T = `t-r815-groups-${n++}`;
+    const a = await createOrg({ tenantId: T, createdBy: 'user:x', name: 'A' });
+    const b = await createOrg({ tenantId: T, createdBy: 'user:x', name: 'B' });
+    const v = await createMember({ orgId: a.orgId, tenantId: T, displayName: 'V', subject: 'user:r815-gv', roles: ['viewer'] });
+    const listed = async (): Promise<boolean> => (await listSharedTenantOwners()).some((o) => o.tenantId === T && o.subject === 'user:r815-gv');
+    await createGroup({ orgId: b.orgId, tenantId: T, name: 'Older', roles: ['owner'], memberIds: [v.memberId] });
+    expect(await holdsOwnerRoleInTenant(T, 'user:r815-gv')).toBe(false);
+    expect(await rolesHeldInTenant(T, 'user:r815-gv')).toEqual(['viewer']);
+    expect(await listed()).toBe(false);
+    await createGroup({ orgId: a.orgId, tenantId: T, name: 'Owners', roles: ['owner'], memberIds: [v.memberId] });
+    expect(await holdsOwnerRoleInTenant(T, 'user:r815-gv')).toBe(true);
+    expect((await rolesHeldInTenant(T, 'user:r815-gv')).sort()).toEqual(['owner', 'viewer']);
+    expect(await listed()).toBe(true);
+  });
+
+  it('no other code asks a group for its members to find a role', () => {
+    // The three left: the shared rule, removing a deleted member, and moving a re-keyed id.
+    const src = readFileSync(new URL('../src/host/accessControlService.ts', import.meta.url), 'utf8');
+    const readers = src.split('\n').filter((l) => /\.memberIds\.(includes|some|indexOf|find)\(/.test(l)).map((l) => l.trim());
+    expect(readers).toEqual([
+      expect.stringContaining('removedIds.has(id)'),
+      expect.stringContaining('includes(oldMemberId)'),
+      expect.stringMatching(/^return g\.tenantId === m\.tenantId && g\.orgId === m\.orgId/),
+    ]);
   });
 });
 

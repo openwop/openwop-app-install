@@ -10,9 +10,9 @@
 | Bucket | Count | Meaning |
 |---|---|---|
 | Declared (`dependsOn`) | 16 | real hard deps, disable-lock active |
-| Undeclared → always-on target | 120 | correctly undeclared — an always-on dep can never lock (ADR 0439) |
+| Undeclared → always-on target | 124 | correctly undeclared — an always-on dep can never lock (ADR 0439) |
 | **[1] Primitive** (undeclared → toggleable) | **0** | misfiled cross-cutting infra → **extract to a `host/` seam** |
-| **[2] Soft-read** (undeclared → toggleable) | **111** | domain read, target vacuous-when-off → **leave documented** (no lock) |
+| **[2] Soft-read** (undeclared → toggleable) | **115** | domain read, target vacuous-when-off → **leave documented** (no lock) |
 | **[3] Hard-dep** (undeclared → toggleable) | **0** | target refuses when off → **declare `dependsOn`** |
 
 The goal (ADR 0446) is **not** "drive the total to zero." It is: extract the **[1]**
@@ -35,6 +35,7 @@ _None._
 | `cdp` | `analytics` | static | identityLinkService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `cms` | `analytics` | static | analyticsService, experimentStampResolver | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `commerce` | `analytics` | static | analyticsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
+| `crm` | `analytics` | static | identityLinkService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `forms` | `analytics` | static | analyticsService, identityLinkService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `strategy` | `analytics` | static | analyticsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `commerce` | `billing` | static | billingService, subscriptionInvoiceHook | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
@@ -42,7 +43,7 @@ _None._
 | `media` | `cad` | dyn | meshAssets | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `brand` | `campaign-brief` | dyn | briefService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `campaign-channels` | `campaign-brief` | static | briefService, types | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
-| `campaign-orchestration` | `campaign-brief` | static | briefService, types, personaService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
+| `campaign-orchestration` | `campaign-brief` | static | briefService, types, personaService, draftVerdicts | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `email` | `campaign-brief` | static | personaService, briefService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `funnels` | `campaign-brief` | static | briefService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `campaign-orchestration` | `campaign-channels` | static | channelWorkflows | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
@@ -69,6 +70,7 @@ _None._
 | `kb` | `comments` | dyn | commentsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `priority-matrix` | `comments` | dyn | commentsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `campaign-connectors` | `commerce` | static | commerceService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
+| `campaign-intel` | `commerce` | static | commerceService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `campaign-orchestration` | `commerce` | static | productLifecycleSeam, commerceService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `creative-briefs` | `commerce` | static | productMedia | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `crm` | `commerce` | dyn | quotes | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
@@ -77,7 +79,7 @@ _None._
 | `strategy` | `commerce` | static | commerceService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `commerce` | `commerce-connect` | static | storefrontSettlement | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `funnels` | `commerce-connect` | static | storefrontSettlement | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
-| `analytics` | `consent` | static | visitorConsent, consentService | consent.isAllowed returns a policy boolean (permissive/deny), never breaks the consumer; the direct import is a compliance-protective coupling — do NOT extract (see ADR 0446 D.2) |
+| `analytics` | `consent` | static | visitorConsent, consentService, visitorRegion | consent.isAllowed returns a policy boolean (permissive/deny), never breaks the consumer; the direct import is a compliance-protective coupling — do NOT extract (see ADR 0446 D.2) |
 | `campaign-connectors` | `consent` | static | consentService | consent.isAllowed returns a policy boolean (permissive/deny), never breaks the consumer; the direct import is a compliance-protective coupling — do NOT extract (see ADR 0446 D.2) |
 | `campaign-journeys` | `consent` | static | consentService | consent.isAllowed returns a policy boolean (permissive/deny), never breaks the consumer; the direct import is a compliance-protective coupling — do NOT extract (see ADR 0446 D.2) |
 | `cdp` | `consent` | static | consentService | consent.isAllowed returns a policy boolean (permissive/deny), never breaks the consumer; the direct import is a compliance-protective coupling — do NOT extract (see ADR 0446 D.2) |
@@ -89,12 +91,13 @@ _None._
 | `campaign-orchestration` | `creative-briefs` | static | creativeBriefsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `comments` | `creative-briefs` | static | creativeBriefsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `campaign-connectors` | `crm` | static | segmentsService, suppressionService, contactAudience | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
+| `campaign-intel` | `crm` | static | contactsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `campaign-journeys` | `crm` | static | contactsService, suppressionService, channelEligibility, segmentsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `cdp` | `crm` | static | contactVisibility, contactsService, contactIdentityService, crmMergeEventsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `funnels` | `crm` | static | entities/activities | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `production` | `crm` | static | crmEntitiesService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
-| `promotions` | `crm` | static | segmentsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
-| `recommendations` | `crm` | static | segmentsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
+| `promotions` | `crm` | static | segmentsService, contactAudience | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
+| `recommendations` | `crm` | static | segmentsService, contactAudience | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `sales-commissions` | `crm` | static | crmEntitiesService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `sharing` | `crm` | static | contactsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `strategy` | `crm` | static | crmEntitiesService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
@@ -118,8 +121,9 @@ _None._
 | `campaign-intel` | `email` | static | engagementService, emailService | emailService self-gates ONLY inside its CRM merge-lifecycle subscriber (emailFeatureLive → relink work-avoidance, #3326); all 33 exported send/read functions are ungated, so no consumer breaks when email is off ⇒ [2] (ADR 0446 F file-vs-symbol, target-level) |
 | `campaign-journeys` | `email` | static | engagementService, emailService | emailService self-gates ONLY inside its CRM merge-lifecycle subscriber (emailFeatureLive → relink work-avoidance, #3326); all 33 exported send/read functions are ungated, so no consumer breaks when email is off ⇒ [2] (ADR 0446 F file-vs-symbol, target-level) |
 | `campaign-orchestration` | `email` | static | emailService | emailService self-gates ONLY inside its CRM merge-lifecycle subscriber (emailFeatureLive → relink work-avoidance, #3326); all 33 exported send/read functions are ungated, so no consumer breaks when email is off ⇒ [2] (ADR 0446 F file-vs-symbol, target-level) |
-| `crm` | `email` | static | emailService, engagementService | emailService self-gates ONLY inside its CRM merge-lifecycle subscriber (emailFeatureLive → relink work-avoidance, #3326); all 33 exported send/read functions are ungated, so no consumer breaks when email is off ⇒ [2] (ADR 0446 F file-vs-symbol, target-level) |
+| `crm` | `email` | static | engagementService | emailService self-gates ONLY inside its CRM merge-lifecycle subscriber (emailFeatureLive → relink work-avoidance, #3326); all 33 exported send/read functions are ungated, so no consumer breaks when email is off ⇒ [2] (ADR 0446 F file-vs-symbol, target-level) |
 | `sharing` | `email` | static | emailService | emailService self-gates ONLY inside its CRM merge-lifecycle subscriber (emailFeatureLive → relink work-avoidance, #3326); all 33 exported send/read functions are ungated, so no consumer breaks when email is off ⇒ [2] (ADR 0446 F file-vs-symbol, target-level) |
+| `campaign-connectors` | `forms` | static | submissionSinks | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `crm` | `forms` | static | submissionSinks, formsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `email` | `forms` | static | formsService, submissionSinks | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `funnels` | `forms` | static | submissionSinks, formsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |

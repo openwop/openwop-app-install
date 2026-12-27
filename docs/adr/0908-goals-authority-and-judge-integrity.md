@@ -119,6 +119,38 @@ service with no request, and that arm must keep working in a shared workspace (A
 > `apikey:<id>` (scheduler parity) and the issuer rides as the narrowing-only `orgScopeSubject`
 > (ADR 0879 D7). The paragraph below is the pre-code text.
 
+> **ADDED 2026-12-24 — arming from a sub-workflow.** A sub-workflow run has no actor, only the
+> person who caused it (`orgScopeSubject`, ADR 0832 D3). The surface's `arm` now stores them as the
+> job's `orgScopeSubject`, through the `causedBy` a key-armed job already uses. They are not stored
+> as `actingUserId`: that would give later runs the person's own credentials, which the sub-workflow
+> itself never had.
+> - Each run the job fires carries the same person and gets the checks the sub-workflow got. It has
+>   no `orgScopeSubjectStartedRun`, so it opens no private-project files (ADR 1211 D5.1).
+> - The job stops with the person. It pauses with `acting_member_removed` when they leave a
+>   workspace where membership defines presence, skips while their account is off, and is stopped
+>   and scrubbed when they are erased. The first two come from a new option on the fire gate,
+>   `pausesWithCauser`, which goals sets. Scheduled chats store the same field and do not set it:
+>   their own gate skips the slot, and the chat runs again when the person returns (ADR 0985 D1).
+> - A job armed with a key through the arm route names its issuer in that field, so it now stops
+>   with them too. When a RUN started with a key arms the goal, directly or from a sub-workflow,
+>   the job names the key (`apikey:<id>`) and not the issuer, so it does not pause when they leave.
+>   Their key is revoked then, so the job's runs find no authority. This is unchanged.
+> - **Personal workspaces:** the job never saves that the person owns the workspace. Its runs are
+>   answered by the person's member row, which a signed-in owner gets when the app lists their
+>   workspaces. With no row (a trial) the runs' checked steps are refused. A directly armed job
+>   works there because it carries `personalTenant`. Matching it needs ownership read at each fire.
+>   So once a sub-workflow can take the owner's rights from its parent run (ADR 0774 D5), it can
+>   pass a check that the job's later runs, which have no parent, are refused.
+> - **Armed by an event trigger:** the run's `orgScopeSubject` is whoever set the trigger up, so
+>   the job is theirs in the same way.
+> - **Armed by a run with nobody behind it:** the job names nobody. Its runs stay system runs of
+>   the workspace: no person's credentials, no private-project files and no membership check.
+>
+> **Jobs saved before this** hold no person, and the row cannot say why: a job armed from a
+> sub-workflow and one armed by a system run both hold only `goalId` and `purpose`. A job a feature
+> armed can be told apart by its `inputs`. `owner.principal` on the goal says whose goal it is, not
+> who armed it. Nothing is migrated; arming the goal again stores the person.
+
 **Actor stamping, in the service.** `armContinuation` gains `actingUserId?`, and stamps it as
 `metadata.actingUserId` when present. The route passes the PERSON behind the credential (A7):
 

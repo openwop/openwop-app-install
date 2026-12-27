@@ -55,7 +55,10 @@ export interface Activity {
 const activities = new DurableCollection<Activity>('crm:activity', (a) => a.activityId, undefined, (a) => a.tenantId);
 declareCollection('crm:activity', { // ADR 1169 P2
   owner: 'crm', description: 'A timeline entry (note, call, email, meeting or webinar) on a deal, contact or company, with its author', tenantKey: 'indexed', pii: ['body', 'createdBy'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'the org timeline is kept; a deleted contact, company or deal is unlinked and the activity stays' },
-  references: [{ field: 'contactId', target: 'crm:contact', onDelete: 'unlink' }],
+  // ADR 1222 D9 — `activities-crm-unlink` clears both links on a contact or company delete.
+  // The `webinars-activity-unlink` hook DELETES the `act:webinar:*` rows instead; one
+  // declaration cannot say both until an id-prefix condition exists (ADR 1222 D9 note).
+  references: [{ field: 'contactId', target: 'crm:contact', onDelete: 'unlink' }, { field: 'companyId', target: 'crm:company', onDelete: 'unlink' }],
 });
 let activitySeq = 0;
 

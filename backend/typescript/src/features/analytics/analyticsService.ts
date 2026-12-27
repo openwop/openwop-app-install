@@ -83,6 +83,14 @@ export interface AnalyticsEvent {
    *  toggle is off. Cross-day linking is impossible by construction (the salt
    *  rotates daily and is discarded). */
   visitorHash?: string;
+  /** ADR 1276 D1 (ANL-03) — the visit's device class, SERVER-read from the user agent at
+   *  ingest (`botTraffic.ts` `deviceClassOf`); the agent itself is never stored. Absent
+   *  on rows recorded before this, and on a request with no agent. */
+  device?: 'mobile' | 'tablet' | 'desktop';
+  /** ADR 1276 D1 — the visitor's country (ISO 3166-1 alpha-2), SERVER-read from the
+   *  configured geo header (`consent/visitorRegion.ts`) and never from the body. Absent
+   *  when no header is configured, which is the default: Location then reads unknown. */
+  country?: string;
   props?: Record<string, string | number | boolean>;
 }
 
@@ -101,7 +109,7 @@ const MAX_PROPS_CHARS = 4096;
 // GOV-1: `tenantOf` arms the tenant secondary index (bounded retention-purge scan).
 const events = new DurableCollection<AnalyticsEvent>('analytics:event', (e) => e.eventId, undefined, (e) => e.tenantId);
 declareCollection('analytics:event', { // ADR 1169 P2
-  owner: 'analytics', description: 'One analytics beacon event of an org: type, path, referrer, session key, UTM and click ids, email click token, experiment stamp, daily visitor hash and props', tenantKey: 'indexed', pii: ['sessionKey', 'visitorHash', 'clickIds', 'owx', 'path', 'referrer', 'props'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges events older than it' },
+  owner: 'analytics', description: 'One analytics beacon event of an org: type, path, referrer, session key, UTM and click ids, email click token, experiment stamp, daily visitor hash, device class and country (ADR 1276) and props', tenantKey: 'indexed', pii: ['sessionKey', 'visitorHash', 'clickIds', 'owx', 'path', 'referrer', 'props', 'device', 'country'], erasure: 'eraser', eraser: 'eraseSubjectAnalytics', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges events older than it' },
 });
 
 /**
@@ -154,7 +162,7 @@ function pickProps(v: unknown): Record<string, string | number | boolean> | unde
 /** Record one event (APPEND-ONLY); eventId/tenantId/orgId/ts are server-set.
  *  `visitorHash` (ADR 0569) is SERVER-computed by the collect route — never
  *  read from the client body (a client-supplied hash could inflate uniques). */
-export async function recordEvent(input: { tenantId: string; orgId: string; raw: Record<string, unknown>; visitorHash?: string }): Promise<AnalyticsEvent> {
+export async function recordEvent(input: { tenantId: string; orgId: string; raw: Record<string, unknown>; visitorHash?: string; device?: AnalyticsEvent['device']; country?: string }): Promise<AnalyticsEvent> {
   const r = input.raw;
   const e: AnalyticsEvent = {
     eventId: `evt:${randomUUID()}`,
@@ -164,6 +172,9 @@ export async function recordEvent(input: { tenantId: string; orgId: string; raw:
     ts: new Date().toISOString(),
   };
   if (input.visitorHash) e.visitorHash = input.visitorHash;
+  // ADR 1276 D1 — server-read like the hash: a body's `device` / `country` is ignored.
+  if (input.device) e.device = input.device;
+  if (input.country && /^[A-Z]{2}$/.test(input.country)) e.country = input.country;
   // ANL-12 — the query string / fragment is where tokens, emails and ids ride;
   // the pathname is the analytic unit. Stripped at ingest, never stored.
   const path = stripQueryAndFragment(cap(r.path)); if (path) e.path = path;
@@ -293,6 +304,20 @@ export async function pageVisitorsInWindow(
   return { visitors: seen.size, firstAt };
 }
 
+/** ADR 1369 — distinct visitors per page path in each window `[from, to)`, in one read.
+ *  Counted as above. */
+export async function pathVisitorsInWindows(tenantId: string, orgId: string, windows: ReadonlyArray<readonly [string, string]>): Promise<Array<Map<string, number>>> {
+  const seen = windows.map(() => new Map<string, Set<string>>());
+  for (const e of await events.listForTenantIndexed(tenantId)) {
+    if (e.orgId !== orgId || e.type !== 'pageview' || !e.sessionKey || !e.path) continue;
+    const w = windows.findIndex(([from, to]) => e.ts >= from && e.ts < to);
+    if (w < 0) continue;
+    const at = seen[w]!;
+    (at.get(e.path) ?? at.set(e.path, new Set()).get(e.path)!).add(e.sessionKey);
+  }
+  return seen.map((m) => new Map([...m].map(([path, who]) => [path, who.size])));
+}
+
 /** Every `conversion` event for a tenant+org — UNCAPPED (bounded only by the
  *  retention purger), unlike `listEvents`' recency slice. The C5 attribution
  *  join MUST see all conversions: a `listEvents(…, 5000)` window is consumed by
@@ -315,6 +340,18 @@ export async function listConversions(tenantId: string, orgId: string): Promise<
 export async function listAttributionEvents(tenantId: string, orgId: string): Promise<AnalyticsEvent[]> {
   const all = await events.listForTenantIndexed(tenantId);
   return all.filter((e) => e.orgId === orgId && (e.type === 'conversion' || e.utm !== undefined || e.clickIds !== undefined || e.owx !== undefined));
+}
+
+/** ADR 1275 (CRM-03) — the marketing touches (UTMs, an ad click id, or an
+ *  email-click token) of the given sessions, across every org of the tenant; the
+ *  caller filters orgs by who may see them. One tenant-indexed scan, read at
+ *  request time like the touch paths (ADR 0956: no derived touch store, so the
+ *  analytics eraser and retention purger stay the only copies to clean). */
+export async function listTouchEventsForSessions(tenantId: string, sessions: ReadonlySet<string>): Promise<AnalyticsEvent[]> {
+  if (!tenantId || sessions.size === 0) return [];
+  const all = await events.listForTenantIndexed(tenantId);
+  return all.filter((e) => e.tenantId === tenantId && e.sessionKey !== undefined && sessions.has(e.sessionKey)
+    && (e.utm !== undefined || e.clickIds !== undefined || e.owx !== undefined));
 }
 
 /** UX_UPGRADE-analytics AN-G1 — the reporting window, as an ISO lower bound.
@@ -369,7 +406,14 @@ export interface AnalyticsSummary {
   /** ADR 0018 CWV fold-in — real-user Core Web Vitals, the p75 per metric over
    *  client-measured (approximate) samples. Absent when no `web-vital` events. */
   vitals?: { metric: string; p75: number; rating: VitalRating; count: number }[];
+  /** ADR 1370 D4 — the three Core Web Vitals by page and device, most measured first,
+   *  at most ten. A metric with fewer than `PAGE_VITAL_MIN` visits is null: too few to
+   *  say anything about the page. */
+  pageVitals?: { path: string; device: string; visits: number; metrics: Record<'LCP' | 'INP' | 'CLS', { p75: number; rating: VitalRating } | null> }[];
 }
+
+const PAGE_VITAL_MIN = 50;
+const PAGE_VITALS = ['LCP', 'INP', 'CLS'] as const;
 
 export type VitalRating = 'good' | 'needs-improvement' | 'poor';
 
@@ -592,6 +636,7 @@ function computeSummary(all: AnalyticsEvent[]): AnalyticsSummary {
   const sessions = new Set<string>();
   let keyedRows = 0;
   const vitalSamples = new Map<string, number[]>(); // metric → client-measured values
+  const pageSamples = new Map<string, { path: string; device: string; byMetric: Map<string, number[]> }>();
   let webVitalCount = 0;
   for (const e of all) {
     // CWV fold-in: a web-vital rides `type:'event'`, `name:'web-vital'`, props
@@ -606,6 +651,12 @@ function computeSummary(all: AnalyticsEvent[]): AnalyticsSummary {
       if (typeof metric === 'string' && Object.prototype.hasOwnProperty.call(VITAL_THRESHOLDS, metric) && typeof value === 'number' && Number.isFinite(value)) {
         const clamped = Math.max(0, Math.min(metric === 'CLS' ? 100 : 900_000, value));
         (vitalSamples.get(metric) ?? vitalSamples.set(metric, []).get(metric)!).push(clamped);
+        if (e.path) {
+          const device = e.device ?? 'unknown';
+          const key = `${device} ${e.path}`;
+          const page = pageSamples.get(key) ?? pageSamples.set(key, { path: e.path, device, byMetric: new Map() }).get(key)!;
+          (page.byMetric.get(metric) ?? page.byMetric.set(metric, []).get(metric)!).push(clamped);
+        }
       }
       continue;
     }
@@ -629,6 +680,17 @@ function computeSummary(all: AnalyticsEvent[]): AnalyticsSummary {
   const vitals = [...vitalSamples.entries()]
     .map(([metric, values]) => { const v = p75(values); return { metric, p75: Math.round(v * 1000) / 1000, rating: rateVital(metric, v), count: values.length }; })
     .sort((a, b) => a.metric.localeCompare(b.metric));
+  const round = (v: number): number => Math.round(v * 1000) / 1000;
+  const pageVitals = [...pageSamples.values()]
+    .map(({ path, device, byMetric }) => {
+      const at = (metric: string): { p75: number; rating: VitalRating } | null => {
+        const values = byMetric.get(metric) ?? [];
+        const v = p75(values);
+        return values.length < PAGE_VITAL_MIN ? null : { p75: round(v), rating: rateVital(metric, v) };
+      };
+      return { path, device, visits: Math.max(...PAGE_VITALS.map((m) => byMetric.get(m)?.length ?? 0)), metrics: { LCP: at('LCP'), INP: at('INP'), CLS: at('CLS') } };
+    })
+    .sort((a, b) => b.visits - a.visits || a.path.localeCompare(b.path)).slice(0, 10);
   // `total` counts BUSINESS events only — web-vitals are telemetry (CWV-2).
   // ADR 0569 — daily uniques over the same business rows (web-vital telemetry
   // carries no hash relevance either way; excluded for consistency with total).
@@ -651,6 +713,7 @@ function computeSummary(all: AnalyticsEvent[]): AnalyticsSummary {
     // the org's full history, may set it.
     ...(uniques > 0 ? { uniqueVisitors: uniques } : {}),
     ...(vitals.length ? { vitals } : {}),
+    ...(pageVitals.length ? { pageVitals } : {}),
   };
 }
 
@@ -816,6 +879,10 @@ export async function exportSubjectAnalytics(tenantId: string, subjectKey: strin
       ...toEventView(e),
       ...(e.clickIds !== undefined ? { clickIds: e.clickIds } : {}),
       ...(e.experiment !== undefined ? { experiment: { id: e.experiment.id, variant: e.experiment.variant } } : {}),
+      // ADR 1276 D1 — held about the person on the same row, so it is in their copy
+      // (review of #7242: `toEventView` names its fields, and these were not among them).
+      ...(e.device !== undefined ? { device: e.device } : {}),
+      ...(e.country !== undefined ? { country: e.country } : {}),
     }));
   return out.length ? { analyticsEvents: out } : {};
 }
@@ -910,3 +977,117 @@ export async function __resetAnalyticsStore(): Promise<void> { await events.__cl
 /** Test-only: seed a row the INGEST path can no longer produce (a pre-ADR 0651 D3
  *  client-claimed stamp, a back-dated `ts` for the retention purger). Never routed. */
 export async function __putRawEventForTests(e: AnalyticsEvent): Promise<void> { await events.put(e); }
+
+// ─────────────────── ADR 1276 D3 (ANL-03) — one page's breakdowns ───────────────────
+
+/** A visit ends after this long with no event from the visitor (the usual web session). */
+const VISIT_GAP_MS = 30 * 60 * 1000;
+/** Rows per dimension; the rest are summed into `otherViews`. */
+const BREAKDOWN_ROWS = 20;
+
+export interface BreakdownRow { value: string; views: number; visitors: number; experimentId?: string }
+export interface BreakdownDimension { rows: BreakdownRow[]; otherViews: number }
+export interface PageBreakdown {
+  path: string;
+  views: number;
+  /** Distinct visitors with a key (the persistent visitor key, else the daily hash). */
+  visitors: number;
+  /** Views with neither: counted in `views`, never as a visitor. */
+  viewsWithoutVisitor: number;
+  source: BreakdownDimension;
+  device: BreakdownDimension;
+  location: BreakdownDimension;
+  variant: BreakdownDimension;
+  visitorType: BreakdownDimension;
+}
+
+const CLICK_SOURCE: Record<keyof ClickIds, string> = {
+  gclid: 'google / cpc', fbclid: 'facebook / paid', ttclid: 'tiktok / paid', li_fat_id: 'linkedin / paid',
+};
+
+/** The source an event itself names: its tags, an ad click id, or an outside referrer. */
+function ownSourceOf(e: AnalyticsEvent): string | undefined {
+  if (e.utm?.source) return e.utm.medium ? `${e.utm.source} / ${e.utm.medium}` : e.utm.source;
+  for (const k of Object.keys(CLICK_SOURCE) as Array<keyof ClickIds>) if (e.clickIds?.[k]) return CLICK_SOURCE[k];
+  if (e.referrer) {
+    try { return `${new URL(e.referrer).hostname.replace(/^www\./, '')} / referral`; } catch { return undefined; }
+  }
+  return undefined;
+}
+
+/**
+ * ADR 1276 D3 — one page's views over the window, broken down by source, device,
+ * location, variant and new or returning visitor. Read from the stored rows on each
+ * request (no derived store, ADR 0956's reason).
+ *
+ * - **Source** is the VISIT's: a page view that names none (a second page of the visit)
+ *   takes the source of the visit it belongs to, so one arrival from an ad is not split
+ *   into one ad view and several "direct" ones. A visit with no source is `(direct)`.
+ * - **New or returning** needs the persistent visitor key: a view is `returning` when the
+ *   same key had an earlier visit (a gap of more than 30 minutes), in any of the org's
+ *   rows kept. A view with no key is `unknown`, never guessed.
+ * - **Variant** counts only a variant the server derived (ADR 0651 D3); others are `none`.
+ * - **Device** and **location** are what ingest stored, `unknown` on older rows.
+ */
+export async function pageBreakdown(tenantId: string, orgId: string, path: string, days: number | undefined): Promise<PageBreakdown> {
+  const since = sinceIsoForDays(days);
+  const orgRows = (await events.listForTenantIndexed(tenantId)).filter((e) => e.orgId === orgId);
+  orgRows.sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
+  // Each event's visit source and whether its visitor was seen before, from one pass
+  // over every kept row of the org in time order.
+  const lastSeen = new Map<string, number>();
+  const visitSource = new Map<string, string>();
+  const visitsOf = new Map<string, number>();
+  const sourceOf = new Map<AnalyticsEvent, string>();
+  const returningOf = new Map<AnalyticsEvent, boolean>();
+  for (const e of orgRows) {
+    const key = e.sessionKey;
+    const at = Date.parse(e.ts);
+    if (!key) { sourceOf.set(e, ownSourceOf(e) ?? '(direct)'); continue; }
+    const prev = lastSeen.get(key);
+    const newVisit = prev === undefined || at - prev > VISIT_GAP_MS;
+    const own = ownSourceOf(e);
+    if (own) visitSource.set(key, own);
+    else if (newVisit) visitSource.set(key, '(direct)');
+    sourceOf.set(e, visitSource.get(key) ?? '(direct)');
+    // Returning: this event belongs to the visitor's second visit or later (a long
+    // single visit never turns into a returning one partway through).
+    if (newVisit) visitsOf.set(key, (visitsOf.get(key) ?? 0) + 1);
+    returningOf.set(e, (visitsOf.get(key) ?? 1) > 1);
+    lastSeen.set(key, at);
+  }
+  const views = orgRows.filter((e) => e.type === 'pageview' && e.path === path && (!since || e.ts >= since));
+  const tally = () => new Map<string, { views: number; visitors: Set<string>; experimentId?: string }>();
+  const dims = { source: tally(), device: tally(), location: tally(), variant: tally(), visitorType: tally() };
+  const allVisitors = new Set<string>();
+  let withoutVisitor = 0;
+  const add = (m: ReturnType<typeof tally>, value: string, visitor: string | undefined, experimentId?: string): void => {
+    const k = experimentId ? `${experimentId}\u0000${value}` : value;
+    const row = m.get(k) ?? { views: 0, visitors: new Set<string>(), ...(experimentId ? { experimentId } : {}) };
+    row.views += 1;
+    if (visitor) row.visitors.add(visitor);
+    m.set(k, row);
+  };
+  for (const e of views) {
+    const visitor = e.sessionKey ? `k:${e.sessionKey}` : e.visitorHash ? `h:${e.visitorHash}` : undefined;
+    if (visitor) allVisitors.add(visitor); else withoutVisitor += 1;
+    add(dims.source, sourceOf.get(e) ?? '(direct)', visitor);
+    add(dims.device, e.device ?? 'unknown', visitor);
+    add(dims.location, e.country ?? 'unknown', visitor);
+    if (e.experiment?.derived) add(dims.variant, e.experiment.variant, visitor, e.experiment.id);
+    else add(dims.variant, 'none', visitor);
+    add(dims.visitorType, e.sessionKey ? (returningOf.get(e) ? 'returning' : 'new') : 'unknown', visitor);
+  }
+  const finish = (m: ReturnType<typeof tally>): BreakdownDimension => {
+    const rows = [...m.entries()].map(([k, r]) => ({
+      value: r.experimentId ? k.slice(r.experimentId.length + 1) : k, views: r.views, visitors: r.visitors.size,
+      ...(r.experimentId ? { experimentId: r.experimentId } : {}),
+    })).sort((a, b) => b.views - a.views || a.value.localeCompare(b.value));
+    return { rows: rows.slice(0, BREAKDOWN_ROWS), otherViews: rows.slice(BREAKDOWN_ROWS).reduce((n, r) => n + r.views, 0) };
+  };
+  return {
+    path, views: views.length, visitors: allVisitors.size, viewsWithoutVisitor: withoutVisitor,
+    source: finish(dims.source), device: finish(dims.device), location: finish(dims.location),
+    variant: finish(dims.variant), visitorType: finish(dims.visitorType),
+  };
+}

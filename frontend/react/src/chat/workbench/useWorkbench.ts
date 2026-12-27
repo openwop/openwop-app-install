@@ -61,9 +61,10 @@ export function useWorkbench(tenantId: string | null, initialTab: WorkbenchTab |
 
 /**
  * ADR 0768 P6 — on a phone the rail and the Workbench each cover the thread, so
- * at most one is open. When both end up open, keep the one that JUST opened
+ * at most one is open. Under 1200px (ADR 1267 CHAT-7 amendment) both overlay the
+ * thread, so callers pass `isMobile` true there too. When both end up open, keep the one that JUST opened
  * (the user's latest intent) and close the other. Shared by both chat shells so
- * the rule cannot drift between them. A no-op above the mobile breakpoint.
+ * the rule cannot drift between them. A no-op while the panes dock (1200px and up).
  */
 export function useMobilePaneArbitration(
   isMobile: boolean,

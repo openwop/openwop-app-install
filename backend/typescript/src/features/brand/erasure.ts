@@ -25,6 +25,8 @@ import { registerSubjectExporter, type SubjectExportSections } from '../../host/
 import { eraseBrandStoreSubject, listBrandRowsForSubjectExport } from './brandService.js';
 import { eraseBrandFontSubject, listBrandFontAttestationsForSubjectExport } from './brandFonts.js';
 import { eraseWorkspaceIdentitySubject } from './workspaceIdentity.js';
+import { eraseBrandProposalSubject, listBrandProposalsForSubjectExport } from './ruleImport.js';
+import { ERASED } from '../../host/subjectErasureRedaction.js';
 
 const log = createLogger('brand.erasure');
 
@@ -39,6 +41,9 @@ export async function eraseBrandSubject(tenantId: string, subjectKey: string): P
     rowsTouched += (await guard.row(() => eraseBrandStoreSubject(t, forms, ERASED_USER_REF), 'eraseBrandStoreSubject')) ?? 0;
     rowsTouched += (await guard.row(() => eraseBrandFontSubject(t, forms, ERASED_USER_REF), 'eraseBrandFontSubject')) ?? 0;
     rowsTouched += (await guard.row(() => eraseWorkspaceIdentitySubject(t, forms, ERASED_USER_REF), 'eraseWorkspaceIdentitySubject')) ?? 0; // ADR 1193 — the pointer's `setBy`
+    // ADR 1291 — imported rule proposals: who imported or decided them, and a quote or value naming the person.
+    const mention = freeTextMentionForms(forms);
+    rowsTouched += (await guard.row(() => eraseBrandProposalSubject(t, forms, ERASED_USER_REF, (v) => mentionsSubject(v, mention), ERASED), 'eraseBrandProposalSubject')) ?? 0;
   }
   if (rowsTouched > 0) log.info('brand_subject_erased', { tenantId, rowsTouched });
   guard.done();
@@ -108,15 +113,20 @@ export async function exportBrandSubject(tenantId: string, subjectKey: string): 
       };
     });
   const fontRows = await listBrandFontAttestationsForSubjectExport(tenantId, forms);
+  const proposalRows = await listBrandProposalsForSubjectExport(tenantId, forms, (v) => mentionsSubject(v, mention));
   return {
     ...(brandRows.length ? { brandsAttributed: brandRows } : {}),
     ...(auditRows.length ? { brandAuditEntries: auditRows } : {}),
     ...(fontRows.length ? { brandFontAttestations: fontRows } : {}),
+    ...(proposalRows.length ? { brandRuleProposals: proposalRows } : {}),
   };
 }
 
 // Census wave G — the editor, and editor ids in governance diffs; eraseBrandStoreSubject tombstones them.
 declarePiiFields('brand:audit', ['actor', 'changes'], { maskGloballyByFieldName: false });
+
+// ADR 1291 — who imported or decided a proposed rule, and the quote and value (they can name a person); eraseBrandProposalSubject scrubs them.
+declarePiiFields('brand:rule-proposal', ['createdBy', 'decidedBy', 'quote', 'value'], { maskGloballyByFieldName: false });
 
 // Census wave G — the member who attested the font licence; eraseBrandFontSubject tombstones it.
 declarePiiFields('brand:font', ['attestedBy'], { maskGloballyByFieldName: false });

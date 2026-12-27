@@ -5,7 +5,7 @@
  */
 import type Database from 'better-sqlite3';
 import type { TableDef, TableDialect } from '../../src/storage/typedTable.js';
-import { TABLE_SQL_TYPES } from '../../src/storage/typedTable.js';
+import { TABLE_SQL_TYPES, tableForeignKeys } from '../../src/storage/typedTable.js';
 
 export interface TableShape {
   /** column → `TYPE NULL|NOT NULL`, in table order. */
@@ -15,7 +15,13 @@ export interface TableShape {
   indexes: Record<string, string[]>;
   /** Unique indexes other than the primary key (must be none, D5). */
   otherUnique: string[];
+  /** ADR 1222 D6 — foreign keys, each `(cols) -> table (cols) ON DELETE <action>[ DEFERRED]`,
+   *  sorted. `null` where the backend cannot show them (pg-mem): not compared. */
+  foreignKeys: string[] | null;
 }
+
+const fkText = (cols: readonly string[], ref: string, refCols: readonly string[], onDelete: string, deferred: boolean): string =>
+  `(${cols.join(', ')}) -> ${ref} (${refCols.join(', ')}) ON DELETE ${onDelete}${deferred ? ' DEFERRED' : ''}`;
 
 export function expectedShape(def: TableDef, dialect: TableDialect): TableShape {
   return {
@@ -23,6 +29,7 @@ export function expectedShape(def: TableDef, dialect: TableDialect): TableShape 
     primaryKey: ['tenant_id', 'id'],
     indexes: Object.fromEntries(def.indexes.map((ix) => [ix.name, ['tenant_id', ...ix.fields.map((f) => def.columns.find((c) => c.field === f)!.column)]])),
     otherUnique: [],
+    foreignKeys: tableForeignKeys(def).map((fk) => fkText(fk.columns, fk.refTable, fk.refColumns, fk.onDelete, true)).sort(),
   };
 }
 
@@ -41,7 +48,21 @@ export function sqliteShape(db: Database.Database, table: string): TableShape {
     if (ix.u) otherUnique.push(ix.name);
     else indexes[ix.name] = icols;
   }
-  return { columns, primaryKey, indexes, otherUnique };
+  // PRAGMA foreign_key_list does not say whether a key is deferred: read that
+  // from the table's own DDL, clause by clause (`… REFERENCES t (…) <tail>`).
+  const ddl = (db.prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`).get(table) as { sql?: string } | undefined)?.sql ?? '';
+  const deferredBy = new Map<string, boolean>();
+  for (const m of ddl.matchAll(/FOREIGN KEY\s*\(([^)]*)\)\s*REFERENCES\s+"?(\w+)"?\s*\(([^)]*)\)([^,)]*)/gi)) {
+    deferredBy.set(m[1]!.split(',').map((c) => c.trim()).join(','), /DEFERRABLE\s+INITIALLY\s+DEFERRED/i.test(m[4] ?? ''));
+  }
+  const fkRows = db.prepare(`SELECT id, seq, "table" AS ref, "from" AS c, "to" AS rc, on_delete FROM pragma_foreign_key_list(?) ORDER BY id, seq`).all(table) as Array<{ id: number; seq: number; ref: string; c: string; rc: string; on_delete: string }>;
+  const byId = new Map<number, typeof fkRows>();
+  for (const r of fkRows) byId.set(r.id, [...(byId.get(r.id) ?? []), r]);
+  const foreignKeys = [...byId.values()].map((rows) => {
+    const cols = rows.map((r) => r.c);
+    return fkText(cols, rows[0]!.ref, rows.map((r) => r.rc), rows[0]!.on_delete.toUpperCase(), deferredBy.get(cols.join(',')) === true);
+  }).sort();
+  return { columns, primaryKey, indexes, otherUnique, foreignKeys };
 }
 
 /** pg-mem's own catalog API. Its `information_schema` reports every column
@@ -65,7 +86,9 @@ export function pgMemShape(t: PgMemTableLike): TableShape {
     if (ix.unique) otherUnique.push(ix.name);
     else indexes[ix.name] = ix.expressions;
   }
-  return { columns, primaryKey: pk ? [...pk.expressions] : [], indexes, otherUnique };
+  // pg-mem keeps foreign keys but shows none of them through an API this test
+  // can read, and cannot parse a deferred key: not compared here (D6).
+  return { columns, primaryKey: pk ? [...pk.expressions] : [], indexes, otherUnique, foreignKeys: null };
 }
 
 /** Real Postgres, through any `query` function. */
@@ -94,7 +117,19 @@ export async function postgresShape(query: (sql: string, params: unknown[]) => P
     else if (r.u) otherUnique.push(String(r.name));
     else indexes[String(r.name)] = c;
   }
-  return { columns, primaryKey, indexes, otherUnique };
+  const PG_ON_DELETE: Record<string, string> = { a: 'NO ACTION', r: 'RESTRICT', c: 'CASCADE', n: 'SET NULL', d: 'SET DEFAULT' };
+  const fks = await query(
+    `SELECT ref.relname::text AS ref_table, con.confdeltype::text AS del, con.condeferred AS deferred,
+            (SELECT array_agg(a.attname::text ORDER BY k.ord) FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord)
+               JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum) AS cols,
+            (SELECT array_agg(a.attname::text ORDER BY k.ord) FROM unnest(con.confkey) WITH ORDINALITY AS k(attnum, ord)
+               JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum) AS ref_cols
+       FROM pg_constraint con
+       JOIN pg_class c ON c.oid = con.conrelid
+       JOIN pg_class ref ON ref.oid = con.confrelid
+      WHERE con.contype = 'f' AND c.relname = $1 AND c.relnamespace = current_schema()::regnamespace`, [table]);
+  const foreignKeys = fks.rows.map((r) => fkText(r.cols as string[], String(r.ref_table), r.ref_cols as string[], PG_ON_DELETE[String(r.del)] ?? String(r.del), r.deferred === true)).sort();
+  return { columns, primaryKey, indexes, otherUnique, foreignKeys };
 }
 
 /** Human-readable differences; empty when the table matches its declaration. */
@@ -107,5 +142,8 @@ export function diffShape(expected: TableShape, actual: TableShape): string[] {
     if (JSON.stringify(expected.indexes[n]) !== JSON.stringify(actual.indexes[n])) out.push(`index ${n}: expected ${JSON.stringify(expected.indexes[n])}, got ${JSON.stringify(actual.indexes[n])}`);
   }
   if (actual.otherUnique.length > 0) out.push(`unique indexes other than the primary key (ADR 1203 D5): ${actual.otherUnique.join(', ')}`);
+  if (actual.foreignKeys !== null && JSON.stringify(expected.foreignKeys) !== JSON.stringify(actual.foreignKeys)) {
+    out.push(`foreign keys (ADR 1222 D6): expected ${JSON.stringify(expected.foreignKeys)}, got ${JSON.stringify(actual.foreignKeys)}`);
+  }
   return out;
 }

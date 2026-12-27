@@ -25,16 +25,24 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
-import { createAgentToolProvider } from '../src/host/agentToolProvider.js';
+import { saveConfig } from '../src/host/featureToggles/service.js';
+import { getToggleDefault } from '../src/host/featureToggles/registry.js';
+import { builtinAgentToolIds, createAgentToolProvider } from '../src/host/agentToolProvider.js';
 import {
+  CMS_LIST_SECTION_FIELDS_TOOL_ID,
   CMS_GET_PAGE_TOOL_ID,
   CMS_LIST_PAGES_TOOL_ID,
   CMS_GET_DRAFT_PAGE_TOOL_ID,
   CMS_TRANSLATE_SECTION_TOOL_ID,
   CMS_UPDATE_SECTION_DRAFT_TOOL_ID,
   CMS_SUBMIT_PAGE_TOOL_ID,
+  CMS_CREATE_RELEASE_TOOL_ID, CMS_ADD_TO_RELEASE_TOOL_ID, CMS_GET_RELEASE_TOOL_ID, CMS_SUBMIT_RELEASE_TOOL_ID,
 } from '../src/features/cms/agentTools.js';
+import { registerPageCheckRunner } from '../src/host/pageCheckPort.js';
+import { runPageChecks } from '../src/features/publishing/pageChecks.js';
 import { createOrg } from '../src/host/accessControlService.js';
+import { cleanResponsive } from '../src/features/cms/sectionDevices.js';
+import { CMS_SECTION_FIELDS } from '../src/features/cms/cmsSectionFields.js';
 import { createPage, getPage, transitionPage } from '../src/features/cms/cmsService.js';
 
 const TENANT = 'default';
@@ -111,6 +119,36 @@ describe('CFP-1 — reads (workspace:read) with an acting user', () => {
     expect(pages.some((p) => p.pageId === pageId)).toBe(false);
   });
 
+  // ADR 1368 D2. Sabotage: ignore `include`.
+  it('list-pages names drafts only when they are asked for', async () => {
+    const { pageId } = await freshDraft();
+    const list = async (include: string): Promise<{ pageId: string; status: string }[]> => (JSON.parse((await provider({ actingUserId: 'u-1' }).executeTool({ name: CMS_LIST_PAGES_TOOL_ID, input: { include } })).content) as { pages: { pageId: string; status: string }[] }).pages;
+    const drafts = await list('drafts');
+    expect(drafts.some((p) => p.pageId === pageId)).toBe(true);
+    expect(drafts.every((p) => p.status !== 'published')).toBe(true);
+    expect((await list('all')).length).toBeGreaterThan(drafts.length);
+    expect((await provider({ actingUserId: 'stranger' }).executeTool({ name: CMS_LIST_PAGES_TOOL_ID, input: { include: 'drafts' } })).isError).toBe(true);
+  });
+
+  // ADR 1368 D3. Sabotage: hand-write one section type's fields.
+  it('list-section-fields answers from the list the page itself is checked with', async () => {
+    const out = await provider({ actingUserId: 'u-1' }).executeTool({ name: CMS_LIST_SECTION_FIELDS_TOOL_ID, input: { types: ['faq', 'cta'] } });
+    const { types } = JSON.parse(out.content) as { types: Record<string, Record<string, { kind: string; cap?: number; item?: Record<string, { max?: number }> }>> };
+    for (const [type, fields] of Object.entries(types)) expect(Object.keys(fields), type).toEqual(Object.keys((CMS_SECTION_FIELDS as Record<string, object>)[type]!));
+    const items = CMS_SECTION_FIELDS.faq as unknown as { items: { cap: number; item: { q: { max: number } } } };
+    expect(types.faq!.items).toMatchObject({ kind: 'list', cap: items.items.cap, item: { q: { max: items.items.item.q.max } } });
+    expect((await provider({ actingUserId: 'u-1' }).executeTool({ name: CMS_LIST_SECTION_FIELDS_TOOL_ID, input: { types: ['nonsense'] } })).isError).toBe(true);
+  });
+
+  it('the settings it names for one kind of screen are the ones a save keeps', async () => {
+    const r = await provider({ actingUserId: 'u-1' }).executeTool({ name: CMS_LIST_SECTION_FIELDS_TOOL_ID, input: { types: ['cta'] } });
+    const { screens, each } = (JSON.parse(r.content) as { types: { cta: { responsive: { screens: string[]; each: Record<string, unknown> } } } }).types.cta.responsive;
+    const all = Object.fromEntries(Object.entries(each).map(([k, v]) => [k, Array.isArray(v) ? v.at(-1) : (v as { max: number }).max]));
+    const asked = Object.fromEntries(screens.map((x) => [x, all]));
+    expect(screens).toContain('mobile');
+    expect(cleanResponsive(asked)).toEqual(asked);
+  });
+
   it('validation error when a required input is missing', async () => {
     const out = await provider({ actingUserId: 'u-1' }).executeTool({ name: CMS_GET_PAGE_TOOL_ID, input: {} });
     expect(out.isError).toBe(true);
@@ -169,5 +207,53 @@ describe('CFP-1 — governed writes: DRAFT + SUBMIT only, typed failures', () =>
     expect(res.submitted).toBe(true);
     expect(res.status).toBe('in_review');
     expect((await getPage(TENANT, orgId, pageId))?.status).toBe('in_review'); // reviewed, never published
+  });
+
+  // ADR-1316 P1 — the agent is told what the editor's checklist says, from the same run.
+  it('submit-page returns the pre-publish check results of the page it submitted', async () => {
+    const page = await createPage({ tenantId: TENANT, orgId, title: 'Not finished', sections: [{ type: 'cta', data: { label: 'Start', url: '' } }, { type: 'richText', data: { text: '[TODO: the offer]' } }], createdBy: 'u-1' });
+    const out = await provider({ actingUserId: 'u-1' }).executeTool({ name: CMS_SUBMIT_PAGE_TOOL_ID, input: { pageId: page.pageId } });
+    const { checks } = JSON.parse(out.content) as { checks: { version: number; results: { id: string; level: string }[] } | null };
+    const level = (id: string): string | undefined => checks?.results.find((r) => r.id === id)?.level;
+    expect(level(`deadbutton:${page.sections[0]!.sectionId}`)).toBe('warn');
+    expect(level(`todo:${page.sections[1]!.sectionId}`)).toBe('fix');
+    expect(checks).toEqual((await getPage(TENANT, orgId, page.pageId))?.checks);
+  });
+
+  it('checks that fail to run leave the page submitted and say it was not checked', async () => {
+    const { pageId } = await freshDraft();
+    registerPageCheckRunner(async () => { throw new Error('store down'); });
+    try {
+      const out = await provider({ actingUserId: 'u-1' }).executeTool({ name: CMS_SUBMIT_PAGE_TOOL_ID, input: { pageId } });
+      expect(JSON.parse(out.content)).toMatchObject({ submitted: true, status: 'in_review', checks: null });
+    } finally {
+      registerPageCheckRunner(runPageChecks);
+    }
+  });
+});
+
+// ADR 1366 P6. Sabotage: offer a publish tool; drop the toggle check or the write scope.
+describe('the release tools prepare and submit, and never publish', () => {
+  const call = async (name: string, input: Record<string, unknown>, who: { actingUserId?: string } = { actingUserId: 'u-1' }) => {
+    const out = await provider(who).executeTool({ name, input });
+    return { isError: out.isError === true, body: JSON.parse(out.content) as { error?: string; release: { releaseId: string; state: string; items: unknown[] } | null } };
+  };
+  it('is off with the toggle, needs a person with write access, and ends in one review', async () => {
+    expect((await call(CMS_CREATE_RELEASE_TOOL_ID, { name: 'Off' })).body.error).toBe('feature_disabled');
+    const toggle = getToggleDefault('cms-site-releases')!;
+    await saveConfig({ ...toggle, status: 'on' }, 'test');
+    try {
+      expect((await call(CMS_CREATE_RELEASE_TOOL_ID, { name: 'X' }, {})).body.error).toBe('acting_user_required');
+      expect((await call(CMS_CREATE_RELEASE_TOOL_ID, { name: 'X' }, { actingUserId: 'stranger' })).body.error).toBe('forbidden_scope');
+      const { pageId } = await freshDraft();
+      const releaseId = (await call(CMS_CREATE_RELEASE_TOOL_ID, { name: 'Launch' })).body.release!.releaseId;
+      expect((await call(CMS_ADD_TO_RELEASE_TOOL_ID, { releaseId, pageId, kind: 'nonsense' })).body.error).toBe('validation_error');
+      expect((await call(CMS_ADD_TO_RELEASE_TOOL_ID, { releaseId, pageId })).body.release!.items).toHaveLength(1);
+      expect((await call(CMS_SUBMIT_RELEASE_TOOL_ID, { releaseId })).body.release!.state).toBe('in_review');
+      expect((await call(CMS_GET_RELEASE_TOOL_ID, { releaseId })).body.release!.state).toBe('in_review');
+      expect((await call(CMS_GET_RELEASE_TOOL_ID, { releaseId }, {})).body.release, 'nobody is asking').toBeNull();
+      expect((await getPage(TENANT, orgId, pageId))?.status).toBe('draft');
+    } finally { await saveConfig({ ...toggle, status: 'off' }, 'test'); }
+    expect(builtinAgentToolIds().filter((id) => id.startsWith('openwop:cms.') && /publish/.test(id))).toEqual([]);
   });
 });

@@ -115,6 +115,13 @@ memoized per request on `(subject, orgId, need)`.
 > `subjectAccess` rule for an omitted caller. Without it, every scheduled run
 > against a canvas stamped after P0 would have broken.
 
+> **Correction (2026-12-24): sub-workflows.** The app-builder surface now asks as the person
+> behind the run that started a sub-workflow (`actingPersonBehind`, `host/actingRun.ts`), as
+> `ctx.canvas` does for the person a run names; the same goes for a run started by hand from a
+> board card. `orgSystemLane` stays for a run that acts for nobody. A deployment record is
+> read under the same rule. Cases: `test/canvas-access-one-predicate.test.ts`,
+> `test/adr0835-deploy-exit.test.ts`.
+
 **A path org that differs from the canvas's org is a uniform 404** on every
 `/orgs/:orgId/…/canvases/:canvasId` route, even for a caller who belongs to both
 orgs. Then the editor's `access` signal (computed in the path org,

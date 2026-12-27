@@ -129,7 +129,7 @@ export function PublicBookingPage({ slug }: { slug: string }): JSX.Element {
     if (nErr || eErr) return;
     setPhase('submitting');
     try {
-      const res = await claimSlot(slug, { slotStartUtcMs: selectedSlot, durationMin: duration, inviteeName: name.trim(), inviteeEmail: email.trim(), ...(note.trim() ? { inviteeNote: note.trim() } : {}), idempotencyKey: idemKey, _hp_ref: honeypot });
+      const res = await claimSlot(slug, { slotStartUtcMs: selectedSlot, durationMin: duration, inviteeName: name.trim(), inviteeEmail: email.trim(), ...(note.trim() ? { inviteeNote: note.trim() } : {}), inviteeTimezone: tz, idempotencyKey: idemKey, _hp_ref: honeypot });
       // Review F9 — a response without the instant (the honeypot's silent 200,
       // reachable by a real human via extension autofill) must not crash the
       // done screen's date formatting; the client knows which slot it asked for.

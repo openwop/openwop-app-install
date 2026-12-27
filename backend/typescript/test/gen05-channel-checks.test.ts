@@ -32,6 +32,12 @@
  * pass (1); the Campaign Studio toggle not checked on the route (6).
  * Not covered: a real channel run's events (the route cases record an event
  * shaped like the pack's output).
+ *
+ * KNO-06 (ADR 1286) — the claims check carries every factual claim with the
+ * sources it cites and the sources that state it. A source is named (title,
+ * reference) only when the knowledge base lets THIS viewer read the document; any
+ * other, and every source for a caller with no person, is `unavailable` with its
+ * number alone. Malformed recorded entries are dropped, never guessed.
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -45,10 +51,17 @@ import { signSession, COOKIE_TTL_SECONDS } from '../src/middleware/cookieSession
 import { createMember, createOrg, createWorkspace } from '../src/host/accessControlService.js';
 import { upsertFromPrincipal } from '../src/features/users/usersService.js';
 import { createBrief } from '../src/features/campaign-brief/briefService.js';
+import { recordHookVerdict } from '../src/features/campaign-brief/hookBankService.js';
 import { ensureDraftCampaign, recordChannelOutcome } from '../src/features/campaign-orchestration/campaignService.js';
 import { stampCampaignRun } from '../src/features/campaign-orchestration/campaignRunTag.js';
-import { foldChannelChecks, CHANNEL_CHECK_NAMES, type ChannelCheck, type ChannelChecksRead } from '../src/features/campaign-orchestration/channelChecks.js';
-import { buildUploadFile, type UploadFile } from '../src/features/campaign-orchestration/adUploadFiles.js';
+import { foldChannelChecks, sourcesForViewer, CHANNEL_CHECK_NAMES, type ChannelCheck, type ChannelChecksRead } from '../src/features/campaign-orchestration/channelChecks.js';
+import { createCollection, ingestDocument } from '../src/features/kb/kbService.js';
+import { buildUploadFile, MAX_ADS, type UploadFile, type UploadGroupInput } from '../src/features/campaign-orchestration/adUploadFiles.js';
+import { attachCampaignAssets } from '../src/features/campaign-orchestration/campaignService.js';
+import { __setVariantSetStatus, createVariantSet, parseVariantSetContent } from '../src/features/campaign-orchestration/variants/variantSetService.js';
+import * as mediaStorage from '../src/features/media/mediaStorage.js';
+import { createAsset } from '../src/features/media/mediaService.js';
+import JSZip from 'jszip';
 import type { MarketingCampaign } from '../src/features/campaign-orchestration/types.js';
 import { insertRunWithStartContext } from '../src/host/runInsert.js';
 import type { RunRecord } from '../src/types.js';
@@ -263,6 +276,65 @@ describe('GEN-05 — the checks route', () => {
   });
 });
 
+describe('KNO-06 — every claim with the passages behind it', () => {
+  const evidenceRun = (sources: unknown[], extra: Record<string, unknown> = {}) => ({
+    draft: AD(),
+    qualityReport: { issues: [], claimVerdicts: [], claimEvidence: [
+      { claim: 'Acme serves 450 warehouses [src_1].', verdict: 'supported', cited: [1], matched: [1] },
+      { claim: 'Founded in 1998 [src_2].', verdict: 'miscited', cited: [2], matched: [1] },
+      { claim: 'Serving 300 sites.', verdict: 'uncited', cited: [], matched: [] },
+      { claim: 'bad', verdict: 'made-up', cited: [1], matched: [] },
+      { claim: 'Big [src_3].', verdict: 'unsupported', cited: [3, 3, 0, 999, 'x'], matched: [] },
+    ] },
+    sources, ...extra,
+  });
+
+  it('folds the recorded claims with the sources they name; a malformed entry is dropped, never guessed', () => {
+    const ok = (n: number, doc: string) => ({ n, collectionId: 'kc1', documentId: doc, chunkIndex: n, fingerprint: '0a1b2c3d', headingPath: ['Facts'], pageNumber: 2 });
+    const claims = byName(foldChannelChecks('ad_variants', evidenceRun([ok(1, 'd1'), { ...ok(2, 'd2'), fingerprint: 'not-hex' }, ok(9, 'd9')])).checks).claims!;
+    expect(claims.evidence).toEqual([
+      { claim: 'Acme serves 450 warehouses [src_1].', verdict: 'supported', cited: [1], matched: [1] },
+      { claim: 'Founded in 1998 [src_2].', verdict: 'miscited', cited: [2], matched: [1] },
+      { claim: 'Serving 300 sites.', verdict: 'uncited', cited: [], matched: [] },
+      { claim: 'Big [src_3].', verdict: 'unsupported', cited: [3], matched: [] },
+    ]);
+    // Only the sources a claim names; one the run did not record properly is a number alone.
+    expect(claims.sources).toEqual([ok(1, 'd1'), { n: 2, unavailable: true }, { n: 3, unavailable: true }]);
+    // A run that recorded no evidence adds nothing: no empty list that reads as "checked".
+    expect(byName(foldChannelChecks('ad_variants', { draft: AD(), qualityReport: { issues: [] } }).checks).claims).not.toHaveProperty('evidence');
+  });
+
+  it("the route names a source only when the viewer may read it; a caller with no person sees none", async () => {
+    const col = await createCollection(TENANT, orgA, adminUser, { name: `Facts ${n++}` });
+    const doc = await ingestDocument(TENANT, orgA, adminUser, col.collectionId, { title: 'Company facts', text: 'Founded in 1998, Acme serves 450 warehouses.' });
+    const theirs = await createCollection(TENANT, orgB, adminUser, { name: `Theirs ${n++}` });
+    const hidden = await ingestDocument(TENANT, orgB, adminUser, theirs.collectionId, { title: 'Client B secrets', text: 'Founded in 1998.' });
+    const c = await campaignIn(orgA);
+    const runId = await runFor(c);
+    await generated(runId, evidenceRun([
+      { n: 1, collectionId: col.collectionId, documentId: doc.documentId, chunkIndex: 0, fingerprint: '0a1b2c3d' },
+      // A reference to another client's document (a run is never trusted to name only its own).
+      { n: 2, collectionId: theirs.collectionId, documentId: hidden.documentId, chunkIndex: 0, fingerprint: '0a1b2c3d' },
+      { n: 3, collectionId: col.collectionId, documentId: 'deleted-doc', chunkIndex: 0, fingerprint: '0a1b2c3d' },
+    ]));
+    await recordChannelOutcome(TENANT, c.id, 'ad_variants', { runId, state: 'awaiting-review' });
+    const read = (await get(cookieA, checksPath(c.id, 'ad_variants'))).body.checks;
+    expect(read.status).toBe('ok');
+    const claims = read.status === 'ok' ? byName(read.checks).claims! : null;
+    expect(claims!.sources).toEqual([
+      { n: 1, collectionId: col.collectionId, documentId: doc.documentId, chunkIndex: 0, fingerprint: '0a1b2c3d', title: 'Company facts' },
+      { n: 2, unavailable: true },
+      { n: 3, unavailable: true },
+    ]);
+    expect(JSON.stringify(read)).not.toContain('Client B secrets');
+    expect(JSON.stringify(read)).not.toContain(hidden.documentId);
+    // No person, no names: the seam is not even asked.
+    const named = claims!.sources!.filter((s) => !('unavailable' in s));
+    expect(await sourcesForViewer(TENANT, orgA, {}, named)).toEqual([{ n: 1, unavailable: true }]);
+    expect(await sourcesForViewer(TENANT, orgA, { preAuthorized: true }, named)).toEqual([{ n: 1, unavailable: true }]);
+  });
+});
+
 // Campaign Studio ADS-14 (part) — bulk-upload files, read from the same draft step.
 // Red when: copy not approved is exported; another client's reader or another
 // campaign's run is served; a platform set is mixed into the other platform's file;
@@ -351,12 +423,193 @@ describe('ADS-14 — bulk-upload files for Google Ads Editor and Meta Ads Manage
       ['?finalUrl=http%3A%2F%2Fshop.example%2F', 400], ['', 400], [`?finalUrl=${encodeURIComponent('https://u:p@shop.example/')}`, 400],
       [`${ok.replace('25', '-5')}`, 400], [`${ok.replace('25', '2.555')}`, 400], [`${ok.replace('25', '0')}`, 400],
     ] as const) expect((await getFile(cookieA, upload(c.id, 'google', q))).status, q).toBe(field);
-    expect((await getFile(cookieA, upload(c.id, 'tiktok', ok))).status).toBe(400);
+    expect((await getFile(cookieA, upload(c.id, 'snapchat', ok))).status).toBe(400);
+    // TikTok is a platform now (ADR 1310 D8); this copy has no TikTok variants.
+    expect((await getFile(cookieA, upload(c.id, 'tiktok', ok))).reason).toBe('no_variants_for_platform');
     // Another client's reader; another client's campaign pointing at this run.
     expect((await getFile(cookieB, upload(c.id, 'google', ok))).status).toBe(404);
     const theirs = await campaignIn(orgB);
     await recordChannelOutcome(TENANT, theirs.id, 'ad_variants', { runId, state: 'approved' });
     expect((await getFile(cookieB, upload(theirs.id, 'google', ok))).reason).toBe('ad_copy_run-missing');
+  });
+  const img = (assetId: string, contentType = 'image/png', sizeBytes = 10) => ({ assetId, contentType, sizeBytes });
+  const DRAFT4 = { platformSets: [...DRAFT.platformSets,
+    { platform: 'TikTok', variants: [{ headline: 'Refills fast', description: 'Ships today.', cta: 'Shop now' }, { headline: 'Never out', description: '', cta: 'Buy it' }] },
+    { platform: 'LinkedIn', variants: [{ headline: 'H'.repeat(201), description: 'For teams that refill.', cta: 'request demo' }] },
+  ] };
+
+  it('ADR 1310 D8 pure: TikTok and LinkedIn are sheets to paste; each image gets an ad and one name; groups stay distinct', () => {
+    const groups: UploadGroupInput[] = [
+      { label: 'Saves an hour', images: [img('a1'), img('a2'), img('a3', 'image/jpeg'), img('svg', 'image/svg+xml')] },
+      { label: 'Saves an hour', images: [img('a1')] },
+    ];
+    const t = buildUploadFile('tiktok', { campaignName: 'Spring', draft: DRAFT4, finalUrl: 'https://shop.example/', groups });
+    expect([t.kind, t.filename, t.groups, t.rows, t.verified]).toEqual(['copy-sheet', 'Spring_tiktok-paste-sheet.csv', 2, 5, false]);
+    const rows = CSV_ROWS(t.csv);
+    expect(rows[0]).toEqual(['Campaign Name', 'Ad group Name', 'Ad group Budget', 'Ad Name', 'Ad text', 'Call to action', 'Landing page URL', 'Image file name', 'Status']);
+    // Three images and two variants: three ads, the copy rotating; an SVG is not named.
+    // The same image in two groups keeps one name; a second group of the same label gets its own name.
+    expect(rows.slice(1).map((r) => [r[1], r[4], r[5], r[7]])).toEqual([
+      ['Spring - Saves an hour', 'Ships today.', 'Shop Now', 'Saves_an_hour_1.png'],
+      ['Spring - Saves an hour', 'Never out', '', 'Saves_an_hour_2.png'],
+      ['Spring - Saves an hour', 'Ships today.', 'Shop Now', 'Saves_an_hour_3.jpg'],
+      ['Spring - Saves an hour (2)', 'Ships today.', 'Shop Now', 'Saves_an_hour_1.png'],
+      ['Spring - Saves an hour (2)', 'Never out', '', 'Saves_an_hour_1.png'],
+    ]);
+    expect(rows.slice(1).every((r) => r[8] === 'Paused')).toBe(true);
+    expect(t.images.map((i) => [i.assetId, i.filename])).toEqual([['a1', 'Saves_an_hour_1.png'], ['a2', 'Saves_an_hour_2.png'], ['a3', 'Saves_an_hour_3.jpg']]);
+    expect(t.warnings).toEqual([{ code: 'no_daily_budget' }, { code: 'cta_not_mapped', detail: 'Buy it' }]);
+
+    // LinkedIn: one ad set; an over-long headline is left out and said; its CTA label matched.
+    const l = buildUploadFile('linkedin', { campaignName: 'Spring', draft: DRAFT4, finalUrl: 'https://shop.example/' });
+    expect([l.kind, l.filename, l.groups, l.rows, l.images]).toEqual(['copy-sheet', 'Spring_linkedin-paste-sheet.csv', 1, 1, []]);
+    expect(CSV_ROWS(l.csv)[1]).toEqual(['Spring', 'Spring - ad set 1', '', 'Spring - ad 1', '', 'For teams that refill.', 'https://shop.example/', 'Request Demo', '', 'Paused']);
+    expect(l.warnings).toEqual([{ code: 'no_daily_budget' }, { code: 'too_long_left_out', detail: '1' }]);
+
+    // Meta names its images in its own column; Google takes none and gets one ad per group.
+    const m = buildUploadFile('meta', { campaignName: 'Spring', draft: DRAFT, finalUrl: 'https://shop.example/', groups: [{ label: 'One', images: [img('a1')] }, { label: 'Two', images: [] }] });
+    const mr = CSV_ROWS(m.csv);
+    expect(mr[0]!.at(-1)).toBe('Image File Name');
+    expect(mr.slice(1).map((r) => [r[3], r.at(-1)])).toEqual([['Spring - One', 'One_1.png'], ['Spring - One', 'One_1.png'], ['Spring - Two', ''], ['Spring - Two', '']]);
+    const g = buildUploadFile('google', { campaignName: 'Spring', draft: DRAFT, finalUrl: 'https://shop.example/', groups: [{ label: 'One', images: [img('a1')] }, { label: 'Two', images: [] }] });
+    expect([g.rows, g.groups, g.images]).toEqual([2, 2, []]);
+    expect(CSV_ROWS(g.csv).slice(1).map((r) => r[4])).toEqual(['Spring - One', 'Spring - Two']);
+
+    // Caps: at most 20 ads and 5 groups, each said.
+    const many = buildUploadFile('meta', { campaignName: 'S', draft: DRAFT, finalUrl: 'https://a.example/', groups: Array.from({ length: 7 }, (_, gi) => ({ label: `g${gi}`, images: Array.from({ length: 6 }, (_, ii) => img(`x${gi}-${ii}`)) })) });
+    expect([many.rows, many.groups]).toEqual([MAX_ADS, 4]);
+    expect(many.warnings).toEqual([{ code: 'no_daily_budget' }, { code: 'groups_left_out', detail: '2' }, { code: 'ads_left_out', detail: '10' }, { code: 'cta_not_mapped', detail: 'Grab it' }, { code: 'cell_neutralised', detail: 'Body' }]);
+  });
+
+  it('ADR 1310 D8 route: picked images, a zip of exactly the named images, an approved set decides, a report verifies the import file', async () => {
+    const c = await campaignIn(orgA);
+    const runId = await runFor(c);
+    await generated(runId, { draft: DRAFT });
+    await recordChannelOutcome(TENANT, c.id, 'ad_variants', { runId, state: 'approved' });
+    const media = async (name: string, text: string, contentType = 'image/png'): Promise<string> => {
+      const stored = await mediaStorage.put(TENANT, { owner: { orgId: orgA }, contentBase64: Buffer.from(text).toString('base64'), contentType });
+      return (await createAsset({ tenantId: TENANT, orgId: orgA, name, contentType, ...stored, uploadedBy: adminUser })).assetId;
+    };
+    const [i1, i2, pdf, loose] = [await media('one.png', 'first image'), await media('two.png', 'second image'), await media('brief.pdf', 'a pdf', 'application/pdf'), await media('loose.png', 'not attached')];
+    await attachCampaignAssets(TENANT, c.id, [i1, i2, pdf]);
+    const imagesPath = `/host/openwop-app/campaign-orchestration/campaigns/${encodeURIComponent(c.id)}/ad-upload-images`;
+    const list = async (cookie: string) => { const r = await fetch(`${BASE}${imagesPath}`, { headers: { cookie } }); return { status: r.status, body: (await r.json()) as unknown }; };
+    // Attached images only; never a serve token; another client's reader is refused.
+    expect(await list(cookieA)).toEqual({ status: 200, body: { source: 'campaign', images: [
+      { assetId: i1, name: 'one.png', contentType: 'image/png', sizeBytes: 11 }, { assetId: i2, name: 'two.png', contentType: 'image/png', sizeBytes: 12 },
+    ] } });
+    expect((await list(cookieB)).status).toBe(404);
+
+    const url = `?finalUrl=${encodeURIComponent('https://shop.example/refills')}`;
+    const m = await getFile(cookieA, upload(c.id, 'meta', `${url}&images=${i2},${i1}`));
+    expect(m.file!.images.map((i) => [i.assetId, i.filename])).toEqual([[i2, 'ad_set_1_1.png'], [i1, 'ad_set_1_2.png']]);
+    expect(JSON.stringify(m.file)).not.toMatch(/serveToken|\/media\//);
+    expect((await getFile(cookieA, upload(c.id, 'meta', `${url}&images=${loose}`))).reason).toBe('image_not_in_campaign');
+    // An attached file that is not an image is not named, and said.
+    const withPdf = (await getFile(cookieA, upload(c.id, 'meta', `${url}&images=${pdf},${i1}`))).file!;
+    expect([withPdf.images.map((i) => i.assetId), withPdf.warnings]).toEqual([[i1], [{ code: 'no_daily_budget' }, { code: 'cta_not_mapped', detail: 'Grab it' }, { code: 'cell_neutralised', detail: 'Body' }, { code: 'image_unavailable', detail: '1' }]]);
+    expect((await getFile(cookieA, upload(c.id, 'meta', `${url}&images=${i1},${i1}`))).status).toBe(400);
+
+    // The zip: the sheet and exactly the images it names, with their bytes.
+    const z = await fetch(`${BASE}${upload(c.id, 'meta/zip', `${url}&images=${i2},${i1}`)}`, { headers: { cookie: cookieA } });
+    expect([z.status, z.headers.get('content-type')]).toEqual([200, 'application/zip']);
+    const zip = await JSZip.loadAsync(Buffer.from(await z.arrayBuffer()));
+    const entries = Object.keys(zip.files).filter((n) => !zip.files[n]!.dir).sort();
+    expect(entries).toEqual([m.file!.filename, 'images/ad_set_1_1.png', 'images/ad_set_1_2.png'].sort());
+    expect(await zip.file('images/ad_set_1_1.png')!.async('string')).toBe('second image');
+    const sheet = CSV_ROWS(await zip.file(m.file!.filename)!.async('string'));
+    const named = new Set(sheet.slice(1).map((r) => r[sheet[0]!.indexOf('Image File Name')]!));
+    expect([...named].sort()).toEqual(['ad_set_1_1.png', 'ad_set_1_2.png']);
+    // No images named: no zip.
+    const none = await fetch(`${BASE}${upload(c.id, 'meta/zip', url)}`, { headers: { cookie: cookieA } });
+    expect([none.status, ((await none.json()) as { details?: { reason?: string } }).details?.reason]).toEqual([409, 'no_images']);
+    expect((await fetch(`${BASE}${upload(c.id, 'meta/zip', `${url}&images=${i1}`)}`, { headers: { cookie: cookieB } })).status).toBe(404);
+
+    // The report: a reader cannot make one; an editor can; it covers import files only.
+    const editor = (await upsertFromPrincipal({ tenantId: TENANT, principalId: 'oidc:gen05-ed', source: 'oidc' })).userId;
+    for (const o of [TENANT, orgA]) await createMember({ tenantId: TENANT, orgId: o, subject: editor, displayName: 'Ed', roles: o === TENANT ? ['viewer'] : ['editor'] });
+    const cookieEd = cookieFor(editor, 'ws:home-gen05-ed');
+    const report = (cookie: string, platform: string) => fetch(`${BASE}${upload(c.id, `${platform}/import-report`, '')}`, { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: '{}' });
+    expect(m.file!.verified).toBe(false);
+    expect((await report(cookieA, 'meta')).status).toBe(403);
+    const ok = await report(cookieEd, 'meta');
+    const okBody = (await ok.json()) as { verified: boolean; verifiedAt: string };
+    expect([ok.status, okBody.verified, okBody.verifiedAt]).toEqual([201, true, expect.stringMatching(/^\d{4}-\d\d-\d\dT/)]);
+    const after = await getFile(cookieA, upload(c.id, 'meta', url));
+    expect([after.file!.verified, after.file!.verifiedAt]).toEqual([true, okBody.verifiedAt]);
+    expect((await getFile(cookieA, upload(c.id, 'google', url))).file!.verified).toBe(false);
+    const sheetReport = await report(cookieEd, 'tiktok');
+    expect([sheetReport.status, ((await sheetReport.json()) as { details?: { reason?: string } }).details?.reason]).toEqual([409, 'not_an_import_file']);
+
+    // An approved variant set decides: its concepts are the groups, its images per platform; a pick is refused.
+    const content = await parseVariantSetContent(TENANT, orgA, {
+      concepts: [
+        { conceptId: 'c1', axes: { angle: 'Saves an hour', hook: 'benefit', visual: 'product_hero', format: 'static' }, rationale: 'r' },
+        { conceptId: 'c2', axes: { angle: 'Teams switched', hook: 'social_proof', visual: 'ugc', format: 'static' }, rationale: 'r' },
+      ],
+      members: [
+        { conceptId: 'c1', channel: 'meta.feed', kind: 'image', ref: { mediaAssetId: i1 } },
+        { conceptId: 'c2', channel: 'meta.feed', kind: 'image', ref: { mediaAssetId: i2 } },
+        { conceptId: 'c1', channel: 'tiktok.feed', kind: 'image', ref: { mediaAssetId: i2 } },
+      ],
+    }, { subject: adminUser });
+    const set = await createVariantSet(c, content, adminUser);
+    // A draft set decides nothing.
+    expect((await getFile(cookieA, upload(c.id, 'meta', url))).file!.groups).toBe(1);
+    await __setVariantSetStatus(TENANT, c.id, set.setId, set.version, 'approved');
+    expect((await list(cookieA)).body).toEqual({ source: 'variant-set', images: [] });
+    const fromSet = (await getFile(cookieA, upload(c.id, 'meta', url))).file!;
+    expect([fromSet.groups, fromSet.images.map((i) => [i.assetId, i.filename])]).toEqual([2, [[i1, 'Saves_an_hour_1.png'], [i2, 'Teams_switched_1.png']]]);
+    expect(CSV_ROWS(fromSet.csv).slice(1).map((r) => r[3])).toEqual(['Name - Saves an hour', 'Name - Saves an hour', 'Name - Teams switched', 'Name - Teams switched'].map((x) => x.replace('Name', c.name)));
+    expect((await getFile(cookieA, upload(c.id, 'tiktok', url))).reason).toBe('no_variants_for_platform');
+    expect((await getFile(cookieA, upload(c.id, 'meta', `${url}&images=${i1}`))).reason).toBe('variant_set_decides_images');
+  });
+
+  // ADR-1347 D2. A rejection holds for the whole client, so this case has copy of its own.
+  it('a rejected ad is marked in the checks and is in neither the sheet nor the zip; all rejected, neither is made', async () => {
+    const c = await campaignIn(orgA);
+    const runId = await runFor(c);
+    await generated(runId, { draft: { channel: 'ad_variants', platformSets: [{ platform: 'Meta', variants: [
+      { headline: 'Keep this pear ad', description: 'Pears in a box.', cta: 'Shop now' },
+      { headline: 'Drop this plum ad', description: 'Plums in a bag.', cta: 'Shop now' },
+    ] }] } });
+    await recordChannelOutcome(TENANT, c.id, 'ad_variants', { runId, state: 'approved' });
+    const stored = await mediaStorage.put(TENANT, { owner: { orgId: orgA }, contentBase64: Buffer.from('fruit').toString('base64'), contentType: 'image/png' });
+    const { assetId } = await createAsset({ tenantId: TENANT, orgId: orgA, name: 'fruit.png', contentType: 'image/png', ...stored, uploadedBy: adminUser });
+    await attachCampaignAssets(TENANT, c.id, [assetId]);
+    const query = `?finalUrl=${encodeURIComponent('https://shop.example/fruit')}`;
+    const getZip = () => fetch(`${BASE}${upload(c.id, 'meta/zip', `${query}&images=${assetId}`)}`, { headers: { cookie: cookieA } });
+    const zipSheet = async (): Promise<string> => {
+      const res = await getZip();
+      expect(res.status).toBe(200);
+      const zip = await JSZip.loadAsync(Buffer.from(await res.arrayBuffer()));
+      const name = Object.keys(zip.files).find((n) => n.endsWith('.csv'))!;
+      return zip.file(name)!.async('string');
+    };
+    const items = async () => { const r = (await get(cookieA, checksPath(c.id, 'ad_variants'))).body.checks; return r?.status === 'ok' ? r.items : []; };
+    const reject = async (text: string): Promise<void> => {
+      expect(await recordHookVerdict(TENANT, orgA, { text, verdict: 'reject', reasonCode: 'off_brand', note: 'No' }, adminUser)).toMatchObject({ ok: true });
+    };
+
+    const [keep, drop] = await items();
+    expect(await items()).toHaveLength(2);
+    expect(drop!.text).toContain('Drop this plum ad');
+    expect(drop!.leftOut).toBeUndefined();
+    // One picked image rotates the copy, so both ads are in the sheet before the rejection.
+    const before = await zipSheet();
+    expect([before.includes('Keep this pear ad'), before.includes('Drop this plum ad')]).toEqual([true, true]);
+
+    await reject(drop!.text);
+    expect((await items()).filter((i) => i.leftOut)).toEqual([{ ...drop, leftOut: { reasonCode: 'off_brand', note: 'No' } }]);
+    const sheet = (await getFile(cookieA, upload(c.id, 'meta', query))).file!;
+    expect([sheet.rows, sheet.csv.includes('Drop this plum ad')]).toEqual([1, false]);
+    const after = await zipSheet();
+    expect([after.includes('Keep this pear ad'), after.includes('Drop this plum ad')]).toEqual([true, false]);
+
+    await reject(keep!.text);
+    expect((await getFile(cookieA, upload(c.id, 'meta', query))).reason).toBe('all_items_rejected');
+    const none = await getZip();
+    expect([none.status, ((await none.json()) as { details?: { reason?: string } }).details?.reason]).toEqual([409, 'all_items_rejected']);
   });
 });
 

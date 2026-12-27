@@ -42,6 +42,7 @@ import {
   listJobsByRoster,
   listJobsByUser,
   personalScheduleId,
+  PERSONAL_JOB_PREFIX,
   getJob,
   deleteJob,
   updateJob,
@@ -50,6 +51,7 @@ import {
   singleTick,
   currentTick,
   scheduleSubject,
+  sameSubject,
   isErasedJob,
   JobErasedError,
   ActingMemberRemovedError,
@@ -57,15 +59,18 @@ import {
   ScheduleCadenceError,
   MAX_FUTURE_HORIZON_ISO,
   type ScheduledJob,
+  type ScheduledJobPatch,
 } from '../host/schedulingService.js';
 import { fireJob } from '../host/scheduleDaemon.js';
 import { getRosterEntry } from '../host/rosterService.js';
+import { agentStorageId } from '../executor/agentIdAliases.js';
+import { ERASED } from '../host/subjectErasureRedaction.js';
 import { callerSubject, personalTenantOf, isDurableCaller, isPersonalTenantId } from '../host/requestSubject.js';
 import { resolveSubjectAccess, type AccessLevel } from '../host/subjectAccess.js';
 import { scheduledJobReadable } from '../host/scheduledJobReadGates.js';
-import { isFeatureReservedJobId, reservedJobOwner, scheduledJobCadenceRefusal } from '../host/scheduledJobFireGates.js';
+import { isDerivedScheduledJobId, isFeatureReservedJobId, registerDerivedScheduledJobIds, reservedJobOwner, scheduledJobCadenceRefusal, scheduledJobPaused } from '../host/scheduledJobFireGates.js';
 import { keyDeclarationPermits } from '../host/protocolAuthorization.js';
-import { callerHoldsTenantScope, callerOwnerSpellings, requireTenantWrite } from '../features/featureRoute.js';
+import { callerHoldsTenantScope, callerOwnerSpellings, callerSubjectSpellings, requireTenantWrite } from '../features/featureRoute.js';
 import { CALLER_AI_DEFAULT_KEYS, CALLER_LINKAGE_KEYS } from '../host/runLinkage.js';
 import { ANON_ACTOR_KEYS, APPROVER_SCOPE_KEYS } from '../host/runDispatch.js';
 
@@ -113,6 +118,9 @@ function managedByRefusal(jobId: string): OpenwopError {
   return new OpenwopError('conflict', owner.message, 409, { jobId, managedBy: owner.id });
 }
 
+// A personal schedule's id is derived below; a caller does not name one.
+registerDerivedScheduledJobIds('personal-schedules', (jobId) => jobId.startsWith(PERSONAL_JOB_PREFIX));
+
 function clientMetadata(raw: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(raw).filter(([k]) => !RESERVED_JOB_METADATA_KEYS.has(k)));
 }
@@ -121,6 +129,14 @@ function clientMetadata(raw: Record<string, unknown>): Record<string, unknown> {
  *  derivation POST has always used. */
 function actingUserOf(req: Request): string | undefined {
   return req.userId ?? req.principal?.principalId;
+}
+
+/** The job's workspace, when it is the caller's own personal one: the stamp
+ *  `routes/runs.ts` puts on a run they start by hand (ADR 0627 D3). Asked of the JOB's
+ *  tenant, not the active one: a personal schedule (`owner: 'me'`) is made and edited
+ *  from any workspace. */
+function ownPersonalStamp(req: Request, jobTenant: string): { personalTenant?: string } {
+  return isPersonalTenantId(jobTenant) && personalTenantOf(req) === jobTenant ? { personalTenant: jobTenant } : {};
 }
 
 // ADR 0908 D1 — `ownerSpellings` moved to `featureRoute.ts` (`callerOwnerSpellings`)
@@ -226,6 +242,21 @@ async function authorizeJob(req: Request, jobId: string, need: 'read' | 'write')
     throw new OpenwopError('forbidden_scope', 'Missing required scope: workspace:write', 403, { requiredScope: 'workspace:write' });
   }
   return job;
+}
+
+/**
+ * A person's own schedule: only that person chooses what it runs, whichever
+ * workspace it is in. A workspace writer may still pause, re-time or delete it. An
+ * erased person owns nothing. The sign-in spelling counts only in the caller's
+ * personal tenant: elsewhere the same string may be somebody else.
+ */
+async function requireOwnSchedule(req: Request, job: ScheduledJob, message: string): Promise<void> {
+  const subject = scheduleSubject(job);
+  const person = job.ownerUserId ?? (subject?.kind === 'user' ? subject.id : undefined);
+  if (person === undefined || person === ERASED) return;
+  const personal = personalTenantOf(req);
+  const mine = isPersonalTenantId(personal) && job.tenantId === personal ? await ownerSpellings(req) : await callerSubjectSpellings(req);
+  if (!mine.includes(person)) throw new OpenwopError('forbidden', message, 403, { jobId: job.jobId, reason: 'owned_by_someone_else' });
 }
 
 /** RFC 0052 §B.3 — the scheduling-specific refusal, rendered inline with the
@@ -360,13 +391,23 @@ export function registerSchedulerRoutes(app: Express, deps: Deps): void {
       if (explicitJobId && isFeatureReservedJobId(jobId)) {
         throw managedByRefusal(jobId);
       }
+      let replaces: { owner: ReturnType<typeof scheduleSubject> } | undefined;
       if (explicitJobId) {
-        const prior = await getJob(jobId);
-        if (prior && prior.tenantId === tenantId) {
-          await authorizeJob(req, jobId, 'write');
+        const found = await getJob(jobId);
+        replaces = { owner: null };
+        if (found && found.tenantId === tenantId) {
+          // The owner recorded for the write is the one on the row this checked.
+          const prior = await authorizeJob(req, jobId, 'write');
+          replaces = { owner: scheduleSubject(prior) };
+          // A person's own schedule is replaced by that person only: a workspace
+          // writer may pause or delete it, but not put another in its place.
+          await requireOwnSchedule(req, prior, 'This schedule belongs to someone else. Create a new one instead.');
           if (isFeatureConfigured(prior)) {
             throw new OpenwopError('conflict', 'This schedule is managed by its feature; change it there.', 409, { jobId });
           }
+        } else if (isDerivedScheduledJobId(jobId)) {
+          // The same answer whether or not the id is in use elsewhere.
+          throw new OpenwopError('conflict', 'This schedule id is reserved. Leave `jobId` out to get one.', 409, { field: 'jobId' });
         }
       }
 
@@ -375,7 +416,7 @@ export function registerSchedulerRoutes(app: Express, deps: Deps): void {
       // Kanban board binding). When bound, the member's agentId is recorded
       // for attribution unless the caller passes one explicitly.
       let rosterId: string | undefined;
-      let agentId = typeof body.agentId === 'string' ? body.agentId : undefined;
+      let agentId = typeof body.agentId === 'string' && body.agentId !== '' ? body.agentId : undefined;
       if (ownerMe && body.rosterId !== undefined) {
         throw new OpenwopError('validation_error', 'A personal schedule (`owner: "me"`) cannot also bind a `rosterId`.', 400, { field: 'rosterId' });
       }
@@ -392,6 +433,9 @@ export function registerSchedulerRoutes(app: Express, deps: Deps): void {
           });
         }
         rosterId = entry.rosterId;
+        if (agentId !== undefined && agentStorageId(agentId) !== agentStorageId(entry.agentRef.agentId)) {
+          throw new OpenwopError('validation_error', 'Field `agentId` is not the agent `rosterId` names. Drop `agentId`: `rosterId` already says which agent runs.', 400, { field: 'agentId' });
+        }
         agentId = agentId ?? entry.agentRef.agentId;
       }
 
@@ -399,6 +443,8 @@ export function registerSchedulerRoutes(app: Express, deps: Deps): void {
         jobId,
         tenantId,
         cronExpr: body.cronExpr,
+        pausedBy: 'person',
+        ...(replaces ? { replaces } : {}),
       };
       if (workflowId !== undefined) input.workflowId = workflowId;
       if (typeof body.firstFireAtMs === 'number') input.firstFireAtMs = body.firstFireAtMs;
@@ -406,12 +452,13 @@ export function registerSchedulerRoutes(app: Express, deps: Deps): void {
       if (ownerUserId !== undefined) input.ownerUserId = ownerUserId;
       if (agentId !== undefined) input.agentId = agentId;
       if (typeof body.enabled === 'boolean') input.enabled = body.enabled;
+      else input.keepPause = true; // a replace that does not say "on" is not a resume
       if (body.metadata && typeof body.metadata === 'object') {
         input.metadata = clientMetadata(body.metadata as Record<string, unknown>);
       }
       const actingUserId = actingUserOf(req);
       if (actingUserId !== undefined) {
-        input.metadata = { ...(input.metadata ?? {}), actingUserId };
+        input.metadata = { ...(input.metadata ?? {}), actingUserId, ...ownPersonalStamp(req, tenantId) };
       }
       if (typeof body.timezone === 'string') input.timezone = body.timezone;
 
@@ -420,7 +467,7 @@ export function registerSchedulerRoutes(app: Express, deps: Deps): void {
         const { code, message } = result.error;
         // jobid_conflict (ADR 0379 P2) → 409, message deliberately unspecific (no
         // cross-tenant existence oracle). write_contention (ADR 0787 D2) → 409.
-        if (code === 'jobid_conflict' || code === 'write_contention') {
+        if (code === 'jobid_conflict' || code === 'write_contention' || code === 'owner_changed') {
           res.status(409).json({ error: code, message });
           return;
         }
@@ -428,6 +475,7 @@ export function registerSchedulerRoutes(app: Express, deps: Deps): void {
           horizonExceeded(res, message);
           return;
         }
+        if (code === 'agent_mismatch') throw new OpenwopError('validation_error', message, 400, { field: 'agentId' });
         // ADR 0787 D6 — an unparseable cadence or unknown zone is refused at
         // write, never stored inert (or thrown out of `Intl` as a 500).
         throw new OpenwopError('validation_error', message, 400, { field: code === 'invalid_timezone' ? 'timezone' : 'cronExpr' });
@@ -456,19 +504,24 @@ export function registerSchedulerRoutes(app: Express, deps: Deps): void {
       if (isFeatureReservedJobId(job.jobId) && !(body.enabled === false && body.cronExpr === undefined && body.workflowId === undefined && body.metadata === undefined && body.timezone === undefined)) {
         throw managedByRefusal(job.jobId);
       }
-      const patch: Parameters<typeof updateJob>[1] = {};
+      const patch: ScheduledJobPatch = {};
+      let takesOver = false;
       if (body.enabled !== undefined) {
         if (typeof body.enabled !== 'boolean') {
           throw new OpenwopError('validation_error', 'Field `enabled` MUST be a boolean.', 400, { field: 'enabled' });
         }
         patch.enabled = body.enabled;
+        patch.pausedBy = 'person';
         // ADR 0815 D4 — resuming a job paused because its actor left the
         // workspace RE-OWNS it: the person resuming becomes its actor
         // (`updateJob` refuses otherwise). A key is a delegation, not an actor a
         // schedule can run as, so a key gets the typed 409.
         if (body.enabled === true && !job.enabled && isPausedForRemovedMember(job)) {
           const actor = actingUserOf(req);
-          if (actor !== undefined && !actor.startsWith('apikey:')) patch.actingUserId = actor;
+          if (actor !== undefined && !actor.startsWith('apikey:')) {
+            Object.assign(patch, { actingUserId: actor, ...ownPersonalStamp(req, job.tenantId) });
+            takesOver = true;
+          }
         }
       }
       if (body.cronExpr !== undefined) {
@@ -488,9 +541,12 @@ export function registerSchedulerRoutes(app: Express, deps: Deps): void {
           if (isFeatureConfigured(job)) {
             throw new OpenwopError('conflict', 'This schedule is managed by its feature; change it there.', 409, { jobId: job.jobId });
           }
+          // Resuming a removed member's job already makes the caller its owner, so the
+          // same request may say what it runs from now on.
+          if (!takesOver) await requireOwnSchedule(req, job, 'This schedule belongs to someone else. Only they can change what it runs.');
           patch.workflowId = body.workflowId;
           const actor = actingUserOf(req);
-          if (actor !== undefined) patch.actingUserId = actor;
+          if (actor !== undefined) Object.assign(patch, { actingUserId: actor, ...ownPersonalStamp(req, job.tenantId) });
         }
       }
       if (body.timezone !== undefined) {
@@ -520,8 +576,18 @@ export function registerSchedulerRoutes(app: Express, deps: Deps): void {
         throw new OpenwopError('validation_error', 'Provide at least one editable field (enabled, cronExpr, workflowId, metadata, timezone).', 400, {});
       }
       try {
-        const updated = await updateJob(req.params.jobId, patch);
+        // Judged again on the row it writes. Someone else may have taken the job over
+        // since: this caller must not become the actor of the workflow they chose, nor
+        // choose what runs as them.
+        const updated = await updateJob(req.params.jobId, (now) => {
+          if ((takesOver && !isPausedForRemovedMember(now))
+            || (patch.workflowId !== undefined && !sameSubject(scheduleSubject(now), scheduleSubject(job)))) {
+            throw new OpenwopError('conflict', 'This schedule changed owner while it was being saved. Reload it and try again.', 409, { jobId: job.jobId, reason: 'owner_changed' });
+          }
+          return patch;
+        });
         if (!updated) throw new OpenwopError('not_found', `Scheduled job ${req.params.jobId} not found.`, 404, { jobId: req.params.jobId });
+        if (patch.enabled === false) await scheduledJobPaused(updated);
         res.status(200).json(updated);
       } catch (err) {
         if (err instanceof ScheduleCadenceError && err.refusal.code === 'schedule_horizon_exceeded') {

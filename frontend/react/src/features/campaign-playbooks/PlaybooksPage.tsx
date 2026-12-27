@@ -56,6 +56,7 @@ function PlaybooksConsole(): JSX.Element {
   const { t } = useTranslation('campaign-playbooks');
   const [playbooks, setPlaybooks] = useState<PlaybookSummary[] | null>(null);
   const [failed, setFailed] = useState(false);
+  const [off, setOff] = useState(false);
   const [reload, setReload] = useState(0);
   const [selected, setSelected] = useState('');
   const [names, setNames] = useState<Record<string, string>>({});
@@ -63,14 +64,21 @@ function PlaybooksConsole(): JSX.Element {
   useEffect(() => {
     let live = true;
     setFailed(false);
+    setOff(false);
     listPlaybooks()
       .then((rows) => { if (!live) return; setPlaybooks(rows); setSelected((s) => s || rows[0]?.playbookId || ''); })
-      .catch(() => { if (live) setFailed(true); });
+      .catch((e: unknown) => {
+        if (!live) return;
+        // Switched off for this workspace (a 404 that names the feature): say so, rather
+        // than "failed read" with a Retry that can never succeed.
+        if (e instanceof PlaybooksError && e.featureOff) setOff(true); else setFailed(true);
+      });
     // Client names are a convenience: on failure the page shows the org id, it does not fail.
     listClients().then(({ clients }) => { if (live) setNames(Object.fromEntries(clients.map((c) => [c.orgId, c.displayName]))); }).catch(() => undefined);
     return () => { live = false; };
   }, [reload]);
 
+  if (off) return <StateCard title={t('notEnabledTitle')} body={t('notEnabledBody')} />;
   if (failed) return <StateCard announce title={t('loadFailedTitle')} body={t('loadFailedBody')} action={<Button onClick={() => setReload((n) => n + 1)}>{t('retry')}</Button>} />;
   if (!playbooks) return <StateCard loading title={t('loading')} />;
   if (playbooks.length === 0) return <StateCard title={t('emptyTitle')} body={t('emptyBody')} />;

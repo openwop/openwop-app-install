@@ -1,6 +1,10 @@
 # ADR 0571 — Read-only ads delivery sync: live status, spend-to-date, last-synced honesty
 
-Status: Accepted (revised 2026-12-19): delivery and review status only, read inside the existing connectors sync
+Status: implemented (P0–P3), 2026-12-20: delivery and review status only, read inside the existing connectors sync. #7067, #7080, #7090, #7108 (live); the Meta and Google readers remain `pending_sandbox`.
+
+> **UPDATED 2026-12-20 (user):** the phase table already records P0–P3 implemented; this
+> line now says so. Prior Status line, kept for the record: "Accepted (revised 2026-12-19):
+> delivery and review status only, read inside the existing connectors sync".
 
 > **DECIDED 2026-12-19 (user, release manager session 76):** revise per the architect, then build P0–P3. Spend-to-date and last-synced are already covered (ADR 0907 D3, ADR 1022 D7, ADR 1246 P1). **The revision:**
 >

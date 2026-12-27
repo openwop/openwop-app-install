@@ -1,0 +1,124 @@
+{
+  "_comment": "ADR 1217 D1 (WL-9). What scripts/pack-preflight.mjs checks before a deploy, per pack and recovery tier. `levels`: none | recommended | required, per tier. Per pack: `defaultTier` (what the template declares when the operator sets nothing), `sets` (the settings the template itself injects, so the preflight need not ask for them; placeholder values in <angle brackets> are never secrets) and `where` (one line per requirement: where in this pack to set it, or why it does not apply). A workstream that adds an infrastructure requirement adds it here, with a `where` for every pack, in the same PR (adr1201-deploy-pack-tiers.test.ts refuses a gap).",
+  "requirements": {
+    "postgres": { "levels": { "evaluation": "none", "small-team": "required", "production": "required" } },
+    "byok-key": { "levels": { "evaluation": "required", "small-team": "required", "production": "required" } },
+    "kms-key": { "levels": { "evaluation": "none", "small-team": "recommended", "production": "required" } },
+    "blob": { "levels": { "evaluation": "none", "small-team": "recommended", "production": "required" } },
+    "recovery-tier": { "levels": { "evaluation": "required", "small-team": "required", "production": "required" } },
+    "backups": { "levels": { "evaluation": "none", "small-team": "required", "production": "required" } },
+    "bucket-protection": { "levels": { "evaluation": "none", "small-team": "recommended", "production": "recommended" } },
+    "vector-extension": { "levels": { "evaluation": "recommended", "small-team": "recommended", "production": "recommended" } }
+  },
+  "packs": {
+    "aws": {
+      "defaultTier": "small-team",
+      "sets": {
+        "OPENWOP_STORAGE_DSN": "postgres://<RDS, provisioned by deploy/aws/main.tf>",
+        "OPENWOP_BYOK_KMS_KEY": "aws-kms:<provisioned by deploy/aws/main.tf>",
+        "OPENWOP_RECOVERY_TIER": "<var.recovery_tier>",
+        "OPENWOP_RECOVERY_PITR": "true",
+        "OPENWOP_SURFACE_BACKEND": "durable"
+      },
+      "where": {
+        "postgres": "main.tf provisions RDS Postgres and passes its DSN as a secret.",
+        "byok-key": "Add OPENWOP_BYOK_ENCRYPTION_KEY to the task definition's secrets in deploy/aws/main.tf. It seals host-wide secrets even when the KMS key wraps tenant secrets.",
+        "kms-key": "main.tf provisions the KMS key and sets OPENWOP_BYOK_KMS_KEY.",
+        "blob": "Set enable_blob_storage = true: blob.tf creates a private S3 bucket, an IAM user limited to it, and sets OPENWOP_SURFACE_BLOB=s3 and the OPENWOP_BLOB_S3_* settings on the task definition (off by default: a bucket is spend).",
+        "recovery-tier": "var.recovery_tier in deploy/aws/variables.tf (small-team or production).",
+        "backups": "db_backup_retention_days in deploy/aws/variables.tf: 7 days on small-team, 30 on production; main.tf refuses to plan below that.",
+        "bucket-protection": "Turn on versioning and a lifecycle rule on the S3 bucket you add (ADR 1218 D3).",
+        "vector-extension": "RDS Postgres ships pgvector; run CREATE EXTENSION vector once, or the host refuses to boot with the pgvector backend selected (ADR 1225 D5)."
+      }
+    },
+    "azure": {
+      "defaultTier": "small-team",
+      "sets": {
+        "OPENWOP_STORAGE_DSN": "postgres://<Flexible Server, provisioned by deploy/azure/main.bicep>",
+        "OPENWOP_BYOK_KMS_KEY": "azure-keyvault:<provisioned by deploy/azure/main.bicep>",
+        "OPENWOP_RECOVERY_TIER": "<param recoveryTier>",
+        "OPENWOP_RECOVERY_PITR": "true",
+        "OPENWOP_SURFACE_BACKEND": "durable"
+      },
+      "where": {
+        "postgres": "main.bicep provisions Azure Database for PostgreSQL and passes its DSN as a secret.",
+        "byok-key": "Add OPENWOP_BYOK_ENCRYPTION_KEY as a container app secret in deploy/azure/main.bicep. It seals host-wide secrets even when Key Vault wraps tenant secrets.",
+        "kms-key": "main.bicep provisions the Key Vault key and sets OPENWOP_BYOK_KMS_KEY.",
+        "blob": "Set enableBlobStorage=true: main.bicep creates a storage account with a private container and sets OPENWOP_SURFACE_BLOB=azure, OPENWOP_BLOB_AZURE_ACCOUNT, OPENWOP_BLOB_AZURE_CONTAINER and OPENWOP_BLOB_AZURE_KEY (a container app secret) on the container app (off by default: a storage account is spend).",
+        "recovery-tier": "param recoveryTier in deploy/azure/main.bicep (small-team or production).",
+        "backups": "main.bicep sets backupRetentionDays from recoveryTier (7 days small-team, 30 production), and an override can only raise it.",
+        "bucket-protection": "Turn on versioning and a lifecycle rule on the bucket you add (ADR 1218 D3).",
+        "vector-extension": "Allow-list VECTOR in the server's azure.extensions parameter and run CREATE EXTENSION vector once (ADR 1225 D5)."
+      }
+    },
+    "gcp": {
+      "defaultTier": "small-team",
+      "sets": {
+        "OPENWOP_RECOVERY_TIER": "<$OPENWOP_RECOVERY_TIER, default small-team>"
+      },
+      "where": {
+        "postgres": "Set OPENWOP_STORAGE_DSN to your Cloud SQL Postgres before running deploy/gcp/up.sh.",
+        "byok-key": "Store OPENWOP_BYOK_ENCRYPTION_KEY in Secret Manager and bind it to the service.",
+        "kms-key": "Set OPENWOP_BYOK_KMS_KEY=gcp-kms:<key resource name> (DEPLOY.md step 12).",
+        "blob": "Set OPENWOP_SURFACE_BLOB=gcs and OPENWOP_BLOB_GCS_BUCKET.",
+        "recovery-tier": "OPENWOP_RECOVERY_TIER when running deploy/gcp/up.sh (small-team or production).",
+        "backups": "Cloud SQL automated backups on, 7 days retained (small-team) or 30 with PITR and REGIONAL availability (production).",
+        "bucket-protection": "gcloud storage buckets update --versioning and a lifecycle rule (ADR 1218 D3).",
+        "vector-extension": "Cloud SQL Postgres ships pgvector; run CREATE EXTENSION vector once (ADR 1225 D5)."
+      }
+    },
+    "fly": {
+      "defaultTier": "small-team",
+      "sets": {
+        "OPENWOP_RECOVERY_TIER": "small-team",
+        "OPENWOP_SURFACE_BACKEND": "durable"
+      },
+      "where": {
+        "postgres": "fly postgres attach injects the DSN; set OPENWOP_STORAGE_DSN from it as a secret.",
+        "byok-key": "fly secrets set OPENWOP_BYOK_ENCRYPTION_KEY=$(openssl rand -hex 32).",
+        "kms-key": "fly secrets set OPENWOP_BYOK_KMS_KEY=<a cloud KMS key the app can reach>.",
+        "blob": "Set OPENWOP_SURFACE_BLOB=s3 and OPENWOP_BLOB_S3_* (Tigris or any S3-compatible store).",
+        "recovery-tier": "OPENWOP_RECOVERY_TIER in deploy/fly/fly.toml [env].",
+        "backups": "Your Fly Postgres plan's snapshots: keep 7 days or more, and run scripts/restore-drill.sh against one.",
+        "bucket-protection": "Turn on versioning and a lifecycle rule on the bucket (ADR 1218 D3).",
+        "vector-extension": "Run CREATE EXTENSION vector once on the attached Postgres (ADR 1225 D5)."
+      }
+    },
+    "render": {
+      "defaultTier": "small-team",
+      "sets": {
+        "OPENWOP_RECOVERY_TIER": "small-team",
+        "OPENWOP_SURFACE_BACKEND": "durable",
+        "OPENWOP_STORAGE_DSN": "postgres://<Render Postgres, injected by deploy/render/render.yaml>"
+      },
+      "where": {
+        "postgres": "render.yaml wires the Render Postgres connection string.",
+        "byok-key": "Set OPENWOP_BYOK_ENCRYPTION_KEY in the service's environment (render.yaml lists it, sync: false).",
+        "kms-key": "Set OPENWOP_BYOK_KMS_KEY in the service's environment.",
+        "blob": "Set OPENWOP_SURFACE_BLOB=s3 and OPENWOP_BLOB_S3_*.",
+        "recovery-tier": "OPENWOP_RECOVERY_TIER in deploy/render/render.yaml.",
+        "backups": "A paid Render Postgres plan keeps daily backups; check the retention covers 7 days.",
+        "bucket-protection": "Turn on versioning and a lifecycle rule on the bucket (ADR 1218 D3).",
+        "vector-extension": "Render Postgres ships pgvector; run CREATE EXTENSION vector once (ADR 1225 D5)."
+      }
+    },
+    "compose": {
+      "defaultTier": "evaluation",
+      "sets": {
+        "OPENWOP_STORAGE_DSN": "postgres://<db service, deploy/compose/docker-compose.yml>",
+        "OPENWOP_SURFACE_BACKEND": "durable",
+        "OPENWOP_RECOVERY_TIER": "evaluation"
+      },
+      "where": {
+        "postgres": "docker-compose.yml runs the db service and sets OPENWOP_STORAGE_DSN.",
+        "byok-key": "OPENWOP_BYOK_ENCRYPTION_KEY in deploy/compose/.env (openssl rand -hex 32); compose refuses to start without it.",
+        "kms-key": "Set OPENWOP_BYOK_KMS_KEY in .env if you have a cloud KMS key the host can reach.",
+        "blob": "OPENWOP_SURFACE_BLOB=s3 with --profile blob (MinIO), or your own S3-compatible store, in .env.",
+        "recovery-tier": "OPENWOP_RECOVERY_TIER in .env; add -f docker-compose.backup.yml to run small-team.",
+        "backups": "Add -f docker-compose.backup.yml (a pg_dump every 6 hours, 7 days kept); it raises the tier to small-team.",
+        "bucket-protection": "Turn on versioning on the bucket (mc version enable for MinIO) (ADR 1218 D3).",
+        "vector-extension": "The base image postgres:16-alpine has no pgvector. Use the default keyword search, or a pgvector image and CREATE EXTENSION vector (ADR 1225 D5)."
+      }
+    }
+  }
+}

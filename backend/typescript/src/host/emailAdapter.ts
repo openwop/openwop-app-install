@@ -17,7 +17,7 @@ import { createLogger } from '../observability/logger.js';
 import { campaignSendStop } from './campaignSendStop.js';
 import { stampConnectionUse } from './connectionInjection.js';
 import { brokeredPost, type AuthScheme, type BrokeredEgressDeps, type BrokeredPostOutcome } from './brokeredEgress.js';
-import { markSendUnconfirmed, priorSend, recordSend, reserveSend, releaseSend, sendTag } from './emailSentLedger.js';
+import { markSendUnconfirmed, priorSend, recordSend, reserveSend, releaseSend, sendLedgerKey, sendTag } from './emailSentLedger.js';
 import { sendViaSmtp } from './smtpSend.js';
 import { consultRecipientEgressGuard, type EgressPurpose } from './recipientEgressGuard.js';
 import { marketingPostalAddress, marketingRecipients, unsubscribeRefusal, UnsubscribeLinkError, withUnsubscribe } from './marketingUnsubscribe.js';
@@ -25,6 +25,7 @@ import { planGroup, sendGroup, type RecipientSkip } from './marketingGroupSend.j
 import { bindChainSender, resolveChainPurpose, takeChainSendBudget } from './chainEmailPolicy.js';
 import { resolveConnectionCredential } from '../features/connections/connectionsService.js';
 import { emailHeaderFieldProblem, formatFromLine } from './emailHeaderFields.js';
+import { emailAttachmentProblem, type EmailAttachment } from './emailAttachments.js';
 
 // ADR 0655 D8 — a ledger reservation older than this is a crashed send, not an
 // in-flight one; it is released on read so the retry can reach the provider.
@@ -60,12 +61,12 @@ function ledgerKey(deps: EmailAdapterDeps, provider: string, args: EmailSendArgs
     ?? createHash('sha256')
       .update(JSON.stringify([deps.runId, provider, normalizeAddrs(args.to), args.subject, hashBody(args)]))
       .digest('hex');
-  return `${deps.tenantId}:${base}`;
+  return sendLedgerKey(deps.tenantId, base);
 }
 const normalizeAddrs = (v: string | string[] | undefined): string[] =>
   (Array.isArray(v) ? v : v ? [v] : []).map((s) => s.trim().toLowerCase()).sort();
 const hashBody = (args: EmailSendArgs): string =>
-  createHash('sha256').update(`${args.text ?? ''}\u0000${args.html ?? ''}`).digest('hex').slice(0, 16);
+  createHash('sha256').update(`${args.text ?? ''}\u0000${args.html ?? ''}${(args.attachments ?? []).map((a) => `\u0000${a.content}`).join('')}`).digest('hex').slice(0, 16);
 
 export type EmailAdapterDeps = BrokeredEgressDeps & {
   /** ADR 0895 — `'chain'` for the executor's `ctx.email` (the workflow node lane):
@@ -109,6 +110,10 @@ export interface EmailSendArgs {
    *  pass it; every other marketing send gets it, and the body footer, from
    *  `marketingUnsubscribe.ts`. Ignored on the chain lane. Not in the ledger key. */
   listUnsubscribe?: { url: string };
+  /** At most one calendar file (`emailAttachments.ts`), on a transactional host send
+   *  only. Any other file, a marketing send or the chain lane refuses the whole send
+   *  (`email_attachment_invalid`): it never goes out without the file. */
+  attachments?: EmailAttachment[];
 }
 export interface EmailSendResult {
   sent: boolean;
@@ -149,6 +154,8 @@ function isOwnOrigin(u: URL): boolean {
   try { const b = new URL(base); return b.protocol === 'https:' && b.origin === u.origin; } catch { return false; }
 }
 
+const base64 = (s: string): string => Buffer.from(s, 'utf8').toString('base64');
+
 /** SendGrid base — overridable for tests / a SendGrid-compatible proxy. */
 function sendgridBase(): string {
   return (process.env.OPENWOP_SENDGRID_API_BASE ?? 'https://api.sendgrid.com').replace(/\/+$/, '');
@@ -174,6 +181,7 @@ function sendgridBody(args: EmailSendArgs, tag?: string): Record<string, unknown
     subject: args.subject,
     content,
     ...(headers ? { headers } : {}),
+    ...(args.attachments?.length ? { attachments: args.attachments.map((a) => ({ content: base64(a.content), type: a.contentType, filename: a.filename, disposition: 'attachment' })) } : {}),
     // ADR 1266 D1 — SendGrid echoes custom_args on every event-webhook post.
     ...(tag ? { custom_args: { owp_send: tag } } : {}),
   };
@@ -207,6 +215,7 @@ function postmarkBody(args: EmailSendArgs, purpose: EgressPurpose, tag?: string)
     ...(args.html !== undefined ? { HtmlBody: args.html } : {}),
     ...(args.replyTo ? { ReplyTo: args.replyTo } : {}),
     ...(lu ? { Headers: Object.entries(lu).map(([Name, Value]) => ({ Name, Value })) } : {}),
+    ...(args.attachments?.length ? { Attachments: args.attachments.map((a) => ({ Name: a.filename, Content: base64(a.content), ContentType: a.contentType })) } : {}),
     MessageStream: postmarkStream(purpose),
     // ADR 1266 D1 — Postmark stores Metadata, returns it on webhooks, and can search by it.
     ...(tag ? { Metadata: { owp_send: tag } } : {}),
@@ -350,6 +359,12 @@ export function makeEmailAdapter(deps: EmailAdapterDeps): EmailAdapter {
       if (headerProblem) {
         log.info('email_header_refused', { tenantId: deps.tenantId, field: headerProblem });
         return { sent: false, provider, error: 'email_header_invalid' };
+      }
+      const attachmentProblem = args.attachments === undefined ? null
+        : deps.lane === 'chain' || args.purpose !== 'transactional' ? 'lane_not_allowed' : emailAttachmentProblem(args.attachments);
+      if (attachmentProblem) {
+        log.info('email_attachment_refused', { tenantId: deps.tenantId, problem: attachmentProblem });
+        return { sent: false, provider, error: 'email_attachment_invalid' };
       }
 
       // ADR 0193 Phase 1 — dedup BEFORE the provider call (HTTP or SMTP): a replay

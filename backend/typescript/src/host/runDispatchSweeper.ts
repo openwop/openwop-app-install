@@ -39,6 +39,8 @@ import type { Storage } from '../storage/storage.js';
 import { runUnderWorkerContract } from '../storage/eventEraAdapter.js';
 import type { HostAdapterSuite } from './index.js';
 import { executeRun, emitTerminalFailure, RUN_DISPATCH_LEASE_MS } from '../executor/executor.js';
+import { releaseLostLeaseForReclaim } from './runEffectContext.js';
+import { turnRecoveryEnabled } from './toolAdmission.js';
 import { forkDispatchOptions } from '../executor/forkInterrupts.js';
 import { getInstanceId } from './instanceId.js';
 import { evalProgressAnchor, isAgentEvalRun } from './evals/agentEvalRun.js';
@@ -272,6 +274,17 @@ export async function sweepOrphanedRuns(
     const authority = await sweeperAuthority(run);
     setImmediate(() => {
       const dispatch = async (): Promise<void> => {
+        // RFC 0256 §D (ADR 1011 P2g) — this process may be re-claiming a run it
+        // lost earlier. Its recorded loss would make the new execution abandon at
+        // once, so it is cleared, but only once no former work on the run
+        // (an execution, or a node task outliving one) is in flight here:
+        // clearing it under live work would un-fence that work. Work still in
+        // flight leaves the run for a later sweep.
+        if (releaseLostLeaseForReclaim(run.runId) === 'deferred') {
+          log.warn('orphan re-dispatch deferred: former work on this run is still in flight in this process', { runId: run.runId });
+          await storage.setRunDispatchLease(run.runId, null, null).catch(() => undefined);
+          return;
+        }
         try {
           // ADR 0740 — `claimOrphanedRuns` above IS this run's atomic execution
           // claim (it stamped this instance as owner with a live lease), so tell
@@ -285,6 +298,10 @@ export async function sweepOrphanedRuns(
           await executeRun(storage, run, wf.definition, {
             policyResolver: hostSuite.providerPolicyResolver,
             executionPreclaimed: true,
+            // RFC 0256 §D (ADR 1011 P2g) — a lease reclaim, and the only entry
+            // that recovers a cut-off node from its own records (unless the
+            // operator's kill switch is set).
+            ...(turnRecoveryEnabled() ? { reclaimRecovery: true } : {}),
             ...forkDispatchOptions(run),
           });
         } catch (err) {

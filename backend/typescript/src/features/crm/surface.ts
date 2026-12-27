@@ -26,7 +26,7 @@
  * The fork guard is the pack's `role:"side-effect"` classification (ADR 0627 D1).
  */
 
-import { canSeeContact, claimContactForClient, contactViewer, requireWritableContact } from './contactVisibility.js';
+import { callerLinkValidators, canLinkContact, canSeeContact, claimContactForClient, contactViewerForRun, requireWritableContact } from './contactVisibility.js';
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import type { HostEventOrigin } from '../../host/hostEventDispatcher.js';
 import { surfaceStr as str, surfaceOptStr as optStr, type FeatureSurface, type FeatureSurfaceOrgPolicy } from '../../host/featureSurfaces.js';
@@ -108,7 +108,7 @@ const projectOne = (o: object | null): Record<string, unknown> | null => (o ? pr
 /**
  * ADR 0837 D2 — what the seam's floors ask of each `ctx.features.crm` method.
  * A CLOSED-WORLD partition: every method `buildCrmSurface` returns is in exactly
- * one of the four sets below, pinned by `adr0837-crm-surface-partition.test.ts`.
+ * one of the four sets below, pinned by `adr0837-crm-surface-floors.test.ts`.
  * A new method that is in none of them reddens that test, so a writer can never
  * ship at the read-tier default again (the `CRM2WF-2` / `CMS2WF-2` generator).
  *
@@ -304,17 +304,18 @@ export function buildCrmSurface(scope: BundleScope): FeatureSurface {
    *  tenant check). Refuses a tombstoned (merged-away) contact — "guard tombstoned
    *  contacts". ADR 1256 D2 (#7117 post-merge review): a run acting for a person
    *  writes only the contacts that person may change — another client's contact is
-   *  the same 404 a missing one is, a read-only one 403. A run with no acting
-   *  person resolves as `SEES_ALL`, as every surface treats it. */
+   *  the same 404 a missing one is, a read-only one 403. A sub-workflow follows
+   *  the run that started it; a run nobody is behind resolves as `SEES_ALL`. */
   async function loadOwnedContact(contactId: string) {
     const c = await ctGetContact(contactId);
     const owned = c && c.tenantId === tenantId && !c.mergedInto ? c : null;
-    return requireWritableContact(await contactViewer(tenantId, scope.actingUserId), owned, contactId);
+    return requireWritableContact(await contactViewerForRun(scope), owned, contactId);
   }
 
-  /** Link validators bound to this scope's tenant(+org) — CRMGAP-11's shared
-   *  `crmEntitiesService.makeLinkValidators` (was a local duplicate). */
-  const linkValidators = (orgId: string) => makeLinkValidators(tenantId, orgId);
+  /** Link validators bound to this scope's tenant(+org) (CRMGAP-11); a contact must be
+   *  one the run's person can see, and not another client's (ADR 1256 D2). */
+  const linkViewer = () => contactViewerForRun(scope);
+  const linkValidators = (orgId: string) => callerLinkValidators(linkViewer, tenantId, orgId);
 
   /** ADR 0272 Wave 2 — a linked deal/company (on a new activity/task) must be
    *  visible to the run owner, else a uniform 404 (closes the existence oracle +
@@ -384,7 +385,7 @@ export function buildCrmSurface(scope: BundleScope): FeatureSurface {
     validateSegment: async (args) => ({ ...validateSegmentDraft(args.filters) }),
     listSegmentMembers: async (args) => {
       // ADR 1256 D2 — the acting person's visible contacts only (no person: all).
-      const v = await contactViewer(tenantId, scope.actingUserId);
+      const v = await contactViewerForRun(scope);
       const members = await resolveSegmentMembers(tenantId, requireStr(args.segmentId, 'segmentId'), v.all ? undefined : (c) => canSeeContact(v, c));
       return { members: members.map(project) };
     },
@@ -415,7 +416,8 @@ export function buildCrmSurface(scope: BundleScope): FeatureSurface {
     // ── Mutations (ADR 0208 §2) ─────────────────────────────────────────────
 
     /** Idempotent by `contactId` (ADR 0162) — a re-run/fork supplying the same
-     *  explicit id returns the existing row unchanged rather than duplicating. */
+     *  explicit id returns the existing row unchanged rather than duplicating. The row
+     *  must be one this run created, or one its person can see (ADR 1256 D2). */
     createContact: async (args) => {
       // ADR 0837 D4 / A11 — a run with no ACTOR (a webhook- or event-triggered
       // chain, even one a member armed) is an UNATTENDED lane like the public
@@ -443,6 +445,9 @@ export function buildCrmSurface(scope: BundleScope): FeatureSurface {
         ...(optStr(args.leadSource) ? { leadSource: optStr(args.leadSource) } : {}),
         ...(optStr(args.phone) ? { phone: optStr(args.phone) } : {}),
         ...(optStr(args.contactId) ? { contactId: optStr(args.contactId) } : {}),
+        ...(scope.runId ? { createdByRun: scope.runId } : {}),
+        // This step makes a contact with no client; once someone gives it one, that client's rule decides.
+        mayReturnExisting: async (c) => (scope.runId !== undefined && c.createdByRun === scope.runId && !c.orgId) || canSeeContact(await contactViewerForRun(scope), c),
         ...emit,
       });
       return { success: true, contact: project(contact) };
@@ -454,7 +459,7 @@ export function buildCrmSurface(scope: BundleScope): FeatureSurface {
      *  are not a workspace admin); a run with no acting person sees every contact. */
     getContact: async (args) => {
       const c = await ctGetContact(requireStr(args.contactId, 'contactId'));
-      const ok = c && c.tenantId === tenantId && !c.mergedInto && canSeeContact(await contactViewer(tenantId, scope.actingUserId), c);
+      const ok = c && c.tenantId === tenantId && !c.mergedInto && canSeeContact(await contactViewerForRun(scope), c);
       return { contact: ok ? project(c) : null };
     },
 
@@ -565,7 +570,7 @@ export function buildCrmSurface(scope: BundleScope): FeatureSurface {
       const rawHashes = stamp?.excludeOwnerHashes;
       if (rawHashes !== undefined && (!Array.isArray(rawHashes) || rawHashes.length > 20 || rawHashes.some((h) => typeof h !== 'string' || !/^[a-f0-9]{64}$/.test(h)))) throw new OpenwopError('forbidden_scope', 'The routing exclusions are invalid.', 403, { reason: 'routing_exclusion_mismatch' });
       const excludeOwnerHashes = rawHashes as string[] | undefined;
-      const { decision, replayed } = await svcRouteLead({ tenantId, orgId, contactId, routingEpoch, runId, excludeOwnerHashes });
+      const { decision, replayed } = await svcRouteLead({ tenantId, orgId, contactId, routingEpoch, runId, excludeOwnerHashes, origin });
       return {
         success: true, replayed, chosen: decision.chosen, unassigned: decision.chosen === null, ruleId: decision.ruleId, strategy: decision.strategy, policyVersion: decision.policyVersion, skipped: decision.skipped.length,
         // ADR 0954 D6 — the first-touch clock's inputs, frozen in this node's recorded output.
@@ -624,7 +629,7 @@ export function buildCrmSurface(scope: BundleScope): FeatureSurface {
       // ADR 1256 D2 (#7117 post-merge review) — the SAME guard the HTTP convert
       // runs: the acting person must be able to change the contact, another
       // client's contact is refused, and a not-assigned one is assigned to `orgId`.
-      await claimContactForClient({ tenantId, orgId, contactId, viewer: await contactViewer(tenantId, scope.actingUserId), actor });
+      await claimContactForClient({ tenantId, orgId, contactId, viewer: await contactViewerForRun(scope), actor });
       const result = await svcConvertContact({
         tenantId,
         orgId,
@@ -973,7 +978,7 @@ export function buildCrmSurface(scope: BundleScope): FeatureSurface {
       // only a contact that person can see; an unseen match is no match.
       const visible = async (c: Contact | null): Promise<{ contactId: string | null }> => {
         if (!c) return { contactId: null };
-        if (scope.actingUserId && !canSeeContact(await contactViewer(tenantId, scope.actingUserId), c)) return { contactId: null };
+        if (!canSeeContact(await contactViewerForRun(scope), c)) return { contactId: null };
         return { contactId: c.contactId };
       };
       const own = await ctFindContactByEmail(tenantId, email, {});
@@ -1005,7 +1010,10 @@ export function buildCrmSurface(scope: BundleScope): FeatureSurface {
       // appendGmailActivity — the surfaced verb is no more privileged than the
       // routed logActivity path (ADR 0252 §6 hardening; code-review MEDIUM-4).
       // `origin` (ADR 0617 D1a) — the run's own binding on `activity.logged` is skipped.
-      const outcome = await gsAppendGmailActivity(tenantId, orgId, { contactId, messageId, threadId, direction, at }, actor, linkValidators(orgId), { origin });
+      // A synced mailbox names no client (see `findContactByEmail` above), so the contact
+      // need only be one this run can see; its client is not compared with the sync's org.
+      const validators = { ...makeLinkValidators(tenantId, orgId), validateContact: (id: string) => canLinkContact(linkViewer, tenantId, tenantId, id) };
+      const outcome = await gsAppendGmailActivity(tenantId, orgId, { contactId, messageId, threadId, direction, at }, actor, validators, { origin });
       return { success: outcome === 'logged' || outcome === 'duplicate', outcome };
     },
   };

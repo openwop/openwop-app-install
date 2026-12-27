@@ -26,7 +26,8 @@ import { mayViewApproval } from './approvalAudience.js';
 import { featureApprovalKind } from './approvalKindRegistry.js';
 import { clientProjectTool } from './clientProjectTools.js';
 import { gateAclOf, gateApproverRefs, isEligibleApprover, policyApproverRefs, type ApproverRefs } from './approverResolution.js';
-import type { EffectiveAccess } from './accessControlService.js';
+import { resolveEffectiveAccess, type EffectiveAccess } from './accessControlService.js';
+import { personRunReviewAccess, type RunReviewAccess } from './runClientAccess.js';
 import { isTerminalRunStatus } from '@openwop/openwop';
 import { getApproval, listApprovals, getAssistantActionProjector, type PendingApproval, type ApprovalStatus } from './approvalService.js';
 import { getArtifact, getArtifactRevision } from './artifactProjection.js';
@@ -36,7 +37,7 @@ import { definitionHashOf } from './definitionHash.js';
 import { staticCostFloor } from './workflowCostEstimate.js';
 import { nodeRoleMap } from './nodeCatalogBuilder.js';
 import { createLogger } from '../observability/logger.js';
-import { readCampaignRunTag } from './campaignRefs.js';
+import { CAMPAIGN_RUN_TAG_KEY, campaignOfBriefRecord, readCampaignRunTag } from './campaignRefs.js';
 
 const log = createLogger('host.reviewProjection');
 
@@ -130,8 +131,9 @@ export interface ReviewRequest extends FeatureReviewFields {
    *  todo's origin); the chat review strip filters on it. */
   conversationId?: string;
   /** ADR 1154 D5 — the campaign this review belongs to. On an interrupt it is
-   *  read from the run's host-written tag (never from gate data); on an approval
-   *  it is the id its writer stored. Absent when the review names no campaign. */
+   *  read from the run's host-written tag, else (ADR-1307 D7) from the brief the
+   *  Channel Generator stamped on it, never from gate data or run inputs; on an
+   *  approval it is the id its writer stored. Absent when the review names no campaign. */
   campaignId?: string;
   artifactId?: string;
   revisionId?: string;
@@ -231,11 +233,29 @@ export interface ReviewAuthCtx {
   subjectRef?: string;
   /** ADR 0778 D8 — what the decide route would check, computed ONCE per request
    *  by the route: `holdsRespond` = the D2 floor (`approvals:respond`), and
-   *  `reviewerRef` = the D6 reviewer identity. Absent ⇒ no `canDecide`. */
-  decider?: { holdsRespond: boolean; reviewerRef?: string };
+   *  `reviewerRef` = the D6 reviewer identity, `answersRun` = who may answer a
+   *  refinement or a cancellation on a run (absent ⇒ not stated for those two).
+   *  Absent ⇒ no `canDecide`. */
+  decider?: { holdsRespond: boolean; reviewerRef?: string; answersRun?: (run: RunRecord, kind: string) => Promise<boolean> };
   /** ADR 0862 — the two REQUEST-level exits the assistant card's read gate honours
    *  (wildcard operator; own personal workspace). Absent ⇒ neither applies. */
   viewerExits?: { isOperator: boolean; isPersonalOwner: boolean };
+  /** ADR 1121 / 1133 — the request's access to the runs behind the reviews
+   *  (`requestRunReviewAccess`). Absent (a caller with no request) ⇒ `subjectRef`'s
+   *  own, so leaving it out never shows more. */
+  runAccess?: RunReviewAccess;
+}
+
+/** ADR 0778 D2 correction (2026-12-23) — the two kinds whose answer steers the run
+ *  itself: change the draft, or stop the work. */
+export function isRunControlKind(kind: string): boolean {
+  return kind === 'refinement' || kind === 'cancellation';
+}
+
+/** The scope an answer of this kind takes: stopping the run asks `runs:cancel`,
+ *  changing its work asks `runs:create`. */
+export function runControlScope(kind: string): 'runs:cancel' | 'runs:create' {
+  return kind === 'cancellation' ? 'runs:cancel' : 'runs:create';
 }
 
 /** Per-request memo for the per-row authority reads (ADR 0778 C14): one
@@ -245,6 +265,8 @@ export interface ReviewAuthCtx {
 interface ReadMemo {
   eligible: Map<string, Promise<boolean>>;
   access: Map<string, Promise<EffectiveAccess>>;
+  /** ADR 1121 / 1133 — the caller's access to the runs behind the rows. */
+  runs?: RunReviewAccess;
 }
 
 function newReadMemo(): ReadMemo {
@@ -261,8 +283,42 @@ function memoEligible(memo: ReadMemo, reviewerRef: string, refs: ApproverRefs, c
   return hit;
 }
 
+/** The caller's run access, built once per read. */
+function runAccessOf(ctx: ReviewAuthCtx, memo: ReadMemo): RunReviewAccess {
+  return (memo.runs ??= ctx.runAccess ?? personRunReviewAccess(ctx.tenantId, ctx.subjectRef));
+}
+
+/** Is `reviewerRef` named by the gate's declared approver list (or covering someone
+ *  who is)? */
+function isNamedApprover(it: InterruptRecord, run: RunRecord, reviewerRef: string, memo: ReadMemo): Promise<boolean> {
+  const orgId = (run.metadata as Record<string, unknown> | undefined)?.approverOrgId;
+  return memoEligible(memo, reviewerRef, gateApproverRefs(it.data), { tenantId: run.tenantId, ...(typeof orgId === 'string' ? { orgId } : {}) });
+}
+
+/**
+ * ADR 1121 / 1133 — may the caller see the review of this interrupt? The step waiting
+ * on a run is as private as the run: its review shows only to people who may open that
+ * run (its client, its private project), plus the approvers the gate itself names (they
+ * were asked, whatever else they may read). The tenant check comes first, in the caller.
+ */
+async function interruptVisible(it: InterruptRecord, run: RunRecord, ctx: ReviewAuthCtx, memo: ReadMemo): Promise<boolean> {
+  if (await runAccessOf(ctx, memo).mayRead(run)) return true;
+  if (!gateAclOf(it.data).declared) return false;
+  const me = ctx.decider ? ctx.decider.reviewerRef : ctx.subjectRef;
+  return me !== undefined && isNamedApprover(it, run, me, memo);
+}
+
+/** {@link interruptVisible} by id, for the live `review.updated` hint. An interrupt
+ *  or run that is gone, or another tenant's, is not visible. */
+export async function mayViewInterruptReview(storage: Storage, ctx: ReviewAuthCtx, interruptId: string): Promise<boolean> {
+  const it = await storage.getInterrupt(interruptId);
+  const run = it ? await storage.getRun(it.runId) : null;
+  return !!it && !!run && run.tenantId === ctx.tenantId && interruptVisible(it, run, ctx, newReadMemo());
+}
+
 /** ADR 0778 D8 — the decide authority for an interrupt review, mirroring the
- *  route: non-approval kinds are answerable by anyone who can see them; an
+ *  route: a refinement or a cancellation needs what `answersRun` says; the other
+ *  non-approval kinds are answerable by anyone who can see them; an
  *  approval gate with a declared ACL admits its approvers (and their delegates);
  *  an open one needs the D2 floor. */
 async function interruptCanDecide(it: InterruptRecord, run: RunRecord, ctx: ReviewAuthCtx, memo: ReadMemo): Promise<boolean | undefined> {
@@ -272,21 +328,18 @@ async function interruptCanDecide(it: InterruptRecord, run: RunRecord, ctx: Revi
   // A declared ACL binds on EVERY kind (`assertEligibleApprover` does not read
   // the kind), so it decides here before the kind does (grade-code `APCD-8`).
   if (!acl.declared) {
+    if (isRunControlKind(it.kind)) return decider.answersRun?.(run, it.kind);
     if (it.kind !== 'approval') return true;
     // An open QUORUM gate counts identified voters only: a caller with no
     // reviewer identity (an `apikey:`) is refused there whatever its scopes.
     const required = (it.data as { requiredApprovals?: unknown } | null)?.requiredApprovals;
     if (typeof required === 'number' && required > 1 && !decider.reviewerRef) return false;
-    return decider.holdsRespond;
+    // The route's floor (`holdsDecideFloor`): the scope in the workspace AND, for a
+    // client's run, in that client.
+    return decider.holdsRespond && runAccessOf(ctx, memo).mayRespond(run);
   }
   if (!decider.reviewerRef) return false;
-  const orgId = (run.metadata as Record<string, unknown> | undefined)?.approverOrgId;
-  return memoEligible(
-    memo,
-    decider.reviewerRef,
-    gateApproverRefs(it.data),
-    { tenantId: run.tenantId, ...(typeof orgId === 'string' ? { orgId } : {}) },
-  );
+  return isNamedApprover(it, run, decider.reviewerRef, memo);
 }
 
 /** Approval-source `canDecide`, only where it can be stated honestly: a QUORUM
@@ -439,6 +492,48 @@ function campaignIdOfRun(run: RunRecord): { campaignId?: string } {
   } catch {
     return {};
   }
+}
+
+/**
+ * ADR-1307 D7 — a channel run started from chat before its brief had a campaign
+ * carries no campaign tag, only the brief the Channel Generator stamped on it
+ * (`metadata.campaignChannel`, host-written: `CAMPAIGN_ATTRIBUTION_KEYS`). Its open
+ * gate joins the brief's campaign at read time, so nothing is rewritten when the
+ * campaign is made later. The run's `inputs.briefId` is not read: a caller chooses
+ * it, and could then put any gate in front of another client's reviewers.
+ *
+ * `campaignOfBriefRecord` rather than the brief's current campaign: a draft of a
+ * campaign that was deleted and started again does not belong to the new one.
+ *
+ * The campaign is named only to a reader of its client. A failed lookup THROWS, as
+ * every other read of this list does: "nothing waiting" must not be a guess.
+ */
+async function withBriefCampaign(review: ReviewRequest, run: RunRecord, ctx: ReviewAuthCtx, memo: ReadMemo): Promise<ReviewRequest> {
+  const metadata = run.metadata as Record<string, unknown> | undefined;
+  // A run with a tag, readable or not, is answered by its tag alone.
+  if (review.campaignId || metadata?.[CAMPAIGN_RUN_TAG_KEY] !== undefined) return review;
+  const briefId = (metadata?.campaignChannel as { briefId?: unknown } | null | undefined)?.briefId;
+  if (typeof briefId !== 'string' || !briefId) return review;
+  const owner = await campaignOfBriefRecord(run.tenantId, briefId, run.createdAt);
+  if (!owner?.orgId || owner.deleted) return review;
+  if (!(await mayReadClient(owner.orgId, ctx, memo))) return review;
+  return { ...review, campaignId: owner.campaignId };
+}
+
+/** `workspace:read` on a client org, with the two request-level exits the campaign
+ *  routes honour. No subject and no exit reads nothing (`resolveEffectiveAccess`
+ *  would answer OWNER for a missing subject). */
+async function mayReadClient(orgId: string, ctx: ReviewAuthCtx, memo: ReadMemo): Promise<boolean> {
+  if (ctx.viewerExits?.isOperator || ctx.viewerExits?.isPersonalOwner) return true;
+  const subject = ctx.subjectRef;
+  if (!subject) return false;
+  const key = JSON.stringify([ctx.tenantId, subject, orgId]); // the key `mayViewApproval` uses
+  let access = memo.access.get(key);
+  if (!access) {
+    access = resolveEffectiveAccess(ctx.tenantId, { subject, orgId });
+    memo.access.set(key, access);
+  }
+  return (await access).scopes.includes('workspace:read');
 }
 
 export function interruptToReview(it: InterruptRecord, run: RunRecord): ReviewRequest {
@@ -924,10 +1019,11 @@ export async function listReviews(storage: Storage, ctx: ReviewAuthCtx, opts: Li
       // ADR 0778 D3/C11 — a terminal run's gate is waiting on no one. The SQL
       // already excludes these; this also covers the global-scan fallback.
       if (isTerminalRunStatus(run.status)) continue;
+      if (!(await interruptVisible(it, run, ctx, memo))) continue; // ADR 1121 / 1133 — as private as its run
       // RFC 0093 §D lazy enforcement: an overdue approval gate auto-rejects here
       // and drops out of the inbox.
       if (await timeoutApprovalGateIfDue(storage, it)) continue;
-      const review = await withMediaAssets(await withQuorumPolicy(interruptToReview(it, run), it), ctx);
+      const review = await withBriefCampaign(await withMediaAssets(await withQuorumPolicy(interruptToReview(it, run), it), ctx), run, ctx, memo);
       const canDecide = await interruptCanDecide(it, run, ctx, memo);
       out.push(canDecide === undefined ? review : { ...review, canDecide });
     }
@@ -974,8 +1070,10 @@ export async function getReview(storage: Storage, ctx: ReviewAuthCtx, reviewId: 
     // A resolved one still reads (a deep link to a decided gate is not "not
     // found" — grade-code `APCD-10`).
     if (!it.resolvedAt && isTerminalRunStatus(run.status)) return null;
-    const review = await withMediaAssets(await withQuorumPolicy(interruptToReview(it, run), it), ctx);
-    const canDecide = it.resolvedAt ? undefined : await interruptCanDecide(it, run, ctx, newReadMemo());
+    const memo = newReadMemo();
+    if (!(await interruptVisible(it, run, ctx, memo))) return null; // ADR 1121 / 1133 — as private as its run
+    const review = await withBriefCampaign(await withMediaAssets(await withQuorumPolicy(interruptToReview(it, run), it), ctx), run, ctx, memo);
+    const canDecide = it.resolvedAt ? undefined : await interruptCanDecide(it, run, ctx, memo);
     return canDecide === undefined ? review : { ...review, canDecide };
   }
   if (source === 'approval') {

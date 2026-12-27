@@ -17,6 +17,8 @@ import type { Express, Request } from 'express';
 import { OpenwopError } from '../types.js';
 import { tenantOf } from '../host/requestSubject.js';
 import { isSuperadmin } from '../host/superadmin.js';
+import { isSamePerson } from '../host/approvalIdentity.js';
+import { deciderIdentityOf } from '../features/featureRoute.js';
 import { createDelegation, revokeDelegation, listDelegations, getDelegation } from '../host/approvalDelegations.js';
 
 function callerSubject(req: Request): string {
@@ -53,6 +55,11 @@ export function registerApprovalDelegationRoutes(app: Express): void {
       const fromSubject = typeof body.fromSubject === 'string' && body.fromSubject.trim() ? body.fromSubject.trim() : me;
       if (fromSubject !== me && !isSuperadmin(req)) {
         throw new OpenwopError('forbidden', 'You can only delegate your own approvals.', 403, {});
+      }
+      // ADR 1355 — handing your approvals to another id of your own adds nobody.
+      const self = await deciderIdentityOf(req);
+      if (self && self.refuseIds.includes(fromSubject) && typeof body.toSubject === 'string' && await isSamePerson(tenantId, self, body.toSubject.trim())) {
+        throw new OpenwopError('validation_error', 'A delegation to yourself has no effect.', 400, {});
       }
       const created = await createDelegation({
         tenantId,

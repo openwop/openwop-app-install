@@ -44,6 +44,21 @@ export function errorCodeOf(err: unknown): string | null {
   return null;
 }
 
+/** The error's `details` object, from the same carriers `errorReasonOf` reads:
+ *  the first one that names a reason. */
+export function errorDetailsOf(err: unknown): Record<string, unknown> | null {
+  if (!err || typeof err !== 'object') return null;
+  const anyErr = err as { body?: unknown; envelope?: unknown };
+  for (const carrier of [anyErr.body, anyErr.envelope, err]) {
+    if (!carrier || typeof carrier !== 'object') continue;
+    const details = (carrier as { details?: unknown }).details;
+    if (!details || typeof details !== 'object') continue;
+    const reason = (details as { reason?: unknown }).reason;
+    if (typeof reason === 'string' && reason.length > 0) return details as Record<string, unknown>;
+  }
+  return null;
+}
+
 /**
  * Pull the machine-readable `details.reason` off a structured error, wherever
  * the transport put the parsed envelope: `ApiError.body` (requestJson),
@@ -52,14 +67,26 @@ export function errorCodeOf(err: unknown): string | null {
  * dispatch wrapper) can key on the same reason without re-parsing.
  */
 export function errorReasonOf(err: unknown): string | null {
+  const reason = errorDetailsOf(err)?.reason;
+  return typeof reason === 'string' ? reason : null;
+}
+
+/** A non-empty list of `provider/model` ids, or null. */
+export function modelIdList(v: unknown): string[] | null {
+  if (!Array.isArray(v)) return null;
+  const ids = v.filter((m): m is string => typeof m === 'string' && m.length > 0);
+  return ids.length > 0 ? ids : null;
+}
+
+/** The models a failed chat turn really called, in order: `details.modelsCalled`,
+ *  found by the same carrier walk as `errorReasonOf`. */
+export function errorModelsCalledOf(err: unknown): string[] | null {
   if (!err || typeof err !== 'object') return null;
   const anyErr = err as { body?: unknown; envelope?: unknown };
   for (const carrier of [anyErr.body, anyErr.envelope, err]) {
-    if (!carrier || typeof carrier !== 'object') continue;
-    const details = (carrier as { details?: unknown }).details;
-    if (!details || typeof details !== 'object') continue;
-    const reason = (details as { reason?: unknown }).reason;
-    if (typeof reason === 'string' && reason.length > 0) return reason;
+    const details = (carrier as { details?: { modelsCalled?: unknown } | null } | null | undefined)?.details;
+    const ids = modelIdList(details?.modelsCalled);
+    if (ids) return ids;
   }
   return null;
 }

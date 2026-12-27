@@ -73,6 +73,7 @@ import {
 } from '../src/host/approvalService.js';
 import { registerCompensationApprovalEligibility } from '../src/host/compensationRuntime.js';
 import { __resetAuditChain } from '../src/host/auditChainService.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 const T = 'tenant-p3-rbac';
 const R = 'run-p3-rbac';
@@ -337,14 +338,14 @@ describe('RFC 0151 §E — separation of duties on a WAIVE approval', () => {
     });
     const approval = await waiveApprovalFor(o.inverseActionId, 'user:alice');
 
-    await expect(assertApprovalEligibility(T, 'user:carol', approval))
+    await expect(assertApprovalEligibility(T, actor('user:carol'), approval))
       .rejects.toThrow(/started this compensation/i);
   });
 
   it('still REFUSES the requester (the P2 rule, unchanged)', async () => {
     const o = await commit();
     const approval = await waiveApprovalFor(o.inverseActionId, 'user:alice');
-    await expect(assertApprovalEligibility(T, 'user:alice', approval))
+    await expect(assertApprovalEligibility(T, actor('user:alice'), approval))
       .rejects.toThrow(/separation of duties/i);
   });
 
@@ -355,7 +356,7 @@ describe('RFC 0151 §E — separation of duties on a WAIVE approval', () => {
       reason: 'operator retry', startedBy: 'user:carol',
     });
     const approval = await waiveApprovalFor(o.inverseActionId, 'user:alice');
-    await expect(assertApprovalEligibility(T, 'user:dora', approval)).resolves.toBeUndefined();
+    await expect(assertApprovalEligibility(T, actor('user:dora'), approval)).resolves.toBeUndefined();
   });
 
   /**
@@ -373,7 +374,7 @@ describe('RFC 0151 §E — separation of duties on a WAIVE approval', () => {
    */
   it('REFUSES when the referenced obligation is MISSING (the explicit guard)', async () => {
     const approval = await waiveApprovalFor('cmp_does_not_exist', 'user:alice');
-    await expect(assertApprovalEligibility(T, 'user:bob', approval))
+    await expect(assertApprovalEligibility(T, actor('user:bob'), approval))
       .rejects.toThrow(/references an obligation this host cannot read/i);
   });
 
@@ -382,7 +383,7 @@ describe('RFC 0151 §E — separation of duties on a WAIVE approval', () => {
     const approval = await waiveApprovalFor(o.inverseActionId, 'user:alice');
     ledgerFault.throwOnGet = true;
     try {
-      await expect(assertApprovalEligibility(T, 'user:bob', approval))
+      await expect(assertApprovalEligibility(T, actor('user:bob'), approval))
         .rejects.toThrow(/ledger is unreadable/i);
     } finally {
       ledgerFault.throwOnGet = false;
@@ -392,7 +393,7 @@ describe('RFC 0151 §E — separation of duties on a WAIVE approval', () => {
   it('and ALLOWS the same approver once the ledger reads again — not stuck-closed', async () => {
     const o = await commit();
     const approval = await waiveApprovalFor(o.inverseActionId, 'user:alice');
-    await expect(assertApprovalEligibility(T, 'user:bob', approval)).resolves.toBeUndefined();
+    await expect(assertApprovalEligibility(T, actor('user:bob'), approval)).resolves.toBeUndefined();
   });
 
   /**
@@ -413,7 +414,7 @@ describe('RFC 0151 §E — separation of duties on a WAIVE approval', () => {
       requestedBy: 'user:alice',
       proposal: 'Run the refund.',
     });
-    await expect(assertApprovalEligibility(T, 'user:carol', unwindGate)).resolves.toBeUndefined();
+    await expect(assertApprovalEligibility(T, actor('user:carol'), unwindGate)).resolves.toBeUndefined();
   });
 
   /**
@@ -428,7 +429,7 @@ describe('RFC 0151 §E — separation of duties on a WAIVE approval', () => {
     const o = await commit();
     const approval = await waiveApprovalFor(o.inverseActionId, 'user:solo');
     await expect(
-      assertApprovalEligibility(T, 'user:solo', approval, { isPersonalOwner: true }),
+      assertApprovalEligibility(T, actor('user:solo'), approval, { isPersonalOwner: true }),
     ).rejects.toThrow(/separation of duties/i);
   });
 });

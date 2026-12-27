@@ -79,6 +79,7 @@ function Row({ c }: { c: AdChange }) {
       <td>
         {t(`adChangesKind_${c.kind}`)}
         {c.reason ? <span className="muted"> · {t(`adChangesReason_${c.reason}`, { defaultValue: c.reason })}</span> : null}
+        {c.unconfirmed ? <> <span className="chip chip--warning" data-testid="ad-change-unconfirmed">{t('adChangesUnconfirmed')}</span></> : null}
       </td>
       <td>{before.length > 0 ? before.join(' · ') : changesAValue ? <span className="muted">{t('adChangesBeforeUnknown')}</span> : <span className="muted">{t('adChangesNone')}</span>}</td>
       <td>{after.length > 0 ? after.join(' · ') : <span className="muted">{t('adChangesNone')}</span>}</td>

@@ -10,7 +10,8 @@
 #   /install/ download:
 #   https://github.com/openwop/openwop-app-install/releases/download/whitelabel/openwop-demo-app.zip
 #
-# Prereqs: gh authed with write to the install repo; zip/unzip on PATH; run from a
+# Prereqs: gh authed with write to the install repo; zip/unzip on PATH; HEAD live in
+# production (or an ancestor of the live commit; see the LIVE GUARD); run from a
 # clean HEAD (the bundle is `git archive HEAD`, so uncommitted changes don't ship).
 set -euo pipefail
 
@@ -78,6 +79,22 @@ if [ "${OPENWOP_SKIP_FRESHNESS_CHECK:-0}" != "1" ]; then
   fi
   echo "[publish-install] freshness — HEAD contains $UPSTREAM_REF"
 fi
+
+# LIVE GUARD. Publish only code production already runs: HEAD must be the live
+# commit or an ancestor of it (scripts/lib/publish-live-check.sh says why). BASE
+# names the deployment to read, as in preflight-deploy.sh and verify-deploy.sh; a
+# downstream distribution sets it to its own. Waive with --allow-unverified-live
+# or OPENWOP_ALLOW_UNVERIFIED_LIVE=1, and say why in the release notes.
+ALLOW_UNVERIFIED_LIVE="${OPENWOP_ALLOW_UNVERIFIED_LIVE:-0}"
+WAIVER=OPENWOP_ALLOW_UNVERIFIED_LIVE=1   # named in the WAIVED line; the flag wins below
+for arg in "$@"; do
+  case "$arg" in
+    --allow-unverified-live) ALLOW_UNVERIFIED_LIVE=1; WAIVER=--allow-unverified-live ;;
+    *) echo "[publish-install] unknown argument: $arg" >&2; exit 2 ;;
+  esac
+done
+. "$ROOT/scripts/lib/publish-live-check.sh"
+publish_live_check "$ROOT" HEAD "${BASE:-https://app.openwop.dev}" "$ALLOW_UNVERIFIED_LIVE" "$WAIVER" || exit 1
 
 SRC_SHA="$(git -C "$ROOT" rev-parse --short HEAD)"
 

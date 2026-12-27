@@ -674,6 +674,9 @@ speculate_one() {
   name="${OPENWOP_DAEMON_REPO_NAME:-$(basename "$MAIN_CHECKOUT")}"
   pairs="$(speculate_pairs)" || return 1
   [ -n "$pairs" ] || return 1
+  # The drain trains a release / land-alone PR by itself (train-compose.sh); prove
+  # the same composition. A failed listing proves nothing rather than a wrong tree.
+  TRAIN_SOLO="$(cd "$MAIN_CHECKOUT" && train_solo_prs main 2>/dev/null)" || return 1
   plan="$(speculate_plan "$name" "$pairs")" || return 1
   [ -n "$plan" ] || return 1
   fetch_origin || true

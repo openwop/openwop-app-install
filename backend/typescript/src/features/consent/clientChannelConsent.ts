@@ -35,7 +35,7 @@ const key = (tenantId: string, orgId: string, subjectKey: string, channel: Clien
   JSON.stringify([tenantId, orgId, subjectKey, channel]);
 const grants = new DurableCollection<ClientChannelGrant>('consent:client-channel', (r) => key(r.tenantId, r.orgId, r.subjectKey, r.channel), undefined, (r) => r.tenantId);
 declareCollection('consent:client-channel', { // ADR 1169 P2
-  owner: 'consent', description: 'The SMS consent grant or withdrawal a client org recorded for one subject', tenantKey: 'indexed', pii: ['subjectKey'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until changed or the subject is erased' },
+  owner: 'consent', description: 'The SMS consent grant or withdrawal a client org recorded for one subject', tenantKey: 'indexed', pii: ['subjectKey'], erasure: 'eraser', eraser: 'eraseClientChannelGrants', retention: { kind: 'permanent', reason: 'kept until changed or the subject is erased' },
 });
 declarePiiFields('consent.client-channel', ['subjectKey'], { maskGloballyByFieldName: false });
 

@@ -43,7 +43,7 @@ import { loadWorkflowChainPacks, defaultWorkflowChainPackRoots } from '../src/ho
 
 vi.mock('../src/features/connections/connectionsService.js', () => ({ getConnection: vi.fn() }));
 vi.mock('../src/host/knowledgeSourceFetch.js', () => ({ listFolder: vi.fn(), fetchKnowledgeSource: vi.fn(), fetchKnowledgeSourceBytes: vi.fn(), MAX_LIST_FILES: 1000 })); // the real cap, read by the runner's partial-listing message
-vi.mock('../src/features/kb/kbService.js', () => ({ upsertDocument: vi.fn(), deleteDocument: vi.fn(), getCollection: vi.fn(async () => ({ collectionId: 'col' })) }));
+vi.mock('../src/features/kb/kbService.js', () => ({ KB_MAINTENANCE_CALLER: { preAuthorized: true }, upsertDocument: vi.fn(), deleteDocument: vi.fn(), getCollection: vi.fn(async () => ({ collectionId: 'col' })) }));
 // ADR 1101 D3 — the pass-time org-write check, held open (its witness is knowledge-sync-pass-integrity.test.ts).
 vi.mock('../src/features/knowledge-sync/knowledgeSyncAccess.js', () => ({ passActorMayWrite: vi.fn(async () => true), holdsOrgScope: vi.fn(async () => true) })); // `getCollection` (ADR 0643 R4 Should 3): the runner resolves the target collection as the connection owner BEFORE listing/fetching — a readable stub here, so these tests keep exercising the per-file lanes
 

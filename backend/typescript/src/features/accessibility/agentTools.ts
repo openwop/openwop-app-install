@@ -35,7 +35,7 @@ const optStr = (v: unknown): string | undefined => (typeof v === 'string' && v.t
 export function registerAccessibilityAgentTools(): void {
   registerFeatureAgentTool({
     // TRUSTED: NO storage read — grades the caller-supplied model; returns issue kinds + WCAG criteria (enums).
-    contentTrust: 'trusted',
+    contentTrust: 'trusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: ACCESSIBILITY_CHECK_TOOL_ID,
@@ -67,7 +67,7 @@ export function registerAccessibilityAgentTools(): void {
   registerFeatureAgentTool({
     // UNTRUSTED (ADR 1100 D5): the text is a vision model's reading of the image,
     // so whatever the image says reaches the model through it.
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: ACCESSIBILITY_ALT_TEXT_TOOL_ID,
@@ -106,7 +106,7 @@ export function registerAccessibilityAgentTools(): void {
         throw e;
       }
       try {
-        const proposal = await generateAltText(scope.tenantId, orgId, assetId, { actingSubject: actingUserId });
+        const proposal = await generateAltText(scope.tenantId, orgId, assetId, { subject: actingUserId, actingSubject: actingUserId });
         return { content: JSON.stringify({ assetId: proposal.assetId, altText: proposal.altText, note: proposal.altText === '' ? 'The image appears decorative (empty alt).' : 'Proposed alt text — apply it to the asset to save.' }) };
       } catch (e) {
         if (e instanceof OpenwopError) return untrustedToolError(e.code, 'The tool refused this call; the reason it gave is below.', e.message);

@@ -4,9 +4,11 @@
  * page editor AND the host-level home-page editor (Admin → Content → Front page)
  * use ONE editor. It's a controlled component: give it `sections` + `onChange`.
  */
-import { DesignJsonFields, JsonArrayField } from './DesignJsonFields.js';
+import { ComponentFields } from './ComponentFields.js';
+import { SectionForm, SectionListField } from './SectionForm.js';
+import { DeviceSettingsField } from './DeviceSettingsField.js';
 import { Button } from '../../ui/Button.js';
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { useTranslation, Trans } from 'react-i18next';
 import { config, fetchOpts, authedHeaders } from '../../client/config.js';
 import { formatNumber } from '../../i18n/format.js';
@@ -18,6 +20,10 @@ import { altCount, fillAltFromLibrary, libraryAltOf, type LibraryAlt } from './a
 import { announce } from '../../ui/announce.js';
 import { isHeroArtVisual, type HeroArtVisual } from './heroArtSpec.js';
 import { SECTION_TYPES, type MediaAssetRef, type Section, type SectionType, type SharedSection, type TranslationStatus } from './cmsClient.js';
+import { withoutDesign } from './cmsSectionFields.js';
+import { starterSection } from './sectionStarters.js';
+import { withoutStaleMarks } from './agentUndo.js';
+import { keepingDesign, useDesignLock } from './designPolicy.js';
 
 /** Name a BCP-47 tag in the reader's language (endonym fallback to the tag). */
 export function localeLabel(tag: string): string {
@@ -27,52 +33,6 @@ export function localeLabel(tag: string): string {
     return tag;
   }
 }
-
-export function blankSection(type: SectionType): Section {
-  const data: Record<string, unknown> =
-    type === 'hero' ? { heading: '' }
-      : type === 'richText' ? { text: '' }
-        : type === 'image' ? { token: '' }
-          : type === 'cta' ? { label: '', url: '' }
-            : type === 'productGrid' ? { heading: '', storeOrgId: '', productIds: [] }
-              : type === 'entityList' ? { heading: '', tenantId: '', typeName: '', titleField: '' }
-                : type === 'entityDetail' ? { heading: '', tenantId: '', typeName: '', entityId: '', titleField: '' }
-                  : type === 'video' ? { title: '', description: '', src: '', poster: '', length: '' }
-                    // ADR 1080 — a design section starts empty; the server asks for what it needs.
-                    : type === 'statusTable' ? { columns: [], rows: [] }
-                    : type === 'dateCalc' ? { leadWeeks: 10, floatDays: 10, approveDays: 5 }
-                    : type === 'conversation' ? { exchanges: [] }
-                    : type === 'featureIndex' ? { groups: [] }
-                    : type === 'decisionTree' ? { trees: [] }
-                    : type === 'scheduleSim' ? { milestones: [], decisions: [] }
-                    : type === 'films' ? { films: [] }
-                    // ADR 1105 — example figures so the worksheet shows a worked answer at once.
-                    : type === 'marginCalc' ? { cost: 4000, markup: 25 }
-                    : type === 'allowanceGap' ? { lines: [] }
-                    : type === 'partyViews' ? { parties: [] }
-                    : type === 'stageChart' ? { stages: [] }
-                    // ADR 1243 — an embed needs its URL and frame title; the estimator
-                    // starts with a small worked model the author replaces.
-                    : type === 'embed' ? { src: '', title: '' }
-                    : type === 'downtimeCalc' ? DOWNTIME_EXAMPLE
-                    : { columns: [{ text: '' }] };
-  return { sectionId: `new:${Math.random().toString(36).slice(2)}`, type, data };
-}
-
-/** ADR 1243 D4 — a new estimator's starting model: enough to compute an answer. */
-const DOWNTIME_EXAMPLE = {
-  guesses: [5000, 10000, 50000],
-  industries: [{ label: 'General merchandise', ecom: 150, retail: 1000, wholesale: 2500 }],
-  sizes: [{ label: 'Under 100,000 sq. ft.', points: 1 }, { label: '100,000 sq. ft. or more', points: 3 }],
-  hoursOptions: [{ label: '8 hours', hours: 8, points: 1 }, { label: '16 hours', hours: 16, points: 2 }, { label: '24 hours', hours: 24, points: 4 }],
-  durations: [{ label: '30 minutes', hours: 0.5 }, { label: '1 hour', hours: 1 }, { label: '4 hours', hours: 4 }],
-  allowCustomDuration: true,
-  ordersBands: [{ max: 2499, points: 1 }, { max: 9999, points: 2 }, { max: 1e12, points: 4 }],
-  laborBands: [{ max: 49, points: 1 }, { max: 149, points: 2 }, { max: 1e12, points: 4 }],
-  ecomBands: [{ max: 25, points: 1 }, { max: 50, points: 2 }, { max: 100, points: 4 }],
-  supportLevels: [{ label: 'Standard', min: 0, max: 9 }, { label: 'Enhanced', min: 10, max: 14 }, { label: 'Critical', min: 15, max: 100 }],
-  laborRate: 35, productivityLoss: 0.7, recoveryMultiplier: 1.5, mixEcom: 30, mixRetail: 30, mixWholesale: 40,
-};
 
 /** Section `data` is an open bag; coerce reads to string for inputs. */
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
@@ -261,23 +221,34 @@ function FieldsEditor({ data, baseData, onChange }: { data: Record<string, unkno
 /** The section's editor fields. Wrapped in `.cms-section-fields` so its prose
  *  textareas use the SANS register the public page renders them in (the app-wide
  *  `textarea` default is mono, which suits code, not copy — RFCW-UX-10). */
+/** ADR 1365 D5 — a control over how a section looks, gone where design is locked. */
+function DesignOnly({ children }: { children: ReactNode }): JSX.Element | null {
+  return useDesignLock() ? null : <>{children}</>;
+}
+
 export function SectionFields(props: { section: Section; assets: MediaAssetRef[]; onChange: (data: Record<string, unknown>) => void; onPickMedia?: (() => Promise<string | null>) | undefined; /** ADR 1100 D2 — the library's description of a token, read at call time (the host keeps it current across a pick). Absent ⇒ looked up in `assets`. */ libraryAlt?: LibraryAlt | undefined; /** The base layer, when `section.data` is a locale overlay (ADR 0748 — `fields` needs it). */ baseData?: Record<string, unknown> | undefined }): JSX.Element {
   // ADR 1029 D2 — motion is presentation, kept on the base layer only (the server
   // drops it from an overlay), and never on `fields`, the protocol's open body.
-  const showMotion = props.section.type !== 'fields' && props.baseData === undefined;
+  const locked = useDesignLock();
+  const showMotion = !locked && props.section.type !== 'fields' && props.baseData === undefined;
   // ADR 1050 D5 — the band, on the base layer of each type the validator tones.
-  const showTone = (TONED_TYPES as readonly string[]).includes(props.section.type) && props.baseData === undefined;
+  const showTone = !locked && (TONED_TYPES as readonly string[]).includes(props.section.type) && props.baseData === undefined;
   // ADR 1100 D2 — a newly placed picture takes the library's alt text when its own
   // is empty. Base layer only (an overlay must not get the base-language text),
   // and never `fields` (the open protocol body). The lookup is read at CALL time
   // through a ref: the media picker's Browse button awaits the dialog and then
   // calls the onChange it captured before, so a memoized map would be stale.
   const { t: tA11y } = useTranslation('a11y');
+  const { t } = useTranslation('cms');
   const assetsRef = useRef(props.assets);
   assetsRef.current = props.assets;
   const libraryAltRef = useRef(props.libraryAlt);
   libraryAltRef.current = props.libraryAlt;
-  const { section, onChange: propsOnChange, baseData } = props;
+  const { section, onChange: given, baseData } = props;
+  // ADR 1365 D5 — a control that sets a look as a side effect must not cost the person their save.
+  const propsOnChange = useCallback((next: Record<string, unknown>) => {
+    given(locked ? keepingDesign(section.type, section.data, next) : next);
+  }, [given, locked, section.type, section.data]);
   const [fillNote, setFillNote] = useState<string | null>(null);
   const onChange = useCallback((next: Record<string, unknown>) => {
     if (baseData !== undefined || section.type === 'fields') { propsOnChange(next); return; }
@@ -292,19 +263,28 @@ export function SectionFields(props: { section: Section; assets: MediaAssetRef[]
     } else setFillNote(null);
     propsOnChange(filled);
   }, [propsOnChange, baseData, section.type, section.data, tA11y]);
+  const [lookInUse] = useState(() => ['tone', 'motion', 'responsive'].some((k) => props.section.data[k] !== undefined));
   return (
     <div className="cms-section-fields">
       <SectionFieldsBody section={props.section} assets={props.assets} onChange={onChange} onPickMedia={props.onPickMedia} baseData={props.baseData} />
       {fillNote ? <p className="u-label-sm u-text-muted" data-alt-fill-note>{fillNote}</p> : null}
-      {showTone ? <ToneField d={props.section.data} onChange={props.onChange} /> : null}
-      {showMotion ? <MotionField d={props.section.data} onChange={props.onChange} /> : null}
+      {/* The words come first. These stay closed until wanted, and open where one is in use. */}
+      {showTone || showMotion ? (
+        <details className="u-mt-2" open={lookInUse}>
+          <summary className="u-label-sm">{t('sectionLookHeading')}</summary>
+          {showTone ? <ToneField d={props.section.data} onChange={props.onChange} /> : null}
+          {showMotion ? <MotionField d={props.section.data} onChange={props.onChange} /> : null}
+          {/* PAG-04 (ADR 1287) — presentation per kind of screen; base layer only, never on `fields`. */}
+          {showMotion ? <DeviceSettingsField d={props.section.data} onChange={props.onChange} /> : null}
+        </details>
+      ) : null}
     </div>
   );
 }
 
 /** ADR 0920 D1 / ADR 1050 D5 — the section types whose validator keeps `tone`
  *  (cmsService's `...tone()` cases; pinned by adr1029-mirror-parity). */
-const TONED_TYPES = ['richText', 'image', 'cta', 'columns', 'faq', 'quotes', 'video', 'statusTable', 'dateCalc', 'conversation', 'featureIndex', 'decisionTree', 'scheduleSim', 'films', 'marginCalc', 'allowanceGap', 'partyViews', 'stageChart', 'downtimeCalc', 'embed'] as const satisfies readonly SectionType[];
+const TONED_TYPES = ['richText', 'image', 'cta', 'columns', 'faq', 'quotes', 'video', 'statusTable', 'dateCalc', 'conversation', 'featureIndex', 'decisionTree', 'scheduleSim', 'films', 'marginCalc', 'allowanceGap', 'partyViews', 'stageChart', 'downtimeCalc', 'embed', 'component'] as const satisfies readonly SectionType[];
 
 const ACTIVITY_MAX_ROWS = 6; // mirrors the server's MAX.activityItems (ADR 1029 D5)
 const FLOW_MAX_STEPS = 6; // mirrors the server's MAX.flowNodes (ADR 1038 D8)
@@ -620,10 +600,10 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
         <div className="u-grid u-gap-2">
           <label className="u-grid u-gap-1"><span className="u-label-sm">{t('heroEyebrowLabel')}</span><input value={str(d.eyebrow)} onChange={(e) => set('eyebrow', e.target.value)} placeholder={t('heroEyebrowPlaceholder')} /></label>
           <HeadingField d={d} set={set} />
-          {baseData === undefined ? <EmphasisField d={d} onChange={onChange} /> : null}
+          {baseData === undefined ? <DesignOnly><EmphasisField d={d} onChange={onChange} /></DesignOnly> : null}
           <label className="u-grid u-gap-1"><span className="u-label-sm">{t('heroSubheadingLabel')}</span><textarea rows={2} value={str(d.subheading)} onChange={(e) => set('subheading', e.target.value)} /></label>
           <label className="u-grid u-gap-1"><span className="u-label-sm">{t('heroBodyLabel')}</span><textarea rows={2} value={str(d.body)} onChange={(e) => set('body', e.target.value || undefined)} /></label>
-          <label className="u-grid u-gap-1">
+          <DesignOnly><label className="u-grid u-gap-1">
             <span className="u-label-sm">{t('heroVisualLabel')}</span>
             <select
               value={str(d.visual) || (str(d.imageToken) ? 'image' : 'workflow')}
@@ -655,16 +635,16 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
               <option value="form">{t('heroVisualForm')}</option>
               <option value="none">{t('heroVisualNone')}</option>
             </select>
-          </label>
+          </label></DesignOnly>
           {/* ADR 1066 D1 — presentation, so the base layer only (like `tone`). */}
           {baseData === undefined && (str(d.visual) === 'flow' || isHeroArtVisual(str(d.visual))) ? (
-            <label className="u-grid u-gap-1">
+            <DesignOnly><label className="u-grid u-gap-1">
               <span className="u-label-sm">{t('heroPlacementLabel')}</span>
               <select value={str(d.placement)} onChange={(e) => set('placement', e.target.value || undefined)}>
                 <option value="">{t('heroPlacementSide')}</option>
                 <option value="below">{t('heroPlacementBelow')}</option>
               </select>
-            </label>
+            </label></DesignOnly>
           ) : null}
           <div className="u-grid u-gap-1 u-grid-2">
             <input aria-label={t('heroPrimaryLabelAria')} value={str(d.ctaLabel)} onChange={(e) => set('ctaLabel', e.target.value)} placeholder={t('heroPrimaryLabelPlaceholder')} />
@@ -674,7 +654,7 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
           </div>
           {/* ADR 1243 D9 — where a photo or film sits; `cover` puts the copy on it. */}
           {baseData === undefined && (str(d.visual) === 'image' || str(d.visual) === 'video') ? (
-            <label className="u-grid u-gap-1">
+            <DesignOnly><label className="u-grid u-gap-1">
               <span className="u-label-sm">{t('heroPlacementLabel')}</span>
               <select value={str(d.placement)} onChange={(e) => set('placement', e.target.value || undefined)}>
                 <option value="">{t('heroPlacementDefault')}</option>
@@ -687,7 +667,7 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
                 ) : null}
                 <option value="cover">{t('heroPlacementCover')}</option>
               </select>
-            </label>
+            </label></DesignOnly>
           ) : null}
           {/* ADR 1150 D3 — the background film and its poster: paths on this site. */}
           {str(d.visual) === 'video' ? (
@@ -702,7 +682,7 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
           </> : null}
           {str(d.visual) === 'run' && baseData === undefined ? <label><input type="checkbox" checked={d.loop === true} onChange={(e) => set('loop', e.target.checked || undefined)} /> {t('runLogLoop')}</label> : null}
           {str(d.visual) === 'activity' ? <ActivityFields value={d.activity} onChange={(v) => set('activity', v)} /> : null}
-          {str(d.visual) === 'activity' && baseData === undefined ? <PlayField d={d} onChange={onChange} /> : null}
+          {str(d.visual) === 'activity' && baseData === undefined ? <DesignOnly><PlayField d={d} onChange={onChange} /></DesignOnly> : null}
           {str(d.visual) === 'flow' ? <FlowFields value={d.flow} onChange={(v) => set('flow', v)} showState={baseData === undefined} /> : null}
           {isHeroArtVisual(str(d.visual)) ? <HeroArtFields visual={str(d.visual) as HeroArtVisual} value={d[str(d.visual)]} onChange={(v) => set(str(d.visual), Object.keys(v).length > 0 ? v : undefined)} showState={baseData === undefined} /> : null}
           {str(d.visual) === 'hub' ? <HubFields value={d.hub} onChange={(v) => set('hub', v)} assets={assets} onPickMedia={onPickMedia} /> : null}
@@ -733,13 +713,13 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
           <MediaTokenField value={str(d.token)} assets={assets} onChange={(v) => set('token', v)} label={t('imageLabel')} onPickMedia={onPickMedia} />
           <label className="u-grid u-gap-1"><span className="u-label-sm">{t('altTextLabel')}</span><input value={str(d.alt)} onChange={(e) => set('alt', e.target.value)} /></label>
           <label className="u-grid u-gap-1"><span className="u-label-sm">{t('captionLabel')}</span><input value={str(d.caption)} onChange={(e) => set('caption', e.target.value)} /></label>
-          <label className="u-grid u-gap-1">
+          <DesignOnly><label className="u-grid u-gap-1">
             <span className="u-label-sm">{t('imageFrameLabel')}</span>
             <select value={str(d.frame)} onChange={(e) => set('frame', e.target.value || undefined)}>
               <option value="">{t('imageFrameNone')}</option>
               <option value="browser">{t('imageFrameBrowser')}</option>
             </select>
-          </label>
+          </label></DesignOnly>
           {str(d.frame) === 'browser' ? (
             <label className="u-grid u-gap-1"><span className="u-label-sm">{t('imageFrameUrlLabel')}</span><input value={str(d.frameUrl)} onChange={(e) => set('frameUrl', e.target.value)} placeholder="example.com/dashboard" /></label>
           ) : null}
@@ -775,7 +755,7 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
       return (
         <div className="u-grid u-gap-2">
           <HeadFields d={d} set={set} />
-          <label className="u-grid u-gap-1">
+          <DesignOnly><label className="u-grid u-gap-1">
             <span className="u-label-sm">{t('layoutLabel')}</span>
             <select value={layout} onChange={(e) => set('layout', e.target.value)}>
               <option value="cards">{t('layoutCards')}</option>
@@ -806,7 +786,7 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
               <option value="features">{t('layoutFeatures')}</option>
               <option value="flow">{t('layoutFlow')}</option>
             </select>
-          </label>
+          </label></DesignOnly>
           {layout === 'features' ? (
             // ADR 1047 — the words each pill state means, shown as a legend.
             <div className="u-grid u-gap-1 u-grid-2">
@@ -818,7 +798,7 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
               in text, links or icons that never appear. */}
           {layout === 'marquee' ? <p className="u-label-sm muted u-m-0">{t('layoutMarqueeHint')}</p> : null}
           {layout === 'logos' ? (
-            <label className="u-flex u-items-center u-gap-2"><input type="checkbox" checked={d.monochrome === true} onChange={(e) => set('monochrome', e.target.checked || undefined)} /> <span className="u-label-sm">{t('logosMonochromeLabel')}</span></label>
+            <DesignOnly><label className="u-flex u-items-center u-gap-2"><input type="checkbox" checked={d.monochrome === true} onChange={(e) => set('monochrome', e.target.checked || undefined)} /> <span className="u-label-sm">{t('logosMonochromeLabel')}</span></label></DesignOnly>
           ) : null}
           {/* ADR 1243 D10 — one section button under the grid (both or neither).
               The link is the base locale's; a translation edits only the label. */}
@@ -975,7 +955,8 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
           </div>
           <input aria-label={t('pricingContactUrlAria')} value={str(d.contactUrl)} onChange={(e) => set('contactUrl', e.target.value)} placeholder={t('pricingContactUrlPlaceholder')} />
           {/* ADR 1069 D4 — authored plans replace the billing tiers when set. */}
-          <JsonArrayField field="plans" value={d.plans} set={set} label={t('pricingPlansLabel')} hint={t('pricingPlansHint')} />
+          <SectionListField type="pricing" name="plans" data={d} baseData={baseData} onChange={(v) => set('plans', v)} />
+          <span className="u-label-sm muted">{t('pricingPlansHint')}</span>
         </div>
       );
     }
@@ -1024,9 +1005,23 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
     }
     case 'video':
       return <VideoSectionFields d={d} set={set} />;
-    // ADR 1080 — the design section types edit as JSON.
+    // ADR 1365 — the organisation's own component: the form comes from its design.
+    case 'component':
+      return (
+        <div className="u-grid u-gap-2">
+          <HeadFields d={d} set={set} />
+          <ComponentFields data={d} baseData={baseData} onChange={onChange}
+            picture={(value, change, label) => <MediaTokenField value={value} assets={assets} onChange={change} label={label} onPickMedia={onPickMedia} />} />
+        </div>
+      );
+    // ADR 1364 D5 — the design section types' forms come from the field list.
     case 'statusTable': case 'dateCalc': case 'conversation': case 'featureIndex': case 'decisionTree': case 'scheduleSim': case 'films': case 'marginCalc': case 'allowanceGap': case 'partyViews': case 'stageChart': case 'downtimeCalc': case 'embed':
-      return <DesignJsonFields d={d} set={set} head={<HeadFields d={d} set={set} />} />;
+      return (
+        <div className="u-grid u-gap-2">
+          <HeadFields d={d} set={set} />
+          <SectionForm type={section.type} data={d} baseData={baseData} onChange={onChange} />
+        </div>
+      );
     default:
       return <span className="u-label-sm">{t('unknownSection')}</span>;
   }
@@ -1103,13 +1098,13 @@ function VideoSectionFields({ d, set }: { d: Record<string, unknown>; set: (k: s
       <label className="u-grid u-gap-1"><span className="u-label-sm">{t('videoLedeLabel')}</span><input value={str(d.lede)} onChange={(e) => set('lede', e.target.value)} /></label>
       {/* ADR 1247 — the split layout: copy (body + one button) beside the film. */}
       <div className="u-grid u-gap-1 u-grid-2">
-        <label className="u-grid u-gap-1"><span className="u-label-sm">{t('videoLayoutLabel')}</span>
+        <DesignOnly><label className="u-grid u-gap-1"><span className="u-label-sm">{t('videoLayoutLabel')}</span>
           <select value={d.layout === 'split' ? 'split' : ''} onChange={(e) => set('layout', e.target.value || undefined)}>
             <option value="">{t('videoLayoutStacked')}</option>
             <option value="split">{t('videoLayoutSplit')}</option>
           </select>
-        </label>
-        {d.layout === 'split' ? <label className="u-flex u-gap-1 u-items-center"><input type="checkbox" checked={d.side === 'start'} onChange={(e) => set('side', e.target.checked ? 'start' : undefined)} /><span className="u-label-sm">{t('videoSideStart')}</span></label> : null}
+        </label></DesignOnly>
+        {d.layout === 'split' ? <DesignOnly><label className="u-flex u-gap-1 u-items-center"><input type="checkbox" checked={d.side === 'start'} onChange={(e) => set('side', e.target.checked ? 'start' : undefined)} /><span className="u-label-sm">{t('videoSideStart')}</span></label></DesignOnly> : null}
       </div>
       <label className="u-grid u-gap-1"><span className="u-label-sm">{t('videoTextLabel')}</span><textarea rows={4} value={str(d.text)} onChange={(e) => set('text', e.target.value || undefined)} /></label>
       <div className="u-grid u-gap-1 u-grid-2">
@@ -1360,16 +1355,43 @@ function EntitySectionEditor({ mode, d, set, setMany }: { mode: 'list' | 'detail
     return () => { active = false; };
   }, [mode, typeName]);
   const fieldOptions = chosen?.fields ?? [];
-  const fieldSelect = (key: 'titleField' | 'bodyField', label: string, allowNone: boolean): JSX.Element => (
+  const isDetail = (f: { type?: string }): boolean => f.type !== 'longText' && f.type !== 'media' && f.type !== 'reference';
+  const details = Array.isArray(d.metaFields) ? d.metaFields.filter((k): k is string => typeof k === 'string') : [];
+  // ADR 1367 D3 — up to three filters. A section saved with the older single one keeps it
+  // as the first, and moves to the list when any of them is changed.
+  const filters = [
+    ...(str(d.filterKey) ? [{ key: str(d.filterKey), value: str(d.filterValue) }] : []),
+    ...(Array.isArray(d.filters) ? (d.filters as Array<{ key?: unknown; value?: unknown }>).map((f) => ({ key: str(f?.key), value: str(f?.value) })) : []),
+  ].slice(0, 3);
+  const setFilter = (at: number, next: { key: string; value: string }): void =>
+    setMany({ filterKey: '', filterValue: '', filters: [...filters.slice(0, at), ...(next.key ? [next] : []), ...filters.slice(at + 1)] });
+  const fieldSelect = (key: 'titleField' | 'bodyField' | 'imageField' | 'linkField', label: string, allowNone: boolean, options = fieldOptions): JSX.Element => (
     <label className="u-grid u-gap-1">
       <span className="u-label-sm">{label}</span>
       <select value={str(d[key])} onChange={(e) => set(key, e.target.value)}>
         {allowNone ? <option value="">{t('entityFieldNone')}</option> : null}
-        {str(d[key]) !== '' && !fieldOptions.some((f) => f.key === str(d[key])) ? <option value={str(d[key])}>{str(d[key])}</option> : null}
+        {str(d[key]) !== '' && !options.some((f) => f.key === str(d[key])) ? <option value={str(d[key])}>{str(d[key])}</option> : null}
         {!allowNone && str(d[key]) === '' ? <option value="">{t('entityFieldPlaceholder')}</option> : null}
-        {fieldOptions.map((f) => <option key={f.key} value={f.key}>{f.label}</option>)}
+        {options.map((f) => <option key={f.key} value={f.key}>{f.label}</option>)}
       </select>
     </label>
+  );
+  const picturePicker = fieldSelect('imageField', t('entityImageFieldLabel'), true, fieldOptions.filter((f) => f.type === 'media'));
+  const detailsPicker = (
+    <fieldset className="u-grid u-gap-1 u-border-0 u-p-0 u-m-0">
+      <legend className="u-label-sm">{t('entityDetailsLabel')}</legend>
+      {fieldOptions.filter(isDetail).map((f) => (
+        <label key={f.key} className="u-flex u-items-center u-gap-1 u-text-sm">
+          <input
+            type="checkbox"
+            checked={details.includes(f.key)}
+            disabled={!details.includes(f.key) && details.length >= 3}
+            onChange={(e) => setMany({ metaFields: e.target.checked ? [...details, f.key] : details.filter((k) => k !== f.key) })}
+          />
+          {f.label}
+        </label>
+      ))}
+    </fieldset>
   );
   const rowTitle = (row: PickerEntityRow): string => {
     const v = row.values[str(d.titleField)];
@@ -1390,6 +1412,9 @@ function EntitySectionEditor({ mode, d, set, setMany }: { mode: 'list' | 'detail
               ...(next ? { tenantId: next.tenantId } : {}),
               titleField: '',
               bodyField: '',
+              imageField: '',
+              metaFields: [],
+              ...(mode === 'list' ? { linkField: '', filterKey: '', filterValue: '', filters: [], sortKey: '', sortDir: '' } : {}),
               ...(mode === 'detail' ? { entityId: '' } : {}),
             });
           }}
@@ -1404,6 +1429,11 @@ function EntitySectionEditor({ mode, d, set, setMany }: { mode: 'list' | 'detail
         </select>
         {typesError ? <span className="u-label-sm muted">{t('entityTypesError')}</span> : null}
       </label>
+      {/* One record may stand on many pages, so its words are edited in one place. A new tab:
+          this page may have unsaved work. */}
+      {typeName ? (
+        <a className="u-text-sm" href={`/entities?type=${encodeURIComponent(typeName)}`} target="_blank" rel="noopener">{t('entityEditRecords')}</a>
+      ) : null}
       {typeName ? (
         <>
           {fieldSelect('titleField', t('entityTitleFieldLabel'), false)}
@@ -1426,7 +1456,7 @@ function EntitySectionEditor({ mode, d, set, setMany }: { mode: 'list' | 'detail
               <option value="">{t('entitySortNone')}</option>
               <option value="createdAt">{t('entitySortCreated')}</option>
               <option value="updatedAt">{t('entitySortUpdated')}</option>
-              {fieldOptions.map((f) => <option key={f.key} value={f.key}>{f.label}</option>)}
+              {fieldOptions.filter((f) => f.type !== 'longText').map((f) => <option key={f.key} value={f.key}>{f.label}</option>)}
             </select>
           </label>
           {str(d.sortKey) ? (
@@ -1439,21 +1469,49 @@ function EntitySectionEditor({ mode, d, set, setMany }: { mode: 'list' | 'detail
             </label>
           ) : null}
           <EntityTermPicker termId={str(d.termId)} onTerm={(v) => set('termId', v)} />
-          {/* ADR 0408 Phase D — one bounded equality filter (e.g. kind = post). */}
-          <label className="u-grid u-gap-1">
-            <span className="u-label-sm">{t('entityFilterFieldLabel')}</span>
-            <select value={str(d.filterKey)} onChange={(e) => setMany({ filterKey: e.target.value, ...(e.target.value ? {} : { filterValue: '' }) })}>
-              <option value="">{t('entityFilterNone')}</option>
-              {str(d.filterKey) !== '' && !fieldOptions.some((f) => f.key === str(d.filterKey)) ? <option value={str(d.filterKey)}>{str(d.filterKey)}</option> : null}
-              {fieldOptions.map((f) => <option key={f.key} value={f.key}>{f.label}</option>)}
+          {[...filters, ...(filters.length < 3 ? [{ key: '', value: '' }] : [])].map((f, i) => (
+            <div key={i} className="u-grid u-gap-1">
+              <label className="u-grid u-gap-1">
+                <span className="u-label-sm">{t('entityFilterFieldLabel')}{i > 0 ? ` ${i + 1}` : ''}</span>
+                <select value={f.key} onChange={(e) => setFilter(i, { key: e.target.value, value: '' })}>
+                  <option value="">{t('entityFilterNone')}</option>
+                  {f.key !== '' && !fieldOptions.some((o) => o.key === f.key) ? <option value={f.key}>{f.key}</option> : null}
+                  {fieldOptions.filter((o) => o.type !== 'longText').map((o) => <option key={o.key} value={o.key}>{o.label}</option>)}
+                </select>
+              </label>
+              {f.key ? (
+                <label className="u-grid u-gap-1">
+                  <span className="u-label-sm">{t('entityFilterValueLabel')}</span>
+                  <input value={f.value} onChange={(e) => setFilter(i, { ...f, value: e.target.value })} placeholder={t('entityFilterValuePh')} />
+                </label>
+              ) : null}
+            </div>
+          ))}
+          <DesignOnly><label className="u-grid u-gap-1">
+            <span className="u-label-sm">{t('entityLayoutLabel')}</span>
+            <select value={str(d.layout) || 'cards'} onChange={(e) => set('layout', e.target.value)}>
+              <option value="cards">{t('entityLayout_cards')}</option>
+              <option value="rows">{t('entityLayout_rows')}</option>
+              <option value="table">{t('entityLayout_table')}</option>
             </select>
+          </label></DesignOnly>
+          {picturePicker}
+          {fieldSelect('linkField', t('entityLinkFieldLabel'), true, fieldOptions.filter((f) => f.type === 'string'))}
+          {detailsPicker}
+          <label className="u-flex u-items-center u-gap-1 u-text-sm">
+            <input type="checkbox" checked={d.paged === true} onChange={(e) => setMany({ paged: e.target.checked })} />
+            {t('entityPagedLabel')}
           </label>
-          {str(d.filterKey) ? (
+          <label className="u-flex u-items-center u-gap-1 u-text-sm">
+            <input type="checkbox" checked={d.hideEmpty === true} onChange={(e) => setMany({ hideEmpty: e.target.checked })} />
+            {t('entityHideEmptyLabel')}
+          </label>
+          {d.hideEmpty === true ? null : (
             <label className="u-grid u-gap-1">
-              <span className="u-label-sm">{t('entityFilterValueLabel')}</span>
-              <input value={str(d.filterValue)} onChange={(e) => set('filterValue', e.target.value)} placeholder={t('entityFilterValuePh')} />
+              <span className="u-label-sm">{t('entityEmptyTextLabel')}</span>
+              <input value={str(d.emptyText)} onChange={(e) => set('emptyText', e.target.value)} />
             </label>
-          ) : null}
+          )}
         </>
       ) : null}
       {mode === 'detail' && typeName ? (
@@ -1469,6 +1527,7 @@ function EntitySectionEditor({ mode, d, set, setMany }: { mode: 'list' | 'detail
           {rowsError ? <span className="u-label-sm muted">{t('entityEntitiesError')}</span> : null}
         </label>
       ) : null}
+      {mode === 'detail' && typeName ? <>{picturePicker}{detailsPicker}</> : null}
       <span className="u-label-sm muted">{mode === 'list' ? t('entityListHint') : t('entityDetailHint')}</span>
     </>
   );
@@ -1603,6 +1662,7 @@ export function AddSectionControl({ sharedSections, onAdd }: {
   onAdd: (section: Section) => void;
 }): JSX.Element {
   const { t } = useTranslation('cms');
+  const locked = useDesignLock(); // ADR 1365 D5
   return (
     <select
       aria-label={t('addSectionAria')}
@@ -1619,7 +1679,8 @@ export function AddSectionControl({ sharedSections, onAdd }: {
           onAdd({ sectionId: `new:${Math.random().toString(36).slice(2)}`, type: shared.type, data: {}, ref: { sharedSectionId } });
           return;
         }
-        onAdd(blankSection(v as SectionType));
+        const made = starterSection(v as SectionType, t);
+        onAdd(locked ? { ...made, data: withoutDesign(made.type, made.data) } : made);
       }}
     >
       <option value="">{t('addSectionPlaceholder')}</option>
@@ -1696,7 +1757,7 @@ export function SectionsEditor({ sections, assets, onChange, baseLocale = 'en', 
 
   // Write the BASE data for section i.
   const patchData = (i: number, data: Record<string, unknown>): void =>
-    onChange(sections.map((s, j) => (j === i ? { ...s, data } : s)));
+    onChange(sections.map((s, j) => (j === i ? withoutStaleMarks(s, { ...s, data }) : s)));
 
   // Write a locale OVERLAY for section i. An empty overlay removes the key (and
   // an empty map drops `localizations` entirely) so we never persist `{}`.
@@ -1719,7 +1780,7 @@ export function SectionsEditor({ sections, assets, onChange, baseLocale = 'en', 
       };
       if (Object.keys(loc).length === 0) delete next.localizations;
       if (Object.keys(ai).length === 0) delete next.aiDrafted;
-      return next;
+      return withoutStaleMarks(s, next); // ADR 1368 D4
     }));
 
   const move = (i: number, dir: -1 | 1): void => {

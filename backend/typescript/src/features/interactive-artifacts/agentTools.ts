@@ -55,7 +55,7 @@ function contentHash(value: unknown): string {
 
 export function registerInteractiveArtifactAgentTools(): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: INTERACTIVE_ARTIFACTS_RENDER_TOOL_ID,
@@ -152,7 +152,7 @@ export function registerInteractiveArtifactAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     // ADR 0604 review H4 — the READ-BEFORE-WRITE body of the `get-design`
     // family (`cad` / `drawings` / `campaign-studio` / `app-builder`, all

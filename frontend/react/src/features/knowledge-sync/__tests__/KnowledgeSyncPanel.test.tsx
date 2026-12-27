@@ -370,6 +370,53 @@ describe('ADR 1101 — the panel offers only what the host will do', () => {
     await waitFor(() => expect(vi.mocked(deleteSyncSource)).toHaveBeenCalledWith('s1'));
   });
 
+  it('ADR 1285: Remove says how many documents stay because the person cannot open them, and who can finish', async () => {
+    mList.mockResolvedValue([source({ syncedDocuments: 7 })]);
+    mConfirm.mockResolvedValue(true);
+    vi.mocked(deleteSyncSource).mockImplementation(async () => {
+      mList.mockResolvedValue([source({ syncedDocuments: 2, status: 'paused', pausedReason: 'removing', lastErrorCode: 'removing', lastError: 'x' })]);
+      return { deleted: false, removing: true, remaining: 0, documentsRemoved: 5, documentsKept: 2 };
+    });
+    render(<KnowledgeSyncPanel orgId="o1" collectionId="col1" />);
+    await waitFor(() => expect(screen.getByText('FOLDER')).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
+    await waitFor(() => expect(mToast.warning).toHaveBeenCalledWith('2 documents stay because you cannot open them. An owner or admin can finish removing this sync source.'));
+    expect(mToast.success).not.toHaveBeenCalled();
+    // The row then tells an owner or admin what is left to do.
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Finish removing' })).toBeTruthy());
+    expect(screen.getByText(/2 documents are left\./)).toBeTruthy();
+    // Finishing does not promise the documents this person cannot open.
+    fireEvent.click(screen.getByRole('button', { name: 'Finish removing' }));
+    await waitFor(() => expect(mConfirm).toHaveBeenCalledTimes(2));
+    expect(mConfirm.mock.calls[1]![0].body).toBe('This removes the documents that are left and that you can open.');
+  });
+
+  it('off, with a source left: one line and Remove, and nothing else; hidden with none here, or for a reader', async () => {
+    mList.mockResolvedValue([source({ removeOnly: true, folderName: 'Board packs' })]);
+    const writer = render(<KnowledgeSyncPanel orgId="o1" collectionId="col1" />);
+    await waitFor(() => expect(screen.getByText('Knowledge sync is not available in this workspace. You can still remove this folder.')).toBeTruthy());
+    expect(screen.getByText('Board packs')).toBeTruthy();
+    expect(screen.getAllByRole('button').map((b) => b.textContent?.trim())).toEqual(['Remove']);
+    expect(screen.queryByRole('combobox'), 'no form to add one').toBeNull();
+    // Removing the last one hides the panel.
+    mConfirm.mockResolvedValue(true);
+    vi.mocked(deleteSyncSource).mockImplementation(async () => { mList.mockResolvedValue(null); return { deleted: true, documentsRemoved: 1 }; });
+    fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
+    await waitFor(() => expect(writer.container.innerHTML).toBe(''));
+    expect(vi.mocked(deleteSyncSource)).toHaveBeenCalledWith('s1');
+
+    mList.mockResolvedValue([source({ removeOnly: true, status: 'paused', pausedReason: 'removing' })]);
+    const half = render(<KnowledgeSyncPanel orgId="o1" collectionId="col1" />);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Finish removing' })).toBeTruthy());
+    half.unmount();
+
+    for (const props of [{ collectionId: 'col2' }, { collectionId: 'col1', showWrites: false }]) {
+      const { container, unmount } = render(<KnowledgeSyncPanel orgId="o1" {...props} />);
+      await waitFor(() => expect(container.innerHTML).toBe(''));
+      unmount();
+    }
+  });
+
   it('D5b: a source whose creator lost access offers "Use <my account>", not Resume-that-fails', async () => {
     mConns.mockResolvedValue([conn(), conn({ connectionId: 'c2', displayName: 'My other Drive', userId: 'user:me' })]);
     mList.mockResolvedValue([source({ status: 'paused', pausedReason: 'creator-erased', lastErrorCode: 'creator_erased', lastError: 'x' })]);
@@ -380,6 +427,18 @@ describe('ADR 1101 — the panel offers only what the host will do', () => {
     expect(screen.queryByRole('button', { name: 'Resume' }), 'Resume cannot work for an erased creator').toBeNull();
     fireEvent.click(screen.getByRole('button', { name: /Use My other Drive/ }));
     await waitFor(() => expect(vi.mocked(rebindSyncSource)).toHaveBeenCalledWith('s1', 'c2'));
+  });
+
+  it('a switch whose schedule did not start says the account was switched, and shows the source paused with Resume', async () => {
+    mConns.mockResolvedValue([conn(), conn({ connectionId: 'c2', displayName: 'My other Drive', userId: 'user:me' })]);
+    mList.mockResolvedValueOnce([source({ status: 'paused', pausedReason: 'creator-erased', lastErrorCode: 'creator_erased', lastError: 'x' })]);
+    mList.mockResolvedValue([source({ status: 'paused', pausedReason: 'user', connectionId: 'c2' })]);
+    mConfirm.mockResolvedValue(true);
+    vi.mocked(rebindSyncSource).mockRejectedValue(new ApiError({ status: 503, statusText: 'Unavailable', url: '/x', body: { error: 'internal_error', message: 'x', details: { reason: 'schedule_not_started' } }, message: 'x' }));
+    render(<KnowledgeSyncPanel orgId="o1" collectionId="col1" />);
+    fireEvent.click(await screen.findByRole('button', { name: /Use My other Drive/ }));
+    expect(await screen.findByRole('button', { name: 'Resume' })).toBeTruthy();
+    expect(mToast.error).toHaveBeenCalledWith(expect.stringMatching(/now uses your account, but it is paused/));
   });
 
   it('D2: an ORG-shared connection is not offered for a new sync (the server refuses it)', async () => {

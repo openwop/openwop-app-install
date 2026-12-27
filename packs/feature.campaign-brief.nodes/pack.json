@@ -1,8 +1,8 @@
 {
   "name": "feature.campaign-brief.nodes",
-  "version": "1.8.0",
+  "version": "1.10.4",
   "kind": "node",
-  "description": "Personas & Campaign Brief node pack \u2014 validate a brief (compute the enabled channel set) and generate the messaging kernel (the shared strategic foundation every channel echoes), grounding it in the knowledge base (kb.rag) + brand voice (ctx.features.brand) via the run-scoped provider. Drives the Campaign Studio orchestration.",
+  "description": "Personas & Campaign Brief node pack \u2014 validate a brief (compute the enabled channel set) and generate the messaging kernel (the shared strategic foundation every channel echoes), grounding it in the knowledge base (kb.rag) + brand voice (ctx.features.brand) via the run-scoped provider. Drives the Campaign Studio orchestration. v1.9.0 (CMP-06, ADR 1274): the messaging kernel carries up to six objections, each with the response every channel gives.",
   "author": "OpenWOP App",
   "license": "Apache-2.0",
   "keywords": [

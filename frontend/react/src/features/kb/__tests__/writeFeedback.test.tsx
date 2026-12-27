@@ -145,6 +145,18 @@ describe('KBX-4 — a failed write is a sentence, not an HTTP diagnostic', () =>
     expect(lastError()).not.toMatch(/deleteCollection/);
   });
 
+  it('a collection that cannot be deleted says why, and who can or what to do first', async () => {
+    api.deleteCollection
+      .mockRejectedValueOnce(new KbRequestError('server text', 409, { reason: 'restricted_documents', count: 2 }))
+      .mockRejectedValueOnce(new KbRequestError('server text', 409, { reason: 'sync_source_exists' }));
+    await view();
+    for (const [i, text] of ['This collection holds 2 documents you cannot open, so you cannot delete it. An owner or admin can.', 'Remove its synced folder first.'].entries()) {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Delete collection/ })); });
+      await waitFor(() => expect(toasts.error).toHaveBeenCalledTimes(i + 1));
+      expect(lastError()).toBe(text);
+    }
+  });
+
   it('a 5xx says what a 5xx means — not the same sentence as a 409', async () => {
     // A mapper that returned one string for everything would pass the tests
     // above. This is the control that says the STATUS is actually read.
@@ -272,7 +284,7 @@ describe('KBX-8 / KB-UX-9 — the search says what it is doing and what it found
     fireEvent.change(screen.getByLabelText('Ask a question…'), { target: { value: 'pto' } });
     // The click commits the `searching` state synchronously (set before the
     // first await), so this reads a VALUE, not a lookup that can only time out.
-    fireEvent.click(screen.getByRole('button', { name: /Search/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
 
     expect(screen.queryAllByText('Searching for “pto”…')).toHaveLength(1);
     // KB-UX-1 is NOT weakened by the new arm: no previous answer survives it.
@@ -291,7 +303,7 @@ describe('KBX-8 / KB-UX-9 — the search says what it is doing and what it found
     await view();
     expect(currentAnnouncements().polite).not.toContain('2 matching passages');
     fireEvent.change(screen.getByLabelText('Ask a question…'), { target: { value: 'pto' } });
-    fireEvent.click(screen.getByRole('button', { name: /Search/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
     await screen.findByText('15 days of PTO');
     // `announce` is called in the same tick as the results state, so it has run.
     expect(currentAnnouncements().polite).toContain('2 matching passages');
@@ -302,7 +314,7 @@ describe('KBX-8 / KB-UX-9 — the search says what it is doing and what it found
     await view();
     expect(currentAnnouncements().polite).not.toContain('No matches');
     fireEvent.change(screen.getByLabelText('Ask a question…'), { target: { value: 'pto' } });
-    fireEvent.click(screen.getByRole('button', { name: /Search/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
     await screen.findByText('No matches — add documents, or try a different question.');
     expect(currentAnnouncements().polite).toContain('No matches');
   });
@@ -315,7 +327,7 @@ describe('KBX-9 — a slow search does not disable the ingest card', () => {
     api.search.mockReturnValue(new Promise(() => { /* never settles */ }));
     await view();
     fireEvent.change(screen.getByLabelText('Ask a question…'), { target: { value: 'pto' } });
-    fireEvent.click(screen.getByRole('button', { name: /Search/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
     await screen.findByText('Searching for “pto”…');
 
     fireEvent.change(screen.getByLabelText('Paste text to chunk + embed into this collection…'), { target: { value: 'hello' } });
@@ -399,3 +411,17 @@ vi.mock('../../campaign-brief/campaignBriefClient.js', async (importOriginal) =>
   ...(await importOriginal<typeof import('../../campaign-brief/campaignBriefClient.js')>()),
   listBriefs: async () => [],
 }));
+
+/* ─── Campaign Studio "Knowledge" board (ADR 1267 look) ─────────────── */
+
+describe('the collection view follows the Knowledge board: documents first', () => {
+  it('shows Documents, then what is covered, then Search, then Add a document', async () => {
+    await view();
+    const at = (name: string | RegExp): HTMLElement => screen.getByRole('heading', { name });
+    const order = [at('Documents'), at('Check what “HR Policies” covers'), at('Search “HR Policies”'), at('Add a document')];
+    for (let i = 1; i < order.length; i += 1) {
+      // Each heading follows the one before it in the page.
+      expect(order[i - 1]!.compareDocumentPosition(order[i]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
+  });
+});

@@ -3,7 +3,8 @@
  * KB collection's view. Binds a connected Drive folder → this collection on a
  * cadence, lists the collection's sync sources with status + last-sync, and offers
  * Sync-now / pause / remove. SELF-GATES: if the `knowledge-sync` toggle is off the
- * list call 404s and the panel renders nothing (the GovernancePanel pattern).
+ * list call 404s and the panel renders nothing (the GovernancePanel pattern) — unless this
+ * collection still has a source, which can then be removed and nothing else (`removeOnly`).
  *
  * ADR 1101 D8 — it offers only what the host will do. A reader (no `workspace:write`)
  * sees the list and what each source last did, and no write control at all
@@ -93,6 +94,7 @@ export function KnowledgeSyncPanel({ orgId, collectionId, showWrites = true, wri
     if (reason === 'org_connection') return t('errOrgConnection');
     if (reason === 'provider_mismatch') return t('errProviderMismatch');
     if (reason === 'write_contention') return t('errContention');
+    if (reason === 'schedule_not_started') return t('errScheduleNotStarted');
     if (reason === 'legal_hold') return t('errLegalHold');
     if (c.kind === 'offline') return t('errOffline');
     return t(fallbackKey);
@@ -104,8 +106,10 @@ export function KnowledgeSyncPanel({ orgId, collectionId, showWrites = true, wri
       .then((all) => {
         // null ⇒ 404 ⇒ the feature really is off for this tenant ⇒ render nothing.
         if (all === null) { setAvailable(false); return; }
-        setSources(all.filter((s) => s.collectionId === collectionId));
-        setAvailable(true);
+        const here = all.filter((s) => s.collectionId === collectionId);
+        setSources(here);
+        // Off, and nothing of this collection to remove ⇒ render nothing.
+        setAvailable(here.length > 0 || !all.some((s) => s.removeOnly));
       })
       // Anything else is a FAILURE, not an absence. Hiding the whole panel here
       // told a user whose Drive may be actively syncing that no sync exists.
@@ -196,13 +200,15 @@ export function KnowledgeSyncPanel({ orgId, collectionId, showWrites = true, wri
     const n = s.syncedDocuments ?? 0;
     if (!(await confirm({
       title: t('removeSourceConfirm'),
-      body: n > 0 ? t('removeSourceBody', { count: n }) : t('removeSourceBodyNone'),
+      body: s.status === 'paused' && s.pausedReason === 'removing' ? t('removeSourceBodyLeft')
+        : n > 0 ? t('removeSourceBody', { count: n }) : t('removeSourceBodyNone'),
       confirmLabel: t('remove'),
       danger: true,
     }))) return;
     try {
       const out = await deleteSyncSource(s.id);
-      if (out.removing) toast.warning(t('removeIncomplete'));
+      if (out.documentsKept) toast.warning(t('removeKept', { count: out.documentsKept }));
+      else if (out.removing) toast.warning(t('removeIncomplete'));
       else toast.success(out.documentsRemoved > 0 ? t('removed', { count: out.documentsRemoved }) : t('removedNone'));
       refocus();
       load();
@@ -234,10 +240,34 @@ export function KnowledgeSyncPanel({ orgId, collectionId, showWrites = true, wri
       confirmLabel: t('rebindAction'),
     }))) return;
     try { await rebindSyncSource(s.id, conn.connectionId); toast.success(t('rebound')); refocus(); load(); }
-    catch (err) { toast.error(failure(err, 'updateFailed')); }
+    catch (err) {
+      // The server keeps the new account and leaves the source paused.
+      toast.error(errorReasonOf(err) === 'schedule_not_started' ? t('errReboundNotStarted') : failure(err, 'updateFailed'));
+      load();
+    }
   }), [t, load, failure, onRow, refocus]);
 
   if (!available) return null; // feature off
+
+  // Off, with a source left here: Remove and nothing else, for someone who may edit.
+  if (sources?.some((s) => s.removeOnly)) {
+    return !showWrites ? null : (
+      <div className="surface-card u-gap-2">
+        <div className="u-grid u-gap-1">
+          <h2 ref={headingRef} tabIndex={-1} className="u-fs-16 u-m-0">{t('title')}</h2>
+          <p className="u-label-sm u-m-0">{t('offRemoveOnly')}</p>
+        </div>
+        {sources.map((s) => (
+          <div key={s.id} className="u-flex u-gap-2 u-items-center u-wrap" aria-busy={busy.has(s.id) || undefined}>
+            <span className="u-flex-1 u-truncate u-min-w-0" title={s.folderName ?? s.externalFolderId}>{s.folderName ?? s.externalFolderId}</span>
+            <Button variant="quiet" disabled={writesDisabled || busy.has(s.id)} onClick={() => void remove(s)}>
+              <TrashIcon size={14} /> {s.status === 'paused' && s.pausedReason === 'removing' ? t('removeContinue') : t('remove')}
+            </Button>
+          </div>
+        ))}
+      </div>
+    );
+  }
 
   // ADR 0605 R1 (review LOW 7) — announce ONCE for the whole list: the single
   // `GlobalLiveRegion` assertive slot holds ONE string, so N errored rows would
@@ -359,6 +389,7 @@ export function KnowledgeSyncPanel({ orgId, collectionId, showWrites = true, wri
               {...(s.id === firstErrorId ? { announce: t('sourceErrorAnnounce') } : {})}
             >
               <span>{t(`error_${code ?? 'sync_failed'}`, { ...(s.lastErrorParams ?? {}), defaultValue: t('error_sync_failed') })}</span>
+              {removing && s.syncedDocuments ? <> {t('removingLeft', { count: s.syncedDocuments })}</> : null}
               {s.status === 'error'
                 ? <> {s.consecutiveFailures ? t('retryStopped', { count: s.consecutiveFailures }) : t('retryStoppedNoCount')}</>
                 : s.consecutiveFailures ? <> {t('retrying', { count: s.consecutiveFailures })}</> : null}

@@ -1,6 +1,6 @@
 # ADR 0933 — Campaign ops: content rules on every change set
 
-Status: Accepted (decided 2026-12-19) — the whole ADR, every phase; built on the ADR 0946 framework
+Status: Accepted (decided 2026-12-19) — the whole ADR, every phase; built on the ADR 0946 framework · **Addition 2026-12-22: accepted, phases open** (publish edges and industry packs)
 
 > **DECIDED 2026-12-19 (user, release manager session 76):** accept the WHOLE ADR, every phase: P0–P3 and the "Later" row (CTA presets, and `ads.policy.check` producing from this library). Build it on the ADR 0946 framework. The rules feed ADR 0942's `contentRulesBlock`.
 >
@@ -381,3 +381,80 @@ rules).
 - [ ] **Q3** `comments:write` scope (D8): who owns that follow-up? Proposed: a
       TODO row against `accessControl`.
 - [ ] No `/architect` pass has been run on this ADR.
+
+---
+
+## Addition 2026-12-22: the rules outside a change set (Campaign Studio BRD-08, BRD-10)
+
+### What exists
+
+This ADR was accepted whole on 2026-12-19. **P0 to P3 are not built**: `host/contentRules/` has the frame (`findings.ts`), the creative rules and the ad phrase list, and no trust, regulated, link or claims module (read 2026-12-22 at `f3d6e28813`). Its phases stay as written and come first. As designed they run only on a campaign-ops change set. A page a person publishes, an email they send, a form and a checkout would still be unchecked. This addition covers those.
+
+### X1 — P0's families join the publish check
+
+`host/publishCheck.ts` (the ADR 0354 addition E1) runs `trust`, `regulated`, `link` and `policy` as pure families beside the brand and claims providers. The extractors are D2's: page sections through the page reader, email from the pinned template. The change-set path keeps its own rules (D5: no override for a block).
+
+**Advice or block.** `ContentPolicy` (D6) gains `enforce: 'advise' | 'block'`, default `advise`. Under `advise`, findings show in the publish checklist and the review, and nothing is refused. Under `block`, introduced `block` findings refuse the publish with the ADR 0354 addition's reasoned override. `ContentPolicy` moves from `ClientAccount` to a host-owned per-org read, `host/contentRules/orgPolicy.ts`, stored on the existing governance policy row (`host/governanceService.ts`) as `contentPolicies: Record<orgId, ContentPolicy>`, because an org that is not a campaign-ops client also publishes. Campaign-ops P3 edits the same record; there is one policy per org, and a write merges only its own org's entry with compare-and-swap. An unreadable policy is treated as `block`.
+
+**Two findings can never be overridden**, whatever the policy: a pre-ticked consent box, and a countdown set to restart for each visitor. Neither has an honest use.
+
+### X2 — Offers, forms and checkout: facts, not words
+
+Text rules cannot see a hidden cost. `host/contentRules/offer.ts`, pure, reads `OfferFacts` given by the owner of each surface:
+
+```ts
+interface OfferFacts {
+  recurring?: { amountMinor: number; currency: string; interval: string; termsShown: boolean; cancelPath?: string };
+  trial?: { days: number; endsInCharge: boolean; termsShown: boolean };
+  charges: Array<{ label: string; amountMinor: number; shownBeforePay: boolean }>;
+  addOns: Array<{ id: string; preselected: boolean }>;
+  deadline?: { at?: string; restartsPerVisitor: boolean };
+  consentFields: Array<{ key: string; preselected: boolean }>;
+}
+```
+
+| Rule | Finding |
+|---|---|
+| A charge first shown after "Pay" | `trust.hidden-cost`, block |
+| An add-on already ticked | `trust.forced-add-on`, block |
+| Recurring, no price and interval beside the button | `trust.recurring-terms-missing`, block |
+| Recurring, no way to cancel online | `trust.hard-cancellation`, block |
+| A trial that turns into a charge without saying so | `forced-continuity-hidden-subscription` (rule 13), block |
+| A deadline in the past | rule 3 of this ADR |
+
+Providers, each in its own feature through `registerOfferFactsProvider(kind, fn)`: `forms` (published form version), `funnels` (the checkout step's offer and its `bumpProductIds`, ADR 0296), `commerce` (product and subscription price, the cancel route). Facts come from stored configuration and the server's own total, never from page text. Unknown is reported as `needs_review`, never passed. The check runs when a funnel or form is published (`funnels/funnelPublishApproval.ts`, forms publish) and when a page that holds one is published. **This will find something real on day one:** a storefront subscription can be cancelled only by a member (`DELETE …/subscriptions/:subscriptionId` needs `workspace:write`, `commerce/routes.ts:556`), so a shopper has no online way to cancel. The finding is correct. ADR 1328 builds the shopper's cancel path; its facts provider then reports it. Do not soften the rule to hide the gap. Checkout itself is not blocked at purchase time: a live sale must not fail on a style rule. Today the form builder has no "ticked by default" option and bumps are chosen by the buyer; a test pins both, so the block stays a guard.
+
+Prompts are told the rule families (matrix row 6). The rules decide, not the prompt.
+
+### X3 — Industry rule packs (BRD-10)
+
+Data, not code, and not a new pack kind. `host/contentRules/industry/<id>.json`: `{ id, version, title, jurisdictions, reviewed: null | { by: string; on: string; reference: string }, rules: Array<{ id, match: phrases | requires, action, message, recommendation, regulatoryRef }>, promptNotes: string[] }`. Validated at boot and in tests: word-bounded phrases, no free regular expressions, a reference for each rule. First files: `health`, `finance`, `housing-employment`, `alcohol-gambling`, seeded from D3's 17 keywords and the references this ADR already carries.
+
+- `ContentPolicy.industryPacks: string[]` turns them on per org, by an org admin. Nothing turns one on by guessing the industry.
+- An active pack adds its rules to the check as `regulated.<pack>.<rule>`, and its `promptNotes` to the generators' fenced voice block through `ctx.features.brand.resolveVoice`.
+- **While `reviewed` is `null`, a pack can only advise**: its strongest action is `needs_review`, and every place it appears says "Not reviewed by a legal expert". `reviewed.by` names a firm or role, never a private person's details. Only a pull request that sets it, with the user's approval, lets a pack block.
+- The pack version is part of `rulesetVersion`, so an update makes an old override stale.
+
+### Matrix changes
+
+Rows 1 and 2: host library and per-org policy; no toggle. 3 to 6: none new. 7: no public change. 8: policy and packs need `host:org:manage` on the org; campaign-ops keeps `host:members:manage` for its own fields. 9: `asOf` and stored facts only. 10: publish checklist, funnel and form publish, a "Content rules" section beside the brand's publish rule, 4 locales. RFC: none. No person field is stored; the audit record is the ADR 0354 addition's.
+
+### Phases (one PR each, after this ADR's P0)
+
+| Phase | Scope | Accept when | Tests to extend, and sabotage |
+|---|---|---|---|
+| P4 | X1: families in the publish check, `orgPolicy.ts`, checklist | With no policy nothing is refused and findings show; under `block` a fake countdown is refused on every page lane | `content-rules-findings.test.ts`, `cms-approval-gate.test.ts`. Sabotage: read a failed policy as `advise` ⇒ red |
+| P5 | X2: `offer.ts`, three providers, funnel and form publish | A ticked add-on and a late fee are found from configuration; unknown facts ask for review | `content-rules-findings.test.ts` and the funnels and forms publish tests. Sabotage: default unknown `shownBeforePay` to true ⇒ red |
+| P6 | X3: loader, four files, settings, prompt notes | An unreviewed pack cannot block even under `block` | `content-rules-findings.test.ts`, `brand-surface.test.ts`. Sabotage: ignore `reviewed` ⇒ red |
+
+### Outside the build
+
+The legal content of each industry pack needs an expert's review. The mechanism ships without it, in advice mode. Rule text is guidance and the product does not state that content is lawful.
+
+### Dependencies and overlaps
+
+the ADR 0354 addition P6 first. Forms-and-funnels area: `funnelPublishApproval.ts`, forms publish. Commerce area: COM-07 uses X2's facts. Pages area: `PublishChecklist.tsx`.
+
+### Open question (default chosen)
+
+Should trust rules block by default for new clients? **No, advise**, until P0's rules have been seen on real pages. The setting is one click.

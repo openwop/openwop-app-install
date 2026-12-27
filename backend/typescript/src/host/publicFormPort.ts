@@ -22,15 +22,31 @@ export interface PublicFormPlacement {
   submitLabel?: string;
   /** The section has no heading of its own, so the form shows its title. */
   showTitle: boolean;
+  /** ADR 0948 D13 — where the page is shown (a funnel step: `funnelId`, `stepId`),
+   *  set by the server from the address it resolved, never from the post. Stored on
+   *  the submission like the SPA's embed context, so the lead attributes to the step. */
+  context?: Readonly<Record<string, string>>;
 }
 
 /** What a post produced: the HTML that replaces the form, and the page's status. */
 /** `redirect` (FRM-03): after a clean submit, send the visitor here with a 303
  *  instead of the thank-you page. Only ever one of the form's own client's live
  *  custom domains (`redirectTarget`). */
-export interface PublicFormOutcome { status: number; html: string; redirect?: string }
+export interface PublicFormOutcome {
+  status: number; html: string; redirect?: string;
+  /** ADR 0948 D13 — the submission a clean post recorded. A funnel step moves on
+   *  with it, as the SPA does with the id its submit returns. */
+  submissionId?: string;
+}
+
+/** Whether visitors can use a form. `unknown`: it could not be looked up (forms are
+ *  off for the workspace, or the asker may not read its org). */
+export type FormPublishState = 'published' | 'draft' | 'missing' | 'unknown';
 
 export interface PublicFormPort {
+  /** ADR-1316 — is this form of this org published? The caller has checked that the
+   *  asker may read the org. Throws when the read itself fails. */
+  state(tenantId: string, orgId: string, formId: string): Promise<FormPublishState>;
   /** The form as escaped HTML, or an honest "not available" notice. Never throws. */
   render(req: Request, site: BoundSite, at: PublicFormPlacement): Promise<string>;
   /** Take a posted form. `bodyStatus` is set when the body could not be read

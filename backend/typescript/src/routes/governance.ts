@@ -19,6 +19,7 @@ import type { Storage } from '../storage/storage.js';
 import { OpenwopError } from '../types.js';
 import { requireSuperadmin } from '../host/superadmin.js';
 import { requireTenantScope } from '../features/featureRoute.js';
+import { hasDistinctScopeHolder } from '../host/accessControlService.js';
 import { listChain, verifyChain, getAuditHead } from '../host/auditChainService.js';
 import { mediaDailyBudget, resolveBudget, checkMediaBudget, videoBudgetWire, videoUnitsUsedToday } from '../aiProviders/mediaBudget.js';
 import { resolveByokBudget } from '../aiProviders/byokChatBudget.js';
@@ -366,20 +367,40 @@ export function registerGovernanceRoutes(app: Express, deps: { storage: Storage 
           : undefined;
       // Campaign gap plan §5B B3 — ad-spend approval threshold (minor units).
       // `null` clears it; a finite ≥0 number sets it.
-      let adSpend: { approvalThresholdMinor?: number; approvalThresholdCurrency?: string } | undefined;
+      let adSpend: { approvalThresholdMinor?: number; approvalThresholdCurrency?: string; requireSpender?: true } | undefined;
       if (body.adSpend !== undefined) {
         if (body.adSpend === null) {
           adSpend = {};
         } else if (typeof body.adSpend === 'object') {
-          const t = (body.adSpend as Record<string, unknown>).approvalThresholdMinor;
-          // ADR 0952 residual (a) — the threshold's currency (absent ⇒ USD).
-          const cur = (body.adSpend as Record<string, unknown>).approvalThresholdCurrency;
-          if (cur !== undefined && cur !== null && (typeof cur !== 'string' || !/^[A-Z]{3}$/.test(cur))) {
-            throw new OpenwopError('validation_error', '`adSpend.approvalThresholdCurrency` MUST be an ISO-4217 code such as USD.', 400, {});
+          const raw = body.adSpend as Record<string, unknown>;
+          // ADR 0942 D13 — `requireSpender` and the threshold change independently: a
+          // body that leaves one out keeps its stored value (they were one replace).
+          const prev = (await getGovernancePolicy(tenantOf(req)))?.adSpend ?? {};
+          if (raw.requireSpender !== undefined && typeof raw.requireSpender !== 'boolean') {
+            throw new OpenwopError('validation_error', '`adSpend.requireSpender` MUST be a boolean.', 400, {});
           }
-          if (t === undefined || t === null) adSpend = {};
-          else if (typeof t === 'number' && Number.isFinite(t) && t >= 0) adSpend = { approvalThresholdMinor: Math.floor(t), ...(typeof cur === 'string' ? { approvalThresholdCurrency: cur } : {}) };
-          else throw new OpenwopError('validation_error', '`adSpend.approvalThresholdMinor` MUST be null or a non-negative number (minor units).', 400, {});
+          const spender = raw.requireSpender === undefined ? prev.requireSpender === true : raw.requireSpender === true;
+          if (spender && prev.requireSpender !== true && !(await hasDistinctScopeHolder(tenantOf(req), 'host:ads:spend', ''))) {
+            throw new OpenwopError('conflict', 'Nobody in this workspace holds the spender right yet, so no spend could be approved. Give someone a role with it first.', 409, { reason: 'no_spender' });
+          }
+          let threshold: { approvalThresholdMinor?: number; approvalThresholdCurrency?: string };
+          if (!('approvalThresholdMinor' in raw) && !('approvalThresholdCurrency' in raw)) {
+            threshold = {
+              ...(prev.approvalThresholdMinor !== undefined ? { approvalThresholdMinor: prev.approvalThresholdMinor } : {}),
+              ...(prev.approvalThresholdCurrency !== undefined ? { approvalThresholdCurrency: prev.approvalThresholdCurrency } : {}),
+            };
+          } else {
+            const t = raw.approvalThresholdMinor;
+            // ADR 0952 residual (a) — the threshold's currency (absent ⇒ USD).
+            const cur = raw.approvalThresholdCurrency;
+            if (cur !== undefined && cur !== null && (typeof cur !== 'string' || !/^[A-Z]{3}$/.test(cur))) {
+              throw new OpenwopError('validation_error', '`adSpend.approvalThresholdCurrency` MUST be an ISO-4217 code such as USD.', 400, {});
+            }
+            if (t === undefined || t === null) threshold = {};
+            else if (typeof t === 'number' && Number.isFinite(t) && t >= 0) threshold = { approvalThresholdMinor: Math.floor(t), ...(typeof cur === 'string' ? { approvalThresholdCurrency: cur } : {}) };
+            else throw new OpenwopError('validation_error', '`adSpend.approvalThresholdMinor` MUST be null or a non-negative number (minor units).', 400, {});
+          }
+          adSpend = { ...threshold, ...(spender ? { requireSpender: true as const } : {}) };
         } else {
           throw new OpenwopError('validation_error', '`adSpend` MUST be an object or null.', 400, {});
         }

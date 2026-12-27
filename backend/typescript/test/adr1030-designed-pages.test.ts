@@ -100,7 +100,7 @@ function raw(path: string, host: string): Promise<Raw> {
 
 const SECTIONS = [
   { type: 'hero', data: { heading: 'Welcome', visual: 'activity', motion: 'rise', activity: { items: [{ actor: 'Ana', action: 'approved' }] } } },
-  { type: 'columns', data: { heading: 'Steps', layout: 'timeline', motion: 'stagger', columns: [{ title: 'One', text: 'First.' }] } },
+  { type: 'columns', data: { heading: 'Steps', layout: 'timeline', motion: 'stagger', tone: 'inverse', columns: [{ title: 'One', text: 'First.' }] } },
 ];
 
 let seq = 0;
@@ -131,18 +131,19 @@ async function setToggle(id: string, tenantId: string, status: 'on' | 'off'): Pr
 const linkTags = (html: string): string[] => html.match(/<link rel="stylesheet"[^>]*>/g) ?? [];
 
 describe('ADR 1030 — designed pages on a bound custom domain', () => {
-  it('off by default: no stylesheet, no site mark, but the section hooks are there (D1, D4)', async () => {
+  it('turned off: no stylesheet, no site mark, but the section hooks are there (D1, D4)', async () => {
     await __resetCustomDomains();
-    await boundSite('plain.acme.test');
+    const { tenantId } = await boundSite('plain.acme.test');
+    await setToggle(DESIGNED_PAGES_TOGGLE, tenantId, 'off');
     const page = await raw('/', 'plain.acme.test');
     expect(page.status).toBe(200);
     expect(linkTags(page.body)).toEqual([]);
     expect(page.body).toContain('<body>');
     // Off, the page keeps the prerender's public cache: `no-cache` belongs only to
     // a page that names the image's stylesheet (or script).
-    expect(page.headers['cache-control']).toMatch(/^public, max-age=\d+$/);
+    expect(page.headers['cache-control']).toMatch(/^public, max-age=\d+, stale-while-revalidate=\d+$/);
     expect(page.body).toMatch(/<header data-owp-section="hero" data-owp-visual="activity" data-owp-motion="rise" data-owx-section="sec:[0-9a-f-]{36}">/);
-    expect(page.body).toMatch(/<section data-owp-section="columns" data-owp-layout="timeline" data-owp-motion="stagger" data-owx-section="sec:[0-9a-f-]{36}">/);
+    expect(page.body).toMatch(/<section data-owp-section="columns" data-owp-layout="timeline" data-owp-motion="stagger" data-owp-tone="inverse" data-owx-section="sec:[0-9a-f-]{36}">/);
   });
 
   it('on: one stylesheet link in <head>, <body data-owp-site>, no-cache, and no script without the runtime toggle', async () => {

@@ -29,7 +29,7 @@ const settings = new DurableCollection<GroundingSettings>(
   (s) => s.tenantId,
 );
 declareCollection('creative-briefs:grounding-settings', { // ADR 1169 P2
-  owner: 'creative-briefs', description: 'Whether one client org has opted in to product-grounded edit mode, with who last changed it', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per client org, kept until changed' },
+  owner: 'creative-briefs', description: 'Whether one client org has opted in to product-grounded edit mode, with who last changed it', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', eraser: 'eraseCreativeBriefsSubject', retention: { kind: 'permanent', reason: 'one row per client org, kept until changed' },
 });
 
 export async function getGroundingSettings(tenantId: string, orgId: string): Promise<{ editModeEnabled: boolean }> {

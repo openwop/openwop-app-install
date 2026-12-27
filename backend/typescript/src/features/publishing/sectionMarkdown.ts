@@ -14,6 +14,7 @@
  * escape), never wrapped in invented formatting.
  */
 import { designSectionMarkdown, heroQueueMarkdown } from '../cms/designSections.js';
+import { componentMarkdown } from '../cms/componentText.js';
 import { pricingPlans } from '../cms/pricingPlans.js';
 import { isFragmentHref, isInternalHref } from '../../host/internalHref.js';
 import type { Section } from '../cms/cmsService.js';
@@ -245,6 +246,7 @@ export function sectionMarkdown(section: Section, baseUrl: string): string | nul
       ].join('\n\n')).join('\n\n');
       return `${head()}${blurb ? `${blurb}\n\n` : ''}${plans ? `${plans}\n\n` : ''}${cta}`.trim();
     }
+    case 'component': return `${head()}${str(d.lede) ? `${str(d.lede)}\n\n` : ''}${componentMarkdown(d, (token) => `${vendorPublicBase(baseUrl)}/assets/${encodeURIComponent(token)}`)}`.trim();
     case 'entityList':
     case 'entityDetail':
       return head().trim();
@@ -267,7 +269,7 @@ export function sectionMarkdown(section: Section, baseUrl: string): string | nul
         const ii = it as { q?: unknown; a?: unknown };
         return { q: str(ii.q), a: str(ii.a) };
       }).filter((it) => it.q && it.a);
-      return `${head()}${items.map((it) => `### ${it.q}\n\n${it.a}`).join('\n\n')}`;
+      return `${head()}${str(d.lede) ? `${str(d.lede)}\n\n` : ''}${items.map((it) => `### ${it.q}\n\n${it.a}`).join('\n\n')}`;
     }
     case 'quotes': {
       const items = (Array.isArray(d.items) ? d.items : []).map((it) => {

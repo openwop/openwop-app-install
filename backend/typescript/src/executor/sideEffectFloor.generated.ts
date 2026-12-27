@@ -35,16 +35,16 @@
  * typeId is held back here, and current refusal/revocation admission precedes
  * serving. A `pure` declaration cannot lower any floor.
  *
- * Manifest census at generation time (783 distinct typeIds):
- *    327  side-effect
- *    277  action
+ * Manifest census at generation time (802 distinct typeIds):
+ *    340  side-effect
+ *    283  action
  *    114  pure
  *     39  read
  *     16  streaming-output
  *     10  gate
  *
- * Floor 405 = served 336 + held 69:
- *     35  held: ai-invocation-log
+ * Floor 418 = served 345 + held 73:
+ *     39  held: ai-invocation-log
  *      9  held: ai-opaque-not-logged
  *     24  held: deferred-role-semantics
  *      1  held: unresolved
@@ -328,10 +328,23 @@ export const MANIFEST_SIDE_EFFECT_FLOOR: ReadonlySet<string> = new Set([
   'feature.campaign-orchestration.nodes.finalize',
   'feature.campaign-orchestration.nodes.start-channel',
   'feature.campaign-orchestration.nodes.start-follow-up',
+  'feature.cms.nodes.add-section',
+  'feature.cms.nodes.add-to-release',
+  'feature.cms.nodes.apply-page-edits',
   'feature.cms.nodes.create-draft-page',
+  'feature.cms.nodes.create-release',
+  'feature.cms.nodes.open-live-draft',
+  'feature.cms.nodes.outline-pages',
+  'feature.cms.nodes.set-page-seo',
+  'feature.cms.nodes.store-draft-pages',
+  'feature.cms.nodes.store-translations',
   'feature.cms.nodes.submit-page',
+  'feature.cms.nodes.submit-release',
+  'feature.cms.nodes.suggest-page-edits',
+  'feature.cms.nodes.translate-page',
   'feature.cms.nodes.translate-section',
   'feature.cms.nodes.update-section-draft',
+  'feature.cms.nodes.write-pages',
   'feature.code-exec.nodes.run',
   'feature.comments.nodes.post',
   'feature.comments.nodes.resolve',
@@ -692,8 +705,17 @@ export const MANIFEST_FAST_PATH_SERVED: ReadonlySet<string> = new Set([
   'feature.campaign-orchestration.nodes.finalize',
   'feature.campaign-orchestration.nodes.start-channel',
   'feature.campaign-orchestration.nodes.start-follow-up',
+  'feature.cms.nodes.add-section',
+  'feature.cms.nodes.add-to-release',
+  'feature.cms.nodes.apply-page-edits',
   'feature.cms.nodes.create-draft-page',
+  'feature.cms.nodes.create-release',
+  'feature.cms.nodes.open-live-draft',
+  'feature.cms.nodes.set-page-seo',
+  'feature.cms.nodes.store-draft-pages',
+  'feature.cms.nodes.store-translations',
   'feature.cms.nodes.submit-page',
+  'feature.cms.nodes.submit-release',
   'feature.cms.nodes.update-section-draft',
   'feature.code-exec.nodes.run',
   'feature.comments.nodes.post',
@@ -1233,6 +1255,7 @@ export const MANIFEST_DECLARED_TYPE_IDS: ReadonlySet<string> = new Set([
   'feature.campaign-channels.nodes.publish-creative-briefs',
   'feature.campaign-channels.nodes.publish-email-sequence',
   'feature.campaign-channels.nodes.publish-landing-page',
+  'feature.campaign-channels.nodes.publish-sms',
   'feature.campaign-channels.nodes.publish-social-posts',
   'feature.campaign-channels.nodes.record-outcome',
   'feature.campaign-channels.nodes.render-concepts',
@@ -1293,13 +1316,30 @@ export const MANIFEST_DECLARED_TYPE_IDS: ReadonlySet<string> = new Set([
   'feature.campaign-playbooks.nodes.read-installation',
   'feature.campaign-studio.nodes.render',
   'feature.cdp.nodes.resolve-identity',
+  'feature.cms.nodes.add-section',
+  'feature.cms.nodes.add-to-release',
+  'feature.cms.nodes.apply-page-edits',
   'feature.cms.nodes.create-draft-page',
+  'feature.cms.nodes.create-release',
+  'feature.cms.nodes.find-pages',
   'feature.cms.nodes.get-draft-page',
   'feature.cms.nodes.get-page',
+  'feature.cms.nodes.get-release',
+  'feature.cms.nodes.list-components',
   'feature.cms.nodes.list-pages',
+  'feature.cms.nodes.open-live-draft',
+  'feature.cms.nodes.outline-pages',
+  'feature.cms.nodes.run-page-checks',
+  'feature.cms.nodes.set-page-seo',
+  'feature.cms.nodes.store-draft-pages',
+  'feature.cms.nodes.store-translations',
   'feature.cms.nodes.submit-page',
+  'feature.cms.nodes.submit-release',
+  'feature.cms.nodes.suggest-page-edits',
+  'feature.cms.nodes.translate-page',
   'feature.cms.nodes.translate-section',
   'feature.cms.nodes.update-section-draft',
+  'feature.cms.nodes.write-pages',
   'feature.code-exec.nodes.run',
   'feature.comments.nodes.list',
   'feature.comments.nodes.post',
@@ -1442,6 +1482,7 @@ export const MANIFEST_DECLARED_TYPE_IDS: ReadonlySet<string> = new Set([
   'feature.forms.nodes.get-submission',
   'feature.forms.nodes.list-forms',
   'feature.forms.nodes.list-submissions',
+  'feature.forms.nodes.response-notice',
   'feature.funnels.nodes.check-offers',
   'feature.funnels.nodes.collect-steps',
   'feature.funnels.nodes.compose-step-page',

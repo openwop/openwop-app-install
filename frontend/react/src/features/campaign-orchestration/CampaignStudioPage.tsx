@@ -15,6 +15,8 @@ import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { PageHeader } from '../../ui/PageHeader.js';
 import { Notice } from '../../ui/Notice.js';
+import { RefusalText } from '../../ui/Refusal.js';
+import { refusalOf, type Refusal } from '../../client/planLimit.js';
 import { StateCard } from '../../ui/StateCard.js';
 import { StatusChip } from './CampaignStatusChip.js';
 import { Modal } from '../../ui/Modal.js';
@@ -195,7 +197,7 @@ function FinalizeModal({ t, orgs, orgsFailed, onClose, onDone }: { t: TFn; orgs:
   const [briefsOff, setBriefsOff] = useState(false);
   const [briefId, setBriefId] = useState('');
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Refusal | null>(null);
   useEffect(() => {
     // R2 CO-SP-4 — the selection RESETS on an org switch (the old `cur || …`
     // kept org A's brief selected while org B rendered, and submit would have
@@ -217,10 +219,10 @@ function FinalizeModal({ t, orgs, orgsFailed, onClose, onDone }: { t: TFn; orgs:
     try { onDone(await finalizeBrief(selectedBrief.id)); }
     // R2 CO-SP-3 — the failure renders INSIDE the dialog (Modal's error region);
     // it used to mount a Notice behind the scrim.
-    catch (e) { setError(e instanceof Error ? e.message : t('actionFailed')); setBusy(false); }
+    catch (e) { setError(refusalOf(e, e instanceof Error ? e.message : t('actionFailed'))); setBusy(false); }
   };
   return (
-    <Modal label={t('finalizeBrief')} onClose={() => { if (!busy) onClose(); }} showClose error={error ?? (briefsFailed ? (briefsOff ? t('briefsDisabled') : t('briefsFailed')) : null)}>
+    <Modal label={t('finalizeBrief')} onClose={() => { if (!busy) onClose(); }} showClose error={error ? <RefusalText refusal={error} /> : (briefsFailed ? (briefsOff ? t('briefsDisabled') : t('briefsFailed')) : null)}>
       <h2 className="u-mt-0">{t('finalizeBrief')}</h2>
       <p className="muted">{t('finalizeHint')}</p>
       {orgsFailed ? <p className="muted u-fs-13">{t('orgsFailedHint')}</p> : null}

@@ -40,7 +40,7 @@ export interface WorkspaceIdentity {
 
 const pointers = new DurableCollection<WorkspaceIdentityPointer>('brand:workspace-identity', (p) => p.tenantId);
 declareCollection('brand:workspace-identity', { // ADR 1169 P2 (release-manager merge: main's undeclared ceiling is 0)
-  owner: 'brand', description: 'The brand a workspace shows as its identity (name and logo), with the member who set it and when', tenantKey: 'field', pii: ['setBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per workspace, kept until changed or its brand is deleted' }, references: [{ field: 'brandId', target: 'brand:brand', onDelete: 'cascade' }],
+  owner: 'brand', description: 'The brand a workspace shows as its identity (name and logo), with the member who set it and when', tenantKey: 'field', pii: ['setBy'], erasure: 'eraser', eraser: 'eraseBrandSubject', retention: { kind: 'permanent', reason: 'one row per workspace, kept until changed or its brand is deleted' }, references: [{ field: 'brandId', target: 'brand:brand', onDelete: 'cascade' }],
 });
 // `setBy` names a person under a field no erasure-census regex binds, so the row's
 // PII is declared here (ADR 0464 §9 D2 — the census reads this declaration). Not

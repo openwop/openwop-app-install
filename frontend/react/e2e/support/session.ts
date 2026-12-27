@@ -64,7 +64,7 @@
  *    open a document on your backend and sync against a different one — which
  *    presents as the editor rendering but never syncing.
  */
-import { expect, type APIRequestContext } from '@playwright/test';
+import { expect, type APIRequestContext, type APIResponse } from '@playwright/test';
 
 /** Host-extension API root, proxied by the dev server to the backend. */
 export const API = '/api/host/openwop-app';
@@ -91,4 +91,38 @@ export async function enableToggle(ctx: APIRequestContext, id: string): Promise<
     data: { ...config, id, status: 'on' },
   });
   return put.ok();
+}
+
+/**
+ * Turn a toggle on for THIS test's own tenant only (README trap 4; the
+ * pair-canvas.spec.ts pattern). The forms case used to write the GLOBAL `forms`
+ * row and never restore it, and to `test.skip` silently if the write failed.
+ * Returns the undo for `finally`.
+ */
+type ToggleConfig = Record<string, unknown> & { tenantOverrides?: Record<string, unknown> };
+export async function pinTenantToggle(ctx: APIRequestContext, id: string, tenantId: string): Promise<() => Promise<void>> {
+  const url = `${API}/feature-toggles/admin/configs/${encodeURIComponent(id)}`;
+  const write = async (status: 'on' | null): Promise<void> => {
+    // The config is ONE global row holding every tenant's override, and the PUT is
+    // compare-and-swap. Two workers pinning the same toggle for different tenants
+    // race, and the loser gets a 409. Read again and re-apply: only this tenant's
+    // key changes, so the retry cannot undo the other worker's write.
+    const attempt = async (): Promise<APIResponse> => {
+      const get = await ctx.get(url);
+      expect(get.status(), `read toggle ${id}: ${await get.text()}`).toBe(200);
+      const config = (await get.json()) as ToggleConfig;
+      const overrides = { ...(config.tenantOverrides ?? {}) };
+      if (status) overrides[tenantId] = { status };
+      else delete overrides[tenantId];
+      return ctx.put(url, { data: { ...config, id, tenantOverrides: overrides } });
+    };
+    let put = await attempt();
+    for (let retry = 0; retry < 5 && put.status() === 409; retry += 1) put = await attempt();
+    expect(put.status(), `${status ? 'pin' : 'unpin'} ${id} for ${tenantId}: ${await put.text()}`).toBe(200);
+    const saved = (await put.json()) as ToggleConfig;
+    if (status) expect(saved.tenantOverrides?.[tenantId]).toMatchObject({ status });
+    else expect(saved.tenantOverrides?.[tenantId]).toBeUndefined();
+  };
+  await write('on');
+  return () => write(null);
 }

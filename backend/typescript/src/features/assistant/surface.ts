@@ -22,6 +22,7 @@ import {
   listStakeholders,
   upsertStakeholder,
   projectCommitmentToBoard,
+  getTenantBoardCard,
   contentHashOf,
   ENQUEUEABLE_ACTION_KINDS,
   type PersonRef,
@@ -30,6 +31,7 @@ import {
   type EnqueueableActionKind,
 } from './assistantService.js';
 import { listPendingActions } from '../../host/actionQueue/store.js';
+import { isPersonalTenantId } from '../../host/requestSubject.js';
 import { prioritize, PRIORITY_PROFILES, type PriorityProfile } from './prioritization.js';
 import { composeBriefing } from './briefing.js';
 import { enqueueActionWithApproval } from '../../host/actionQueue/approval.js';
@@ -108,8 +110,9 @@ export function buildAssistantSurface(scope: BundleScope): FeatureSurface {
       if (!person) return { pendingActions: all.map(project) };
       const { mayActOnAction } = await import('../../host/actionQueue/approval.js');
       // The personal-owner exit is the ACTOR's only — a causing member is answered by
-      // membership (ADR 0832 D3).
-      const actor = { spellings: [person], ...(scope.actingUserId && scope.personalTenant === tenantId ? { isPersonalOwner: true } : {}) };
+      // membership (ADR 0832 D3). The tenant must also have a personal shape: under SAML
+      // the session's "personal" tenant is the one every SAML user shares.
+      const actor = { spellings: [person], ...(scope.actingUserId && scope.personalTenant === tenantId && isPersonalTenantId(tenantId) ? { isPersonalOwner: true } : {}) };
       const visible = [];
       for (const a of all) if (await mayActOnAction(tenantId, a, actor)) visible.push(a);
       return { pendingActions: visible.map(project) };
@@ -128,6 +131,9 @@ export function buildAssistantSurface(scope: BundleScope): FeatureSurface {
       return { commitment: project(commitment), created };
     },
     setCommitmentCard: async (args) => {
+      if (!(await getTenantBoardCard(tenantId, str(args.kanbanCardId)))) {
+        throw new OpenwopError('not_found', 'Kanban card not found.', 404, { commitmentId: str(args.commitmentId) });
+      }
       const c = await updateCommitment(tenantId, str(args.commitmentId), { kanbanCardId: str(args.kanbanCardId) });
       return { commitment: projectOne(c) };
     },

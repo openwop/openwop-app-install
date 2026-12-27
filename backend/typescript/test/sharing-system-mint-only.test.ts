@@ -56,6 +56,7 @@ const EXPECTED: readonly ResourceType[] = ['campaign_approval', 'client_report',
  *  hands out nothing a member could not already publish. Each needs a reason. */
 const MEMBER_PUBLISHABLE: readonly ResourceType[] = [
   'cms_page',           // a published site page
+  'cms_release',        // a site with a release that is not live yet, shown to a client or reviewer (ADR 1366 D4)
   'kb_collection',      // a knowledge-base collection
   'document',           // a document view (adopters mint these on the visitor lane, e.g. a client portal)
   'conversation',       // a chat transcript the member owns

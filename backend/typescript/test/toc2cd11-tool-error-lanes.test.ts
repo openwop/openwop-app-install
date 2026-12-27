@@ -30,7 +30,7 @@ beforeAll(async () => {
   await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
   // UNTRUSTED on purpose: only the provenance flag can keep its refusal unfenced.
   registerFeatureAgentTool({
-    contentTrust: 'untrusted', effect: 'read',
+    contentTrust: 'untrusted', contentOrigin: 'workspace', effect: 'read',
     def: { name: VOUCHED, description: 'refuses with a host sentence', inputSchema: { type: 'object' } },
     run: async () => HOST_REFUSAL,
   });

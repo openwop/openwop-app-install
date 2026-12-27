@@ -213,6 +213,8 @@ export const messages = {
   dataHealthHint: "Copias, almacenamiento y conversiones",
   dataCatalogLabel: "Catálogo de datos",
   dataCatalogHint: "Cada almacén, su dueño y sus datos personales",
+  dataRetentionLabel: "Retención de datos",
+  dataRetentionHint: "Qué caduca y cuándo se elimina",
   dealersLabel: 'Distribuidores',
   dealersHint: 'Red de distribuidores, puntos de venta y registros de socios',
   commissionsLabel: 'Comisiones',

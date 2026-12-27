@@ -7,6 +7,7 @@
  * to `canvas.slides`. No extra verbs and no share resource type this phase.
  */
 import { mediaOwnerOf } from '../../host/inMemorySurfaces.js';
+import { ownerIfCopyable } from '../../host/assetAccess.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { OpenwopError } from '../../types.js';
 import { createLogger } from '../../observability/logger.js';
@@ -96,7 +97,8 @@ export function registerSlidesEditorRoutes(deps: RouteDeps): void {
           }
           const canvas = await loadCanvas(tenantId, orgId, req.params.canvasId, user.userId, 'read');
           const startedAt = Date.now();
-          const result = await exportSlides(tenantId, canvas.state, body.format, mediaOwnerOf(tenantId, canvas)); // ADR 1211 D4
+          const result = await exportSlides(tenantId, canvas.state, body.format, mediaOwnerOf(tenantId, canvas), // ADR 1211 D4
+            (token, entry) => ownerIfCopyable(req, tenantId, token, entry));
           log.info('deck_exported', { tenantId, format: body.format, bytes: result.sizeBytes, ms: Date.now() - startedAt });
           res.status(201).json(result);
         } catch (err) { next(err); }

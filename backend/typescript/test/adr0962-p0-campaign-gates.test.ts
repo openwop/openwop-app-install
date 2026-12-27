@@ -67,7 +67,10 @@ const AUTONOMY_GATE = 'feature.campaign-orchestration.nodes.autonomy-gate';
  *  usually started outside a campaign (no `approverOrgId`, so a role ACL would
  *  resolve to nobody). They are NOT routed through the 0942 autonomy gate: under an
  *  `auto` policy that gate would let a journey start sending with no human at all,
- *  which is a behaviour change, not a repair. ADR 0962 § D4.1 correction 2026-10-25. */
+ *  which is a behaviour change, not a repair. ADR 0962 § D4.1 correction 2026-10-25.
+ *
+ *  The GEN-02 text-message channel adds the gate every other channel draft has: it
+ *  saves templates and sends nothing. */
 const OPEN_GATES = [
   'campaign-journeys.abandoned-signup#signoff',
   'campaign-journeys.post-webinar#signoff',
@@ -78,6 +81,7 @@ const OPEN_GATES = [
   'campaign-studio.channel.creative-briefs#approve',
   'campaign-studio.channel.email-sequence#approve',
   'campaign-studio.channel.landing-page#approve',
+  'campaign-studio.channel.sms#approve',
   'campaign-studio.channel.social-posts#approve',
   'campaign-studio.market-intel#approve',
   'campaign-studio.messaging-kernel#approve',

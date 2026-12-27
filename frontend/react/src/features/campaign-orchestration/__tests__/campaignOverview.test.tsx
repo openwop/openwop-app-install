@@ -129,6 +129,11 @@ describe('DecidedSoFar', () => {
     expect(region.textContent).toContain('500 purchases');
     expect(region.textContent).toContain('Email sequence, Landing page');
     expect(h.getCampaignWorkspace).toHaveBeenCalledWith('cmp_a');
+    // Each "Change" is named for its row and opens the step that settles it.
+    const change = (name: string): string | null => within(region).getByRole('link', { name: `Change ${name}` }).getAttribute('href');
+    expect(change('Goal')).toBe('/campaign-studio/campaigns/cmp_a/plan#goal');
+    expect(change('Audience')).toBe('/campaign-studio/campaigns/cmp_a/brief');
+    expect(change('Budget')).toBe('/campaign-studio/campaigns/cmp_a/brief');
   });
 
   it('a stale brief message falls back to the campaign\'s own', async () => {

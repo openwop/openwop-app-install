@@ -432,6 +432,39 @@ Recorded here so the layout is chosen with them in mind:
 - **Retention of files** is the same rewrite at day granularity: delete whole
   `day=` prefixes older than the window.
 
+> **IMPLEMENTED 2026-12-26 (ANA-7b): subject erasure of the files.**
+> `eraseAnalyticsFilesSubject` with its access-export mirror
+> `exportAnalyticsFilesSubject` (`host/analytics/analyticsExporter.ts`), and two
+> optional engine methods, `rewriteWithoutSubjects` and `selectSubjectRows`.
+> Where it departs from the sketch above:
+> - **The replacement gets a NEW key, not the same one.** The kept rows go to a
+>   new part file under a fresh batch id, then the original is deleted. Writing
+>   over `f` would leave no original to retry from if the upload failed halfway.
+>   A crash between upload and delete leaves both files, and the read dedupe on
+>   `dedupe_key` hides the overlap; the next run finishes the job. A file that
+>   held only the subject's rows is deleted with no replacement, and a day left
+>   with no part files loses its rollups too. A day that kept files is rebuilt by
+>   the rollup builder, because its fingerprint changed.
+> - **It holds the EXPORT lease, under a holder of its own.** Without that, an
+>   export batch that had already read the subject's rows could upload them after
+>   the files were checked. Under the lease it first deletes the subject's pending
+>   outbox rows (ANA-7a's delete; whichever eraser runs second finds none), so no
+>   later batch can put them back either. It waits at most 30 s for the lease and
+>   for an engine slot, then fails by name and can be re-run.
+> - **Matching is ANA-7a's:** exact `subject_ref` values from the key's prefixed
+>   forms (`analyticsSubjectRefs`), this tenant only (`coalesce(tenant_id = $t AND
+>   subject_ref IN (…), false)`, so a NULL ref is kept).
+> - **The SQL names its columns.** `SELECT *` over these paths picks up DuckDB's
+>   hive-style `tenant=`/`day=` columns, so it would change the file's schema.
+> - **Failure is loud.** If files exist and the engine is missing, both the eraser
+>   and the export throw; neither reports an empty success.
+> - **The erasure manifest is NOT built:** nothing re-offers rows yet. Only the
+>   ANA-2b reconciler (ADR 1186, planned) would, and it must skip erased subjects
+>   when it is built.
+>
+> Witness: cases E1–E4 in `test/adr1192-analytics-parquet.test.ts` (real engine).
+> **Retention of files is still open.**
+
 Until ANA-7 lands, run events are the only writer (ADR 1186 D7), and their
 rows carry `run:<runId>` subjects, no PII, and no payloads.
 
@@ -455,7 +488,7 @@ rows carry `run:<runId>` subjects, no PII, and no payloads.
 | — | Witness | `test/adr1192-analytics-parquet.test.ts`, `test/adr1192-analytics-route.test.ts` — **written, not yet run** (see below) |
 | Review | Every finding on #6424 (H1–H3, M1–M7, L1–L7) | implemented; tests written, not yet run (§ "Review corrections") |
 | Follow-up | Measure the image delta (after the musl prune); compaction of small files; the `exported_at` index if a prune measures slow | planned |
-| ANA-7 | Erasure and retention of the files (D8) | planned |
+| ANA-7 | Erasure and retention of the files (D8) | outbox half (ANA-7a, ADR 1186) implemented 2026-12-26; subject erasure of the files (ANA-7b) implemented 2026-12-26 (D8 note); retention of files planned |
 
 **Test status (review H3).** Added and NOT yet run, for the same reason as
 below: the real-engine sandbox (an unlisted `read_parquet`, re-enabling

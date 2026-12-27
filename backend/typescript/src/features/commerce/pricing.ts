@@ -82,7 +82,8 @@ function cleanEntries(raw: unknown): PriceListEntry[] {
   return out;
 }
 
-function cleanIds(raw: unknown): string[] | undefined {
+/** The ids a price list keeps from what a caller sent. */
+export function cleanIds(raw: unknown): string[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const ids = raw.filter((x): x is string => typeof x === 'string' && x.length > 0).slice(0, MAX.assignments);
   return ids.length > 0 ? ids : undefined;

@@ -3,6 +3,7 @@
  * Section assets are Media-Library tokens (the editor offers the org's media
  * assets via `listMediaAssets`).
  */
+import i18n from '../../i18n/index.js';
 import type { GateReport } from '../experiments/GateChecklist.js';
 import { authedHeaders, config, fetchOpts } from '../../client/config.js';
 
@@ -18,12 +19,13 @@ export interface Org { orgId: string; name: string }
 export { SYSTEM_SITE_ORG } from './siteOrg.js';
 export type PageStatus = 'draft' | 'in_review' | 'published' | 'archived';
 export const PAGE_STATUSES: readonly PageStatus[] = ['draft', 'in_review', 'published', 'archived'];
-export type SectionType = 'hero' | 'richText' | 'image' | 'cta' | 'columns' | 'productGrid' | 'form' | 'pricing' | 'entityList' | 'entityDetail' | 'comparison' | 'faq' | 'quotes' | 'fields' | 'video' | 'statusTable' | 'dateCalc' | 'conversation' | 'featureIndex' | 'decisionTree' | 'scheduleSim' | 'films' | 'marginCalc' | 'allowanceGap' | 'partyViews' | 'stageChart' | 'downtimeCalc' | 'embed'; // ADR 1080, ADR 1105
+export type SectionType = 'component' | 'hero' | 'richText' | 'image' | 'cta' | 'columns' | 'productGrid' | 'form' | 'pricing' | 'entityList' | 'entityDetail' | 'comparison' | 'faq' | 'quotes' | 'fields' | 'video' | 'statusTable' | 'dateCalc' | 'conversation' | 'featureIndex' | 'decisionTree' | 'scheduleSim' | 'films' | 'marginCalc' | 'allowanceGap' | 'partyViews' | 'stageChart' | 'downtimeCalc' | 'embed'; // ADR 1080, ADR 1105
 // The `comparison` matrix (ADR 0485) is HOST-AUTHORED (seeded via code), not built
 // through the visual editor — so it is a member of the type union (the renderer
 // handles it) but deliberately absent from the editor's add-section picker below.
 // `fields` (ADR 0748) is the same: created through the RFC 0103 content API,
-// editable here once it exists, not offered as a blank block.
+// editable here once it exists, not offered as a blank block. `component` (ADR 1365) is
+// added from the organisation's own components, which the picker lists by name.
 export const SECTION_TYPES: readonly SectionType[] = ['hero', 'richText', 'image', 'cta', 'columns', 'productGrid', 'form', 'pricing', 'entityList', 'entityDetail', 'faq', 'quotes', 'video', 'statusTable', 'dateCalc', 'conversation', 'featureIndex', 'decisionTree', 'scheduleSim', 'films', 'marginCalc', 'allowanceGap', 'partyViews', 'stageChart', 'downtimeCalc', 'embed'];
 export interface Section {
   sectionId: string;
@@ -38,6 +40,9 @@ export interface Section {
    *  was machine-drafted. Absent = human-authored (or a pre-fix row — no
    *  backfill). Cleared when a human edits the overlay. */
   aiDrafted?: Record<string, string>;
+  /** ADR 1368 D4 — fields a run or an agent wrote last (`heading`, `@fr/heading`).
+   *  Server-owned: what a client sends is ignored. */
+  agentEdits?: { at: string; source: 'run' | 'accepted'; runId?: string; agentId?: string; acceptedBy?: string; paths: string[] }[];
   /** ADR 0861 D6 — server-owned translation-status stamp (opaque here; the
    *  verdicts come from `getTranslationStatus`). */
   sourceDigest?: Record<string, string>;
@@ -92,9 +97,28 @@ export interface Page {
   /** Per-locale publish state (ADR 0205 D2) — absent key = published with the
    *  page; 'draft' = withheld from delivery (falls back per RFC 0103). */
   localePublishState?: Record<string, 'draft' | 'published'>;
+  /** ADR 1356 — on a draft of changes to a live page: that page's id. */
+  draftOf?: string;
+  /** ADR 1049 — where the page sits in the site's menu. `null` clears it. */
+  siteNav?: PageSiteNav | null;
   version: number;
   publishedVersion?: number;
   updatedAt: string;
+}
+
+/** ADR 1049 — the server's closed list (`cmsService.ts` `SITE_NAV_GROUPS`). */
+export type SiteNavGroup = 'product' | 'audience' | 'resources' | 'trust' | 'company' | 'legal';
+/** ADR 1049 — a page's menu placement. A save replaces the whole object, so keys the
+ *  editor has no control for (`links`, `cta`, `featured`, …) must be passed through. */
+export interface PageSiteNav {
+  group?: SiteNavGroup;
+  label?: string;
+  order?: number;
+  primary?: boolean;
+  groupLabel?: string;
+  /** ADR 1362 — draw the page without the site's menu and footer. */
+  frame?: 'none';
+  [other: string]: unknown;
 }
 
 /** A translator's locale grant (ADR 0205 D1) — narrows the member's CMS write
@@ -111,8 +135,11 @@ export interface PageVersion {
   publishedBy: string;
   /** Why the row exists. `'seed'` (ADR 0817): newer content from the code that
    *  created the page, offered instead of overwriting a page a person edited;
-   *  Restore adopts it into the draft. */
-  origin?: 'publish' | 'submit' | 'seed';
+   *  Restore adopts it into the draft. `'variant'` (ADR 1290): the live page with
+   *  one section changed, made as a test arm; it is not page history. */
+  origin?: 'publish' | 'submit' | 'seed' | 'variant' | 'agent';
+  /** ADR 1290 — what a `'variant'` row changed. */
+  variantOf?: { baseVersion: number; sectionId: string; fields: string[] };
 }
 /** UXG-1112-14 — a history entry without its sections (`?summary=1`). Compare reads
  *  the whole capture with `getVersion`. */
@@ -152,6 +179,30 @@ export class CmsApiError extends Error {
   }
 }
 
+/** ADR 1366 — the refusals of a site release. The server names the pages; the page says it in
+ *  the reader's language. */
+function releaseErrorInfo(d: Record<string, unknown> | undefined): { key: string; options?: Record<string, unknown> } | null {
+  const list = Array.isArray(d?.problems) ? d.problems : Array.isArray(d?.edited) ? d.edited : [];
+  const pages = (list as Array<{ pageId?: unknown; title?: unknown }>).map((p) => (p?.pageId === 'site-style' ? i18n.t('cms:releaseStyles') : `“${String(p?.title ?? '')}”`)).join(', ');
+  switch (d?.reason) {
+    case 'in_release': return { key: 'errInRelease', options: { release: typeof d.releaseName === 'string' ? d.releaseName : '' } };
+    case 'release_switching': return { key: 'errReleaseSwitching' };
+    case 'release_state': case 'release_changed': return { key: 'errReleaseChanged' };
+    case 'release_blocked': return { key: 'errReleaseBlocked', options: { pages } };
+    case 'approval_needed': return { key: 'errReleaseNeedsApproval' };
+    case 'edited_since': return { key: 'errReleaseEditedSince', options: { pages } };
+    case 'undo_expired': return { key: 'errReleaseUndoExpired' };
+    case 'nothing_to_undo': return { key: 'errReleaseNothingToUndo' };
+    case 'page_in_review': return { key: 'errReleasePageInReview' };
+    case 'page_scheduled': return { key: 'errReleasePageScheduled' };
+    case 'style_no_changes': case 'style_moved': case 'style_brand_gone': case 'style_brand_changed': case 'style_brand_locked': case 'other_release': return { key: `releaseProblem_${d.reason}` };
+    case 'no_changes': return { key: 'releaseProblem_no_changes' };
+    case 'component_in_use': return { key: 'errComponentInUse' }; // ADR 1365
+    case 'component_changed': return { key: 'errComponentChanged' };
+    default: return null;
+  }
+}
+
 /** Bytes from an error's details, in whole kB as the server's own message rounds them. */
 const kB = (v: unknown): number | string => (typeof v === 'number' && Number.isFinite(v) ? Math.ceil(v / 1000) : '?');
 
@@ -185,6 +236,7 @@ export function cmsErrorInfo(e: unknown): { key: string; options?: Record<string
       // ADR 0836 D6 — a change to a live or scheduled page is admin tier. Keyed
       // on the server's `reason`, not the scope: publish, schedule and grants are
       // admin tier too, and are not "this page is live".
+      if (e.details?.reason === 'design_locked') return { key: e.details.field === 'sections' ? 'errStructureLocked' : 'errDesignLocked' }; // ADR 1365 D5
       return e.details?.reason === 'live_tier' ? { key: 'errLiveTier' } : { key: 'errForbidden' };
     }
     case 'forbidden':
@@ -204,6 +256,7 @@ export function cmsErrorInfo(e: unknown): { key: string; options?: Record<string
             ? { key: 'errSharedGrowsPage', options: { ...options, title: e.details.pageTitle } }
             : { key: 'errPublishTooLarge', options };
         }
+        case 'component_not_found': return { key: 'errComponentNotFound' }; // ADR 1365
         case 'section_too_large': return { key: 'errSectionTooLarge', options: sizes };
         case 'page_too_large': return { key: 'errPageTooLarge', options: sizes };
         case 'too_large': return { key: 'errAiTooLarge' }; // the rewrite lane's refusal
@@ -211,6 +264,10 @@ export function cmsErrorInfo(e: unknown): { key: string; options?: Record<string
       }
     }
     case 'conflict': {
+      const release = releaseErrorInfo(e.details);
+      if (release) return release;
+      // The page's search settings were saved elsewhere since they were read.
+      if (e.details?.reason === 'stale_write') return { key: 'errSeoChanged' };
       if (e.details?.gate !== 'cms-approval-gate') return null;
       const pages = Array.isArray(e.details.pages) ? (e.details.pages as Array<{ title?: unknown; status?: unknown }>) : null;
       if (pages) {
@@ -236,7 +293,7 @@ export function cmsErrorInfo(e: unknown): { key: string; options?: Record<string
   }
 }
 
-async function asJson<T>(res: Response, ctx: string): Promise<T> {
+export async function asJson<T>(res: Response, ctx: string): Promise<T> {
   if (!res.ok) {
     let code: string | null = null;
     let detail = '';
@@ -257,7 +314,7 @@ export async function listOrgs(): Promise<Org[]> {
   return (await asJson<{ orgs: Org[] }>(res, 'listOrgs')).orgs;
 }
 
-const base = (orgId: string): string => `${root}/cms/orgs/${encodeURIComponent(orgId)}`;
+export const base = (orgId: string): string => `${root}/cms/orgs/${encodeURIComponent(orgId)}`;
 
 export interface PageListFilter { q?: string; tag?: string; status?: PageStatus }
 
@@ -299,6 +356,28 @@ export async function createPage(orgId: string, title: string, sections?: Array<
   return asJson<Page>(res, 'createPage');
 }
 
+// ── ADR-1320 P2 — bring in a page by its address. Two calls: read and propose (stores
+// nothing), then accept what the person kept. Both need the rights confirmation. ──
+export type PageImportLeftOutKind = 'form' | 'price' | 'testimonial' | 'menu' | 'embed' | 'picture' | 'secret' | 'unused';
+export interface PageImportProposal {
+  source: { url: string };
+  title: string;
+  sections: Section[];
+  pictures: Array<{ url: string; alt: string; afterSection?: string }>;
+  leftOut: Array<{ kind: PageImportLeftOutKind; count: number; examples: string[] }>;
+  arranged: 'by_ai' | 'in_order';
+  arrangedReason?: 'no_ai' | 'too_long';
+}
+export type PageImportPictureResult = { url: string; status: 'added'; assetId: string } | { url: string; status: 'failed'; reason: string };
+export async function proposePageImport(orgId: string, url: string): Promise<PageImportProposal> {
+  const res = await fetch(`${base(orgId)}/page-import`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ url, rightsConfirmed: true }) }));
+  return asJson<PageImportProposal>(res, 'proposePageImport');
+}
+export async function acceptPageImport(orgId: string, body: { url: string; title: string; sections: Section[]; pictures: PageImportProposal['pictures'] }): Promise<{ page: Page; pictures: PageImportPictureResult[]; repeated?: true }> {
+  const res = await fetch(`${base(orgId)}/page-import/accept`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ ...body, rightsConfirmed: true }) }));
+  return asJson<{ page: Page; pictures: PageImportPictureResult[]; repeated?: true }>(res, 'acceptPageImport');
+}
+
 // ── Campaign Studio PAG-06 — ready page templates ──
 export interface PageTemplate { templateId: string; name: string; description: string; goal: string; industry: string; sections: Array<{ type: string; data: Record<string, unknown> }> }
 export interface PageTemplateLibrary { goals: string[]; industries: string[]; templates: PageTemplate[] }
@@ -310,7 +389,7 @@ export async function listPageTemplates(orgId: string): Promise<PageTemplateLibr
  *  loaded `Page.version`). The editor ALWAYS sends it; a stale pin 409s with
  *  code `conflict` + `{currentVersion, expectedVersion}` instead of silently
  *  clobbering a sibling writer's locale overlays. */
-export async function savePage(orgId: string, pageId: string, patch: { title?: string; slug?: string; sections?: Section[]; tags?: string[]; kind?: 'page' | 'post'; authorId?: string | null; category?: string | null; expectedVersion?: number }): Promise<Page> {
+export async function savePage(orgId: string, pageId: string, patch: { title?: string; slug?: string; sections?: Section[]; tags?: string[]; kind?: 'page' | 'post'; authorId?: string | null; category?: string | null; siteNav?: PageSiteNav | null; expectedVersion?: number }): Promise<Page> {
   const res = await fetch(`${base(orgId)}/pages/${encodeURIComponent(pageId)}`, fetchOpts({ method: 'PATCH', headers: jsonHeaders(), body: JSON.stringify(patch) }));
   return asJson<Page>(res, 'savePage');
 }
@@ -360,6 +439,15 @@ export async function getPageReview(orgId: string, pageId: string): Promise<Page
   }
 }
 
+/** ADR 1368 D5 — one field a run wrote, and what stood there before. */
+export interface AgentRunChange { sectionId: string; locale?: string; field: string; before?: unknown; editedSince: boolean }
+export interface AgentRunChanges { at: string; agentName?: string; changes: AgentRunChange[] }
+/** Null when nothing was kept from before the run. */
+export async function getAgentRunChanges(orgId: string, pageId: string, runId: string): Promise<AgentRunChanges | null> {
+  const res = await fetch(`${base(orgId)}/pages/${encodeURIComponent(pageId)}/agent-runs/${encodeURIComponent(runId)}/changes`, fetchOpts({ headers: authedHeaders() }));
+  return res.status === 404 ? null : asJson<AgentRunChanges>(res, 'getAgentRunChanges');
+}
+
 export async function listVersions(orgId: string, pageId: string): Promise<PageVersionSummary[]> {
   const res = await fetch(`${base(orgId)}/pages/${encodeURIComponent(pageId)}/versions?summary=1`, fetchOpts({ headers: authedHeaders() }));
   return (await asJson<{ versions: PageVersionSummary[] }>(res, 'listVersions')).versions;
@@ -368,6 +456,16 @@ export async function getVersion(orgId: string, pageId: string, versionId: strin
   const res = await fetch(`${base(orgId)}/pages/${encodeURIComponent(pageId)}/versions/${encodeURIComponent(versionId)}`, fetchOpts({ headers: authedHeaders() }));
   return asJson<PageVersion>(res, 'getVersion');
 }
+/** ADR 1290 (EXP-02) — a test version of the live page with one section's fields changed. */
+export async function createOneChangeVersion(orgId: string, pageId: string, body: { sectionId: string; fields: Record<string, string | number | boolean> }): Promise<{ versionId: string; version: number; sectionId: string; fields: string[] }> {
+  const res = await fetch(`${base(orgId)}/pages/${encodeURIComponent(pageId)}/one-change-versions`, fetchOpts({
+    method: 'POST',
+    headers: authedHeaders({ 'content-type': 'application/json' }),
+    body: JSON.stringify(body),
+  }));
+  return asJson(res, 'createOneChangeVersion');
+}
+
 export async function restoreVersion(orgId: string, pageId: string, versionId: string, expectedVersion?: number): Promise<Page> {
   // ADR 0836 D8 — pinned to the version the editor is looking at (409 otherwise).
   const res = await fetch(`${base(orgId)}/pages/${encodeURIComponent(pageId)}/restore/${encodeURIComponent(versionId)}`, fetchOpts({
@@ -376,6 +474,48 @@ export async function restoreVersion(orgId: string, pageId: string, versionId: s
     body: JSON.stringify(expectedVersion !== undefined ? { expectedVersion } : {}),
   }));
   return asJson<Page>(res, 'restoreVersion');
+}
+
+/** ADR 1280 D2 (PAG-07) — put a stored version back on a LIVE page; it stays live.
+ *  Pinned like restore. A 409 with `details.gate` means the approval gate is on. */
+export async function rollbackLiveVersion(orgId: string, pageId: string, versionId: string, expectedVersion?: number): Promise<Page> {
+  const res = await fetch(`${base(orgId)}/pages/${encodeURIComponent(pageId)}/rollback/${encodeURIComponent(versionId)}`, fetchOpts({
+    method: 'POST',
+    headers: authedHeaders({ 'content-type': 'application/json' }),
+    body: JSON.stringify(expectedVersion !== undefined ? { expectedVersion } : {}),
+  }));
+  return asJson<Page>(res, 'rollbackLiveVersion');
+}
+
+/** ADR 1356 (PAG-07) — open (or return) the one draft of changes to a LIVE page.
+ *  Visitors keep the live page while the draft is edited. */
+export async function openLiveDraft(orgId: string, pageId: string): Promise<Page> {
+  const res = await fetch(`${base(orgId)}/pages/${encodeURIComponent(pageId)}/draft`, fetchOpts({
+    method: 'POST', headers: authedHeaders({ 'content-type': 'application/json' }), body: '{}',
+  }));
+  return asJson<Page>(res, 'openLiveDraft');
+}
+
+/** ADR 1356 correction — keep a draft although the live page changed since it was
+ *  opened. `liveVersion` is the one the refusal named; a newer one is refused again. */
+export async function keepLiveDraft(orgId: string, draftId: string, liveVersion: number): Promise<Page> {
+  const res = await fetch(`${base(orgId)}/pages/${encodeURIComponent(draftId)}/keep-draft`, fetchOpts({
+    method: 'POST', headers: authedHeaders({ 'content-type': 'application/json' }), body: JSON.stringify({ liveVersion }),
+  }));
+  return asJson<Page>(res, 'keepLiveDraft');
+}
+
+/** ADR 1356 — publish a draft's changes INTO its live page (it stays live); the draft
+ *  is removed and the answer is the live page. Pinned to the draft version on screen.
+ *  `draftKept`: the changes are live but the draft could not be removed.
+ *  A 409 with `details.gate` means the approval gate is on (submit the draft instead). */
+export async function publishLiveDraft(orgId: string, draftId: string, expectedVersion?: number): Promise<Page & { draftKept?: boolean }> {
+  const res = await fetch(`${base(orgId)}/pages/${encodeURIComponent(draftId)}/publish-draft`, fetchOpts({
+    method: 'POST',
+    headers: authedHeaders({ 'content-type': 'application/json' }),
+    body: JSON.stringify(expectedVersion !== undefined ? { expectedVersion } : {}),
+  }));
+  return asJson<Page & { draftKept?: boolean }>(res, 'publishLiveDraft');
 }
 
 // ── Scheduled publishing (ADR 0204 C2) ──────────────────────────────────────
@@ -508,6 +648,17 @@ export async function putLanguageSettings(
 ): Promise<LanguageSettings> {
   const res = await fetch(`${base(orgId)}/language-settings`, fetchOpts({ method: 'PUT', headers: jsonHeaders(), body: JSON.stringify(patch) }));
   return asJson<LanguageSettings>(res, 'putLanguageSettings');
+}
+
+// ── "Only designers change design" (ADR 1365 D5) ──
+export interface DesignPolicy { designersOnly: boolean; lockStructure: boolean; mayDesign: boolean; mayManage: boolean }
+export async function getDesignPolicy(orgId: string): Promise<DesignPolicy> {
+  const res = await fetch(`${base(orgId)}/design-policy`, fetchOpts({ headers: authedHeaders() }));
+  return asJson<DesignPolicy>(res, 'getDesignPolicy');
+}
+export async function putDesignPolicy(orgId: string, next: { designersOnly: boolean; lockStructure: boolean }): Promise<DesignPolicy> {
+  const res = await fetch(`${base(orgId)}/design-policy`, fetchOpts({ method: 'PUT', headers: jsonHeaders(), body: JSON.stringify(next) }));
+  return asJson<DesignPolicy>(res, 'putDesignPolicy');
 }
 
 // ── Page experiments (ADR 0236 — campaign gap D1) ───────────────────────────

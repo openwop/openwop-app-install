@@ -25,6 +25,7 @@ const BASELINE: Record<string, number> = {
   'features/advisory-board/AdvisoryBoardPage.tsx': 1,
   'features/agent-knowledge/AgentKnowledgePanel.tsx': 4,
   'features/brand/BrandPage.tsx': 1,
+  'features/cms/ReleasesPage.tsx': 2, // ADR 1366 — on one release's own page: rename it, and add a page to it
   'features/campaign-brief/CampaignBriefPage.tsx': 2, // ADR 1246 P6 moved one into the shared BriefEditor
   'features/campaign-connectors/CampaignConnectorsPage.tsx': 1,
   'features/campaign-intel/CampaignIntelPage.tsx': 1,

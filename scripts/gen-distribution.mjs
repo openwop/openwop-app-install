@@ -54,7 +54,7 @@ import {
   checkImportClosureInventory, ceilingHistoryPrefixErrors, formatViolations,
 } from './lib/distribution-import-closure.mjs';
 import {
-  analyzeCoreReachability, loadCoreReachabilityLedger, checkCoreReachability, summarize, entryReachableIds,
+  analyzeCoreReachability, loadCoreReachabilityLedger, checkCoreReachability, summarize, bootReachableIds, entryReachableIds,
 } from './lib/core-reachability.mjs';
 // ADR 1031 — the adopter seam's backend scanner lives inside the backend package
 // (the Docker build copies only that subtree); the root tooling reuses it.
@@ -743,7 +743,7 @@ export function checkBundleCatalog(catalogOverride, { frontendStandalone = FRONT
           + (dispositions[f] === 'stays' ? ' (scripts/core-reachability.ledger.json records it as staying core)' : ''));
         continue;
       }
-      reachable ??= entryReachableIds(coreAnalysis());
+      reachable ??= bootReachable();
       const inBundle = Object.entries(catalog.bundles).find(([, def]) => def.features.includes(f));
       if (reachable.has(f)) {
         errors.push(`always-on feature '${f}' (no toggleDefault) is reached from a boot entry, so it is core under ADR 1241 U1 — put it in core, or cut the boot import`);
@@ -928,6 +928,14 @@ let coreAnalysisCache;
 function coreAnalysis() {
   coreAnalysisCache ??= analyzeCoreReachability({ root: ROOT, core: loadBundles().core ?? [] });
   return coreAnalysisCache;
+}
+
+/** The ids a boot entry reaches, once per process. The full analysis parses every
+ *  module of both layers; when it has not run, the boot walk alone answers this. */
+let bootReachableCache;
+function bootReachable() {
+  bootReachableCache ??= coreAnalysisCache ? entryReachableIds(coreAnalysisCache) : bootReachableIds({ root: ROOT });
+  return bootReachableCache;
 }
 
 /**

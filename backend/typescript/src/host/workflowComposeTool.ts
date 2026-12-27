@@ -39,7 +39,8 @@
  * a runaway agent must not flood the registry/ownership/approval stores.
  */
 
-import { composedWorkflowId, isServerMintedWorkflowId } from './workflowId.js';
+import { hostActorIdentity } from './approvalIdentity.js';
+import { composedWorkflowId, isHostDriverWorkflowId, isServerMintedWorkflowId } from './workflowId.js';
 import { assertModelWorkflowWrite, hasWorkflowScope } from './workflowWriteAuthority.js';
 import { registerFeatureAgentTool } from './agentToolProvider.js';
 import { validateWorkflowDefinition, WORKFLOW_ID_PATTERN } from './workflowDefinitionValidation.js';
@@ -244,10 +245,13 @@ async function prepareComposedDraft(candidate: unknown, resolver: WorkflowResolv
  *  "live" — a per-lane cap would let an agent double the ceiling by alternating
  *  doors, which is the very lane-shopping this ADR closes. `transientCap()` (the
  *  env-configured number) stays private: callers ask the question, they do not
- *  re-derive the answer. */
+ *  re-derive the answer.
+ *
+ *  A host-driver workflow is transient too, but it is not a draft and nobody can
+ *  archive it to free a slot, so it does not count. */
 export async function transientCapReached(tenantId: string): Promise<boolean> {
   const owned = await listOwned(tenantId);
-  return owned.filter((o) => o.transient && !o.archivedAt).length >= transientCap();
+  return owned.filter((o) => o.transient && !o.archivedAt && !isHostDriverWorkflowId(o.workflowId)).length >= transientCap();
 }
 
 /** The bound's number, for a caller that must put it in a refusal message. */
@@ -320,9 +324,9 @@ async function registerTransientDraft(def: WorkflowDefinition, scope: ComposeSco
  * as the assistant-action check does; otherwise the ONE workflow predicate.
  */
 export function registerComposedWorkflowEligibility(): void {
-  registerApprovalEligibility('composed-workflow', async (tenantId, decidedBy, _approval, opts) => {
+  registerApprovalEligibility('composed-workflow', async (tenantId, decider, _approval, opts) => {
     if (opts?.isOperator || opts?.isPersonalOwner) return;
-    if (await hasWorkflowScope({ tenantId, actingUserId: decidedBy }, 'workspace:write')) return;
+    if (await hasWorkflowScope({ tenantId, actingUserId: decider?.ref }, 'workspace:write')) return;
     throw new OpenwopError(
       'forbidden_scope',
       'Approving this workflow runs it, which needs edit access to the workspace. Ask an Editor or a workspace admin to review it.',
@@ -337,7 +341,7 @@ export function registerWorkflowComposeTool(deps: StartRunDeps): void {
   registerFeatureAgentTool({
     // TRUSTED: returns host-minted ids and counts ({valid, workflowId, nodeCount}, runId)
     // over the model's OWN composed definition — it reads back no stored text.
-    contentTrust: 'trusted',
+    contentTrust: 'trusted', contentOrigin: 'workspace',
     effect: 'write',
     // ADR 0834 D4 — a model-written workflow can hold http/email nodes, so running one
     // unreviewed is the off-host send the `http.fetch` ask exists to stop. Held in safe
@@ -437,7 +441,7 @@ const RUN_INPUTS_MAX_BYTES = 16_384;
 export function registerWorkflowProposeTool(resolver: WorkflowResolver): void {
   registerFeatureAgentTool({
     // TRUSTED: returns host-minted proposal/run ids + a validation verdict — no stored text.
-    contentTrust: 'trusted',
+    contentTrust: 'trusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: PROPOSE_TOOL_ID,
@@ -651,7 +655,7 @@ async function tryAutoApproveProposal(
     const roles = nodeRoleMap();
     const allReadOnly = def.nodes.every((n) => AUTO_APPROVABLE_ROLES.has(roles.get(n.typeId) ?? 'unclassified'));
     if (!allReadOnly) return null;
-    const result = await claimApproval(decisionDeps, { tenantId, decidedBy: policyDeciderRef(policy) }, approvalId);
+    const result = await claimApproval(decisionDeps, { tenantId, decider: hostActorIdentity(policyDeciderRef(policy)) }, approvalId);
     if (result.status !== 'approved' || !result.runId) return null;
     log.info('composed-workflow proposal auto-approved by policy', { tenantId, approvalId, agentProfileId, runId: result.runId });
     return result.runId;

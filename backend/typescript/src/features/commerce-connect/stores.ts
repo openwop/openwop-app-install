@@ -334,7 +334,7 @@ export interface FeeConfig { key: string; applicationFeePct: number; updatedAt: 
 
 export const paidListings = new DurableCollection<PaidListing>('commerce-connect:paid-listing', (l) => l.packName, undefined, (l) => l.sellerTenantId);
 declareCollection('commerce-connect:paid-listing', { // ADR 1169 P2
-  owner: 'commerce-connect', description: 'The pricing extension of a marketplace listing: lane, price, payment url, approval state and note, and lifecycle state with the operator who set it', tenantKey: 'indexed', pii: ['stateMeta.by'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the live listing; deleted when the seller releases it and kept when dissolved; erasure anonymizes the operator id in stateMeta' },
+  owner: 'commerce-connect', description: 'The pricing extension of a marketplace listing: lane, price, payment url, approval state and note, and lifecycle state with the operator who set it', tenantKey: 'indexed', pii: ['stateMeta.by'], erasure: 'eraser', eraser: 'eraseCommerceConnectSubject', retention: { kind: 'permanent', reason: 'the live listing; deleted when the seller releases it and kept when dissolved; erasure anonymizes the operator id in stateMeta' },
 });
 // MPL-7 — TENANT-INDEXED, and this one was reachable by NOTHING. It had no
 // `tenantOf`, and its row type has no field literally named `tenantId`, so
@@ -344,7 +344,7 @@ declareCollection('commerce-connect:paid-listing', { // ADR 1169 P2
 // mechanism in the app could ever remove.
 export const listingTombstones = new DurableCollection<ListingTombstone>('commerce-connect:listing-tombstone', (t) => t.packName, undefined, (t) => t.sellerTenantId);
 declareCollection('commerce-connect:listing-tombstone', { // ADR 1169 P2
-  owner: 'commerce-connect', description: 'The audit row of an operator dissolution of a listing: pack name, seller, operator, time and reason; it carries the 90-day re-claim cooldown', tenantKey: 'indexed', pii: ['by'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per pack name, overwritten by the next dissolution and never deleted; erasure anonymizes the operator id' },
+  owner: 'commerce-connect', description: 'The audit row of an operator dissolution of a listing: pack name, seller, operator, time and reason; it carries the 90-day re-claim cooldown', tenantKey: 'indexed', pii: ['by'], erasure: 'eraser', eraser: 'eraseCommerceConnectSubject', retention: { kind: 'permanent', reason: 'one row per pack name, overwritten by the next dissolution and never deleted; erasure anonymizes the operator id' },
 });
 
 /** ADR 0574 P3 — the ONE lifecycle read. Absent ⇒ active. */

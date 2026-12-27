@@ -86,7 +86,12 @@ else
   [ -f "$BLOCKED_LIST" ] && KNOWN_BLOCKED=$(grep -vE '^\s*(#|$)' "$BLOCKED_LIST" | sed -E 's/[[:space:]]*#.*$//; s/[[:space:]]+$//' | sort -u)
   NEW_BLOCKED=$(comm -23 <(printf '%s\n' "$BLOCKED" | grep .) <(printf '%s\n' "$KNOWN_BLOCKED" | grep .))
   STALE_BLOCKED=$(comm -13 <(printf '%s\n' "$BLOCKED" | grep .) <(printf '%s\n' "$KNOWN_BLOCKED" | grep .))
-  if [ -n "$NEW_BLOCKED" ]; then echo "  ✗ UNADMITTED blocked requirement(s) — the scenario could not run, and vitest counted it as a pass (admit in $BLOCKED_LIST with a reason, or fix the host):"; printf '%s\n' "$NEW_BLOCKED" | sed 's/^/      /'; fail=1; fi
+  if [ -n "$NEW_BLOCKED" ]; then echo "  ✗ UNADMITTED blocked requirement(s) — the scenario could not run, and vitest counted it as a pass (admit in $BLOCKED_LIST with a reason, or fix the host):"; 
+    # The ledger row says WHY (`detail`); without it a load-dependent block reads the
+    # same as a missing seam, and the ledger stays behind on the deploy host.
+    printf '%s\n' "$NEW_BLOCKED" | node -e 'const fs=require("fs");const why=new Map();for(const l of fs.readFileSync(process.argv[1],"utf8").split("\n")){if(!l.trim())continue;let e;try{e=JSON.parse(l)}catch{continue}if(e.disposition==="blocked"){const k=String(e.requirementId||"(unnamed)");if(!why.has(k))why.set(k,new Set());why.get(k).add(String(e.detail||e.reason||"no reason recorded").replace(/\s+/g," ").slice(0,300))}}for(const id of fs.readFileSync(0,"utf8").split("\n").filter(Boolean)){console.log("      "+id);for(const w of why.get(id)||[])console.log("        why: "+w)}' "$LEDGER"
+    fail=1
+  fi
   if [ -n "$STALE_BLOCKED" ]; then echo "  ✗ STALE known-blocked entry — the requirement is no longer blocked; delete its line from $BLOCKED_LIST:"; printf '%s\n' "$STALE_BLOCKED" | sed 's/^/      /'; fail=1; fi
 fi
 if [ "$fail" -eq 0 ]; then echo "  ✓ conformance@major2: red set == known-red list ($(printf '%s\n' "$RED" | grep -c .) admitted), blocked set == known-blocked list ($(printf '%s\n' "$BLOCKED" | grep -c .) admitted), $PASS pass"; fi

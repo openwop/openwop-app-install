@@ -143,6 +143,31 @@ describe('ADR 1182 DOC-7 — collection schemas at the write seam', () => {
     expect(await c.get('fine')).toEqual({ id: 'fine', tenantId: 't1', count: 1 });
   });
 
+  it('3b. ADR 1222 D7: a discriminated, composite reference is shape-checked at write, with no read', async () => {
+    process.env.OPENWOP_HOSTEXT_SCHEMA_MODE = 'enforce';
+    const ns = 'test:ref-shape';
+    declareCollection(ns, {
+      owner: 'test', description: 'a reference-shape test store', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 1 },
+      references: [
+        { field: 'resourceId', target: 'test:a', onDelete: 'cascade', when: { field: 'resourceType', in: ['a'] }, idBefore: '#' },
+        { field: 'resourceId', target: 'test:b', onDelete: 'cascade', when: { field: 'resourceType', in: ['b'] } },
+      ],
+    });
+    type Ref = { id: string; tenantId: string; resourceType: unknown; resourceId: string };
+    const c = new DurableCollection<Ref>(ns, (r) => r.id, undefined, (r) => r.tenantId);
+    const reads = vi.spyOn(storage, 'kvGet');
+    await c.put({ id: 'ok1', tenantId: 't1', resourceType: 'a', resourceId: 'x#anchor' });
+    await c.put({ id: 'ok2', tenantId: 't1', resourceType: 'b', resourceId: '#is-a-b-id' }); // `idBefore` is the a-type's rule only
+    expect(reads.mock.calls.filter(([k]) => !String(k).startsWith(`hostext:${ns}:`) && !String(k).startsWith('hostextidx:'))).toEqual([]);
+    await expect(c.put({ id: 'bad1', tenantId: 't1', resourceType: 'a', resourceId: '#anchor-only' })).rejects.toMatchObject({ code: 'hostext_value_schema_invalid', path: '/resourceId', keyword: 'reference-id' });
+    await expect(c.put({ id: 'bad2', tenantId: 't1', resourceType: 7, resourceId: 'x' })).rejects.toMatchObject({ path: '/resourceType', keyword: 'reference-when' });
+    expect(await storage.kvGet(`hostext:${ns}:bad1`)).toBeNull();
+    expect(() => declareCollection('test:ref-bad', {
+      owner: 'test', description: 'x', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 1 },
+      references: [{ field: 'f', target: 'test:a', onDelete: 'cascade', when: { field: 'k', in: [] } }],
+    })).toThrow(/when with no field or no values/);
+  });
+
   it('4. a read never fails on a schema: a stored mismatch is counted and returned', async () => {
     process.env.OPENWOP_HOSTEXT_SCHEMA_MODE = 'enforce'; // even in enforce, reads only observe
     const logs = captureLogs();

@@ -20,6 +20,7 @@
  */
 
 import type { PlanExemptScope } from './operatorPlanExemption.js';
+import type { DeciderIdentity } from './approvalIdentity.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { DurableCollection } from './hostExtPersistence.js';
 import { declareCollection } from './dataCatalog.js';
@@ -311,7 +312,13 @@ export interface PendingApproval {
    *  inbox + CAS resolve (ADR 0025 §4 "no new approval store"). */
   orgId?: string;
   pageId?: string;
+  /** For a release, the release's name. */
   pageTitle?: string;
+  /** ADR 1366 D5 — `content-publish` only: this review is about a whole site release, not
+   *  one page. `contentHash` is what the reviewer agrees to; `pageId` is absent. */
+  contentSubject?: 'release';
+  releaseId?: string;
+  contentHash?: string;
   /** UX_UPGRADE-content R2 (CMS2-M1) — the page's `version` AT SUBMIT TIME, so
    *  the decide path can refuse to publish content the reviewer never saw. The
    *  row froze only the TITLE, while `transitionPage('approve')` re-checked
@@ -565,7 +572,28 @@ export interface ApprovalPolicy {
   clientApprover?: true;
 }
 
-const approvals = new DurableCollection<PendingApproval>('approval', (a) => a.approvalId);
+/**
+ * COS-1 for approvals (the `assistant:commitment` collision, `isCommitmentRow`).
+ * `DurableCollection` keys rows `hostext:<namespace>:<id>` and `list()` is a
+ * prefix scan, so `approval` is a STRICT PREFIX of `approval:by-tenant-status`
+ * and `approval:sla-row`, and `approvals.list()` returned both collections'
+ * rows too: `{ixId, approvalId}` and `{key, tenantId, approvalId, firedRungs}`.
+ * `backfillApprovalIndexes()` ran on that at every boot and wrote index rows
+ * `undefined:undefined:<id>` and `<tenant>:undefined:<id>` (pruned there now).
+ * A row with no `approvalId`, `tenantId` and `status` is not an approval, so
+ * `list()` skips it. ADR 1180 D6 (`list()` by `ns`) is the structural cure.
+ */
+export function isApprovalRow(parsed: unknown): PendingApproval | null {
+  if (!parsed || typeof parsed !== 'object') return null;
+  const row = parsed as Partial<PendingApproval>;
+  return typeof row.approvalId === 'string' && row.approvalId.length > 0
+    && typeof row.tenantId === 'string' && row.tenantId.length > 0
+    && typeof row.status === 'string'
+    ? (parsed as PendingApproval)
+    : null;
+}
+
+const approvals = new DurableCollection<PendingApproval>('approval', (a) => a.approvalId, isApprovalRow);
 declareCollection('approval', { // ADR 1169 P2
   owner: 'host', description: 'An approval request of a tenant: kind, proposing agent or action, the proposal text, approver policy, submitters, status, decision, deciding user and note, and the kind-specific payload (visitor-captured contact details, collaborator proposals, permission prompts and others)', tenantKey: 'field', pii: ['proposal', 'note', 'decidedBy', 'submitters', 'submitterCauses', 'policy', 'anonSurfaceWrite', 'collabProposal', 'claudeCodePermission'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'pending rows are kept until decided; the newest 100 resolved rows per tenant, plus the newest review of up to 500 pages, are kept and older resolved rows deleted; pending anonymous-visitor holds are purged by the confidential-pii retention window' },
 });
@@ -601,7 +629,27 @@ async function indexApproval(a: PendingApproval, prevStatus?: ApprovalStatus): P
 export async function backfillApprovalIndexes(): Promise<number> {
   const all = await approvals.list();
   for (const a of all) await indexApproval(a);
+  await pruneCollisionIndexRows();
   return all.length;
+}
+
+/** Delete the index rows earlier boots wrote from the collision `isApprovalRow`
+ *  closes: their status segment is the literal `undefined`, which no
+ *  `ApprovalStatus` is, so no listing ever read them and nothing else is
+ *  touched. Returns the count deleted. */
+async function pruneCollisionIndexRows(): Promise<number> {
+  let deleted = 0;
+  // A system sweep, so it pages (ADR 1180 DOC-5) instead of one `list()`.
+  let afterId: string | undefined;
+  for (;;) {
+    const page = await approvalsByTenantStatus.listByPrefixPage('', { ...(afterId !== undefined ? { afterId } : {}), limit: 500 });
+    for (const r of page.items) {
+      if (typeof r.approvalId !== 'string' || !r.ixId.endsWith(`:undefined:${r.approvalId}`)) continue;
+      if (await approvalsByTenantStatus.delete(r.ixId)) deleted++;
+    }
+    if (page.lastId === undefined) return deleted;
+    afterId = page.lastId;
+  }
 }
 
 function nowIso(): string {
@@ -941,7 +989,7 @@ export function registerApprovalRedactor(kind: string, redactor: ApprovalKindRed
 // or vote records. Direct feature-route paths (e.g. complete-publication) keep
 // their own gates; this covers the generic lane those gates never see.
 
-/** Throws OpenwopError (403) when `decidedBy` may not decide this approval.
+/** Throws OpenwopError (403) when `decider` may not decide this approval.
  *
  *  `opts.isOperator` carries the request-level wildcard-operator / superadmin
  *  escape (`isSuperadmin(req)` — env API key, admin tooling, the conformance
@@ -952,12 +1000,13 @@ export function registerApprovalRedactor(kind: string, redactor: ApprovalKindRed
  *  the assistant's new gate 403'd the bearer-authed admin lane). */
 export type ApprovalEligibilityCheck = (
   tenantId: string,
-  decidedBy: string | undefined,
+  /** ADR 1355 — `ref` and `grantIds` for eligibility; `isSamePerson` to refuse. */
+  decider: DeciderIdentity | undefined,
   approval: PendingApproval,
-  /** `spellings` (ADR 0878): every spelling of the decider, for a kind whose check is
-   *  a membership lookup — one human can be keyed two ways (`callerSubjectSpellings`). */
   opts?: {
-    isOperator?: boolean; isPersonalOwner?: boolean; spellings?: string[];
+    isOperator?: boolean; isPersonalOwner?: boolean;
+    /** ADR 0198 / ADR 1355 — the principal a delegate says they act for. */
+    actedFor?: string;
     /** ADR 1024 D3.4 — which decision is being made. A check that treats approve and
      *  reject differently (separation of duties binds approve only; a submitter may
      *  withdraw) reads it. Both decide lanes pass it; absent means a caller that
@@ -978,11 +1027,11 @@ const ownerDecidedKinds = new Set<string>();
  *
  *  `decidesAuthority` (ADR 0910 D11 correction) — the owner declares that its
  *  check states WHO may decide, fully, and refuses an absent or ineligible
- *  decider. The `/reviews` approval arm then skips the membership half of its
- *  `approvals:respond` floor for this kind (the key-lane half always runs), so
- *  `/reviews` decides it exactly as `/approvals/:id/claim` does. Opt in only
- *  when the check would be safe as the ONLY gate; a kind without the flag keeps
- *  the floor. */
+ *  decider. Both decide routes then leave the decision to it: the membership half
+ *  of their `approvals:respond` ask stands aside and the key half always runs.
+ *  `approvalDecideScope.ts` already says this for the kinds its table marks
+ *  `'owner'`; the flag is for a kind it lists with a scope. Opt in only when the
+ *  check would be safe as the ONLY gate. */
 export function registerApprovalEligibility(kind: string, check: ApprovalEligibilityCheck, opts?: { decidesAuthority?: true }): void {
   eligibilityChecks.set(kind, check);
   if (opts?.decidesAuthority) ownerDecidedKinds.add(kind);
@@ -998,12 +1047,12 @@ export function approvalKindOwnsDecideAuthority(kind: string | undefined): boole
  *  — their authorization lives in their own dispatch handlers/routes). */
 export async function assertApprovalEligibility(
   tenantId: string,
-  decidedBy: string | undefined,
+  decider: DeciderIdentity | undefined,
   approval: PendingApproval,
-  opts?: { isOperator?: boolean; isPersonalOwner?: boolean; spellings?: string[]; outcome?: 'approved' | 'rejected'; humanSession?: boolean },
+  opts?: { isOperator?: boolean; isPersonalOwner?: boolean; actedFor?: string; outcome?: 'approved' | 'rejected'; humanSession?: boolean },
 ): Promise<void> {
   const check = approval.kind ? eligibilityChecks.get(approval.kind) : undefined;
-  if (check) await check(tenantId, decidedBy, approval, opts);
+  if (check) await check(tenantId, decider, approval, opts);
 }
 
 /** APPR-5 — the kinds that currently have a registered redactor. The
@@ -1567,7 +1616,12 @@ export async function createWarehouseLoadApproval(input: {
 export async function createContentApproval(input: {
   tenantId: string;
   orgId: string;
-  pageId: string;
+  /** Absent on a release review. */
+  pageId?: string;
+  /** ADR 1366 — see `PendingApproval.contentSubject`. */
+  contentSubject?: 'release';
+  releaseId?: string;
+  contentHash?: string;
   pageTitle: string;
   proposal: string;
   /** The page's `version` at submit time — what the reviewer is agreeing to. */
@@ -1629,7 +1683,8 @@ export async function createContentApprovalOnce(
     workflowId: '',
     kind: 'content-publish',
     orgId: input.orgId,
-    pageId: input.pageId,
+    ...(input.pageId !== undefined ? { pageId: input.pageId } : {}),
+    ...(input.contentSubject ? { contentSubject: input.contentSubject, releaseId: input.releaseId, contentHash: input.contentHash } : {}),
     pageTitle: input.pageTitle,
     ...(input.pageVersion !== undefined ? { pageVersion: input.pageVersion } : {}),
     ...(input.aiDraftedLocales && input.aiDraftedLocales.length > 0 ? { aiDraftedLocales: input.aiDraftedLocales } : {}),
@@ -1674,7 +1729,7 @@ export type ContentApprovalHandler = (
   outcome: 'approved' | 'rejected',
   /** `isSuperadmin`: computed at the HTTP boundary (`decidedBySuperadmin`). The
    *  handler honours it ONLY for the reserved system-site org (MyndHyve B2). */
-  opts: { decidedByUserId?: string; note?: string; isSuperadmin?: boolean; exemption?: PlanExemptScope },
+  opts: { decider: DeciderIdentity | undefined; note?: string; isSuperadmin?: boolean; exemption?: PlanExemptScope },
 ) => Promise<{ approval: PendingApproval; changed: boolean } | null>;
 
 let contentApprovalHandler: ContentApprovalHandler | null = null;
@@ -1764,7 +1819,7 @@ export type EmailSendApprovalHandler = (
   tenantId: string,
   approvalId: string,
   outcome: 'approved' | 'rejected',
-  opts: { decidedByUserId?: string; note?: string; expectedContentHash?: string },
+  opts: { decider: DeciderIdentity | undefined; note?: string; expectedContentHash?: string },
 ) => Promise<{ approval: PendingApproval; changed: boolean } | null>;
 let emailSendApprovalHandler: EmailSendApprovalHandler | null = null;
 export function registerEmailSendApprovalHandler(fn: EmailSendApprovalHandler): void { emailSendApprovalHandler = fn; }
@@ -2150,7 +2205,7 @@ export type StrategyActivationApprovalHandler = (
   tenantId: string,
   approvalId: string,
   outcome: 'approved' | 'rejected',
-  opts: { decidedByUserId?: string; note?: string },
+  opts: { decider: DeciderIdentity | undefined; note?: string },
 ) => Promise<{ approval: PendingApproval; changed: boolean } | null>;
 
 let strategyActivationApprovalHandler: StrategyActivationApprovalHandler | null = null;
@@ -2241,7 +2296,7 @@ export type PlaybookRolloutApprovalHandler = (
   tenantId: string,
   approvalId: string,
   outcome: 'approved' | 'rejected',
-  opts: { decidedByUserId?: string; note?: string },
+  opts: { decider: DeciderIdentity | undefined; note?: string },
 ) => Promise<{ approval: PendingApproval; changed: boolean } | null>;
 
 let playbookRolloutApprovalHandler: PlaybookRolloutApprovalHandler | null = null;
@@ -2498,7 +2553,7 @@ export type EnvironmentPromotionApprovalHandler = (
   tenantId: string,
   approvalId: string,
   outcome: 'approved' | 'rejected',
-  opts: { decidedByUserId?: string; note?: string },
+  opts: { decider: DeciderIdentity | undefined; note?: string },
 ) => Promise<{ approval: PendingApproval; changed: boolean } | null>;
 
 let environmentPromotionApprovalHandler: EnvironmentPromotionApprovalHandler | null = null;
@@ -2711,7 +2766,7 @@ export async function repointCommissionStatementApprovals(tenantId: string, from
 }
 
 export type CommissionStatementApprovalHandler = (
-  tenantId: string, approvalId: string, outcome: 'approved' | 'rejected', opts: { decidedByUserId?: string; note?: string },
+  tenantId: string, approvalId: string, outcome: 'approved' | 'rejected', opts: { decider: DeciderIdentity | undefined; decidedByUserId?: string; note?: string },
 ) => Promise<{ approval: PendingApproval; changed: boolean } | null>;
 let commissionStatementApprovalHandler: CommissionStatementApprovalHandler | null = null;
 export function registerCommissionStatementApprovalHandler(fn: CommissionStatementApprovalHandler): void { commissionStatementApprovalHandler = fn; }
@@ -2917,6 +2972,25 @@ export async function setApprovalProposal(approvalId: string, proposal: string):
   });
 }
 
+/** Record another requester on a PENDING ad-spend approval that a repeat ask reuses:
+ *  a union, never a replacement, so the separation-of-duties check sees everyone who
+ *  asked. Same lock and CAS as `setApprovalProposal`; a lost CAS is retried, then
+ *  thrown, never dropped. A resolved row is left alone. */
+export async function addCampaignSpendRequesters(approvalId: string, add: { submitters?: string[]; submitterCauses?: string[] }): Promise<void> {
+  await withApprovalLock(approvalId, async () => {
+    for (let i = 0; i < 5; i++) {
+      const cur = await approvals.get(approvalId);
+      if (!cur || cur.kind !== 'campaign-spend' || cur.status !== 'pending') return;
+      const submitters = [...new Set([...(cur.submitters ?? []), ...(add.submitters ?? [])])];
+      const submitterCauses = [...new Set([...(cur.submitterCauses ?? []), ...(add.submitterCauses ?? [])])];
+      if (submitters.length === (cur.submitters?.length ?? 0) && submitterCauses.length === (cur.submitterCauses?.length ?? 0)) return;
+      const next: PendingApproval = { ...cur, ...(submitters.length ? { submitters } : {}), ...(submitterCauses.length ? { submitterCauses } : {}) };
+      if (await approvals.compareAndSwap(cur, next)) { await indexApproval(next, cur.status); return; }
+    }
+    throw new OpenwopError('conflict', 'The approval changed while the request was recorded. Try again.', 409, { approvalId });
+  });
+}
+
 /** Resolve an approval (claim → approved, reject → rejected). The `pending`
  *  guard is the lock: `changed` is true only for the call that performed the
  *  pending→resolved transition, so a caller can gate a side effect on it (e.g.
@@ -3060,6 +3134,13 @@ export async function rejectPendingApprovalForPage(
   );
   for (const a of pending) {
     await resolveApproval(a.approvalId, { status: 'rejected', note, ...(superseded ? { chainOutcome: 'superseded' as const } : {}) });
+  }
+}
+
+/** ADR 1366 — close the pending review of a release that was sent back or deleted. */
+export async function rejectPendingApprovalForRelease(tenantId: string, releaseId: string, note: string): Promise<void> {
+  for (const a of (await listApprovals(tenantId, 'pending')).filter((x) => x.kind === 'content-publish' && x.releaseId === releaseId)) {
+    await resolveApproval(a.approvalId, { status: 'rejected', note, chainOutcome: 'superseded' });
   }
 }
 
@@ -3227,6 +3308,27 @@ export async function deleteResolvedContentApprovalsForPage(tenantId: string, pa
     removed += 1;
   }
   return removed;
+}
+
+export const isReleaseReview = (row: unknown): boolean => {
+  const a = row as Partial<PendingApproval> | null;
+  return a?.kind === 'content-publish' && a.contentSubject === 'release';
+};
+/** From the stored rows: the status index can miss one, or name one twice. */
+const releaseReviewsOf = async (tenantId: string, orgId: string): Promise<PendingApproval[]> =>
+  (await approvals.listForOrg(orgId)).filter((a) => a.tenantId === tenantId && isReleaseReview(a));
+/** ADR 1366 — a deleted organisation keeps no release reviews. An open one is closed first, so
+ *  the governance chain says what became of it. */
+export async function deleteReleaseApprovalsForOrg(tenantId: string, orgId: string): Promise<number> {
+  for (const a of await releaseReviewsOf(tenantId, orgId)) {
+    if (a.status === 'pending') await resolveApproval(a.approvalId, { status: 'rejected', note: 'The organization was deleted.', chainOutcome: 'superseded' });
+  }
+  const rows = await releaseReviewsOf(tenantId, orgId);
+  for (const a of rows) {
+    await approvals.delete(a.approvalId);
+    for (const st of ['pending', 'approved', 'rejected'] as const) await approvalsByTenantStatus.delete(approvalIxId(tenantId, st, a.approvalId));
+  }
+  return rows.length;
 }
 
 /** Test-only: drop all approvals. */

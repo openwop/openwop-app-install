@@ -17,6 +17,7 @@ import { registerCampaignIntelAgentTools } from './agentTools.js';
 import { registerCampaignIntelErasure } from './erasure.js';
 import { registerCampaignIntelPreflightChecks } from './preflightChecks.js';
 import { registerCampaignIntelResultsSections } from './resultsSections.js';
+import { registerCampaignIntelContactTouches } from './contactTouches.js';
 import { capBlocksIncrease, checkLaunchAgainstCaps } from './spendCaps.js';
 import { setAdsCapChecker, setAdsCapIncreaseChecker, setAdsCampaignOwnershipChecker } from '../../host/adsAdapter.js';
 import { orgOwnsAdCampaign } from './adOwnership.js';
@@ -47,6 +48,8 @@ export const campaignIntelFeature: BackendFeature = {
     registerCampaignIntelResultsSections();
     // ADR 1246 D5 — the advisory spend-cap and tracking-tag launch checks.
     registerCampaignIntelPreflightChecks();
+    // ADR 1275 (CRM-03) — a contact's campaign touches, read by the crm contact route.
+    registerCampaignIntelContactTouches();
   },
   surface: { id: 'campaign-intel', build: buildCampaignIntelSurface, orgPolicy: CAMPAIGN_INTEL_SURFACE_POLICY },
   requiredPacks: [

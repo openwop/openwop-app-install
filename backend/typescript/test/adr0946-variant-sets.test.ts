@@ -9,6 +9,7 @@
  * - write v(N+1) with `put` instead of `putIfAbsent` → "two concurrent revisions: one wins";
  * - resolve media with `getAssetByIdForTenant` (no org) → "a member cannot reference another org's media";
  * - derive status without `version < headVersion` → "a member edit makes v2 and supersedes v1";
+ * - resolve a new pick with `getAsset`, or drop `kept` → "a new image must be one the person can open";
  * - skip the campaign-delete hook → "deleting the campaign deletes its sets";
  * - match a render without its asset → "resolves real render, verdict and product";
  * - tombstone from the discovery copy → the three "subject erasure" race cases.
@@ -25,6 +26,8 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { setKernel } from '../src/features/campaign-brief/briefService.js';
 import { createAsset, getAsset } from '../src/features/media/mediaService.js';
+import { addProjectMember, createProject, setProjectVisibility } from '../src/features/projects/projectsService.js';
+import { invalidatePrivateProjects } from '../src/host/runProjectAccess.js';
 import * as mediaStorage from '../src/features/media/mediaStorage.js';
 import { createProduct } from '../src/features/commerce/commerceService.js';
 import { createBrief as createCreativeBrief } from '../src/features/creative-briefs/creativeBriefsService.js';
@@ -37,7 +40,8 @@ import { hostExtStorage } from '../src/host/hostExtPersistence.js';
 import {
   createVariantSet, deleteVariantSetsForCampaign, eraseVariantSetAuthor, reviseVariantSet, variantSetHash, listVariantSets, listVariantSetVersions,
 } from '../src/features/campaign-orchestration/variants/variantSetService.js';
-import { eraseCampaignVariantSetSubject } from '../src/features/campaign-orchestration/variants/erasure.js';
+import { eraseCampaignVariantSetSubject, exportCampaignVariantSetSubject } from '../src/features/campaign-orchestration/variants/erasure.js';
+import { __loseNextReportSwaps, importReportFor, recordImportReport } from '../src/features/campaign-orchestration/adUploadReports.js';
 import { ERASED_USER_REF } from '../src/host/subjectErasureRedaction.js';
 import type { Concept, VariantMember, VariantSet } from '../src/features/campaign-orchestration/variants/types.js';
 import type { CampaignBrief } from '../src/features/campaign-brief/types.js';
@@ -97,8 +101,8 @@ async function setup(): Promise<{ owner: Client; tenantId: string; orgId: string
   const orgId = await newOrg(owner);
   return { owner, tenantId, orgId, campaign: await campaignIn(owner, tenantId, orgId), userId: login.body.user.userId };
 }
-async function image(tenantId: string, orgId: string, hash = 'a'.repeat(64)): Promise<string> {
-  const a = await createAsset({ tenantId, orgId, name: 'hero.png', contentType: 'image/png', sizeBytes: 10, storageRef: `ref-${n++}`, serveToken: `tok-${n++}`, uploadedBy: 'u', contentHash: hash });
+async function image(tenantId: string, orgId: string, hash = 'a'.repeat(64), project?: string): Promise<string> {
+  const a = await createAsset({ tenantId, orgId, name: 'hero.png', contentType: 'image/png', sizeBytes: 10, storageRef: `ref-${n++}`, serveToken: `tok-${n++}`, uploadedBy: 'u', contentHash: hash, ...(project ? { ownerSubject: { kind: 'project', id: project } } : {}) });
   return a.assetId;
 }
 
@@ -266,6 +270,34 @@ describe('ADR 0946 P0 — VariantSet routes', () => {
     });
     expect(r.status).toBe(400);
     expect(r.body.details?.reason).toBe('variant_ref_not_found');
+  });
+
+  // ADR 1211 D5.1
+  it('a new image must be one the person can open; an image the set already holds is kept', async () => {
+    const { owner, tenantId, orgId, campaign, userId } = await setup();
+    const outsider = client();
+    const login = await outsider.call<{ user: { userId: string } }>('POST', '/host/openwop-app/test/login', { email: uniqEmail(), tenantId });
+    expect((await owner.call('POST', `/host/openwop-app/test/orgs/${orgId}/members`, { displayName: 'Editor', subject: login.body.user.userId, roles: ['editor'] })).status).toBe(201);
+    const { id: project } = await createProject(tenantId, orgId, { name: 'Private launch' }, userId);
+    await addProjectMember(tenantId, project, `user:${userId}`, 'observer');
+    await setProjectVisibility(tenantId, project, 'private');
+    invalidatePrivateProjects(tenantId);
+    const [first, second] = [await image(tenantId, orgId, 'b'.repeat(64), project), await image(tenantId, orgId, 'c'.repeat(64), project)];
+    const member = (memberId: string, mediaAssetId: string) => ({ memberId, conceptId: 'c1', channel: 'meta.feed', kind: 'image', ref: { mediaAssetId } });
+    const create = (who: Client, id: string): Promise<Res<SetRes>> => who.call<SetRes>('POST', path(campaign.id), { concepts: CONCEPTS, members: [member('m2', id)] });
+
+    const refused = await create(outsider, first);
+    expect(refused).toMatchObject({ status: 400, body: { details: { reason: 'variant_ref_not_found' } } });
+    expect(refused.body.message, 'one answer for hidden and missing').toBe((await create(outsider, 'masset:none')).body.message);
+    const made = await create(owner, first);
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+
+    const revise = (who: Client, baseVersion: number, members: unknown[]): Promise<Res<SetRes>> =>
+      who.call<SetRes>('PUT', path(campaign.id, `/${made.body.variantSet.setId}`), { baseVersion, concepts: CONCEPTS, members });
+    const saved = await revise(outsider, 1, [copyMember('New headline'), member('m2', first)]);
+    expect(saved.status, JSON.stringify(saved.body)).toBe(201);
+    expect((await revise(outsider, 2, [member('m2', first), member('m3', second)])).status).toBe(400);
+    expect((await revise(owner, 2, [member('m2', first), member('m3', second)])).status).toBe(201);
   });
 
   it('resolves email and landing refs in the campaign\'s org and hashes their content', async () => {
@@ -551,5 +583,27 @@ describe('ADR 0946 P0 — subject erasure', () => {
     expect((await eraseCampaignVariantSetSubject(tenantId, userId)).rowsTouched).toBe(2);
     expect((await getCampaign(tenantId, campaign.id))?.createdBy).toBe(ERASED_USER_REF);
     expect((await listCampaignVersions(tenantId, campaign.id)).map((v) => v.actor)).toEqual([ERASED_USER_REF]);
+  });
+
+  it('ADR 1310 D8: an "it imported" report keeps its row; only the erased reporter is redacted; their export lists it until then', async () => {
+    const { tenantId } = await setup();
+    await recordImportReport(tenantId, 'meta', 'user:reporter', new Date('2031-01-02T03:04:05.000Z'));
+    await recordImportReport(tenantId, 'google', 'user:someone-else');
+    expect((await exportCampaignVariantSetSubject(tenantId, 'user:reporter')).adUploadImportsReported).toEqual([{ platform: 'meta', reportedAt: '2031-01-02T03:04:05.000Z' }]);
+    expect((await eraseCampaignVariantSetSubject(tenantId, 'user:reporter')).rowsTouched).toBe(1);
+    expect(await importReportFor(tenantId, 'meta')).toMatchObject({ reportedBy: ERASED_USER_REF, reportedAt: '2031-01-02T03:04:05.000Z' });
+    expect((await importReportFor(tenantId, 'google'))?.reportedBy).toBe('user:someone-else');
+    expect((await exportCampaignVariantSetSubject(tenantId, 'user:reporter')).adUploadImportsReported).toBeUndefined();
+  });
+
+  it('ADR 1310 D8: a report row that cannot be erased fails the erasure; it is never reported as done', async () => {
+    const { tenantId } = await setup();
+    await recordImportReport(tenantId, 'linkedin', 'user:stuck');
+    __loseNextReportSwaps(5);
+    await expect(eraseCampaignVariantSetSubject(tenantId, 'user:stuck')).rejects.toMatchObject({ name: 'SubjectEraserRowError' });
+    expect((await importReportFor(tenantId, 'linkedin'))?.reportedBy).toBe('user:stuck');
+    // Retried, it completes.
+    expect((await eraseCampaignVariantSetSubject(tenantId, 'user:stuck')).rowsTouched).toBe(1);
+    expect((await importReportFor(tenantId, 'linkedin'))?.reportedBy).toBe(ERASED_USER_REF);
   });
 });

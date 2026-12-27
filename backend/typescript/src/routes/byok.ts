@@ -47,6 +47,9 @@ import { lookupCredentialRefConsumers, type ConsumerLookup } from '../host/crede
 import { createLogger } from '../observability/logger.js';
 import { requireByokManage } from '../features/featureRoute.js';
 import { systemOwnedRefOwner } from '../byok/refNamespaces.js';
+import { listOrgKeyNames, ORG_KEY_NAME, removeAllOrgKeys, removeOrgKey, setOrgKey } from '../byok/orgKeys.js';
+import { getOrg, onOrgDeleted } from '../host/accessControlService.js';
+import { callerOrgAccess } from '../host/actingAccess.js';
 import { appendAudit } from '../host/auditChainService.js';
 import { managedAnonSignInRequired } from '../host/deployPosture.js';
 import { getHeadlessAiDefault, setHeadlessAiDefault, clearHeadlessAiDefault } from '../host/headlessAi.js';
@@ -125,7 +128,33 @@ export function listCallerSecretRefs(req: import('express').Request): Promise<re
   return listSecretRefs(scopeFromReq(req));
 }
 
+/**
+ * ADR 1375 — the caller's access to an org's own keys. Not found (never "forbidden") when the org is not in the
+ * caller's tenant or the caller is not in the org, so the routes do not say which orgs exist. A write needs
+ * `host:byok:manage` in that org: the same right the Keys page needs tenant-wide (ADR 0711), held by built-in
+ * admin and owner only.
+ */
+async function orgKeyAccess(req: import('express').Request, write: boolean): Promise<{ tenantId: string; orgId: string; actorId?: string }> {
+  const tenantId = req.tenantId;
+  const orgId = req.params.orgId ?? '';
+  const missing = new OpenwopError('not_found', 'No such organization.', 404, {});
+  if (!tenantId) throw new OpenwopError('forbidden', "An organization's keys are managed from a signed-in workspace.", 403, {});
+  const org = orgId ? await getOrg(orgId) : null;
+  if (!org || org.tenantId !== tenantId) throw missing;
+  const access = await callerOrgAccess(req, orgId);
+  if (access.basis === 'none') throw missing;
+  if (write && !access.scopes.includes('host:byok:manage')) {
+    throw new OpenwopError('forbidden', "Only an admin or owner of this organization can change its keys.", 403, { code: 'byok_manage_required' });
+  }
+  const actorId = req.principal?.principalId;
+  return { tenantId, orgId, ...(actorId ? { actorId } : {}) };
+}
+
 export function registerByokRoutes(app: Express): void {
+  // ADR 1375 — a deleted org's own keys go with it (the tenant's erasure already removes every key in its store).
+  // ADR 1191: the org's keys are byok_secrets rows whose ref carries the org's hash (`org-key:<hash>:`), so the org
+  // link is in the row KEY.
+  onOrgDeleted('byok.org-keys', (d) => removeAllOrgKeys(d.tenantId, d.orgId), { collections: ['sql:byok_secrets'], keyedByOrg: true });
   app.get('/host/openwop-app/byok/secrets', async (req, res, next) => {
     try {
       res.json({ credentialRefs: await listCallerSecretRefs(req) });
@@ -269,6 +298,49 @@ export function registerByokRoutes(app: Express): void {
     if (!s) throw new OpenwopError('unauthenticated', 'Authentication required.', 401);
     return s;
   };
+
+  // ADR 1375 — an org's own keys. Names only on read; a value is never returned.
+  app.get('/host/openwop-app/orgs/:orgId/byok/secrets', async (req, res, next) => {
+    try {
+      const scope = await orgKeyAccess(req, false);
+      res.json({ credentialRefs: await listOrgKeyNames(scope.tenantId, scope.orgId) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/host/openwop-app/orgs/:orgId/byok/secrets', async (req, res, next) => {
+    try {
+      const scope = await orgKeyAccess(req, true);
+      const body = req.body as SetSecretRequest;
+      if (!body || typeof body !== 'object') throw new OpenwopError('validation_error', 'Request body MUST be a JSON object.', 400);
+      if (typeof body.credentialRef !== 'string' || !ORG_KEY_NAME.test(body.credentialRef)) {
+        throw new OpenwopError('validation_error', 'Field `credentialRef` MUST match [a-zA-Z0-9_.-:]{1,80}.', 400, { field: 'credentialRef' });
+      }
+      if (systemOwnedRefOwner(body.credentialRef) !== null) {
+        throw new OpenwopError('validation_error', `\`${body.credentialRef}\` names a managed namespace; name the key after its provider (for example \`google\`).`, 400, { field: 'credentialRef' });
+      }
+      if (typeof body.value !== 'string' || body.value.length === 0) {
+        throw new OpenwopError('validation_error', 'Field `value` MUST be a non-empty string.', 400, { field: 'value' });
+      }
+      await setOrgKey(scope, body.credentialRef, body.value);
+      res.status(201).json({ credentialRef: body.credentialRef, masked: maskInline(body.value), createdAt: new Date().toISOString() });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/host/openwop-app/orgs/:orgId/byok/secrets/:credentialRef', async (req, res, next) => {
+    try {
+      const scope = await orgKeyAccess(req, true);
+      const name = req.params.credentialRef ?? '';
+      if (!ORG_KEY_NAME.test(name)) throw new OpenwopError('validation_error', 'Invalid credentialRef.', 400, { credentialRef: name });
+      if (!(await removeOrgKey(scope, name))) throw new OpenwopError('not_found', 'This organization has no key by that name.', 404, { credentialRef: name });
+      res.status(204).end();
+    } catch (err) {
+      next(err);
+    }
+  });
 
   app.get('/host/openwop-app/byok/ai-default', async (req, res, next) => {
     try {

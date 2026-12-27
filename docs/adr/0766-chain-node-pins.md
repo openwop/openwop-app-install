@@ -139,6 +139,24 @@ MEASURED on `origin/main` (2026-09-28):
       > reportable, not fatal, and a refusal at run start would strand every
       > in-flight definition on the next node-pack bump. Residual: only modules
       > already loaded are compared, because a pack node resolves lazily.
+      >
+      > **CORRECTED 2026-12-22 (`KB2WF-6`): the check compared the wrong version.**
+      > A pin names the NODE's version, but the loader registers each module with its
+      > PACK's version, and the check compared the two. Of 354 feature-node pins in
+      > the in-tree chains, all 354 equal their node's own version and only 11 equal
+      > the pack's, so nearly every pack-node run was recorded as a mismatch. The
+      > loader now also records `NodeModule.nodeVersion`, and the check compares the
+      > pin with that. A module without one (a host built-in, or a manifest entry
+      > with no version) is compared by `version`, as before. `version` keeps its
+      > meaning, and the warning still fires for any real difference. The node catalog
+      > reads the same field for a loaded node whose pack was tombstoned, so the
+      > template pin check (D3) does not report it falsely either.
+      >
+      > **`nodePinMismatches` on a run made before this fix is unreliable.** Stored
+      > runs are not rewritten, and a fork copies its parent's record, so a new fork
+      > of an old run can still carry a false one. A run made before the fix with no
+      > record is not proof of a match either: a pin equal to the pack's version
+      > looked honoured.
 - [x] Delete the v1 chain route and `unpinnedChainPackAllowlist.ts` when P3 empties
       the ratchet (D5).
       > **Resolved (grade-code C-13): KEEP the waiver seam, empty.** The ratchet is

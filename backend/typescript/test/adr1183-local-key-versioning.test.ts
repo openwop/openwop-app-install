@@ -16,14 +16,17 @@
  * opens on any row other than the one it was written for (12); a blocked row
  * hides later blocked rows or stops the walk (13); a cross-row legacy v1 copy
  * (two rows sharing `iv` and `ct`) is sealed to the row it sits in (13c —
- * witness: pass an empty `duplicates` set to `rewrapRow`; both copies become v2).
+ * witness: pass an empty `duplicates` set to `rewrapRow`; both copies become v2);
+ * a database backed up before the rotation stops opening with key 2 + key 1 as
+ * previous, or opens without key 1 (3c, the ADR 1218 D5 local-key drill steps 2, 6, 7).
  *
  * 13c NOT RUN when written (ADR 1190 review on #6419): the shared heavy slot was
  * held by a peer's merge train. It is the intended probe, not a recorded result.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createCipheriv, randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import pg from 'pg';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Storage } from '../src/storage/storage.js';
@@ -197,6 +200,96 @@ describe('ADR 1183 — rotation end to end', () => {
     expect(await resolver.resolveSecret('c')).toBe('plain-c');
     expect((await oauth.getHostOAuthClient('google'))?.clientSecret).toBe('oauth-plain');
   });
+
+  // The drill, once per backend: SQLite always; real Postgres when the ADR 1200
+  // lane gives a DSN (a CREATE DATABASE … TEMPLATE copy is the backup there).
+  async function keyRotationDrill(backend: {
+    open: (which: 'live' | 'backup') => Promise<Storage>;
+    snapshot: () => Promise<void>;
+  }): Promise<void> {
+    const use = async (which: 'live' | 'backup'): Promise<void> => {
+      await storage.close();
+      storage = await backend.open(which);
+      initHostExtPersistence(storage);
+    };
+    await use('live');
+
+    // Step 1: every kind of row the rotation must carry, under key 1.
+    boot({ key: K1, id: '1' });
+    await resolver.setSecret('a', 'plain-a');
+    await resolver.setSecret('b', 'plain-b', { tenantId: 'demo' });
+    await storage.upsertEncryptedSecret('c', legacyV1('plain-c', K1), new Date().toISOString());
+    await oauth.setHostOAuthClient({ provider: 'google', clientId: 'cid', clientSecret: 'oauth-plain' });
+    const readsAll = async (): Promise<void> => {
+      expect(await resolver.resolveSecret('a')).toBe('plain-a');
+      expect(await resolver.resolveSecret('b', { tenantId: 'demo' })).toBe('plain-b');
+      expect(await resolver.resolveSecret('c')).toBe('plain-c');
+      expect((await oauth.getHostOAuthClient('google'))?.clientSecret).toBe('oauth-plain');
+    };
+
+    // Step 2: the before-rotation backup (taken with the live store closed).
+    await storage.close();
+    await backend.snapshot();
+    storage = await backend.open('live');
+    initHostExtPersistence(storage);
+
+    // Steps 3-5: rotate to key 2, re-wrap to done, retire key 1, read again.
+    boot({ key: K2, id: '2', previous: `1:${K1}` });
+    expect((await runJobToEnd()).outcome).toBe('done');
+    expect(await rewrap.countRowsNotUnderCurrentKey(storage)).toBe(0);
+    boot({ key: K2, id: '2' });
+    await readsAll();
+
+    // Step 6: the backup's rows are still under key 1, so it needs key 1 as previous.
+    await use('backup');
+    boot({ key: K2, id: '2', previous: `1:${K1}` });
+    await readsAll();
+
+    // Step 7: without key 1 every read of the backup fails typed and resolves to
+    // null, never to an empty string.
+    boot({ key: K2, id: '2' });
+    const record = JSON.parse((await storage.getEncryptedSecret('a'))!) as EncryptedRecord;
+    expect(() => enc.decrypt(record, resolver.getLocalKeyring(), enc.byokSecretsBinding('a'))).toThrow(
+      expect.objectContaining({ code: 'unknown_key_id', kid: '1' }),
+    );
+    expect(await resolver.resolveSecret('a')).toBeNull();
+    expect(await resolver.resolveSecret('b', { tenantId: 'demo' })).toBeNull();
+    expect(await resolver.resolveSecret('c')).toBeNull();
+    expect(await oauth.getHostOAuthClient('google')).toBeNull();
+    await storage.close();
+    storage = await openStorage('memory://');
+    initHostExtPersistence(storage);
+  }
+
+  it('3c. ADR 1218 D5 drill (SQLite file): a backup from before the rotation opens with key 2 + key 1 as previous, and never without key 1', async () => {
+    const path = { live: join(dir, 'live.db'), backup: join(dir, 'before-rotation.db') };
+    await keyRotationDrill({
+      open: (which) => openStorage(`sqlite://${path[which]}`),
+      snapshot: async () => { copyFileSync(path.live, path.backup); },
+    });
+  });
+
+  const PG_DSN = process.env.OPENWOP_PG_TEST_DSN;
+  it.skipIf(!PG_DSN)('3c-pg. the same drill on real Postgres (ADR 1200 lane; skipped without OPENWOP_PG_TEST_DSN)', async () => {
+    const stamp = `${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+    const name = { live: `krd_live_${stamp}`, backup: `krd_backup_${stamp}` };
+    const dsnFor = (db: string): string => { const u = new URL(PG_DSN!); u.pathname = `/${db}`; return u.toString(); };
+    const admin = async (sql: string): Promise<void> => {
+      const c = new pg.Client({ connectionString: PG_DSN });
+      await c.connect();
+      try { await c.query(sql); } finally { await c.end(); }
+    };
+    await admin(`CREATE DATABASE ${name.live}`);
+    try {
+      await keyRotationDrill({
+        open: (which) => openStorage(dsnFor(name[which])),
+        snapshot: () => admin(`CREATE DATABASE ${name.backup} TEMPLATE ${name.live}`),
+      });
+    } finally {
+      await admin(`DROP DATABASE IF EXISTS ${name.backup} WITH (FORCE)`);
+      await admin(`DROP DATABASE IF EXISTS ${name.live} WITH (FORCE)`);
+    }
+  }, 60_000);
 
   it('3b. with a single key the job is not registered: legacy v1 rows stay v1 (rollback-safe)', async () => {
     boot({ key: K1 });

@@ -18,6 +18,9 @@
  *   4. the feature is off → the not-enabled card (unchanged);
  *   5. race: a slow older read that fails AFTER a newer one succeeded does not put
  *      the warning back over the fresh list.
+ *   6. the brand summary shows voice, say/never phrases, channel rules and checks;
+ *   7. with several brands, the Brand picker chooses the summary's brand and what
+ *      its actions open.
  *
  * Sabotage-witnessed (w77): dropping the failure branch reds cases 1, 1b and 2, and
  * dropping its `announce` reds 1; skipping the orgs re-read reds 1c; never clearing
@@ -75,7 +78,7 @@ const STALE = /could not be refreshed\. Showing the last list that loaded/i;
 
 /** Delete the named brand through the real confirm dialog (it triggers a refresh). */
 async function deleteViaUi(name: string): Promise<void> {
-  const row = screen.getByText(name).closest('li')!;
+  const row = screen.getByRole('button', { name: new RegExp(`^${name}`) }).closest('li')!;
   fireEvent.click(within(row).getByRole('button', { name: 'Delete' }));
   const dialog = await screen.findByRole('dialog');
   fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
@@ -131,7 +134,7 @@ describe('UX-01 — the brand list read always ends somewhere a user can act', (
     listBrands.mockRejectedValueOnce(new Error('brands_500')).mockResolvedValueOnce([brand()]);
     render(<BrandPage />);
     fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
-    expect(await screen.findByText('Solstice')).toBeTruthy();
+    expect(await screen.findByRole('button', { name: /^Solstice/ })).toBeTruthy();
     expect(screen.queryByText(LOAD_FAILED)).toBeNull();
     expect(screen.queryByText(STALE)).toBeNull();
     expect(listBrands).toHaveBeenCalledTimes(2);
@@ -143,17 +146,17 @@ describe('UX-01 — the brand list read always ends somewhere a user can act', (
       .mockRejectedValueOnce(new Error('brands_500'))
       .mockResolvedValueOnce([brand({ id: 'b2', name: 'Aurora' })]);
     render(<BrandPage />);
-    await screen.findByText('Solstice');
+    await screen.findByRole('button', { name: /^Solstice/ });
     await deleteViaUi('Solstice');
     expect(await screen.findByText(STALE)).toBeTruthy();
     // The last good list is still on screen, not replaced by a failure card.
-    expect(screen.getByText('Solstice')).toBeTruthy();
-    expect(screen.getByText('Aurora')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^Solstice/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^Aurora/ })).toBeTruthy();
     expect(screen.queryByText(LOAD_FAILED)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-    await waitFor(() => expect(screen.queryByText('Solstice')).toBeNull());
+    await waitFor(() => expect(screen.queryByRole('button', { name: /^Solstice/ })).toBeNull());
     expect(screen.queryByText(STALE)).toBeNull();
-    expect(screen.getByText('Aurora')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^Aurora/ })).toBeTruthy();
   });
 
   it('4. a disabled feature still shows the not-enabled card', async () => {
@@ -173,14 +176,49 @@ describe('UX-01 — the brand list read always ends somewhere a user can act', (
       .mockImplementationOnce(() => new Promise<Brand[]>((_res, rej) => { rejectSlow = rej; })) // Retry: slow
       .mockResolvedValueOnce([brand({ id: 'b3', name: 'Cobalt' })]); // refresh after delete #2: fast
     render(<BrandPage />);
-    await screen.findByText('Solstice');
+    await screen.findByRole('button', { name: /^Solstice/ });
     await deleteViaUi('Solstice');
     fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
     await deleteViaUi('Aurora');
-    await waitFor(() => expect(screen.queryByText('Aurora')).toBeNull());
-    expect(screen.getByText('Cobalt')).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole('button', { name: /^Aurora/ })).toBeNull());
+    expect(screen.getByRole('button', { name: /^Cobalt/ })).toBeTruthy();
     await act(async () => { rejectSlow(new Error('late_500')); });
     expect(screen.queryByText(STALE)).toBeNull();
-    expect(screen.getByText('Cobalt')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^Cobalt/ })).toBeTruthy();
+  });
+});
+
+describe('the brand summary (the Campaign Studio "Brand" board, ADR 1267 look)', () => {
+  it('6. shows the brand\'s voice, what to say and never say, its channel rules and its checks', async () => {
+    listBrands.mockResolvedValue([brand({
+      voiceProfile: { voice: 'Plain and calm', formalityLevel: 2, guidelines: '', samplePhrases: ['planned visit'], avoidPhrases: ['hassle-free'], toneRegisters: [] },
+      keyPhrases: { approvedTaglines: [], bannedPhrases: ['best in class'], valuePropositions: [], productDescriptors: [] },
+      channelVoiceRules: [{ channel: 'email_sequence', tone: 'Personal', maxLength: 150, samplePhrases: [], avoidPhrases: ['emoji'] }],
+      governance: { lockLevel: 'full', allowedEditors: [], requireApproval: true, compliance: { blockPublish: 'critical' } },
+    })]);
+    render(<BrandPage />);
+    const summary = await screen.findByRole('region', { name: 'Solstice' });
+    expect(within(summary).getByText('Plain and calm')).toBeTruthy();
+    expect(within(summary).getByText('Say: planned visit')).toBeTruthy();
+    expect(within(summary).getByText('Never: hassle-free')).toBeTruthy();
+    expect(within(summary).getByText('Never: best in class')).toBeTruthy();
+    const rules = within(summary).getByRole('table');
+    expect(within(rules).getByRole('rowheader', { name: 'Email sequence' })).toBeTruthy();
+    expect(within(rules).getByText('Up to 150 characters')).toBeTruthy();
+    expect(within(rules).getByText('emoji')).toBeTruthy();
+    expect(within(summary).getByText('Approval is required before publishing.')).toBeTruthy();
+    expect(within(summary).getByText('Org admins only')).toBeTruthy();
+  });
+
+  it('7. with several brands, the Brand picker chooses which one the summary and its actions are for', async () => {
+    listBrands.mockResolvedValue([brand(), brand({ id: 'b2', name: 'Aurora', voiceProfile: { voice: 'Bright', formalityLevel: 3, guidelines: '', samplePhrases: [], avoidPhrases: [], toneRegisters: [] } })]);
+    render(<BrandPage />);
+    expect(await screen.findByRole('region', { name: 'Solstice' })).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Brand'), { target: { value: 'b2' } });
+    const summary = await screen.findByRole('region', { name: 'Aurora' });
+    expect(within(summary).getByText('Bright')).toBeTruthy();
+    expect(screen.queryByRole('region', { name: 'Solstice' })).toBeNull();
+    fireEvent.click(within(summary).getByRole('button', { name: 'Check a draft' }));
+    expect(await screen.findByRole('heading', { name: 'Check a draft against Aurora' })).toBeTruthy();
   });
 });

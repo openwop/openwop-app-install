@@ -13,7 +13,9 @@
  * publish call does not carry — owed to ADR 0952) and a client's "label more
  * than required" policy (Q3, open).
  */
-export const DISCLOSURE_RULES_VERSION = 'disc-2026-10-20b';
+import type { SocialPlatform } from '../socialWire.js';
+
+export const DISCLOSURE_RULES_VERSION = 'disc-2026-12-22';
 
 /**
  * ADR 0945 Q3 (decided 2026-10-20 by team-lead; David can override): label AI
@@ -23,7 +25,7 @@ export const DISCLOSURE_RULES_VERSION = 'disc-2026-10-20b';
  */
 export const DISCLOSURE_POLICY: 'label-where-offered' | 'required-only' = 'label-where-offered';
 
-export type DisclosureDestination = 'ads:meta' | 'ads:google' | 'ads:tiktok' | 'ads:linkedin' | 'openwop.cms.page';
+export type DisclosureDestination = 'ads:meta' | 'ads:google' | 'ads:tiktok' | 'ads:linkedin' | 'openwop.cms.page' | `social:${SocialPlatform}`;
 
 export interface AiDisclosure {
   required: boolean;
@@ -66,6 +68,13 @@ export const DISCLOSURE_RULES: readonly DisclosureRule[] = [
     id: 'google-political-ai', destination: 'ads:google', requiredWhen: 'political', offeredWhen: 'political', label: 'ai-generated', mechanism: 'platform-flag',
     source: 'Google political content policy: election ads with synthetic content must carry a disclosure',
     dated: '2026-10-20', status: 'provisional',
+  },
+  {
+    // The Graph API has no AI flag for a Page post, so the label goes in the caption,
+    // which the social adapter writes (`withCaptionLabel`).
+    id: 'facebook-page-ai', destination: 'social:facebook-page', offeredWhen: 'always', label: 'ai-generated', mechanism: 'caption',
+    source: 'ADR 0953 D9: AI-made media in a Page post is labelled in the caption',
+    dated: '2026-12-22', status: 'provisional',
   },
 ];
 

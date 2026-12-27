@@ -108,7 +108,7 @@
   background-color: var(--color-danger-text);
 }
 :where(body:has(.app-shell, .app-gate)) input:where([type="checkbox"], [type="radio"]):where(:not([class*="fp-"], [class*="fp-"] *)):disabled {
-  opacity: 0.38;
+  opacity: var(--app-disabled-opacity);
   cursor: default;
 }
 
@@ -159,7 +159,7 @@
   background-position: right 0 center;
 }
 :where(body:has(.app-shell, .app-gate)) input[type="checkbox"][role="switch"]:where(:not([class*="fp-"], [class*="fp-"] *, .canvas-ab__toggle > input)):disabled {
-  opacity: 0.38;
+  opacity: var(--app-disabled-opacity);
   cursor: default;
 }
 /* A save in flight (`aria-busy`, the MCP and channel switches) or a held

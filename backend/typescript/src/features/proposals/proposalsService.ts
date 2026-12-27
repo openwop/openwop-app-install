@@ -23,6 +23,7 @@ import { declareCollection } from '../../host/dataCatalog.js';
 import { canonicalJSON } from '../../host/jcs.js';
 import { OpenwopError } from '../../types.js';
 import type { InstalledArtifact, Proposal, ProposalKind, ProposalState } from './types.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 
 // Row key is `${tenant}::${id}` so the collection is tenant-partitioned and a
 // prefix scan lists exactly one tenant's slice (no cross-tenant read).
@@ -34,7 +35,7 @@ import type { InstalledArtifact, Proposal, ProposalKind, ProposalState } from '.
 // arg makes teardown reach the rows (matches the sibling `suggestionStore.ts`).
 const proposals = new DurableCollection<Proposal>('proposals', (p) => `${p.owner.tenant}::${p.id}`, undefined, (p) => p.owner.tenant);
 declareCollection('proposals', { // ADR 1169 P2
-  owner: 'proposals', description: 'A reviewable-learning proposal: kind, state, title, rationale, the artifact byte image, provenance runs and model, duplicate pointer, owner tenant, workspace and principal, and revision', tenantKey: 'indexed', pii: ['owner.principal'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the workspace record of a proposed automation; no delete path or age-out exists' },
+  owner: 'proposals', description: 'A reviewable-learning proposal: kind, state, title, rationale, the artifact byte image, provenance runs and model, duplicate pointer, owner tenant, workspace and principal, and revision', tenantKey: 'indexed', pii: ['owner.principal'], erasure: 'eraser', eraser: 'eraseSubjectProposals', retention: { kind: 'permanent', reason: 'the workspace record of a proposed automation; no delete path or age-out exists' },
   references: [{ field: 'provenance.sourceRunIds', target: 'run', onDelete: 'keep' }, { field: 'duplicateOf', target: 'proposals', onDelete: 'keep' }],
 });
 
@@ -336,3 +337,8 @@ export async function createProposalFromAcceptedPattern(
 }
 
 export const __test = { collection: proposals, installers };
+
+/** ADR 1227 P5 (ADR 0820 §7) — the workspace's proposals, read only, for the portability door. */
+export async function exportProposalsData(tenantId: string): Promise<FeatureDataSections> {
+  return { proposals: (await proposals.listForTenantIndexed(tenantId)).filter((p) => p.owner.tenant === tenantId) };
+}

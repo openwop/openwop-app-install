@@ -209,6 +209,19 @@ describe('Analytics: beacon + reporting', () => {
     expect(sum.body.summary.total).toBe(0);
   });
 
+  it('ADR 1370 D4: vitals are shown by page and device, and withheld under fifty visits', async () => {
+    const { owner, orgId, tenantId } = await ownerWithOrg();
+    const vital = (path: string, metric: string, value: number, device: 'mobile' | 'desktop') =>
+      recordEvent({ tenantId, orgId, device, raw: { type: 'event', name: 'web-vital', path, sessionKey: 'v', props: { metric, value } } });
+    for (let i = 0; i < 50; i += 1) await vital('/p/busy', 'INP', i < 30 ? 100 : 400, 'mobile');
+    for (let i = 0; i < 49; i += 1) await vital('/p/busy', 'INP', 100, 'desktop');
+    const { summary } = (await owner.get<SummaryBody>(`/host/openwop-app/analytics/orgs/${orgId}/summary`)).body;
+    expect(summary.pageVitals).toEqual([
+      { path: '/p/busy', device: 'mobile', visits: 50, metrics: { LCP: null, INP: { p75: 400, rating: 'needs-improvement' }, CLS: null } },
+      { path: '/p/busy', device: 'desktop', visits: 49, metrics: { LCP: null, INP: null, CLS: null } },
+    ]);
+  });
+
   // ANLWF-9 / ADR 0651 — the public-beacon refusals that had ZERO backend witness.
   // The rate-limit claim in routes.ts:6-7 is TRUE (the limiter mounts before the
   // routers and `public-analytics` has no rate-limit exemption) but was asserted
@@ -626,5 +639,118 @@ describe('ANL-UX-2/3/4 R2 — the summary stops fabricating, and starts distingu
     expect(res.body.firstEventAt).toBeUndefined();
     expect(res.body.lifetime, 'a backend that knows must SAY it knows').toBeTruthy();
     expect(res.body.lifetime!.firstEventAt).toBeUndefined();
+  });
+});
+
+// ADR 1276 (Campaign Studio ANL-03) — page metrics by source, device, location, variant
+// and new or returning visitor. The device and country are read by the SERVER at ingest
+// (a body's claim is ignored); the breakdown is read from the stored rows.
+describe('ADR 1276 — one page\'s views by source, device, location, variant and visitor (ANL-03)', () => {
+  const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1';
+  const IPAD = 'Mozilla/5.0 (iPad; CPU OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1';
+  const ANDROID_TAB = 'Mozilla/5.0 (Linux; Android 14; SM-X710) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
+  const ANDROID_PHONE = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36';
+  const MAC = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15';
+
+  it('reads the device class from the user agent', async () => {
+    const { deviceClassOf } = await import('../src/features/analytics/botTraffic.js');
+    expect([IPHONE, ANDROID_PHONE, IPAD, ANDROID_TAB, MAC, undefined].map((ua) => deviceClassOf(ua))).toEqual(['mobile', 'mobile', 'tablet', 'tablet', 'desktop', undefined]);
+  });
+
+  it('ingest stores the server-read device and country, never the body\'s', async () => {
+    const { orgId, tenantId } = await ownerWithOrg();
+    const hit = (ua: string, headers: Record<string, string> = {}) => fetch(`${BASE}/host/openwop-app/public-analytics/${orgId}/collect`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': ua, ...headers },
+      body: JSON.stringify({ type: 'pageview', path: '/spring', sessionKey: 'vk-dev-1', device: 'desktop', country: 'US' }),
+    });
+    const prior = process.env.OPENWOP_GEO_COUNTRY_HEADER;
+    process.env.OPENWOP_GEO_COUNTRY_HEADER = 'x-test-country';
+    try {
+      expect((await hit(IPHONE, { 'x-test-country': 'DE' })).status).toBe(201);
+    } finally {
+      if (prior === undefined) delete process.env.OPENWOP_GEO_COUNTRY_HEADER; else process.env.OPENWOP_GEO_COUNTRY_HEADER = prior;
+    }
+    // No geo header configured (the default): no country, whatever the request says.
+    expect((await hit(IPAD, { 'x-test-country': 'FR' })).status).toBe(201);
+    const rows = (await listEvents(tenantId, orgId)).filter((e) => e.path === '/spring');
+    expect(rows.map((e) => [e.device, e.country ?? null]).sort()).toEqual([['mobile', 'DE'], ['tablet', null]]);
+  });
+
+  interface SeedRow {
+    eventId: string; tenantId: string; orgId: string; type: string; ts: string; path?: string; sessionKey?: string;
+    visitorHash?: string; utm?: Record<string, string>; clickIds?: Record<string, string>; referrer?: string;
+    device?: string; country?: string; experiment?: { id: string; variant: string; derived?: true };
+  }
+  const rows = new DurableCollection<SeedRow>('analytics:event', (e) => e.eventId, undefined, (e) => e.tenantId);
+  let seq = 0;
+  const at = (minutesAgo: number): string => new Date(Date.now() - minutesAgo * 60_000).toISOString();
+  const seed = (tenantId: string, orgId: string, r: Omit<SeedRow, 'eventId' | 'tenantId' | 'orgId' | 'type'> & { type?: string }): Promise<void> =>
+    rows.put({ eventId: `evt:anl03-${seq += 1}`, tenantId, orgId, type: 'pageview', ...r });
+
+  it('breaks one page down by the visit\'s source, device, location, variant and new or returning visitor', async () => {
+    const { owner, orgId, tenantId } = await ownerWithOrg();
+    const P = '/spring';
+    // Visitor A: an earlier visit two days ago (direct), then today from a Google ad,
+    // landing on the home page and going on to /spring (that view names no source).
+    await seed(tenantId, orgId, { ts: at(2 * 24 * 60), path: '/', sessionKey: 'vk-a', device: 'desktop', country: 'DE' });
+    await seed(tenantId, orgId, { ts: at(20), path: '/', sessionKey: 'vk-a', clickIds: { gclid: 'g-1' }, device: 'mobile', country: 'DE' });
+    await seed(tenantId, orgId, { ts: at(18), path: P, sessionKey: 'vk-a', device: 'mobile', country: 'DE',
+      experiment: { id: 'exp-1', variant: 'b', derived: true } });
+    // Visitor B: new, from a newsletter, a long single visit (45 minutes, events 15 apart).
+    await seed(tenantId, orgId, { ts: at(60), path: P, sessionKey: 'vk-b', utm: { source: 'newsletter', medium: 'email' }, device: 'desktop',
+      experiment: { id: 'exp-1', variant: 'a', derived: true } });
+    await seed(tenantId, orgId, { ts: at(45), path: '/pricing', sessionKey: 'vk-b', device: 'desktop' });
+    await seed(tenantId, orgId, { ts: at(30), path: '/blog', sessionKey: 'vk-b', device: 'desktop' });
+    await seed(tenantId, orgId, { ts: at(15), path: P, sessionKey: 'vk-b', device: 'desktop' });
+    // Visitor C: from another site; a variant the server did not derive is not counted as one.
+    await seed(tenantId, orgId, { ts: at(10), path: P, sessionKey: 'vk-c', referrer: 'https://www.example.org/post', device: 'tablet',
+      experiment: { id: 'exp-1', variant: 'a' } });
+    // Visitor F: came from a newsletter three days ago, back today by typing the address:
+    // today's visit is direct (a new visit does not inherit the old one's source), and returning.
+    await seed(tenantId, orgId, { ts: at(3 * 24 * 60), path: '/', sessionKey: 'vk-f', utm: { source: 'newsletter', medium: 'email' } });
+    await seed(tenantId, orgId, { ts: at(8), path: P, sessionKey: 'vk-f', device: 'desktop' });
+    // Another org of the SAME tenant with the same page address: never counted here
+    // (review of #7242 — the tenant index alone would let it in).
+    const sibling = await owner.post<OrgBody>('/host/openwop-app/orgs', { name: 'Sibling' });
+    expect(sibling.status, JSON.stringify(sibling.body)).toBe(201);
+    await seed(tenantId, sibling.body.orgId, { ts: at(7), path: P, sessionKey: 'vk-sib', device: 'tablet', country: 'FR', utm: { source: 'sibling-only' } });
+    // A view with no visitor key or hash, a view of another page, and one outside the window.
+    await seed(tenantId, orgId, { ts: at(5), path: P });
+    await seed(tenantId, orgId, { ts: at(5), path: '/other', sessionKey: 'vk-d' });
+    await seed(tenantId, orgId, { ts: at(40 * 24 * 60), path: P, sessionKey: 'vk-e' });
+
+    const r = await owner.get<{
+      views: number; visitors: number; viewsWithoutVisitor: number;
+      source: { rows: Array<{ value: string; views: number; visitors: number }> };
+      device: { rows: Array<{ value: string; views: number }> };
+      location: { rows: Array<{ value: string; views: number }> };
+      variant: { rows: Array<{ value: string; views: number; experimentId?: string }> };
+      visitorType: { rows: Array<{ value: string; views: number; visitors: number }> };
+    }>(`/host/openwop-app/analytics/orgs/${orgId}/pages/breakdown?path=${encodeURIComponent(P)}&days=30`);
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    const by = (d: { rows: Array<{ value: string; views: number }> }) => Object.fromEntries(d.rows.map((x) => [x.value, x.views]));
+    expect(r.body).toMatchObject({ views: 6, visitors: 4, viewsWithoutVisitor: 1 });
+    // The visit's source carries to its later pages; the long visit stays one visit.
+    expect(by(r.body.source)).toEqual({ 'google / cpc': 1, 'newsletter / email': 2, 'example.org / referral': 1, '(direct)': 2 });
+    expect(by(r.body.device)).toEqual({ mobile: 1, desktop: 3, tablet: 1, unknown: 1 });
+    expect(by(r.body.location)).toEqual({ DE: 1, unknown: 5 });
+    expect(r.body.variant.rows).toEqual(expect.arrayContaining([
+      { value: 'b', views: 1, visitors: 1, experimentId: 'exp-1' }, { value: 'a', views: 1, visitors: 1, experimentId: 'exp-1' },
+      // B's later view (no stamp), C's underived stamp, F's view and the view with no visitor.
+      { value: 'none', views: 4, visitors: 3 },
+    ]));
+    expect(by(r.body.visitorType)).toEqual({ returning: 2, new: 3, unknown: 1 });
+  });
+
+  it('is read with workspace:read in the org, and refuses a path that is not a page address', async () => {
+    const { owner, orgId } = await ownerWithOrg();
+    expect((await owner.get(`/host/openwop-app/analytics/orgs/${orgId}/pages/breakdown?path=spring`)).status).toBe(400);
+    expect((await owner.get(`/host/openwop-app/analytics/orgs/${orgId}/pages/breakdown`)).status).toBe(400);
+    const empty = await owner.get<{ views: number; source: { rows: unknown[] } }>(`/host/openwop-app/analytics/orgs/${orgId}/pages/breakdown?path=%2Fnothing%3Fq%3D1`);
+    expect(empty.status).toBe(200);
+    expect(empty.body).toMatchObject({ path: '/nothing', views: 0, source: { rows: [] } });
+    const stranger = await ownerWithOrg();
+    expect((await stranger.owner.get(`/host/openwop-app/analytics/orgs/${orgId}/pages/breakdown?path=%2Fspring`)).status).toBe(404);
+    expect((await pub.get(`/host/openwop-app/analytics/orgs/${orgId}/pages/breakdown?path=%2Fspring`)).status).toBe(401);
   });
 });

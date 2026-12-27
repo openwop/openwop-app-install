@@ -92,7 +92,7 @@ describe('CC-UX-2 — the Strategist opens with this brief named', () => {
     expect(draft).toContain('“Spring launch”');
     expect(draft).toContain('brief-1');
     expect(draft).toContain('org-1');
-    expect(draft).toMatch(/generate its messaging kernel/);
+    expect(draft).toMatch(/generate its core message/);
     // One-shot: a second composer mount gets nothing.
     expect(takeStagedComposerDraft()).toBeNull();
   });

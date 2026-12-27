@@ -25,7 +25,7 @@ import * as encoding from 'lib0/encoding';
 import * as decoding from 'lib0/decoding';
 import { readSyncMessage, writeSyncStep1 } from 'y-protocols/sync';
 import { getSetCookies } from './headerCookies.js';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index.js';
 import { attachCollabWebSocket, __resetCollabConns, claimCollabSeed, __resetCollabSeedClaims } from '../src/host/collab/collabServer.js';
 import { __resetCollabRooms, listLiveRooms, hasCollabSnapshot, hasLiveRoomGlobal, __deliverExtWrite, __putCollabLease, __clearCollabLeases, sweepOrphanedCollabUpdates, __stopCollabLeaseHeartbeat, __stopCollabUpdateSweep } from '../src/host/collab/collabRoom.js';
@@ -480,8 +480,15 @@ describe('grade-pass 3b (code findings 1/2/5)', () => {
     const mine = await __getCollabSnapshotRow(canvas.canvasId);
     expect(mine).not.toBeNull();
     // A peer instance re-writes the SAME state (fan-out already converged us) —
-    // only updatedAt differs, so our baseline CAS will miss.
-    await __putCollabSnapshotRaw(canvas.canvasId, mine!.state, tenantId);
+    // only updatedAt differs, so our baseline CAS will miss. The peer's clock is
+    // set one second past ours: two real writes can land in the same millisecond,
+    // and then the timestamps match and the CAS does not miss at all.
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse(mine!.updatedAt) + 1_000 });
+    try {
+      await __putCollabSnapshotRaw(canvas.canvasId, mine!.state, tenantId);
+    } finally {
+      vi.useRealTimers();
+    }
     const theirs = await __getCollabSnapshotRow(canvas.canvasId);
     expect(theirs?.updatedAt).not.toBe(mine!.updatedAt);
     // The next persist pass must ADOPT theirs without writing (converged skip):

@@ -31,10 +31,12 @@ export type ConsentRegime = 'opt-in' | 'opt-out';
 export type ConsentDecision = 'allowed' | 'denied' | 'unknown';
 /** `replay` (ADR 0951 D1) is the separate session-recording choice: absent until
  *  the visitor answers it, and only ever asked on a site that offers it. */
-interface StoredChoice { token?: string; analytics: boolean; replay?: boolean; at: string }
+interface StoredChoice { token?: string; analytics: boolean; replay?: boolean; advertising?: boolean; at: string }
 
 /** ADR 0951 D1 — the strict session-recording category on the consent lane. */
 export const REPLAY_CATEGORY = 'analytics.replay';
+/** ADR 1289 D1 — the strict ad-tag category, asked only on a site that runs one. */
+export const ADVERTISING_CATEGORY = 'advertising';
 
 const CHOICES_KEY = 'owp:consent';
 const LEGACY_VK = 'owp:vk';
@@ -117,6 +119,19 @@ export function replayAllowedFor(orgId: string): boolean {
   return Boolean(c && c.replay === true && c.token && replayOfferedFor(orgId));
 }
 
+/** ADR 1289 D2 — whether this site asks about advertising (it runs an ad tag). */
+export function advertisingOfferedFor(orgId: string): boolean {
+  return offered.get(orgId)?.includes(ADVERTISING_CATEGORY) ?? false;
+}
+
+/** ADR 1289 D4 — an ad tag may load only on an EXPLICIT stored yes that reached the
+ *  server (a token exists; the pixel route judges that token). Never inferred from
+ *  the analytics choice or the regime. */
+export function advertisingAllowedFor(orgId: string): boolean {
+  const c = storedChoice(orgId);
+  return Boolean(c && c.advertising === true && c.token && advertisingOfferedFor(orgId));
+}
+
 export function regimeFor(orgId: string): ConsentRegime | null | undefined {
   return regimes.has(orgId) ? regimes.get(orgId) : undefined;
 }
@@ -163,12 +178,16 @@ export function consentTokenFor(orgId: string): string | undefined {
   return storedChoice(orgId)?.token;
 }
 
-async function postChoice(orgId: string, analytics: boolean, replay: boolean | undefined, token: string | undefined): Promise<Response> {
+async function postChoice(orgId: string, analytics: boolean, replay: boolean | undefined, token: string | undefined, advertising?: boolean): Promise<Response> {
   return fetch(LANE(orgId), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
-      categories: { analytics, ...(replay !== undefined ? { [REPLAY_CATEGORY]: replay } : {}) },
+      categories: {
+        analytics,
+        ...(replay !== undefined ? { [REPLAY_CATEGORY]: replay } : {}),
+        ...(advertising !== undefined ? { [ADVERTISING_CATEGORY]: advertising } : {}),
+      },
       ...(token ? { subjectToken: token } : {}),
     }),
   });
@@ -187,43 +206,48 @@ async function isContended(res: Response): Promise<boolean> {
  * but the failure still throws so the banner can say so. A grant that fails is NOT
  * remembered: no token means the server would refuse anyway.
  */
-export async function recordChoice(orgId: string, analytics: boolean, opts: { replay?: boolean } = {}): Promise<void> {
+export async function recordChoice(orgId: string, analytics: boolean, opts: { replay?: boolean; advertising?: boolean } = {}): Promise<void> {
   const at = new Date().toISOString();
   // ADR 0951 — an unanswered recording question keeps whatever was stored; the
   // POST names the category only when the visitor answered it.
   const prior = storedChoice(orgId);
   const replay = opts.replay;
   const keepReplay = replay !== undefined ? { replay } : (prior?.replay !== undefined ? { replay: prior.replay } : {});
+  // ADR 1289 — the advertising answer follows the same rule as recording.
+  const advertising = opts.advertising;
+  const keepAdvertising = advertising !== undefined ? { advertising } : (prior?.advertising !== undefined ? { advertising: prior.advertising } : {});
   try {
     let token = prior?.token;
-    let r = await postChoice(orgId, analytics, replay, token);
+    let r = await postChoice(orgId, analytics, replay, token, advertising);
     // A token the server no longer accepts (a rotated secret) is discarded and a
     // fresh one minted; the 400 names exactly that exit (consent/routes.ts). A
     // fresh identity has no stored recording grant, so a remembered yes is re-sent.
     if (r.status === 400 && token) {
       token = undefined;
-      r = await postChoice(orgId, analytics, replay ?? prior?.replay, undefined);
+      r = await postChoice(orgId, analytics, replay ?? prior?.replay, undefined, advertising ?? prior?.advertising);
     }
     // ADR 0951 P2 review #7: a choice that lost a race with another consent
     // write is refused with `consent_write_contended` and is safe to resend;
     // without this a refusal sent beside a grant was simply lost. Once.
     if (r.status === 409 && await isContended(r)) {
-      r = await postChoice(orgId, analytics, token ? replay : replay ?? prior?.replay, token);
+      r = await postChoice(orgId, analytics, token ? replay : replay ?? prior?.replay, token, token ? advertising : advertising ?? prior?.advertising);
     }
     if (!r.ok) throw new Error(String(r.status));
     const body = (await r.json()) as { subjectToken?: unknown };
     const minted = typeof body.subjectToken === 'string' ? body.subjectToken : token;
-    writeChoice(orgId, { ...(minted ? { token: minted } : {}), analytics, ...keepReplay, at });
+    writeChoice(orgId, { ...(minted ? { token: minted } : {}), analytics, ...keepReplay, ...keepAdvertising, at });
   } catch (err) {
     // Fail closed: a refusal of either purpose is remembered even when it did not
     // reach the server; a grant that failed is not.
     const kept = prior?.token;
-    if (!analytics || replay === false) {
+    if (!analytics || replay === false || advertising === false) {
       const replayAfter = replay === false ? false : prior?.replay;
+      const advertisingAfter = advertising === false ? false : prior?.advertising;
       writeChoice(orgId, {
         ...(kept ? { token: kept } : {}),
         analytics: analytics ? prior?.analytics === true : false,
         ...(replayAfter !== undefined ? { replay: replayAfter } : {}),
+        ...(advertisingAfter !== undefined ? { advertising: advertisingAfter } : {}),
         at,
       });
     }
@@ -252,8 +276,9 @@ export async function repairConsentTokenFrom(orgId: string, res: Response): Prom
     if (field !== 'consentToken') return;
   } catch { return; }
   repaired.add(orgId);
-  writeChoice(orgId, { analytics: c.analytics, ...(c.replay !== undefined ? { replay: c.replay } : {}), at: c.at });
-  try { await recordChoice(orgId, c.analytics, c.replay !== undefined ? { replay: c.replay } : {}); } catch { /* stays tokenless; the server decides by region */ }
+  const extra = { ...(c.replay !== undefined ? { replay: c.replay } : {}), ...(c.advertising !== undefined ? { advertising: c.advertising } : {}) };
+  writeChoice(orgId, { analytics: c.analytics, ...extra, at: c.at });
+  try { await recordChoice(orgId, c.analytics, extra); } catch { /* stays tokenless; the server decides by region */ }
 }
 
 export function subscribeVisitorConsent(fn: () => void): () => void {

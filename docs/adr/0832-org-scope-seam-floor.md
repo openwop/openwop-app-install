@@ -136,6 +136,13 @@ actorless run. It **narrows and never grants**:
   the conversation tool loop → `createScopedAgentToolProvider` → the tool `BundleScope`
   (so an agent's `knowledge.search` in a channel turn is filtered by the poster's orgs).
 
+> **CORRECTED 2026-12-23 (ADR 1211 D5.1) — one reader now gets more than nobody would.**
+> `runFileReader` lets a run open the private image files of the person this field names,
+> but only beside a second reserved key, `orgScopeSubjectStartedRun`, which says they
+> started the run themselves (a manual board Run, an approval, or a child of such a run).
+> A trigger's author, a schedule's creator and a card's requester never get it. The field
+> alone still only narrows. The reader is on this ADR's reviewed list.
+
 Stamped on:
 
 | Lane | Subject |

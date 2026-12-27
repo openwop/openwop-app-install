@@ -61,7 +61,7 @@ describe('ADR 1238 — the async chat turn deadline', () => {
         expect(ofType(await events(runId), 'openwop-app.ai.message-error')).toHaveLength(1);
       }, { timeout: 1000, interval: 25 });
       const [err] = ofType(await events(runId), 'openwop-app.ai.message-error');
-      expect(err!.payload).toMatchObject({ code: 'internal_error', reason: 'turn_deadline_exceeded', conversationId: expect.stringMatching(/:gate:0$/) });
+      expect(err!.payload).toMatchObject({ code: 'internal_error', reason: 'turn_deadline_exceeded', modelsCalled: ['mock/mock-1'], conversationId: expect.stringMatching(/:gate:0$/) });
 
       // The claim was released: a retry of the SAME key dispatches again instead
       // of a 409 `in_progress` for the full 180 s stale window.

@@ -32,11 +32,12 @@ import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 // rides (replacing the retired knowledgeSyncDaemon), isomorphic to gmailSyncService.
 import { getChain, expandChain } from '../../host/workflowChainPackLoader.js';
 import { registerWorkflowDurable, getRegisteredWorkflowAsync } from '../../host/workflowsRegistry.js';
-import { recordOwnership } from '../../host/workflowOwnership.js';
+import { isAuthoredByOtherTenant, recordOwnership } from '../../host/workflowOwnership.js';
+import { hostDriverWorkflowId } from '../../host/workflowId.js';
 import { recordRevision } from '../../host/workflowRevisions.js';
 import { lifecycleOf, withHostLifecycle, withLifecycle } from '../../host/workflowLifecycle.js';
-import { registerJob, updateJob, deleteJob, getJob, type ScheduledJob, type ScheduleSkipReason } from '../../host/schedulingService.js';
-import { deleteDocument, getCollection } from '../kb/kbService.js';
+import { registerJob, updateJob, deleteJob, getJob, pausedByPerson, type ScheduledJob, type ScheduleSkipReason } from '../../host/schedulingService.js';
+import { deleteDocument, getCollection, getDocument, KB_MAINTENANCE_CALLER } from '../kb/kbService.js';
 import { PREAUTHORIZED_CALLER, type SubjectCaller } from '../../host/subjectAccess.js';
 import { assertNoRetentionHold, getRetentionHold, RetentionHoldError } from '../../host/retentionHold.js';
 import { registerDefaultWindowSweep, type PurgeOutcome } from '../../host/retentionPurger.js';
@@ -268,7 +269,7 @@ export interface SyncFileState {
 // Tenant-prefixed id ⇒ `listForTenant` is a bounded scan (ADR 0015 / hostExtPersistence).
 const sources = new DurableCollection<SyncSource>('knowledge-sync:source', (s) => `${s.tenantId}:${s.id}`);
 declareCollection('knowledge-sync:source', { // ADR 1169 P2
-  owner: 'knowledge-sync', description: 'A folder sync binding of an org: the connection and provider folder, the target KB collection, cadence, media opt-in, status and pause reason, its scheduler job, the last run summary and error, and the creating user every pass must act as', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user removes the sync source' }, references: [{ field: 'connectionId', target: 'connections:connection', onDelete: 'keep' }, { field: 'collectionId', target: 'kb:collection', onDelete: 'keep' }, { field: 'jobId', target: 'scheduler:job', onDelete: 'keep' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
+  owner: 'knowledge-sync', description: 'A folder sync binding of an org: the connection and provider folder, the target KB collection, cadence, media opt-in, status and pause reason, its scheduler job, the last run summary and error, and the creating user every pass must act as', tenantKey: 'id-prefix', rowKey: { kind: 'tenant-id', separator: ':' }, pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseKnowledgeSyncSubject', retention: { kind: 'permanent', reason: 'kept until a user removes the sync source' }, references: [{ field: 'connectionId', target: 'connections:connection', onDelete: 'keep' }, { field: 'collectionId', target: 'kb:collection', onDelete: 'keep' }, { field: 'jobId', target: 'scheduler:job', onDelete: 'keep' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
 });
 // Source-prefixed id ⇒ `listByPrefix('<sourceId>:')` is bounded to one source.
 const fileStates = new DurableCollection<SyncFileState>('knowledge-sync:filestate', (f) => `${f.sourceId}:${f.externalFileId}`);
@@ -352,6 +353,14 @@ export async function listSyncSources(tenantId: string, orgId: string): Promise<
   return (await sources.listForTenant(tenantId)).filter((s) => s.orgId === orgId);
 }
 
+/** Refuses a person's delete of a collection that still has a sync source, in any state:
+ *  the source is shown only inside its collection, so nothing could finish it afterwards. */
+export async function refuseCollectionWithSyncSource(c: { tenantId: string; orgId: string; collectionId: string }): Promise<void> {
+  if ((await listSyncSources(c.tenantId, c.orgId)).some((s) => s.collectionId === c.collectionId)) {
+    throw new OpenwopError('conflict', 'Remove its synced folder first.', 409, { collectionId: c.collectionId, reason: 'sync_source_exists' });
+  }
+}
+
 /** All ACTIVE sync sources for a tenant (across orgs) — the cadence daemon's scan
  *  input (ADR 0107 Phase 3b). Bounded tenant-prefix scan. */
 export async function listActiveSyncSourcesForTenant(tenantId: string): Promise<SyncSource[]> {
@@ -385,7 +394,7 @@ const KNOWLEDGE_SYNC_CHAIN_ID = 'knowledge-sync.run';
 
 /** Stable per-source workflow id (mirrors `gmailSyncWorkflowId`). */
 export function knowledgeSyncWorkflowId(sourceId: string): string {
-  return `${KNOWLEDGE_SYNC_CHAIN_ID}:${sourceId}`;
+  return hostDriverWorkflowId(KNOWLEDGE_SYNC_CHAIN_ID, sourceId);
 }
 /** Stable per-source scheduler job id. */
 export function knowledgeSyncJobId(sourceId: string): string {
@@ -426,6 +435,10 @@ export async function ensureKnowledgeSyncWorkflow(tenantId: string, sourceId: st
       { chainId: KNOWLEDGE_SYNC_CHAIN_ID },
     );
   }
+  if (await isAuthoredByOtherTenant(tenantId, workflowId)) {
+    log.error('knowledge_sync_workflow_id_unavailable', { tenantId, sourceId });
+    throw new OpenwopError('conflict', 'This source cannot sync on this host. Remove it and add it again.', 409, { sourceId });
+  }
   const expanded = expandChain(found.chain, { params: { sourceId } });
   const name = knowledgeSyncWorkflowName(found.chain.label, folder);
   const def = withHostLifecycle(
@@ -449,6 +462,7 @@ export async function registerKnowledgeSyncJob(source: SyncSource): Promise<void
     cronExpr: cronForCadence(source.cadence),
     workflowId,
     enabled: source.status === 'active',
+    pausedBy: 'feature',
     // ADR 1101 D3 — `kind` keys the scheduler READ gate (`knowledgeSyncJobReadable`).
     metadata: { sourceId: source.id, kind: KNOWLEDGE_SYNC_JOB_KIND },
     featureId: 'knowledge-sync',
@@ -456,12 +470,21 @@ export async function registerKnowledgeSyncJob(source: SyncSource): Promise<void
   if (!res.ok) throw new OpenwopError('validation_error', res.error.message, 400, { code: res.error.code });
 }
 
-/** Re-cadence / pause-resume the per-source job after a config change. */
+/** Re-cadence / pause-resume the per-source job after a config change. An `active`
+ *  source whose job is gone gets a new one: a resume over a missing job would say
+ *  active and never run. `pausedBy: 'feature'` — the source's own row says who paused
+ *  it, so the job being off is never read as a second person's pause. */
 async function updateKnowledgeSyncJob(source: SyncSource): Promise<void> {
-  await updateJob(knowledgeSyncJobId(source.id), {
+  const updated = await updateJob(knowledgeSyncJobId(source.id), {
     cronExpr: cronForCadence(source.cadence),
     enabled: source.status === 'active',
+    pausedBy: 'feature',
   });
+  if (updated || source.status !== 'active') return;
+  // Asked of the stored row, so a source removed meanwhile gets no job. One removed
+  // after this read has its job deleted by `settleJob`, the only caller.
+  const stored = await getSyncSource(source.tenantId, source.id);
+  if (stored?.status === 'active') await registerKnowledgeSyncJob(stored);
 }
 
 /** Remove the per-source job (source deleted). Best-effort — a missing job is fine. */
@@ -487,17 +510,35 @@ export async function backfillKnowledgeSyncJobs(): Promise<number> {
     let list: SyncSource[];
     try { list = await listAllSyncSourcesForTenant(tenantId); }
     catch (err) { log.warn('knowledge_sync_backfill_scan_failed', { tenantId, error: err instanceof Error ? err.message : String(err) }); continue; }
-    for (const source of list) {
+    for (let source of list) {
       // Already migrated — and (ADR 1101 D3/D4) already on the current shape: a job
       // stamped with `kind` (the scheduler read gate keys on it) over a transient,
       // host-stamped definition. A pre-1101 job is re-registered in place (same ids,
       // an upsert), which also re-stamps its definition transient.
       const job = source.jobId ? await getJob(knowledgeSyncJobId(source.id)) : null;
+      // Someone paused the job in Schedules while the source still says active. The
+      // pause wins: the source is marked paused, never the job switched back on. A job
+      // this feature turned off is not that: the source is active, so its resume did not
+      // finish, and it is finished below.
+      if (job && source.status === 'active' && pausedByPerson(job)) {
+        try {
+          await pauseSourceOfJob(tenantId, source.id);
+          source = (await getSyncSource(tenantId, source.id)) ?? source;
+        } catch (err) {
+          log.warn('knowledge_sync_backfill_pause_failed', { tenantId, sourceId: source.id, error: err instanceof Error ? err.message : String(err) });
+          continue; // leave the job off; the next start tries again
+        }
+      }
       if (job?.metadata?.kind === KNOWLEDGE_SYNC_JOB_KIND) {
         // The backstop for the status ⇔ `enabled` pairing (`reconcileJobAfterWrite`):
-        // a job that disagrees with its source is re-asserted on every boot.
-        if (job.enabled !== (source.status === 'active')) {
-          try { await updateKnowledgeSyncJob(source); }
+        // a job still on over a source that is not active is switched off on every boot.
+        // From the row as it is NOW: a resume that landed since the list was read stands.
+        // A job turned off before `pausedBy` existed gets its mark here.
+        if (job.enabled !== (source.status === 'active') || (!job.enabled && job.pausedBy === undefined)) {
+          try {
+            const now = await getSyncSource(tenantId, source.id);
+            if (now) await settleJob(now);
+          }
           catch (err) { log.warn('knowledge_sync_backfill_job_reassert_failed', { tenantId, sourceId: source.id, error: err instanceof Error ? err.message : String(err) }); }
         }
         continue;
@@ -543,12 +584,14 @@ const MUTATE_ATTEMPTS = 4;
  *  - The scheduler job's `enabled` is reconciled AFTER the winning swap, from the row
  *    that was written, so two racing transitions cannot leave the row `active` with
  *    its job disabled. Best-effort, as before: the surface's own status skip is the
- *    correctness authority.
+ *    correctness authority. `startJob` is the exception (`startJobOrUndo`): the
+ *    source is being started, so a job that did not start is an error.
  */
 export async function mutateSource(
   tenantId: string,
   id: string,
   fn: (current: SyncSource) => SyncSource | null,
+  opts: { startJob?: 'asked' | 'rebind' | 'after-pass' } = {},
 ): Promise<{ before: SyncSource; after: SyncSource; written: boolean } | null> {
   for (let attempt = 0; attempt < MUTATE_ATTEMPTS; attempt++) {
     const current = await getSyncSource(tenantId, id);
@@ -556,7 +599,8 @@ export async function mutateSource(
     const next = fn(structuredClone(current));
     if (!next) return { before: current, after: current, written: false };
     if (await sources.compareAndSwap(current, next)) {
-      await reconcileJobAfterWrite(current, next);
+      if (next.status === 'active' && (opts.startJob === 'asked' || opts.startJob === 'rebind' || (opts.startJob === 'after-pass' && current.status !== 'active'))) await startJobOrUndo(current, next, opts.startJob);
+      else await reconcileJobAfterWrite(current, next);
       return { before: current, after: next, written: true };
     }
   }
@@ -571,19 +615,63 @@ export async function mutateSource(
  * from their own row, so the LAST job write could disagree with the LAST row
  * write (row `active`, job disabled — a source that never fires again). Re-reading
  * until the status is stable makes the last finisher converge the two. Bounded;
- * boot backfill re-asserts the pairing for every source as the backstop.
+ * the boot backfill settles any pair that still disagrees, always towards paused.
  */
 async function reconcileJobAfterWrite(before: SyncSource, after: SyncSource): Promise<void> {
   if (before.status === after.status || !after.jobId) return;
-  try {
-    let row: SyncSource | null = after;
-    for (let i = 0; i < 3 && row; i++) {
-      await updateKnowledgeSyncJob(row);
-      const fresh: SyncSource | null = await getSyncSource(row.tenantId, row.id);
-      if (!fresh || fresh.status === row.status) break;
-      row = fresh;
+  try { await settleJob(after); }
+  catch (err) { log.warn('knowledge_sync_job_sync_failed', { tenantId: after.tenantId, id: after.id, error: err instanceof Error ? err.message : String(err) }); }
+}
+
+/** Write the job from `source`, then from the stored row until its status holds still. */
+async function settleJob(source: SyncSource): Promise<void> {
+  let row = source;
+  for (let i = 0; i < 3; i++) {
+    await updateKnowledgeSyncJob(row);
+    const fresh = await getSyncSource(row.tenantId, row.id);
+    // Removed meanwhile: the write above may have made its job again.
+    if (!fresh) { await deleteKnowledgeSyncJob(row.id); return; }
+    if (fresh.status === row.status) return;
+    row = fresh;
+  }
+}
+
+/**
+ * The job write behind an explicit start (Resume, a rebind, a "Sync now" that brings a
+ * stopped source back). It runs even when the source already said `active`: that is the
+ * retry. When it fails, the source goes back to the state it was in, so its panel still
+ * offers the same button, and the person is told. A rebind keeps the new account and is
+ * left paused, so the button is Resume. If the source cannot be put back
+ * either, it stays `active` and the next server start switches the job on.
+ */
+async function startJobOrUndo(before: SyncSource, after: SyncSource, why: 'asked' | 'rebind' | 'after-pass'): Promise<void> {
+  try { await settleJob(after); }
+  catch (err) {
+    log.warn('knowledge_sync_job_start_failed', { tenantId: after.tenantId, id: after.id, error: err instanceof Error ? err.message : String(err) });
+    if (before.status !== 'active') {
+      // A pass keeps what it did (and its released lease); only its restart is undone.
+      // `updatedAt` never goes back: the pass claim is keyed on it.
+      const undo = why === 'after-pass'
+        ? withError({ ...after, status: before.status }, { message: 'The sync ran, but its schedule could not be started again. Use Resume or Sync now.', code: 'sync_failed' })
+        // The account it was switched from never comes back: its person may have been
+        // erased meanwhile, and the eraser no longer finds them on this source.
+        : why === 'rebind'
+          ? { ...after, status: 'paused' as const, pausedReason: 'user' as const }
+          : { ...before, updatedAt: after.updatedAt };
+      await sources.compareAndSwap(after, undo).catch((undoErr: unknown) => {
+        log.warn('knowledge_sync_job_start_undo_failed', { tenantId: after.tenantId, id: after.id, error: undoErr instanceof Error ? undoErr.message : String(undoErr) });
+      });
     }
-  } catch (err) { log.warn('knowledge_sync_job_sync_failed', { tenantId: after.tenantId, id: after.id, error: err instanceof Error ? err.message : String(err) }); }
+    throw new OpenwopError('internal_error', 'The sync schedule could not be started. Try again.', 503, { reason: 'schedule_not_started', id: after.id });
+  }
+}
+
+/** The source's job was paused in Schedules: say so on the source, as the user's own
+ *  pause, so its panel shows it and offers Resume. Only an `active` source moves; one
+ *  already paused or stopped keeps its reason. */
+export async function pauseSourceOfJob(tenantId: string, sourceId: string): Promise<void> {
+  await mutateSource(tenantId, sourceId, (cur) =>
+    cur.status === 'active' ? { ...cur, status: 'paused', pausedReason: 'user', updatedAt: new Date().toISOString() } : null);
 }
 
 /** ADR 1101 D5 — a source being REMOVED takes no other status write: a Pause would
@@ -665,7 +753,7 @@ export async function setSyncStatus(
     // ADR 0605 R1 — release the in-flight lease only when the caller says so.
     if (opts.syncStartedAt === null) delete next.syncStartedAt;
     return next;
-  });
+  }, { startJob: 'asked' });
   return out ? out.after : null;
 }
 
@@ -764,7 +852,7 @@ export async function recordPassOutcome(
     }
     if (next.status !== 'paused') delete next.pausedReason;
     return next;
-  });
+  }, { startJob: 'after-pass' });
   if (!out) return 'missing';
   return superseded ? 'superseded' : 'written';
 }
@@ -916,7 +1004,7 @@ export async function rebindSyncSource(
     delete next.consecutiveFailures;
     delete next.nextAttemptAt;
     return withError(next, null);
-  });
+  }, { startJob: 'rebind' });
   return out ? out.after : null;
 }
 
@@ -1148,18 +1236,34 @@ export function isDocumentMiss(err: unknown): boolean {
  * miss counts as removed; anything else throws with the cursor KEPT, so a later
  * pass or a retried removal still knows the document exists. Silent per document
  * (the prune lane's posture, ADR 0643 D3).
+ *
+ * `syncJob` is the runner's own removal. The same miss is also the answer for a document
+ * that is there but restricted (ADR 1285), which the connection owner may not open. The job
+ * then removes it itself: the collection gate has passed, and the file left the folder. A
+ * person who removes a source does not get this: such a document stays, WITH its cursor, and
+ * the answer is `kept`. The cursor is how someone who may open it can still remove it.
  */
 export async function deleteSyncedFile(
   source: Pick<SyncSource, 'tenantId' | 'orgId' | 'collectionId'>,
   state: SyncFileState,
   caller: SubjectCaller,
-): Promise<void> {
-  try {
-    await deleteDocument(source.tenantId, source.orgId, source.collectionId, state.documentId, caller, { silent: true }); // KBC-1
-  } catch (err) {
-    if (!isDocumentMiss(err)) throw err;
+  opts: { syncJob?: true } = {},
+): Promise<'removed' | 'kept'> {
+  let missed = false;
+  for (const as of opts.syncJob ? [caller, KB_MAINTENANCE_CALLER] : [caller]) {
+    try {
+      await deleteDocument(source.tenantId, source.orgId, source.collectionId, state.documentId, as, { silent: true }); // KBC-1
+      missed = false;
+      break;
+    } catch (err) {
+      if (!isDocumentMiss(err)) throw err;
+      missed = true;
+    }
   }
+  // Existence only: nothing of the document is returned.
+  if (missed && !opts.syncJob && await getDocument(source.tenantId, source.orgId, source.collectionId, state.documentId, KB_MAINTENANCE_CALLER)) return 'kept';
   await fileStates.delete(`${state.sourceId}:${state.externalFileId}`);
+  return 'removed';
 }
 
 /** How many synced documents one removal request deletes (ADR 1101 D5): 1,000
@@ -1169,6 +1273,8 @@ export const REMOVE_BATCH = 200;
 export type RemoveOutcome =
   | { status: 'gone' }
   | { status: 'removing'; removed: number; remaining: number }
+  /** All that is left are documents this person may not open (ADR 1285). */
+  | { status: 'kept'; removed: number; kept: number }
   | { status: 'removed'; removed: number };
 
 /**
@@ -1184,7 +1290,9 @@ export type RemoveOutcome =
  *  3. delete up to `batch` documents, each as the deleting member, each before its
  *     cursor; more left ⇒ `removing` (the route answers 202 and the panel calls
  *     again; a crash leaves a `removing` source a second Remove continues);
- *  4. the last batch hands to `deleteSyncSource`: job, archive, row, then a sweep.
+ *  4. the last batch hands to `deleteSyncSource`: job, archive, row, then a sweep;
+ *  5. a document the person may not open stays, and so does the source, `removing`: it
+ *     never syncs again, and an owner or admin finishes with the same Remove.
  *
  * A collection that no longer EXISTS (deleted under the source, `KSWF-12`) has no
  * documents left to remove: the probe below tells "deleted" from "not yours to
@@ -1234,17 +1342,23 @@ export async function removeSyncSource(
   });
   if (!marked) return { status: 'gone' };
   const states = await listFileStates(id);
-  const slice = states.slice(0, batch);
   let removed = 0;
-  for (const state of slice) {
+  let kept = 0;
+  let seen = 0;
+  for (const state of states) {
+    // Kept ones do not count towards the batch: they come first on every call, and a
+    // batch full of them would never reach the rest.
+    if (seen - kept >= batch) break;
+    seen += 1;
     // A deleted collection's documents are already gone: drop the cursor, and do NOT
     // count it as a removal this request made (grade-code #8 — the `KS2CD-6` lesson).
     if (collectionGone) { await fileStates.delete(`${state.sourceId}:${state.externalFileId}`); continue; }
-    await deleteSyncedFile(s, state, caller);
-    removed += 1;
+    if (await deleteSyncedFile(s, state, caller) === 'kept') kept += 1;
+    else removed += 1;
   }
-  const remaining = states.length - slice.length;
+  const remaining = states.length - seen;
   if (remaining > 0) return { status: 'removing', removed, remaining };
+  if (kept > 0) return { status: 'kept', removed, kept };
   await deleteSyncSource(tenantId, id, collectionGone ? {} : { caller });
   return { status: 'removed', removed };
 }
@@ -1261,7 +1375,7 @@ export async function removeSyncSource(
 async function archiveKnowledgeSyncWorkflow(tenantId: string, sourceId: string, now: string): Promise<void> {
   const workflowId = knowledgeSyncWorkflowId(sourceId);
   const def = await getRegisteredWorkflowAsync(workflowId);
-  if (!def || lifecycleOf(def).archivedAt) return;
+  if (!def || lifecycleOf(def).archivedAt || await isAuthoredByOtherTenant(tenantId, workflowId)) return;
   const archived = withLifecycle(def, { transient: true, archivedAt: now });
   await registerWorkflowDurable(archived);
   const name = typeof archived.metadata?.name === 'string' ? archived.metadata.name : undefined;
@@ -1285,7 +1399,10 @@ export async function deleteSyncSource(tenantId: string, id: string, opts: { cal
   const sweep = async (strict: boolean): Promise<void> => {
     for (const fs of await listFileStates(id)) {
       if (opts.caller) {
-        try { await deleteSyncedFile(s, fs, opts.caller); continue; }
+        try {
+          if (await deleteSyncedFile(s, fs, opts.caller) === 'kept') throw new OpenwopError('conflict', 'A document this sync added cannot be opened by you, so the source was not removed. Try again.', 409, { reason: 'removing' });
+          continue;
+        }
         catch (err) {
           if (strict) throw err;
           log.warn('knowledge_sync_remove_sweep_failed', { tenantId, id, error: err instanceof Error ? err.message : String(err) });

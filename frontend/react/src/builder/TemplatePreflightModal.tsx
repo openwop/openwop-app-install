@@ -72,6 +72,7 @@ export function TemplatePreflightModal({
   onConfirm,
   onClose,
   confirmLabel,
+  initialOrgId,
 }: {
   chain: ChainTemplate;
   busy: boolean;
@@ -83,6 +84,8 @@ export function TemplatePreflightModal({
   /** The primary action's label when the caller has a better word than
    *  "Create" (the chat says "Add another copy" when one already exists). */
   confirmLabel?: string;
+  /** The organisation the person came from, for a template that asks for one. */
+  initialOrgId?: string;
 }): JSX.Element {
   const { t } = useTranslation('builder');
   const nav = useNavigate();
@@ -97,6 +100,15 @@ export function TemplatePreflightModal({
   const { orgs, orgsFailed, retry: retryOrgs } = useOrgSelection<Organization>(listOrgs);
   const clients = useMemo(() => (orgs ?? []).filter((o) => o.orgId !== o.tenantId), [orgs]);
   const [clientOrgId, setClientOrgId] = useState('');
+
+  // ADR 1369 D4 — a template that asks for an organisation asks by name, not by id. Nobody
+  // knows an id by heart. Without the list (it failed, or is empty) the text field stays.
+  const asksOrg = variables.some((v) => v.name === 'orgId') && (orgs ?? []).length > 0;
+  useEffect(() => {
+    if (!asksOrg || !orgs) return;
+    const start = orgs.find((o) => o.orgId === initialOrgId) ?? (orgs.length === 1 ? orgs[0] : undefined);
+    if (start) setValues((p) => (p['orgId'] ? p : { ...p, orgId: start.orgId }));
+  }, [asksOrg, orgs, initialOrgId]);
 
   // The caller's own connections + the provider labels — best-effort: a fetch
   // failure (or an anon session with none) honestly reads as "not connected".
@@ -278,8 +290,14 @@ export function TemplatePreflightModal({
               <strong className="u-fs-13">{t('preflightInputsTitle')}</strong>
               <p className="muted u-fs-12">{t('preflightInputsBlurb')}</p>
             </div>
+            {asksOrg ? (
+              <SelectField label={t('preflightOrgLabel')} value={String(values['orgId'] ?? '')} onChange={(e) => setValues((p) => ({ ...p, orgId: e.target.value }))}>
+                <option value="">{t('preflightOrgChoose')}</option>
+                {(orgs ?? []).map((o) => <option key={o.orgId} value={o.orgId}>{o.name}</option>)}
+              </SelectField>
+            ) : null}
             <RunInputsForm
-              variables={variables}
+              variables={asksOrg ? variables.filter((v) => v.name !== 'orgId') : variables}
               values={values}
               onChange={(name, value) => setValues((p) => ({ ...p, [name]: value }))}
             />

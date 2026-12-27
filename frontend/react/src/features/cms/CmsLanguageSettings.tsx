@@ -165,6 +165,8 @@ export function CmsLanguageSettings({ orgId, onChange }: {
             ))}
           </div>
         )}
+        {settings.supportedLocales[0]
+          ? <span className="u-label-sm muted">{t('langAddressHint', { loc: localeLabel(settings.supportedLocales[0]), address: `/${settings.supportedLocales[0].toLowerCase()}/p/about` })}</span> : null}
         <div className="u-flex u-gap-1">
           <input
             value={newLocale}

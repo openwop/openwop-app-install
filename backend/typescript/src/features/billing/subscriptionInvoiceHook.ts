@@ -19,6 +19,8 @@ export interface SubscriptionInvoicePaid {
    *  re-delivered / retried event never places a second period order (ADR 0279 /architect
    *  finding 1: event.id idempotency is necessary but not sufficient). */
   invoiceId: string;
+  /** When Stripe created the invoice; absent when the event did not say. */
+  invoiceCreatedAt?: string;
 }
 
 type SubscriptionInvoiceHook = (e: SubscriptionInvoicePaid) => Promise<void>;
@@ -47,4 +49,32 @@ export async function fireSubscriptionInvoicePaid(e: SubscriptionInvoicePaid): P
       error: err instanceof Error ? err.message : String(err),
     });
   }
+}
+
+/** ADR-1328 D3 — a PRODUCT subscription's state at Stripe, for the feature that owns its row. */
+export interface SubscriptionStateChanged {
+  tenantId: string;
+  stripeSubscriptionId: string;
+  /** Stripe's own status word; `canceled` for a `.deleted` event. */
+  status: string;
+  cancelAtPeriodEnd?: boolean;
+  currentPeriodEnd?: string;
+  /** When the subscription ended at Stripe; absent while it runs. */
+  endedAt?: string;
+  /** When Stripe was read for this state; absent when only the event payload was available. */
+  syncedAtMs?: number;
+}
+
+type SubscriptionStatusHook = (e: SubscriptionStateChanged) => Promise<boolean>;
+
+let statusHook: SubscriptionStatusHook | null = null;
+
+/** commerce/subscriptions.ts registers its handler here at boot. */
+export function setSubscriptionStatusHook(fn: SubscriptionStatusHook | null): void { statusHook = fn; }
+
+/** Returns whether a row changed (`false` when unwired). A failure PROPAGATES, unlike the
+ *  invoice hook above: the event claim is released and Stripe delivers it again. A lost
+ *  cancellation would leave a row that says a buyer is still subscribed. */
+export async function fireSubscriptionStateChanged(e: SubscriptionStateChanged): Promise<boolean> {
+  return statusHook ? statusHook(e) : false;
 }

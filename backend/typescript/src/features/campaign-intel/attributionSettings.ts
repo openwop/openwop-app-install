@@ -41,7 +41,7 @@ interface SettingsRow {
 
 const rows = new DurableCollection<SettingsRow>('campaign-intel:attribution-settings', (r) => `${r.tenantId}::${r.orgId}`, undefined, (r) => r.tenantId);
 declareCollection('campaign-intel:attribution-settings', { // ADR 1169 P2
-  owner: 'campaign-intel', description: 'The attribution settings of an org: lookback, half life, default model, version and the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per org, overwritten in place and never deleted' },
+  owner: 'campaign-intel', description: 'The attribution settings of an org: lookback, half life, default model, version and the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', eraser: 'eraseCampaignIntelSubject', retention: { kind: 'permanent', reason: 'one row per org, overwritten in place and never deleted' },
 });
 
 function invalid(message: string, field: string): OpenwopError {

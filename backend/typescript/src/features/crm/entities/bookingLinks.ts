@@ -72,7 +72,7 @@ function isBookingLink(v: unknown): BookingLink | null {
 
 const links = new DurableCollection<BookingLink>('crm:booking-link', (b) => b.bookingLinkId, isBookingLink, (b) => b.tenantId);
 declareCollection('crm:booking-link', { // ADR 1169 P2
-  owner: 'crm', description: 'A published self-serve booking page: its owner, slug, availability and meeting settings', tenantKey: 'indexed', pii: ['ownerUserId', 'createdBy', 'slug'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until deleted; an erasure anonymizes the owner and creator and re-slugs the link' },
+  owner: 'crm', description: 'A published self-serve booking page: its owner, slug, availability and meeting settings', tenantKey: 'indexed', pii: ['ownerUserId', 'createdBy', 'slug'], erasure: 'eraser', eraser: 'eraseCrmTaskAssignees', retention: { kind: 'permanent', reason: 'kept until deleted; an erasure anonymizes the owner and creator and re-slugs the link' },
 });
 
 interface SlugEntry { slug: string; bookingLinkId: string; tenantId: string }
@@ -81,7 +81,7 @@ interface SlugEntry { slug: string; bookingLinkId: string; tenantId: string }
 // orphan and could block a future tenant from reusing them.
 const slugIndex = new DurableCollection<SlugEntry>('crm:booking-link-slug', (s) => s.slug, undefined, (s) => s.tenantId);
 declareCollection('crm:booking-link-slug', { // ADR 1169 P2
-  owner: 'crm', description: 'A globally unique booking slug claimed by one booking link', tenantKey: 'indexed', pii: ['slug'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'lives as long as its booking link; released when the link is deleted or its owner is erased' },
+  owner: 'crm', description: 'A globally unique booking slug claimed by one booking link', tenantKey: 'indexed', pii: ['slug'], erasure: 'eraser', eraser: 'eraseCrmTaskAssignees', retention: { kind: 'permanent', reason: 'lives as long as its booking link; released when the link is deleted or its owner is erased' },
   references: [{ field: 'bookingLinkId', target: 'crm:booking-link', onDelete: 'cascade' }],
 });
 // ── availability validation (fail-closed) ──────────────────────────────────

@@ -53,7 +53,7 @@ export interface StoredRouterConfig {
 
 const configs = new DurableCollection<StoredRouterConfig>('modelrouter:config', (c) => `${c.tenantId}:${c.orgId}`, undefined, (c) => c.tenantId);
 declareCollection('modelrouter:config', { // ADR 1169 P2
-  owner: 'model-router', description: 'The model routing rule set of a workspace: rules, targets, the enabled switch and the user who last saved it (legacy rows keyed per org)', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per workspace, overwritten in place; legacy per-org rows are never deleted' },
+  owner: 'model-router', description: 'The model routing rule set of a workspace: rules, targets, the enabled switch and the user who last saved it (legacy rows keyed per org)', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', eraser: 'eraseRouterConfigSubject', retention: { kind: 'permanent', reason: 'one row per workspace, overwritten in place; legacy per-org rows are never deleted' },
 });
 
 /** ADR 1016 D1 — the one key per workspace, the key the chat exchange reads. */

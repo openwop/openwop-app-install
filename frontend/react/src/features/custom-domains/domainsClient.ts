@@ -3,6 +3,7 @@
  * /host/openwop-app/custom-domains/*. 404s when the toggle is off.
  */
 import { authedHeaders, config, fetchOpts } from '../../client/config.js';
+import { apiErrorFrom } from '../../client/errorEnvelope.js';
 
 const base = `${config.baseUrl}/host/openwop-app/custom-domains`;
 const jsonHeaders = (): Record<string, string> => authedHeaders({ 'content-type': 'application/json' });
@@ -122,20 +123,60 @@ export async function forceRemoveDomain(orgId: string, hostname: string): Promis
   await parse<{ ok: boolean }>(res);
 }
 
-/** ADR 1030 P2 — the brand a workspace's custom-domain site is styled with, and
- *  the workspace's brands it may choose from (those with an app identity). */
-export interface SiteBrand { brandId: string | null; choices: Array<{ id: string; name: string }> }
-
-const siteBrandUrl = (orgId: string): string => `${base}/orgs/${encodeURIComponent(orgId)}/site-brand`;
-
-export async function getSiteBrand(orgId: string): Promise<SiteBrand> {
-  return parse<SiteBrand>(await fetch(siteBrandUrl(orgId), { headers: authedHeaders(), ...fetchOpts }));
+/** ADR 1363 — the site's look. The colours belong to the brand, the layout to the site. */
+/** The fonts of `SITE_FONTS` on the server. Names, so the same in every language. */
+export const SITE_FONT_NAMES = {
+  inter: 'Inter', 'source-sans-3': 'Source Sans 3', 'work-sans': 'Work Sans', manrope: 'Manrope',
+  'source-serif-4': 'Source Serif 4', lora: 'Lora', 'playfair-display': 'Playfair Display', fraunces: 'Fraunces',
+} as const;
+const FONTS = ['standard', ...Object.keys(SITE_FONT_NAMES)] as readonly string[];
+export const SITE_STYLE_CHOICES = {
+  headingFont: FONTS,
+  bodyFont: FONTS,
+  typeScale: ['compact', 'standard', 'large'],
+  spacing: ['tight', 'standard', 'airy'],
+  width: ['narrow', 'standard', 'wide'],
+  button: ['square', 'rounded', 'pill'],
+  sectionRule: ['line', 'none'],
+  scheme: ['device', 'light'],
+} as const;
+export type SiteStyleKey = keyof typeof SITE_STYLE_CHOICES;
+export type SiteStyle = { [K in SiteStyleKey]?: string };
+export interface SiteTheme { accentSeed?: string; neutralSeed?: string; contrastLevel?: string; radius?: string; motion?: string }
+export interface SiteLook { brandId: string | null; theme?: SiteTheme; style: SiteStyle }
+export interface SiteLookView {
+  version: number;
+  live: { brandId: string | null; style: SiteStyle };
+  draft: (SiteLook & { baseVersion: number }) | null;
+  canUndo: boolean;
+  /** ADR 1366 — the open release that puts the draft live. It cannot go live alone. */
+  release?: { releaseId: string; name: string };
+  brands: Array<{ id: string; name: string; theme: SiteTheme; otherSites: number }>;
+  /** ADR 1365 D5 — false where only designers may change the look. Sent by the read alone. */
+  mayDesign?: boolean;
 }
 
-export async function setSiteBrand(orgId: string, brandId: string | null): Promise<string | null> {
-  const res = await fetch(siteBrandUrl(orgId), { method: 'PUT', headers: jsonHeaders(), body: JSON.stringify({ brandId }), ...fetchOpts });
-  return (await parse<{ brandId: string | null }>(res)).brandId;
+/** Somebody published another look since this one was started (409 `live_moved`). */
+export class SiteLookMovedError extends Error {}
+/** ADR 1366 — an open release puts the look live (409 `in_release`). */
+export class SiteLookInReleaseError extends Error {}
+
+async function look(orgId: string, path: string, init: RequestInit): Promise<SiteLookView> {
+  const res = await fetch(`${base}/orgs/${encodeURIComponent(orgId)}/site-look${path}`, { ...init, headers: jsonHeaders(), ...fetchOpts });
+  if (res.status === 409) {
+    const refused = await apiErrorFrom(res, '');
+    // Only this one means that another look is live. Any other refusal keeps the draft.
+    if (refused.reason === 'live_moved') throw new SiteLookMovedError(refused.message);
+    if (refused.reason === 'in_release') throw new SiteLookInReleaseError(refused.message);
+    throw refused;
+  }
+  return parse<SiteLookView>(res);
 }
+export const getSiteLook = (orgId: string): Promise<SiteLookView> => look(orgId, '', { method: 'GET' });
+export const saveSiteLookDraft = (orgId: string, draft: SiteLook, baseVersion: number): Promise<SiteLookView> => look(orgId, '/draft', { method: 'PUT', body: JSON.stringify({ ...draft, baseVersion }) });
+export const discardSiteLookDraft = (orgId: string): Promise<SiteLookView> => look(orgId, '/draft', { method: 'DELETE' });
+export const publishSiteLook = (orgId: string, baseVersion: number): Promise<SiteLookView> => look(orgId, '/publish', { method: 'POST', body: JSON.stringify({ baseVersion }) });
+export const undoSiteLook = (orgId: string, baseVersion: number): Promise<SiteLookView> => look(orgId, '/undo', { method: 'POST', body: JSON.stringify({ baseVersion }) });
 
 /** "Check again" — re-issues a failed certificate, else refreshes. 429 within a minute. */
 export async function retryDomain(orgId: string, hostname: string): Promise<CustomDomain> {

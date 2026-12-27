@@ -78,6 +78,8 @@ export const messages = {
   receiptStore_erased_one: "{{count}} ligne supprimée ou expurgée.",
   receiptStore_erased_other: "{{count}} lignes supprimées ou expurgées.",
   "receiptStore_nothing-found": "Vérifié ; aucune donnée de cette personne n’a été trouvée.",
+  receiptAskOperatorStripe: "Cette personne a un abonnement dans un compte Stripe auquel cet hôte n’a pas accès : il est possible qu’elle soit encore débitée. Demandez à l’opérateur de cet hôte de le vérifier dans Stripe et de confirmer qu’il est terminé. Réessayez ensuite.",
+  receiptKeptAtStripe: "Stripe conserve encore la fiche client de cette personne, avec son adresse e-mail, et ses anciennes factures. Supprimez le client dans Stripe pour terminer. L’abonnement conservé dans votre boutique garde son identifiant d’abonnement Stripe, qui mène à ce client.",
   receiptStore_ran: "Exécuté sans erreur. Il n’indique pas combien de lignes il a modifiées.",
   receiptStore_failed: "Échec. Les données de cette personne peuvent encore s’y trouver.",
   "receiptStore_timed-out": "Pas de réponse à temps. Les données de cette personne peuvent encore s’y trouver.",

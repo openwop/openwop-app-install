@@ -17,7 +17,7 @@ vi.mock('../../../client/config.js', async (importOriginal) => {
   return { ...real, config: { ...real.config, baseUrl: '' } };
 });
 
-import { deleteSyncSource, syncNow } from '../knowledgeSyncClient.js';
+import { deleteSyncSource, listSyncSources, syncNow } from '../knowledgeSyncClient.js';
 import { ApiError } from '../../../client/requestJson.js';
 
 const fetchMock = vi.fn<typeof fetch>();
@@ -42,6 +42,15 @@ describe('deleteSyncSource (D5)', () => {
     expect(out).toEqual({ deleted: true, documentsRemoved: 5 });
   });
 
+  it('stops at once when what is left stays because the caller may not open it, and keeps the count', async () => {
+    fetchMock
+      .mockResolvedValueOnce(json(202, { deleted: false, removing: true, remaining: 3, documentsRemoved: 2 }))
+      .mockResolvedValue(json(202, { deleted: false, removing: true, remaining: 0, documentsRemoved: 1, documentsKept: 2 }));
+    const out = await deleteSyncSource('s1');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(out).toMatchObject({ deleted: false, documentsRemoved: 3, documentsKept: 2 });
+  });
+
   it('stops after maxRounds and reports the removal as still in progress', async () => {
     fetchMock.mockImplementation(async () => json(202, { deleted: false, removing: true, remaining: 9, documentsRemoved: 1 }));
     const out = await deleteSyncSource('s1', 2);
@@ -51,6 +60,15 @@ describe('deleteSyncSource (D5)', () => {
 });
 
 describe('refusals keep their status (D7)', () => {
+  it('the list is null when the feature is off or not in the plan; a missing permission still throws', async () => {
+    fetchMock.mockResolvedValueOnce(json(404, { error: 'not_found' }));
+    expect(await listSyncSources('o1')).toBeNull();
+    fetchMock.mockResolvedValueOnce(json(403, { error: 'forbidden', details: { feature: 'knowledge-sync', plan: 'free' } }));
+    expect(await listSyncSources('o1')).toBeNull();
+    fetchMock.mockResolvedValueOnce(json(403, { error: 'forbidden_scope', details: { requiredScope: 'workspace:read' } }));
+    await expect(listSyncSources('o1')).rejects.toBeInstanceOf(ApiError);
+  });
+
   it('a 403 rejects with an ApiError carrying the status and body', async () => {
     fetchMock.mockResolvedValueOnce(json(403, { error: 'forbidden_scope', message: 'Missing required scope: workspace:write' }));
     const err = await syncNow('s1').catch((e: unknown) => e);

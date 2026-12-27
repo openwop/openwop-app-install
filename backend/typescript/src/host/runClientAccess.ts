@@ -63,23 +63,75 @@ export const RUN_READ_METADATA_KEYS: readonly string[] = Object.freeze([
   'campaignChannel',
 ].filter((k, i, all) => all.indexOf(k) === i));
 
+/** What the client half of the decision asks. `mayActIn` must include the
+ *  tenant-level grants itself. */
+interface ClientGrants { tenantWide: () => Promise<boolean>; mayActIn: (orgId: string) => Promise<boolean> }
+
+/** The client half alone: a run that names no client passes; an unreadable stamp,
+ *  or two naming different orgs, needs a tenant-level grant. */
+async function decideRunClient(metadata: Record<string, unknown> | undefined, grants: ClientGrants): Promise<boolean> {
+  const stamp = runClientStamp(metadata);
+  if (stamp === undefined) return true;
+  return 'refused' in stamp ? grants.tenantWide() : grants.mayActIn(stamp.orgId);
+}
+
 /** The ONE run-read decision, shared by the request reader and the person reader
  *  (ADR 1140) so the two cannot drift: the client stamp first (an unreadable
  *  stamp needs a tenant-level grant), then the ADR 1133 project check behind the
  *  same grants. `mayActIn` must include the tenant-level grants itself. */
 async function decideRunRead(
   metadata: Record<string, unknown> | undefined,
-  deps: { tenantWide: () => Promise<boolean>; mayActIn: (orgId: string) => Promise<boolean>; projectOk: (metadata: Record<string, unknown> | undefined) => Promise<boolean> },
+  deps: ClientGrants & { projectOk: (metadata: Record<string, unknown> | undefined) => Promise<boolean> },
 ): Promise<boolean> {
-  const stamp = runClientStamp(metadata);
-  if (stamp !== undefined) {
-    // An unreadable or self-contradicting stamp: the tenant-level grants only.
-    if (!(await ('refused' in stamp ? deps.tenantWide() : deps.mayActIn(stamp.orgId)))) return false;
-  }
+  if (!(await decideRunClient(metadata, deps))) return false;
   // ADR 1133 — and the project the run is working on, after the client check and
   // behind the same tenant-wide grants. Derived, never stamped (runProjectAccess.ts).
   if (!(await deps.projectOk(metadata))) return deps.tenantWide();
   return true;
+}
+
+/** May this caller act, with the scope it was built for, on the client a run is
+ *  for? True for a run that names no client. */
+export type RunClientFloor = (run: Pick<RunRecord, 'metadata'>) => Promise<boolean>;
+
+/** The client half of {@link runClientReader} at any scope, for a decision about a
+ *  run the caller can already reach (`routes/interrupts.ts` `holdsDecideFloor`). */
+export function runClientFloor(req: Request, tenantId: string, scope: Scope): RunClientFloor {
+  let tenantWide: Promise<boolean> | undefined;
+  const grants: ClientGrants = {
+    tenantWide: () => (tenantWide ??= hasTenantWideClientAccess(req, tenantId)),
+    mayActIn: clientOrgGate(req, tenantId, scope),
+  };
+  return (run) => decideRunClient(run.metadata as Record<string, unknown> | undefined, grants);
+}
+
+/** What one caller may do with the runs behind a list of reviews. Lazy and cached
+ *  for as long as it lives, so build one per request. */
+export interface RunReviewAccess {
+  /** The run-read decision itself: the client, then the private project. */
+  mayRead: (run: Pick<RunRecord, 'metadata'>) => Promise<boolean>;
+  /** `approvals:respond` in the run's client. */
+  mayRespond: RunClientFloor;
+}
+
+export function requestRunReviewAccess(req: Request, tenantId: string): RunReviewAccess {
+  let reader: ReturnType<typeof runClientReader> | undefined;
+  return {
+    mayRead: async (run) => (await (reader ??= runClientReader(req, tenantId)))(run),
+    mayRespond: runClientFloor(req, tenantId, 'approvals:respond'),
+  };
+}
+
+/** {@link requestRunReviewAccess} for a PERSON with no request (an agent tool's
+ *  acting user, the target of a handoff). No person reads no client's run. */
+export function personRunReviewAccess(tenantId: string, userId: string | undefined): RunReviewAccess {
+  if (hasNoClientsToSeparate(tenantId)) return { mayRead: async () => true, mayRespond: async () => true };
+  const read = { ...personClientGrants(tenantId, userId, 'runs:read'), projectOk: runProjectReader(tenantId, userId) };
+  const respond = personClientGrants(tenantId, userId, 'approvals:respond');
+  return {
+    mayRead: (run) => decideRunRead(run.metadata as Record<string, unknown> | undefined, read),
+    mayRespond: (run) => decideRunClient(run.metadata as Record<string, unknown> | undefined, respond),
+  };
 }
 
 /** Decide, once per request, which client runs in `tenantId` the caller may
@@ -121,6 +173,40 @@ export async function filterClientReadableRuns<T extends Pick<RunRecord, 'tenant
   return out;
 }
 
+/** A tenant where every person passes: a personal workspace, or one where
+ *  membership does not define presence. */
+function hasNoClientsToSeparate(tenantId: string): boolean {
+  return isPersonalTenantId(tenantId) || !membershipDefinesPresence(tenantId);
+}
+
+/** A person's client grants, with no request: an admin of the tenant, else `scope`
+ *  in the client org. One resolve per org for the life of the object. */
+function personClientGrants(tenantId: string, userId: string | undefined, scope: Scope): ClientGrants {
+  let admin: Promise<boolean> | undefined;
+  const decided = new Map<string, Promise<boolean>>();
+  const tenantWide = (): Promise<boolean> =>
+    (admin ??= userId === undefined
+      ? Promise.resolve(false)
+      : decideProtocolAuthorization(tenantId, userId, 'host:members:manage').then((d) => d.allowed, () => false));
+  const mayActIn = async (orgId: string): Promise<boolean> => {
+    if (userId === undefined) return false;
+    if (await tenantWide()) return true;
+    let p = decided.get(orgId);
+    if (!p) {
+      p = assertOrgScope(tenantId, userId, orgId, scope).then(
+        () => true,
+        (err: unknown) => {
+          if (err instanceof OpenwopError && (err.code === 'not_found' || err.code === 'forbidden_scope')) return false;
+          throw err; // a storage error is not "you may not": surface it
+        },
+      );
+      decided.set(orgId, p);
+    }
+    return p;
+  };
+  return { tenantWide, mayActIn };
+}
+
 /**
  * ADR 1140 (#5951) — {@link runClientReader}'s rule for a PERSON with no request:
  * may `userId` open this run? Used when a run's request is addressed (the
@@ -130,27 +216,14 @@ export async function filterClientReadableRuns<T extends Pick<RunRecord, 'tenant
  * request rule's, less the two a person cannot carry without a request (a
  * wildcard principal, and "this is my own personal workspace", which a personal
  * tenant answers by construction, so a personal tenant is never filtered).
+ * `scope` is what the person must hold in the run's client: a door that acts on the
+ * run (answering its review) asks for its own.
  */
-export function runUserReader(run: Pick<RunRecord, 'tenantId' | 'metadata'>): (userId: string) => Promise<boolean> {
+export function runUserReader(run: Pick<RunRecord, 'tenantId' | 'metadata'>, scope: Scope = 'runs:read'): (userId: string) => Promise<boolean> {
   const tenantId = run.tenantId;
-  if (isPersonalTenantId(tenantId) || !membershipDefinesPresence(tenantId)) return async () => true;
+  if (hasNoClientsToSeparate(tenantId)) return async () => true;
   const metadata = run.metadata as Record<string, unknown> | undefined;
-  return (userId) => {
-    let admin: Promise<boolean> | undefined;
-    const tenantWide = (): Promise<boolean> =>
-      (admin ??= decideProtocolAuthorization(tenantId, userId, 'host:members:manage').then((d) => d.allowed, () => false));
-    const mayActIn = async (orgId: string): Promise<boolean> => {
-      if (await tenantWide()) return true;
-      return assertOrgScope(tenantId, userId, orgId, 'runs:read').then(
-        () => true,
-        (err: unknown) => {
-          if (err instanceof OpenwopError && (err.code === 'not_found' || err.code === 'forbidden_scope')) return false;
-          throw err; // a storage error is not "you may not": surface it
-        },
-      );
-    };
-    return decideRunRead(metadata, { tenantWide, mayActIn, projectOk: runProjectReader(tenantId, userId) });
-  };
+  return (userId) => decideRunRead(metadata, { ...personClientGrants(tenantId, userId, scope), projectOk: runProjectReader(tenantId, userId) });
 }
 
 let userReaderFor: typeof runUserReader = runUserReader;

@@ -13,6 +13,11 @@
  * delete route's `authorize` reds case 2; making it unconditional reds case 1;
  * skipping `pages.delete` reds cases 1 and 3 (both read the page back); adding an
  * approval-gate refusal to the delete reds case 3.
+ *
+ * ADR 0942 D13 (Campaign Studio GOV-01): a custom role carrying `host:content:publish`
+ * publishes and takes down a page and still cannot add a member; an editor is told
+ * the right it lacks. Red when the publish routes ask for `host:members:manage`
+ * again, or when publishing stops needing the right.
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -95,6 +100,43 @@ async function page(c: Client, orgId: string, title: string, publish: boolean): 
   return pageId;
 }
 
+describe('ADR 0942 D13 — publishing is its own right (GOV-01)', () => {
+  it('a custom Publisher publishes and takes a page down, and still cannot add a member; an editor is refused', async () => {
+    const tenantId = `org:pub-${Date.now()}-${n++}`;
+    const owner = client();
+    await signup(owner, tenantId);
+    const publisher = client();
+    const pubUser = await signup(publisher, tenantId);
+    const editor = client();
+    const edUser = await signup(editor, tenantId);
+    const org = await owner.post('/host/openwop-app/orgs', { name: 'Publisher Co' });
+    expect(org.status, JSON.stringify(org.body)).toBe(201);
+    const orgId = org.body!.orgId!;
+    const role = await owner.post(`/host/openwop-app/orgs/${encodeURIComponent(orgId)}/roles`, { name: 'Publisher', scopes: ['workspace:read', 'workspace:write', 'host:content:publish'] });
+    expect(role.status, JSON.stringify(role.body)).toBe(201);
+    const roleId = (role.body as { roleId?: string })!.roleId!;
+    const member = (subject: string, roles: string[]) => owner.post(`/host/openwop-app/test/orgs/${encodeURIComponent(orgId)}/members`, { displayName: subject.slice(0, 8), subject, roles });
+    expect((await member(pubUser.userId, [roleId])).status).toBe(201);
+    expect((await member(edUser.userId, ['editor'])).status).toBe(201);
+
+    // The publisher publishes and takes it down.
+    const id = await page(publisher, orgId, 'Pub one', true);
+    expect((await publisher.post(u(orgId, `/pages/${encodeURIComponent(id)}/unpublish`))).status).toBe(200);
+    // …and cannot add a member.
+    const add = await publisher.post(`/host/openwop-app/orgs/${encodeURIComponent(orgId)}/members`, { displayName: 'Nope', roles: ['viewer'] });
+    expect(add.status, JSON.stringify(add.body)).toBe(403);
+    expect(add.body?.details?.requiredScope).toBe('host:members:manage');
+
+    // An editor cannot publish, and is told which right is missing.
+    const draft = await page(editor, orgId, 'Ed one', false);
+    const ed = await editor.post(u(orgId, `/pages/${encodeURIComponent(draft)}/publish`));
+    expect(ed.status, JSON.stringify(ed.body)).toBe(403);
+    expect(ed.body?.details?.requiredScope).toBe('host:content:publish');
+    // The owner (admin tier) publishes it.
+    expect((await owner.post(u(orgId, `/pages/${encodeURIComponent(draft)}/publish`))).status).toBe(200);
+  });
+});
+
 describe('CMS editor delete — live pages are admin tier (ADR 0748 correction)', () => {
   it('an editor deletes a DRAFT (workspace:write, unchanged)', async () => {
     const { owner, editor, orgId } = await ownerWithEditor();
@@ -103,12 +145,12 @@ describe('CMS editor delete — live pages are admin tier (ADR 0748 correction)'
     expect((await owner.get(u(orgId, `/pages/${encodeURIComponent(id)}`))).status).toBe(404);
   });
 
-  it('an editor is refused a PUBLISHED page (403 host:members:manage) and the page survives', async () => {
+  it('an editor is refused a PUBLISHED page (403 host:content:publish, ADR 0942 D13) and the page survives', async () => {
     const { owner, editor, orgId } = await ownerWithEditor();
     const id = await page(owner, orgId, 'Live one', true);
     const r = await editor.del(u(orgId, `/pages/${encodeURIComponent(id)}`));
     expect(r.status, JSON.stringify(r.body)).toBe(403);
-    expect(r.body?.details?.requiredScope).toBe('host:members:manage');
+    expect(r.body?.details?.requiredScope).toBe('host:content:publish');
     expect((await owner.get(u(orgId, `/pages/${encodeURIComponent(id)}`))).status).toBe(200);
   });
 

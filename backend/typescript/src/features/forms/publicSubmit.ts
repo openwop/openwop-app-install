@@ -24,9 +24,9 @@ import { linkSession } from '../analytics/identityLinkService.js';
 // toggle as permissive; the seam denies when the feature is not composed (Q15).
 import { visitorAnalyticsAllowed, visitorConsentContextOf, type VisitorConsentContext } from '../../host/consentSeam.js';
 import { recordFormConversion } from './formConversion.js';
-import type { SubmissionCapture } from './submissionSinks.js';
+import type { AdClick, SubmissionCapture } from './submissionSinks.js';
 import {
-  getPublishedForm, validateValues, recordSubmission, HONEYPOT_FIELD, type FormDef, type Submission,
+  getPublishedForm, validateValues, recordSubmission, requireShownConsentVersions, HONEYPOT_FIELD, type FormDef, type Submission,
 } from './formsService.js';
 
 const TOGGLE_ID = 'forms';
@@ -42,6 +42,31 @@ const MAX_META_STR = 1_024;
  *  them. Matches the five standard UTM parameters plus `utm_id` (GA4). */
 export const UTM_KEYS = ['utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content', 'utm_id'] as const;
 
+const CLICK_ID_RE = /^[A-Za-z0-9._~-]{1,256}$/;
+const CLICK_ID_KEYS = ['gclid', 'gbraid', 'wbraid', 'fbclid'] as const;
+/** Meta's window for a click: older is never sent (`buildFbc` refuses it too). */
+const CLICK_MAX_AGE_MS = 90 * 86_400_000;
+
+/**
+ * ADR 1289 D9 — the ad click a public submit carries (`body.adClick`), or none. Only
+ * the shapes an ad platform issues are kept, and a Meta click time must be a real
+ * past moment inside Meta's 90-day window. Anything else is dropped silently: public
+ * input never fails a lead.
+ */
+export function adClickOf(raw: unknown, nowMs = Date.now()): AdClick | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  const out: AdClick = {};
+  for (const k of CLICK_ID_KEYS) {
+    const v = r[k];
+    if (typeof v === 'string' && CLICK_ID_RE.test(v)) out[k] = v;
+  }
+  const at = typeof r.fbclidAt === 'number' ? r.fbclidAt : Number(r.fbclidAt);
+  if (out.fbclid && Number.isInteger(at) && at <= nowMs && at > nowMs - CLICK_MAX_AGE_MS) out.fbclidAt = at;
+  else delete out.fbclid;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /**
  * A published form, gated on ITS tenant's `forms` toggle. Tenant from the form,
  * never the request. Uniform 404 on missing / unpublished / feature-off.
@@ -51,9 +76,13 @@ export async function resolvePublicForm(formId: string): Promise<FormDef> {
   if (typeof formId !== 'string' || formId.length > 128) throw notFound();
   const form = await getPublishedForm(formId);
   if (!form) throw notFound();
-  const assignment = await resolveOne(TOGGLE_ID, { tenantId: form.tenantId });
-  if (!assignment || !assignment.enabled) throw notFound();
+  if (!await formsEnabledFor(form.tenantId)) throw notFound();
   return form;
+}
+
+/** Forms are on for this workspace, with no signed-in person to ask about. */
+export async function formsEnabledFor(tenantId: string): Promise<boolean> {
+  return (await resolveOne(TOGGLE_ID, { tenantId }))?.enabled === true;
 }
 
 /**
@@ -164,6 +193,8 @@ export async function submitPublicForm(req: Request, form: FormDef, body: Record
     }
   }
   const clean = validateValues(form, values);
+  // ADR 1323 D2 — a ticked consent box must carry the version of the words it showed.
+  requireShownConsentVersions(form, clean, body.consentVersions);
   // ADR 0850 D5 — the per-form burst ceiling, judged only for a submission
   // that would otherwise be CLEAN, and AFTER validation (an invalid body is a
   // 400 and never counts). Over it, the row is quarantined, not refused.
@@ -174,7 +205,10 @@ export async function submitPublicForm(req: Request, form: FormDef, body: Record
   // FRMB-IDEM — optional at-most-once key (bounded, opaque); absent keeps
   // the legacy always-append shape.
   const clientKey = typeof body.clientKey === 'string' && body.clientKey.length > 0 && body.clientKey.length <= 128 ? body.clientKey : undefined;
-  const capture: SubmissionCapture = { visitorConsent: visitorConsent ?? null };
+  // ADR 1289 D9 — an ad click rides only with a consent token the server verified.
+  // The lead sink checks the advertising choice for that token's subject itself.
+  const adClick = visitorConsent?.tokenSubject ? adClickOf(body.adClick) : undefined;
+  const capture: SubmissionCapture = { visitorConsent: visitorConsent ?? null, ...(adClick ? { adClick } : {}) };
   const submission = await recordSubmission(form, clean, meta, clientKey, flagged, capture);
   // ADR 0236 correction 2026-12-15 — one conversion for one real submission, whichever
   // door it came through. Here and not in a sink: the lead retry sweep re-runs sinks.

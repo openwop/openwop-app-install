@@ -25,6 +25,7 @@ import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { assertFlatErrorEnvelope, errorCodeOf } from './helpers/errorEnvelope.js';
+import { stepInSubWorkflow } from './helpers/subWorkflowStep.js';
 
 let BASE: string;
 let server: http.Server;
@@ -40,6 +41,8 @@ beforeAll(async () => {
   if (users) await saveConfig({ ...users, status: 'on' }, 'test');
   const loc = getToggleDefault('cms-localization');
   if (loc) await saveConfig({ ...loc, status: 'on' }, 'test');
+  const releases = getToggleDefault('cms-site-releases');
+  if (releases) await saveConfig({ ...releases, status: 'on' }, 'test');
 });
 afterAll(async () => { await new Promise<void>((res) => server.close(() => res())); });
 
@@ -101,10 +104,10 @@ async function signup(c: Client, tenantId: string): Promise<{ userId: string }> 
 const u = (orgId: string, s = ''): string => `/host/openwop-app/cms/orgs/${encodeURIComponent(orgId)}${s}`;
 
 /** Owner + an editor-role member (needs workspace:write to PATCH). */
-async function ownerWithEditor(): Promise<{ owner: Client; editor: Client; editorSubject: string; orgId: string }> {
+async function ownerWithEditor(): Promise<{ owner: Client; ownerSubject: string; editor: Client; editorSubject: string; orgId: string; tenantId: string }> {
   const tenantId = `org:lg-${Date.now()}-${n++}`;
   const owner = client();
-  await signup(owner, tenantId);
+  const ownerSubject = (await signup(owner, tenantId)).userId;
   const editor = client();
   const editorUser = await signup(editor, tenantId);
   const org = await owner.post('/host/openwop-app/orgs', { name: 'Acme' });
@@ -112,7 +115,7 @@ async function ownerWithEditor(): Promise<{ owner: Client; editor: Client; edito
   const orgId = org.body.orgId;
   const add = await owner.post(`/host/openwop-app/test/orgs/${encodeURIComponent(orgId)}/members`, { displayName: 'T', subject: editorUser.userId, roles: ['editor'] });
   expect(add.status, JSON.stringify(add.body)).toBe(201);
-  return { owner, editor, editorSubject: editorUser.userId, orgId };
+  return { owner, ownerSubject, editor, editorSubject: editorUser.userId, orgId, tenantId };
 }
 
 async function localizedDraft(owner: Client, orgId: string): Promise<{ pageId: string; slug: string; sectionId: string }> {
@@ -176,6 +179,18 @@ describe('D1 — translator locale grants', () => {
     // and every shared-section write are 403 for a grant-holder.
     expectGrantDenied(await editor.post(u(orgId, '/pages'), { title: 'Rogue' }), 'page create');
     expectGrantDenied(await editor.post(u(orgId, '/shared-sections'), { name: 'Rogue', type: 'cta', data: { label: 'x' } }), 'shared-section create');
+    // A release moves whole pages, so a translator neither builds nor sends one (ADR 1366).
+    const releases = u(orgId, '/releases');
+    const rel = (await owner.post(releases, { name: 'Spring' })) as unknown as { status: number; body: { releaseId: string } };
+    expect(rel.status, JSON.stringify(rel.body)).toBe(201);
+    const one = `${releases}/${rel.body.releaseId}`;
+    expectGrantDenied(await editor.post(releases, { name: 'Rogue' }), 'release create');
+    expectGrantDenied(await editor.patch(one, { name: 'Rogue' }), 'release rename');
+    expectGrantDenied(await editor.post(`${one}/items`, { pageId }), 'release add page');
+    expect((await owner.post(`${one}/items`, { pageId })).status).toBe(200);
+    expectGrantDenied(await editor.post(`${one}/submit`), 'release submit');
+    expectGrantDenied(await editor.post(u(orgId, `/pages/${pageId}/keep-draft`), { liveVersion: 1 }), 'keep a draft over a newer live page');
+    expect(((await owner.get(one)) as unknown as { body: { state: string } }).body.state).toBe('draft');
 
     // AI translate: granted locale OK-or-503 (provider absent — an honest ceiling), foreign 403.
     const xl = await editor.post(u(orgId, '/translate-section'), { sectionType: 'hero', data: { heading: 'Welcome' }, targetLocale: 'pt-BR' });
@@ -186,6 +201,52 @@ describe('D1 — translator locale grants', () => {
     const cleared = await owner.put(u(orgId, '/locale-grants'), { subject: editorSubject, locales: [] });
     expect(cleared.body.grant).toBeNull();
     expect((await editor.patch(u(orgId, `/pages/${pageId}`), { title: 'New title' })).status).toBe(200);
+  });
+});
+
+describe('D1 — a sub-workflow follows the translator grant of the person who started it', () => {
+  it('a granted member writes their own locale and nothing else; a run nobody is behind has no grant', async () => {
+    const { owner, ownerSubject, editorSubject, orgId, tenantId } = await ownerWithEditor();
+    const { pageId, sectionId } = await localizedDraft(owner, orgId);
+    const put = await owner.put(u(orgId, '/locale-grants'), { subject: editorSubject, locales: ['pt-BR'] });
+    expect(put.status, JSON.stringify(put.body)).toBe(200);
+    const N = 'feature.cms.nodes.';
+    const step = async (parent: Record<string, unknown>, node: string, inputs: Record<string, unknown>): Promise<string> =>
+      (await stepInSubWorkflow(tenantId, parent, `${N}${node}`, { orgId, ...inputs })).status;
+    const write = (parent: Record<string, unknown>, heading: string, locale?: string) =>
+      step(parent, 'update-section-draft', { pageId, sectionId, data: { heading }, ...(locale ? { locale } : {}) });
+    const draft = (parent: Record<string, unknown>) => step(parent, 'create-draft-page', { title: `New ${n++}`, sections: [{ type: 'hero', data: { heading: 'New' } }] });
+    const page = async () => (await owner.get(u(orgId, `/pages/${encodeURIComponent(pageId)}`))).body as unknown as Body & { status: string };
+    const headings = async () => { const s = (await page()).sections[0]!; return [s.data.heading, s.localizations?.['pt-BR']?.heading, s.localizations?.es?.heading]; };
+
+    const translator = { actingUserId: editorSubject };
+    expect(await write(translator, 'Oi', 'pt-BR'), 'their own locale').toBe('completed');
+    expect(await write(translator, 'Hola', 'es'), 'another locale').toBe('failed');
+    expect(await write(translator, 'Hi'), 'the base text').toBe('failed');
+    expect(await draft(translator), 'a new page').toBe('failed');
+    expect(await step(translator, 'submit-page', { pageId }), 'submitting').toBe('failed');
+    const add = (parent: Record<string, unknown>) => step(parent, 'add-section', { pageId, type: 'hero', data: { heading: 'Added' } });
+    expect(await add(translator), 'a new section').toBe('failed');
+    expect(await headings()).toEqual(['Welcome', 'Oi', 'Bienvenido']);
+    expect((await page()).status).toBe('draft');
+
+    // Run on a board card is that person acting.
+    const cardRun = (orgScopeSubject: string) => ({ orgScopeSubject, orgScopeSubjectStartedRun: true, kanbanWorkItem: { workItemId: 'w1' } });
+    const card = cardRun(editorSubject);
+    expect([await write(card, 'Oi', 'pt-BR'), await write(card, 'Hi'), await draft(card), await step(card, 'submit-page', { pageId })], 'from a board card')
+      .toEqual(['completed', 'failed', 'failed', 'failed']);
+    expect([await write(cardRun(ownerSubject), 'Hi'), await draft(cardRun(ownerSubject))], 'a card, without a grant').toEqual(['completed', 'completed']);
+
+    // Nobody behind the run, or only the person who set up its trigger: as before.
+    for (const parent of [{}, { orgScopeSubject: editorSubject }]) {
+      expect(await write(parent, 'Hola', 'es')).toBe('completed');
+      expect(await write(parent, 'Hi')).toBe('completed');
+      expect(await draft(parent)).toBe('completed');
+    }
+    expect(await headings()).toEqual(['Hi', 'Oi', 'Hola']);
+    expect(await add({}), 'a new section, with nobody behind the run').toBe('completed');
+    expect(await step({}, 'submit-page', { pageId })).toBe('completed');
+    expect((await page()).status).not.toBe('draft');
   });
 });
 

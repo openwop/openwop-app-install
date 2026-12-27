@@ -305,7 +305,7 @@ export function registerProjectsRoutes(deps: RouteDeps): void {
       // sequence is asserted through BOTH in one test.
       const isNotebook = (await getNotebook(tenantId, id)) !== null;
       const out = isNotebook
-        ? await deleteNotebook(tenantId, id)
+        ? await deleteNotebook(tenantId, id, { subject: actingUserOf(req) })
         : { ...(await deleteProject(tenantId, id)), collectionDeleted: false };
       const conversationsDeleted = (await deleteConversationCompletely(
         deps.storage, tenantId, subjectConversationId(tenantId, projectSubject(id)),

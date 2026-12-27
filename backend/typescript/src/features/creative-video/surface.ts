@@ -9,6 +9,8 @@ import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { surfaceOptStr as optStr, type FeatureSurface, type FeatureSurfaceOrgPolicy } from '../../host/featureSurfaces.js';
 import { requireString as requireStr } from '../featureRoute.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
+import { runFileReader } from '../../host/accessControlService.js';
+import { runFileMaker } from '../../host/actingRun.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { OpenwopError } from '../../types.js';
 import type { BrokeredEgressDeps } from '../../host/brokeredEgress.js';
@@ -110,7 +112,7 @@ export function buildCreativeVideoSurface(scope: BundleScope): FeatureSurface {
         ...(optStr(args.model) ? { model: optStr(args.model) } : {}),
         ...(optStr(args.ratio) ? { ratio: optStr(args.ratio) } : {}),
         ...(typeof args.durationSec === 'number' ? { durationSec: args.durationSec } : {}),
-        createdBy: person,
+        createdBy: person, reader: await runFileMaker(scope), // ADR 1211 D5.1
       });
       return { success: out.status !== 'failed', ...out };
     },
@@ -119,7 +121,7 @@ export function buildCreativeVideoSurface(scope: BundleScope): FeatureSurface {
       const orgId = requireStr(args.orgId, 'orgId');
       // Resolve = read + a single poll if still in flight, so a `pending` generate
       // node is advanced to its final asset id from here (ADR 0404 grade-code CV-2).
-      const job = await resolveVideoJob(brokerDeps(orgId), tenantId, orgId, requireStr(args.jobId, 'jobId'));
+      const job = await resolveVideoJob(brokerDeps(orgId), tenantId, orgId, requireStr(args.jobId, 'jobId'), runFileReader(scope).subject);
       return job ? { success: true, status: job.status, ...(job.assetId ? { assetId: job.assetId } : {}), ...(job.error ? { error: job.error } : {}) } : { success: false, error: 'not_found' };
     },
   };

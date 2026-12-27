@@ -52,6 +52,7 @@ import {
   listGateDecisions,
 } from '../src/host/reviewDecisionLedger.js';
 import { OpenwopError } from '../src/types.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 const storage = await openStorage('memory://');
 initHostExtPersistence(storage);
@@ -101,7 +102,7 @@ const seed = (policy: ApprovalPolicy): Promise<PendingApproval> => createContent
   tenantId: TENANT, orgId: ORG, pageId: `page-${++n}`, pageTitle: 'Webinar page', proposal: 'Publish the webinar page', policy,
 });
 const clientVote = (approvalId: string) =>
-  castApprovalVote(deps, { tenantId: TENANT, decidedBy: CLIENT_ANN }, approvalId, 'approved', CLIENT_LANE);
+  castApprovalVote(deps, { tenantId: TENANT, decider: actor(CLIENT_ANN) }, approvalId, 'approved', CLIENT_LANE);
 
 async function refusalOf(p: Promise<unknown>): Promise<string | null> {
   try {
@@ -116,8 +117,8 @@ async function refusalOf(p: Promise<unknown>): Promise<string | null> {
 describe('ADR 0924 P2a — per-party quorum on the one ledger (C1, H1)', () => {
   it('two agency votes stay pending; the client vote on the client lane completes it', async () => {
     const appr = await seed(TWO_PARTY);
-    expect((await claimApproval(deps, { tenantId: TENANT, decidedBy: ALICE }, appr.approvalId)).status).toBe('pending');
-    expect((await claimApproval(deps, { tenantId: TENANT, decidedBy: BOB }, appr.approvalId)).status).toBe('pending');
+    expect((await claimApproval(deps, { tenantId: TENANT, decider: actor(ALICE) }, appr.approvalId)).status).toBe('pending');
+    expect((await claimApproval(deps, { tenantId: TENANT, decider: actor(BOB) }, appr.approvalId)).status).toBe('pending');
     expect(finalized, 'two agency votes must not stand in for the client').toEqual([]);
 
     const done = await clientVote(appr.approvalId);
@@ -140,13 +141,13 @@ describe('ADR 0924 P2a — per-party quorum on the one ledger (C1, H1)', () => {
 describe('ADR 0924 P2a — the party lives on the vote and comes from the lane (H2)', () => {
   it('a context that smuggles a party still records agency', async () => {
     const appr = await seed(TWO_PARTY);
-    const smuggled = { tenantId: TENANT, decidedBy: ALICE, party: 'client', lane: CLIENT_LANE };
+    const smuggled = { tenantId: TENANT, decider: actor(ALICE), party: 'client', lane: CLIENT_LANE };
     expect((await claimApproval(deps, smuggled, appr.approvalId)).status).toBe('pending');
     const rows = await listGateDecisions(appr.approvalId);
     expect(rows.map((r) => ({ reviewerRef: r.reviewerRef, party: r.party }))).toEqual([{ reviewerRef: ALICE, party: 'agency' }]);
     // So the client party is still missing: a second "client" smuggle from an
     // agency member is just another agency vote.
-    const smuggledBob = { ...smuggled, decidedBy: BOB };
+    const smuggledBob = { ...smuggled, decider: actor(BOB) };
     expect((await claimApproval(deps, smuggledBob, appr.approvalId)).status).toBe('pending');
     expect(finalized).toEqual([]);
   });
@@ -158,7 +159,7 @@ describe('ADR 0924 P2a — the party lives on the vote and comes from the lane (
     const [row] = await listGateDecisions(appr.approvalId);
     expect(row).toMatchObject({ reviewerRef: ERASED_REF, party: 'client' });
     // The erased client vote still counts for the client, never as an agency vote.
-    expect((await claimApproval(deps, { tenantId: TENANT, decidedBy: ALICE }, appr.approvalId)).status).toBe('approved');
+    expect((await claimApproval(deps, { tenantId: TENANT, decider: actor(ALICE) }, appr.approvalId)).status).toBe('approved');
   });
 });
 
@@ -168,14 +169,14 @@ describe('ADR 0924 P2a — checks on every vote, re-checks at completion (C2, H3
     registerApprovalVoteHooks('content-publish', {
       acceptsClientVotes: true,
       voteCheck: async (_a, ctx) => {
-        seen.push(ctx.decidedBy ?? '');
-        if (ctx.decidedBy === BOB) throw new OpenwopError('forbidden', 'You asked for this change.', 403, { reason: 'separation-of-duties' });
+        seen.push(ctx.decider?.ref ?? '');
+        if (ctx.decider?.ref === BOB) throw new OpenwopError('forbidden', 'You asked for this change.', 403, { reason: 'separation-of-duties' });
       },
     });
     const appr = await seed(TWO_PARTY);
-    expect(await refusalOf(claimApproval(deps, { tenantId: TENANT, decidedBy: BOB }, appr.approvalId))).toBe('separation-of-duties');
+    expect(await refusalOf(claimApproval(deps, { tenantId: TENANT, decider: actor(BOB) }, appr.approvalId))).toBe('separation-of-duties');
     expect(await listGateDecisions(appr.approvalId), 'a refused first vote must not be counted').toEqual([]);
-    expect((await claimApproval(deps, { tenantId: TENANT, decidedBy: ALICE }, appr.approvalId)).status).toBe('pending');
+    expect((await claimApproval(deps, { tenantId: TENANT, decider: actor(ALICE) }, appr.approvalId)).status).toBe('pending');
     expect(seen).toEqual([BOB, ALICE]);
   });
 
@@ -188,7 +189,7 @@ describe('ADR 0924 P2a — checks on every vote, re-checks at completion (C2, H3
         .map((vote) => ({ vote, reason: 'not_an_approver' })),
     });
     const appr = await seed(TWO_PARTY);
-    expect((await claimApproval(deps, { tenantId: TENANT, decidedBy: ALICE }, appr.approvalId)).status).toBe('pending');
+    expect((await claimApproval(deps, { tenantId: TENANT, decider: actor(ALICE) }, appr.approvalId)).status).toBe('pending');
     // Alice loses the right to approve before the client completes the quorum.
     const out = await clientVote(appr.approvalId);
     expect(out.status).toBe('pending');
@@ -197,7 +198,7 @@ describe('ADR 0924 P2a — checks on every vote, re-checks at completion (C2, H3
     expect((await getApproval(appr.approvalId))?.status).toBe('pending');
     // Positive control: an eligible agency vote now completes it.
     aliceStillEligible = true;
-    expect((await claimApproval(deps, { tenantId: TENANT, decidedBy: ALICE }, appr.approvalId)).status).toBe('approved');
+    expect((await claimApproval(deps, { tenantId: TENANT, decider: actor(ALICE) }, appr.approvalId)).status).toBe('approved');
     expect(finalized).toEqual([appr.approvalId]);
   });
 });

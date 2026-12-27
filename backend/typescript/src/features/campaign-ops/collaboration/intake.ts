@@ -42,6 +42,7 @@ import { storableContentType } from '../../../host/allowedUploadMime.js';
 import { scanUpload, scannerRequiredButMissing, type UploadScanVerdict } from '../../../host/uploadScan.js';
 import { registerDefaultWindowSweep, type PurgeOutcome } from '../../../host/retentionPurger.js';
 import { getRetentionHold } from '../../../host/retentionHold.js';
+import { subjectEraserRowGuard } from '../../../host/subjectErasure.js';
 import { emitHostEvent } from '../../../host/hostEventDispatcher.js';
 import type { GrantUse } from '../../../host/externalCollaborators.js';
 import { assertOrgCapacity, createAsset, deleteAsset, eraseSupplierDetails, findAssetByContentHash, listAssets, withOrgCapacity, type MediaAsset } from '../../media/mediaService.js';
@@ -116,13 +117,13 @@ declarePiiFields('campaignOps.intake', ['rights.credit', 'note', 'files.name']);
 const keyOf = (tenantId: string, orgId: string, id: string): string => `${tenantId}::${orgId}::${id}`;
 const intakes = new DurableCollection<AssetIntake>('campaign-ops:intake', (r) => r.key, undefined, (r) => r.tenantId);
 declareCollection('campaign-ops:intake', { // ADR 1169 P2
-  owner: 'campaign-ops', description: 'An asset intake from an external collaborator: campaign, grant, collaborator, files, rights with credit, note, status and the reviewing user', tenantKey: 'indexed', pii: ['collaboratorId', 'note', 'rights.credit', 'files.name', 'reviewedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the row stays as the record; the external collaborator eraser redacts or deletes it' },
+  owner: 'campaign-ops', description: 'An asset intake from an external collaborator: campaign, grant, collaborator, files, rights with credit, note, status and the reviewing user', tenantKey: 'indexed', pii: ['collaboratorId', 'note', 'rights.credit', 'files.name', 'reviewedBy'], erasure: 'eraser', eraser: 'eraseExternalCollaboratorSubject', retention: { kind: 'permanent', reason: 'the row stays as the record; the external collaborator eraser redacts or deletes it' },
 });
 /** The held bytes of a PENDING (or rejected, until purged) file. No route serves
  *  this store except the agency review download. */
 const heldBytes = new DurableCollection<HeldBytes>('campaign-ops:intake-bytes', (r) => r.key, undefined, (r) => r.tenantId);
 declareCollection('campaign-ops:intake-bytes', { // ADR 1169 P2
-  owner: 'campaign-ops', description: 'The held bytes of one file of a pending or rejected intake, base64 encoded', tenantKey: 'indexed', pii: ['contentBase64'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'held until review: accept and withdraw delete the bytes, and a reject purges them 30 days later unless the tenant is on legal hold' }, references: [{ field: 'intakeId', target: 'campaign-ops:intake', onDelete: 'cascade' }],
+  owner: 'campaign-ops', description: 'The held bytes of one file of a pending or rejected intake, base64 encoded', tenantKey: 'indexed', pii: ['contentBase64'], erasure: 'eraser', eraser: 'eraseExternalCollaboratorSubject', retention: { kind: 'permanent', reason: 'held until review: accept and withdraw delete the bytes, and a reject purges them 30 days later unless the tenant is on legal hold' }, references: [{ field: 'intakeId', target: 'campaign-ops:intake', onDelete: 'cascade' }],
 });
 // CHAN-F19 follow-up C (ADR 0464 §9) — a file a collaborator supplied; deleted by the collaborator erase hook.
 declarePiiFields('campaign-ops:intake-bytes', ['contentBase64'], { maskGloballyByFieldName: false });
@@ -150,18 +151,12 @@ const nowIso = (): string => new Date().toISOString();
 
 /** v1 intake types. Every one is proven by its bytes (`intakeContentType`). */
 export const INTAKE_TYPES: readonly string[] = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/pdf', 'video/mp4', 'video/webm'];
-const VIDEO_SIGNATURES: Readonly<Record<string, (b: Buffer) => boolean>> = {
-  // ISO base media: a box size, then `ftyp` at offset 4.
-  'video/mp4': (b) => b.length > 12 && b.subarray(4, 8).toString('latin1') === 'ftyp',
-  // Matroska/WebM: the EBML magic.
-  'video/webm': (b) => b.length > 4 && b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3,
-};
 
 /** The type to store for these bytes, or null to refuse. Images are relabelled to
- *  what they are (the media library rule); PDF and video must carry their magic. */
+ *  what they are (the media library rule); PDF and video must carry their magic,
+ *  checked by the one shared signature table (ADR 0352 D7). */
 export function intakeContentType(declared: string, bytes: Buffer): string | null {
   if (!INTAKE_TYPES.includes(declared)) return null;
-  if (declared.startsWith('video/')) return VIDEO_SIGNATURES[declared]!(bytes) ? declared : null;
   const stored = storableContentType(declared, bytes);
   return stored && INTAKE_TYPES.includes(stored) ? stored : null;
 }
@@ -618,6 +613,47 @@ export async function eraseIntakesOfCollaborator(c: { tenantId: string; orgId: s
     n += 1;
   }
   return n;
+}
+
+/**
+ * Data A+ (found reviewing ADR 1182 P4b, #7407) — the agency member who accepted
+ * or rejected an intake. The intake stays: it is the record of what the
+ * collaborator supplied. Only `reviewedBy` becomes the erased-user tombstone.
+ * Tenant-scoped, like the other campaign-ops actor erasers: a principal id is
+ * not issuer-qualified, so it is never matched in another tenant. An in-flight
+ * `acceptClaim` is left alone: the accept that holds it clears it.
+ */
+export async function eraseIntakeReviewers(tenantId: string, forms: ReadonlySet<string>, tombstone: string): Promise<number> {
+  let n = 0;
+  const guard = subjectEraserRowGuard('eraseIntakeReviewers');
+  for (const r of await intakes.listForTenantIndexed(tenantId)) {
+    await guard.row(async () => {
+      const matches = (x: AssetIntake | null): x is AssetIntake => !!x && x.tenantId === tenantId && x.reviewedBy !== undefined && forms.has(x.reviewedBy);
+      if (!matches(r)) return;
+      if (await intakes.compareAndSwap(r, { ...r, reviewedBy: tombstone, updatedAt: nowIso() })) { n++; return; }
+      // Lost a race (the reject purge, the collaborator eraser): re-read once.
+      // A row that still names the person and cannot be written fails this
+      // erasure, never a success with the id left behind (ADR 1237 P5).
+      const fresh = await intakes.get(r.key);
+      if (!matches(fresh)) return;
+      if (await intakes.compareAndSwap(fresh, { ...fresh, reviewedBy: tombstone, updatedAt: nowIso() })) { n++; return; }
+      throw new Error(`intake ${r.intakeId} changed during erasure`);
+    }, r.intakeId);
+  }
+  guard.done();
+  return n;
+}
+
+/** The read half of `eraseIntakeReviewers` (ADR 1170): the intakes this member
+ *  reviewed. Ids, decision and time only: the collaborator's files and note are
+ *  another person's. */
+export async function intakesReviewedBy(tenantId: string, forms: ReadonlySet<string>): Promise<Array<{ intakeId: string; orgId: string; status: IntakeStatus; reviewedAt?: string }>> {
+  const out: Array<{ intakeId: string; orgId: string; status: IntakeStatus; reviewedAt?: string }> = [];
+  for (const r of await intakes.listForTenantIndexed(tenantId)) {
+    if (r.tenantId !== tenantId || r.reviewedBy === undefined || !forms.has(r.reviewedBy)) continue;
+    out.push({ intakeId: r.intakeId, orgId: r.orgId, status: r.status, ...(r.reviewedAt ? { reviewedAt: r.reviewedAt } : {}) });
+  }
+  return out;
 }
 
 /**

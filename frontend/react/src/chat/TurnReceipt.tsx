@@ -40,6 +40,13 @@ export const CHAT_ARTIFACT_TOOLS: ReadonlySet<string> = new Set([
   'openwop:feature.code-exec.nodes.run',
 ]);
 
+/** Did the provider answer with a model other than the one asked for? A dated or
+ *  numbered snapshot of the same model (`gpt-5.5` → `gpt-5.5-2026-04-23`) is not. */
+export function answeredByAnother(requested: string, reported: string): boolean {
+  if (reported === requested) return false;
+  return !(reported.startsWith(`${requested}-`) && /^(\d{3}|\d{8}|\d{4}-\d{2}-\d{2})$/.test(reported.slice(requested.length + 1)));
+}
+
 export interface TurnReceiptSummary {
   model: string | null;
   tools: number;
@@ -64,7 +71,7 @@ export function summarizeTurn(message: ChatMessage, effects: ReadonlyMap<string,
   const hasTokens = meta?.inputTokens != null || meta?.outputTokens != null;
   const eventCount = toolCalls.length + (ev?.handoffs.length ?? 0) + (ev?.decisions.length ?? 0) + verified.length;
   return {
-    model: meta?.provider && meta?.model ? meta.model : null,
+    model: meta?.servedModel?.reported ?? (meta?.provider && meta?.model ? meta.model : null),
     tools: toolCalls.length,
     reads: toolCalls.filter((c) => effects.get(c.toolName) === 'read').length,
     writes: toolCalls.filter((c) => effects.get(c.toolName) === 'write').length,
@@ -74,7 +81,7 @@ export function summarizeTurn(message: ChatMessage, effects: ReadonlyMap<string,
     cost: meta && !meta.error ? turnCostUsd(meta) : null,
     sources: meta?.citations?.length ?? 0,
     hasTokens,
-    hasDetails: eventCount > 0 || hasTokens || Boolean(meta?.provider && meta?.model) || (meta?.citations?.length ?? 0) > 0,
+    hasDetails: eventCount > 0 || hasTokens || Boolean(meta?.provider && meta?.model) || Boolean(meta?.servedModel) || (meta?.citations?.length ?? 0) > 0,
   };
 }
 
@@ -106,7 +113,10 @@ export function TurnReceipt({ message }: { message: ChatMessage }): JSX.Element 
   if (!hasEvents && !(showMeta && s.hasDetails) && !hasDuration) return null;
 
   const parts: string[] = [];
-  if (showMeta && s.model) parts.push(s.model);
+  const served = message.meta?.servedModel;
+  if (showMeta && s.model) {
+    parts.push(served && answeredByAnother(served.requested, served.reported) ? t('receiptServedByAnother', { reported: served.reported, requested: served.requested }) : s.model);
+  }
   // ADR 0784 — "2 reads · 1 change" where each tool DECLARED its effect; any
   // tool without a known effect stays a neutral "N tools" (never guessed).
   if (s.reads > 0) parts.push(t('receiptReads', { count: s.reads }));
@@ -169,6 +179,7 @@ export function TurnReceipt({ message }: { message: ChatMessage }): JSX.Element 
           {showMeta && (s.model || s.hasTokens) ? (
             <div className="turn-receipt-meta">
               {message.meta?.provider && message.meta?.model ? <span>{message.meta.provider}/{message.meta.model}</span> : null}
+              {served ? <span>{t('receiptProviderReported', { model: served.reported })}</span> : null}
               {message.meta?.inputTokens != null ? <span>{t('tokensIn', { count: formatNumber(message.meta.inputTokens) })}</span> : null}
               {message.meta?.outputTokens != null ? <span>{t('tokensOut', { count: formatNumber(message.meta.outputTokens) })}</span> : null}
             </div>

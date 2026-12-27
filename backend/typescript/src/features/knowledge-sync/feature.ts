@@ -25,6 +25,7 @@
 import type { BackendFeature } from '../types.js';
 import { registerKnowledgeSyncRoutes } from './routes.js';
 import { onConnectionRevoked } from '../../host/connectionLifecycle.js';
+import { registerKnowledgeCollectionDeleteGuard } from '../../host/knowledgeLifecycle.js';
 import { registerTenantPurgeHook } from '../../host/hostExtPersistence.js';
 import { declarePurgeHook } from '../../host/dataCatalog.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
@@ -32,7 +33,7 @@ import { registerSubjectExporter } from '../../host/subjectExport.js';
 import {
   pauseSourcesForRevokedConnection, purgeTenantSyncCursors, eraseKnowledgeSyncSubject, exportKnowledgeSyncSubject,
   ownsKnowledgeSyncJob, knowledgeSyncFireRefusal, knowledgeSyncJobReadable,
-  KNOWLEDGE_SYNC_JOB_KIND, KNOWLEDGE_SYNC_JOB_PREFIX, backfillKnowledgeSyncJobs,
+  KNOWLEDGE_SYNC_JOB_KIND, KNOWLEDGE_SYNC_JOB_PREFIX, backfillKnowledgeSyncJobs, pauseSourceOfJob, refuseCollectionWithSyncSource,
 } from './knowledgeSyncService.js';
 import { createLogger } from '../../observability/logger.js';
 import { registerScheduledJobFireGate } from '../../host/scheduledJobFireGates.js';
@@ -52,6 +53,7 @@ export const knowledgeSyncFeature: BackendFeature = {
     onConnectionRevoked('knowledge-sync', async ({ tenantId, connectionId, cause }) => {
       await pauseSourcesForRevokedConnection(tenantId, connectionId, new Date().toISOString(), cause);
     });
+    registerKnowledgeCollectionDeleteGuard('knowledge-sync', refuseCollectionWithSyncSource);
     // ADR 0605 Tier 2 (`KSWF-6`) — tenant-TEARDOWN pre-hook for the `SyncFileState`
     // diff cursors, which are keyed `<sourceId>:<fileId>` and so carry no tenant in
     // their key. Rows written from now on also carry a `tenantId` FIELD, which the
@@ -88,6 +90,7 @@ export const knowledgeSyncFeature: BackendFeature = {
       refusal: 'dispatch-error',
       reservedJobIdPrefix: KNOWLEDGE_SYNC_JOB_PREFIX,
       managedBy: { id: 'knowledge-sync', message: 'This schedule belongs to a knowledge-sync source. Pause, resume or remove it from the collection’s Drive sync panel.' },
+      onPaused: (job) => pauseSourceOfJob(job.tenantId, String(job.metadata?.sourceId ?? '')),
     });
     registerScheduledJobReadGate(KNOWLEDGE_SYNC_JOB_KIND, knowledgeSyncJobReadable);
   },

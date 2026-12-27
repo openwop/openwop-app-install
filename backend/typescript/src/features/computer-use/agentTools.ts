@@ -73,7 +73,9 @@ async function resolveReadOrg(
 
 export function registerComputerUseAgentTools(): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    // ADR 1009 P2 — OUTSIDE: `resultSummary` and `pendingAction.description` are
+    // derived from the pages the browser session visited.
+    contentTrust: 'untrusted', contentOrigin: 'outside',
     effect: 'read',
     def: {
       name: COMPUTER_USE_STATUS_TOOL_ID,

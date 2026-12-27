@@ -84,7 +84,7 @@ describe('seeded page content is versioned', () => {
     const pins = Object.fromEntries(SEED_TUTORIALS.map(({ seedVersion, ...content }) => [content.id, { seedVersion, content: digest(content) }]));
     expect(pins).toEqual({
       'connect-your-ai': { seedVersion: '1.5.0', content: '68f6ec9b1b9638fc' },
-      'campaign-studio-first-brief': { seedVersion: '1.5.0', content: 'def0e25ce08f77a5' },
+      'campaign-studio-first-brief': { seedVersion: '1.6.0', content: '1d3ae33be48d1e6d' },
       'campaign-studio-review-to-results': { seedVersion: '1.0.0', content: 'c9d07428585f89f1' },
       'build-your-first-funnel': { seedVersion: '1.5.0', content: '37d7f3d32282b15b' },
       'open-your-storefront': { seedVersion: '1.5.0', content: '30ebee72f6e23dd2' },

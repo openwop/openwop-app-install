@@ -1,7 +1,7 @@
 /**
  * Media agent tool (XCH-HOLE-7, LLM-EXCHANGE-AUDIT round 3) — the ADR 0308
  * seam. `openwop:media.list` — "what assets do we have?" via the SAME
- * `listAssetsPage` the HTTP route's paged read calls, with the SAME org RBAC the route
+ * `listReadablePage` the HTTP route's paged read calls, with the SAME org RBAC the route
  * enforces (`resolveEffectiveAccess` workspace:read — the documents.get
  * "same boundary as the HTTP read path" pattern). Media is always-on
  * (ADR 0027) — no toggle check, matching its routes.
@@ -12,7 +12,7 @@
  */
 import { registerFeatureAgentTool } from '../../host/agentToolProvider.js';
 import { listOrgs, resolveEffectiveAccess } from '../../host/accessControlService.js';
-import { assetReadFilter, filterReadableAssets, listAssetsPage } from './mediaService.js';
+import { listReadablePage } from './mediaService.js';
 
 export const MEDIA_LIST_TOOL_ID = 'openwop:media.list';
 
@@ -22,7 +22,7 @@ function toolError(error: string, message: string): { content: string; isError: 
 
 export function registerMediaAgentTools(): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: MEDIA_LIST_TOOL_ID,
@@ -74,10 +74,10 @@ export function registerMediaAgentTools(): void {
       // #5928 — one keyset page of the org's index slice, never the whole library.
       // `total` is the slice's size when no q/tag filter is set (from the counter);
       // a filtered read reports `more` instead of counting every match.
-      const page = await listAssetsPage(scope.tenantId, orgId, { ...filter, limit });
       // ADR 1211 D5.1 — a private project's assets are dropped for a person outside it
       // (the serve route's own rule, so the tool never names what the URL refuses).
-      const assets = await filterReadableAssets(page.assets, assetReadFilter(scope.tenantId, actingUserId));
+      // They get no `total` either: it counts the hidden files.
+      const page = await listReadablePage(scope.tenantId, orgId, { ...filter, limit }, actingUserId);
       return {
         content: JSON.stringify({
           orgId,
@@ -85,7 +85,7 @@ export function registerMediaAgentTools(): void {
           ...(page.nextCursor ? { more: true } : {}),
           // Safe projection — storageRef/serveToken (internal storage
           // credentials) are deliberately absent.
-          assets: assets.map((a) => ({
+          assets: page.assets.map((a) => ({
             assetId: a.assetId,
             name: a.name,
             contentType: a.contentType,

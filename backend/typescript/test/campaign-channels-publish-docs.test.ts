@@ -51,6 +51,7 @@ const published = { outcome: 'published', platform: 'meta', platformCampaignId: 
 const briefSurface = (orgId = 'o1') => ({
   trackedUrl: async (args: { url: string; briefId: string }) => ({ url: buildTrackedUrl(args.url, undefined, { fallbackCampaign: args.briefId }), linted: false, violations: [] }),
   assembleContext: async () => ({ found: true, brief: { id: 'b1', orgId }, kernel: { headline: 'H' } }),
+  draftVerdicts: async (a: { draft: unknown }) => ({ draft: a.draft, leftOut: [], kept: 1 }), // ADR-1347: nothing rejected
 });
 
 const adDraft = {

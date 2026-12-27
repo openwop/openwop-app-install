@@ -25,8 +25,32 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { getSetCookies } from './headerCookies.js';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+
+// ADR 1291 (BRD-02) — the import's two outside calls: the AI and the website fetch.
+const ai = vi.hoisted(() => ({ replies: [] as string[], calls: [] as Array<Array<{ role: string; content: string }>>, off: false }));
+vi.mock('../src/host/headlessAi.js', async (orig) => {
+  const real = await orig<typeof import('../src/host/headlessAi.js')>();
+  return { ...real, resolveHeadlessAi: async (...a: Parameters<typeof real.resolveHeadlessAi>) => {
+    if (a[1] !== 'text') return real.resolveHeadlessAi(...a);
+    if (ai.off) return null;
+    return async (messages: Array<{ role: string; content: string }>) => { ai.calls.push(messages); return ai.replies.shift() ?? '{"proposals":[]}'; };
+  } };
+});
+const SITE = 'Acme Tools. Built to last, priced to sell. We never say "cheap" about our products. Our voice is plain, warm and direct.';
+vi.mock('../src/host/webResearchSurface.js', async (orig) => {
+  const real = await orig<typeof import('../src/host/webResearchSurface.js')>();
+  return { ...real, createWebResearchSurface: (scope: Parameters<typeof real.createWebResearchSurface>[0]) => ({
+    ...real.createWebResearchSurface(scope),
+    // `?say=` adds text to the page, so a case can put a person's id in the source.
+    fetchBatch: async ({ urls }: { urls: string[] }) => ({ pages: urls.map((url) => ({ url, status: 200, title: 'Acme',
+      extractedText: url.includes('empty') ? '' : `${SITE}${new URL(url).searchParams.get('say') ? ` ${new URL(url).searchParams.get('say')}` : ''}` })) }),
+  }) };
+});
 import { createApp } from '../src/index.js';
+import { listRuleProposals } from '../src/features/brand/ruleImport.js';
+import { eraseBrandSubject, exportBrandSubject } from '../src/features/brand/erasure.js';
+import { ERASED, ERASED_USER_REF } from '../src/host/subjectErasureRedaction.js';
 import { governanceChanged } from '../src/features/brand/routes.js';
 import type { BrandAuditRow } from '../src/features/brand/brandService.js';
 import {
@@ -412,3 +436,149 @@ describe('BRD-05 — POST brands/:brandId/check', () => {
   });
 });
 
+// ─── BRD-02 (ADR 1291) — import rules from a guide or website, for review ─────
+// Sabotage (each red): a field outside the list, or a quote the source lacks,
+// kept; an existing phrase proposed again; the prompt's field list hand-written;
+// the brand changed before an accept; a second accept applied; a rejected rule
+// applied; no repair, or a second bad reply returned as an empty success; the
+// import, accept or reject open to an editor a lock refuses; proposals left after
+// the brand is deleted.
+
+describe('BRD-02 — import brand rules from a guide or website, with review', () => {
+  const reply = (proposals: unknown[]): string => JSON.stringify({ proposals });
+  type Prop = { id: string; field: string; value: string | number; quote: string; status: string; source: { kind: string; url?: string; name?: string } };
+  type ImportBody = { importId: string; proposals: Prop[]; dropped: { invalid: number; unquoted: number; duplicate: number; overLimit: number } };
+
+  it('proposes rules with their source passage; nothing changes until a person accepts one', async () => {
+    const { owner, orgId, userId } = await ownerWithOrg();
+    const created = await owner.post<BrandBody>(B, { orgId, name: 'Acme', keyPhrases: { bannedPhrases: ['bargain'] } });
+    const id = created.body.brand.id;
+    ai.calls.length = 0;
+    ai.replies.push(reply([
+      { field: 'keyPhrases.bannedPhrases', value: 'cheap', quote: 'We never say “cheap” about our products.' }, // curly quotes still match
+      { field: 'positioning.tagline', value: 'Built to last, priced to sell', quote: 'Built to last, priced to sell.' },
+      { field: 'voiceProfile.formalityLevel', value: 2, quote: 'Our voice is plain, warm and direct.' },
+      { field: 'voiceProfile.voice', value: 'Bold and edgy', quote: 'Our voice is bold and edgy.' }, // not in the source
+      { field: 'governance.lockLevel', value: 'none', quote: 'Acme Tools. Built to last' }, // not an import field
+      { field: 'keyPhrases.bannedPhrases', value: 'Bargain', quote: 'Acme Tools. Built to last' }, // already a ban
+    ]));
+    const r = await owner.post<ImportBody>(`${B}/${id}/import`, { url: 'https://acme.test/about' });
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    expect(r.body.proposals.map((p) => [p.field, p.value, p.status])).toEqual([
+      ['keyPhrases.bannedPhrases', 'cheap', 'pending'], ['positioning.tagline', 'Built to last, priced to sell', 'pending'], ['voiceProfile.formalityLevel', 2, 'pending'],
+    ]);
+    expect(r.body.proposals[0]!.source).toEqual({ kind: 'url', url: 'https://acme.test/about', title: 'Acme' });
+    expect(r.body.dropped).toEqual({ invalid: 1, unquoted: 1, duplicate: 1, overLimit: 0 });
+    // The model saw the field list generated from the one map, and the source fenced as untrusted.
+    const [system, user] = ai.calls[0]!;
+    expect(system!.content).toContain('- "keyPhrases.bannedPhrases": a word or phrase the brand must never use (hard rule)');
+    expect(system!.content).not.toContain('governance');
+    expect(user!.content).toContain(`<source>\n${SITE}\n</source>`);
+    expect(user!.content).toContain('"bargain"');
+    // Nothing on the brand yet.
+    const before = (await owner.get<BrandBody>(`${B}/${id}`)).body.brand;
+    expect(before.keyPhrases.bannedPhrases).toEqual(['bargain']);
+    expect(before.positioning.tagline).toBe('');
+
+    const [ban, tagline, level] = r.body.proposals;
+    const ok = await owner.post<{ proposal: Prop; brand: Brand }>(`${B}/${id}/proposals/${ban!.id}/accept`);
+    expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+    expect(ok.body.brand.keyPhrases.bannedPhrases).toEqual(['bargain', 'cheap']);
+    expect((await owner.post(`${B}/${id}/proposals/${ban!.id}/accept`)).status).toBe(409);
+    expect((await owner.post<{ proposal: Prop }>(`${B}/${id}/proposals/${tagline!.id}/reject`)).body.proposal.status).toBe('rejected');
+    expect((await owner.post<{ brand: Brand }>(`${B}/${id}/proposals/${level!.id}/accept`)).body.brand.voiceProfile.formalityLevel).toBe(2);
+    const after = (await owner.get<BrandBody>(`${B}/${id}`)).body.brand;
+    expect(after.positioning.tagline).toBe(''); // the rejected rule never landed
+    expect([after.keyPhrases.bannedPhrases, after.voiceProfile.formalityLevel]).toEqual([['bargain', 'cheap'], 2]); // saved, not only returned
+    // The accept is a brand edit like any other: the audit names the person and the new ban.
+    const audit = await owner.get<{ audit: BrandAuditRow[] }>(`${B}/${id}/audit`);
+    const banRow = audit.body.audit.find((row) => row.changes.some((c) => c.field === 'keyPhrases' && JSON.stringify(c.to).includes('"cheap"')));
+    expect(banRow?.actor).toBe(userId);
+    const pending = await owner.get<{ proposals: Prop[] }>(`${B}/${id}/proposals?status=pending`);
+    expect(pending.body.proposals).toEqual([]);
+  });
+
+  it('a reply it cannot read gets one repair; a second bad reply is a typed failure', async () => {
+    const { owner, orgId } = await ownerWithOrg();
+    const id = (await owner.post<BrandBody>(B, { orgId, name: 'Acme' })).body.brand.id;
+    ai.calls.length = 0;
+    ai.replies.push('Sure! Here are some rules.', reply([{ field: 'positioning.tagline', value: 'Built to last', quote: 'Built to last, priced to sell.' }]));
+    const repaired = await owner.post<ImportBody>(`${B}/${id}/import`, { url: 'https://acme.test/' });
+    expect([repaired.status, repaired.body.proposals.length, ai.calls.length]).toEqual([201, 1, 2]);
+    ai.replies.push('no', 'still no');
+    const failed = await owner.post(`${B}/${id}/import`, { url: 'https://acme.test/' });
+    expect([failed.status, failed.body.error]).toEqual([502, 'brand_import_invalid']);
+    ai.off = true;
+    try { expect((await owner.post(`${B}/${id}/import`, { url: 'https://acme.test/' })).status).toBe(503); } finally { ai.off = false; }
+  });
+
+  it('reads a guide file; refuses a bad source with a typed field', async () => {
+    const { owner, orgId } = await ownerWithOrg();
+    const id = (await owner.post<BrandBody>(B, { orgId, name: 'Acme' })).body.brand.id;
+    ai.replies.push(reply([{ field: 'voiceProfile.samplePhrases', value: 'Built to last', quote: 'Built to last, priced to sell.' }]));
+    const file = await owner.post<ImportBody>(`${B}/${id}/import`, { fileName: 'guide.txt', contentType: 'text/plain', contentBase64: Buffer.from(SITE).toString('base64') });
+    expect(file.status, JSON.stringify(file.body)).toBe(201);
+    expect(file.body.proposals[0]!.source).toEqual({ kind: 'file', name: 'guide.txt' });
+    const bad = async (body: unknown): Promise<[number, unknown]> => {
+      const r = await owner.post<{ details?: { field?: string } }>(`${B}/${id}/import`, body);
+      return [r.status, r.body.details?.field];
+    };
+    expect(await bad({ url: 'ftp://acme.test/' })).toEqual([400, 'url']);
+    expect(await bad({ url: 'https://acme.test/empty' })).toEqual([422, 'url']);
+    expect(await bad({ contentType: 'image/png', contentBase64: 'AAAA' })).toEqual([400, 'contentType']);
+    expect(await bad({ url: 'https://acme.test/', contentType: 'text/plain', contentBase64: 'AAAA' })).toEqual([400, 'source']);
+    expect(await bad({})).toEqual([400, 'source']);
+  });
+
+  it('import, accept and reject take the brand edit authority; deleting the brand deletes its proposals', async () => {
+    const t = await orgTenant();
+    const id = (await t.owner.post<BrandBody>(B, { orgId: t.orgId, name: 'Locked', governance: { lockLevel: 'full' } })).body.brand.id;
+    ai.replies.push(reply([{ field: 'positioning.tagline', value: 'Built to last', quote: 'Built to last, priced to sell.' }]));
+    const made = await t.owner.post<ImportBody>(`${B}/${id}/import`, { url: 'https://acme.test/' });
+    expect(made.status).toBe(201);
+    const editor = await editorOf(t);
+    expect((await editor.post(`${B}/${id}/import`, { url: 'https://acme.test/' })).status).toBe(403);
+    expect((await editor.post(`${B}/${id}/proposals/${made.body.proposals[0]!.id}/accept`)).status).toBe(403);
+    expect((await editor.post(`${B}/${id}/proposals/${made.body.proposals[0]!.id}/reject`)).status).toBe(403);
+    expect((await editor.get<{ proposals: Prop[] }>(`${B}/${id}/proposals`)).body.proposals).toHaveLength(1); // a read
+    expect((await (await nonMemberOf(t.tenantId)).get(`${B}/${id}/proposals`)).status).toBe(404);
+    expect((await t.owner.del(`${B}/${id}`)).status).toBeLessThan(300);
+    expect(await listRuleProposals(t.tenantId, id)).toEqual([]);
+  });
+
+  it('a person\'s export holds the proposals they imported or decided and those naming them; erasure scrubs them', async () => {
+    const t = await orgTenant();
+    const importer = client();
+    const me = await signup(importer, { tenantId: t.tenantId });
+    expect((await t.owner.post(`/host/openwop-app/test/orgs/${encodeURIComponent(t.orgId)}/members`, { displayName: 'Im', subject: me.userId, roles: ['admin'] })).status).toBe(201);
+    const id = (await t.owner.post<BrandBody>(B, { orgId: t.orgId, name: 'Acme' })).body.brand.id;
+    const named = `Ask user:${me.userId} for approval.`;
+    // The person imports one rule and decides it; the owner imports another that names them.
+    ai.replies.push(reply([{ field: 'voiceProfile.samplePhrases', value: 'Built to last', quote: 'Built to last, priced to sell.' }]));
+    const made = await importer.post<ImportBody>(`${B}/${id}/import`, { url: 'https://acme.test/' });
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    const plain = made.body.proposals[0];
+    expect((await importer.post(`${B}/${id}/proposals/${plain!.id}/reject`)).status).toBe(200);
+    ai.replies.push(reply([{ field: 'keyPhrases.valuePropositions', value: named, quote: named }]));
+    const byOwner = await t.owner.post<ImportBody>(`${B}/${id}/import`, { url: `https://acme.test/?say=${encodeURIComponent(named)}` });
+    expect(byOwner.status, JSON.stringify(byOwner.body)).toBe(201);
+    const naming = byOwner.body.proposals[0];
+
+    // Someone who neither imported, decided nor is named gets no proposals back.
+    expect(JSON.stringify(await exportBrandSubject(t.tenantId, 'user:nobody-at-all'))).not.toContain('brandRuleProposals');
+    const mine = (await exportBrandSubject(t.tenantId, me.userId)) as { brandRuleProposals?: Array<Record<string, unknown>> };
+    expect(mine.brandRuleProposals?.map((r) => [r.id, r.role, r.quote ?? null]).sort()).toEqual([
+      [naming!.id, 'mentioned', named], [plain!.id, 'both', null],
+    ].sort());
+
+    await eraseBrandSubject(t.tenantId, me.userId);
+    const after = await listRuleProposals(t.tenantId, id);
+    const byId = new Map(after.map((p) => [p.id, p]));
+    expect([byId.get(plain!.id)?.createdBy, byId.get(plain!.id)?.decidedBy, byId.get(plain!.id)?.quote]).toEqual([ERASED_USER_REF, ERASED_USER_REF, 'Built to last, priced to sell.']);
+    // The owner's attribution stays; only the text naming the person goes.
+    expect(byId.get(naming!.id)?.createdBy).not.toBe(ERASED_USER_REF);
+    expect([byId.get(naming!.id)?.quote, byId.get(naming!.id)?.value]).toEqual([ERASED, ERASED]);
+    expect(JSON.stringify(after)).not.toContain(me.userId);
+    expect((await exportBrandSubject(t.tenantId, me.userId)) as Record<string, unknown>).not.toHaveProperty('brandRuleProposals');
+  });
+});

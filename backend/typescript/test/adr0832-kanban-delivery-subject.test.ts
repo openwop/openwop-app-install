@@ -57,12 +57,23 @@ describe('deliverReservedWorkItem', () => {
     expect(mock).toHaveBeenCalledTimes(1);
     expect(sentArgs()).toMatchObject({ orgScopeSubject: 'user:requester' });
     expect('actingUserId' in sentArgs()).toBe(false);
+    expect('orgScopeSubjectStartedRun' in sentArgs(), 'the requester did not start this run (ADR 1211 D5.1)').toBe(false);
   });
 
   it('a manual Run is bounded by the person who pressed it', async () => {
     await deliverReservedWorkItem(deps, reservation('user:requester'), Date.now(), 'user:clicker');
     expect(mock).toHaveBeenCalledTimes(1);
-    expect(sentArgs()).toMatchObject({ orgScopeSubject: 'user:clicker' });
+    expect(sentArgs()).toMatchObject({ orgScopeSubject: 'user:clicker', orgScopeSubjectStartedRun: true });
+    expect(sentArgs(), 'not said to own the workspace').not.toHaveProperty('metadata.kanbanWorkItem.startedByOwner');
+  });
+
+  it('records that the person who pressed Run owns the workspace, never for the daemon, and never as a grant (ADR 1256 D2)', async () => {
+    await deliverReservedWorkItem(deps, reservation('user:requester'), Date.now(), 'user:clicker', true);
+    expect(sentArgs()).toHaveProperty('metadata.kanbanWorkItem.startedByOwner', true);
+    expect(sentArgs()).not.toHaveProperty('personalTenant');
+    mock.mockClear();
+    await deliverReservedWorkItem(deps, reservation('user:requester'), Date.now(), undefined, true);
+    expect(sentArgs()).not.toHaveProperty('metadata.kanbanWorkItem.startedByOwner');
   });
 
   it('an item filed by a system run stays a system run', async () => {

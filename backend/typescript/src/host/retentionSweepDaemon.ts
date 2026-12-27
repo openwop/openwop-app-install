@@ -14,7 +14,9 @@
  * @see src/host/scheduleDaemon.ts — the daemon pattern this follows.
  */
 
-import { buildRetentionClassReport, type RetentionClassReport } from './retentionClassReport.js';
+import { buildRetentionClassReport, runRetentionClassReportDailyOnce, type RetentionClassReport } from './retentionClassReport.js';
+import { runRetentionClassSweepOnce, runRowExpirySweepOnce } from './retentionClassSweep.js';
+import { classCoverage } from './retentionClassConfirm.js';
 import type { Storage } from '../storage/storage.js';
 import { runUnderWorkerContract } from '../storage/eventEraAdapter.js';
 import { __runRetentionSweepOnce, __runTransientDefGcOnce } from './runRetentionSweeper.js';
@@ -28,7 +30,7 @@ import type { DataClassification } from './dataClassification.js';
 import { purgeTenantHostExt } from './hostExtPersistence.js';
 import { runAnonTeardownHooks } from './accountDeletion.js';
 import { purgeTenantOverrides } from './featureToggles/service.js';
-import { deletableOwnedWorkflowIds, purgeTenantOwnedWorkflowDefs } from './workflowOwnership.js';
+import { deletableOwnedWorkflowIds, purgeTenantOwnedWorkflowDefs, workflowOwnerTenants } from './workflowOwnership.js';
 import { deleteRegisteredWorkflow } from './workflowsRegistry.js';
 import { purgeTenantVectors } from './vector/vectorTenantPurge.js';
 import { anonSecretsPersistEnabled, clearTenantSecretCache, purgeExpiredTenantSecrets } from '../byok/secretResolver.js';
@@ -37,6 +39,8 @@ import { reconcileTenantIndexesOnce } from './tenantIndexAdoption.js';
 import { runStorageGrowthGaugeOnce } from './storageGrowthGauge.js';
 import { registerIntegrityGauge, runIntegrityGaugesOnce } from './integrityGauges.js';
 import { runRunChildGauge } from './runChildGauge.js';
+import { runTenantIndexAgreement } from './tenantIndexAgreement.js';
+import { runRunCostReconcile } from './runCostReconcile.js';
 import { runOrphanScanOnce, type OrphanScanWorkflowCatalog } from './orphanScan.js';
 import { eraseTenantOwnedUsage } from '../providers/managedProvider.js';
 import { getRetentionHold, listHeldTenantsFrom } from './retentionHold.js';
@@ -704,9 +708,11 @@ export async function reportRetentionDryRun(deps: RetentionSweepDeps, now: numbe
 /** One log line per dry run: totals per store, plus each slot that would delete. */
 function logRetentionDryRun(r: RetentionDryRunReport): void {
   // ADR 1177 — one line per declared class collection with rows past its window.
+  // ADR 1221 P2 — `expired` / `heldKept` ride the same line (hold-aware).
+  if (r.classes?.holdsUnreadable) log.warn('retention_class_holds_unreadable', {});
   for (const row of r.classes?.rows ?? []) {
-    if ((row.pastWindow ?? 0) > 0 || row.pastWindow === null) {
-      log.info('retention_class_dry_run', { namespace: row.namespace, owner: row.owner, retention: row.retention, cutoffIso: row.cutoffIso, pastWindow: row.pastWindow, total: row.total });
+    if ((row.pastWindow ?? 0) > 0 || row.pastWindow === null || (row.expired ?? 0) > 0 || (row.heldKept ?? 0) > 0 || (row.unresolved ?? 0) > 0) {
+      log.info('retention_class_dry_run', { namespace: row.namespace, owner: row.owner, retention: row.retention, cutoffIso: row.cutoffIso, pastWindow: row.pastWindow, total: row.total, expired: row.expired, heldKept: row.heldKept, unresolved: row.unresolved });
     }
   }
   const wouldDelete: Record<string, number> = {};
@@ -848,6 +854,11 @@ export function startRetentionSweepDaemon(deps: RetentionSweepDeps): RetentionSw
       // ADR 1222 D2 — the host's own run-child orphan gauge rides the same lease
       // (registration is idempotent, so re-registering each tick is a no-op).
       registerIntegrityGauge('run-children', () => runRunChildGauge(deps.storage));
+      // ADR 1226 D6 (P5b) — yesterday's run-cost stamps against their events, and
+      // the idempotent run.cost re-offer. Data Health reads the stored summary.
+      registerIntegrityGauge('run-cost', () => runRunCostReconcile(deps.storage));
+      // ADR 1220 D5 / P10 — tenant-index markers against the rows' own tenant_id.
+      registerIntegrityGauge('tenant-index-agreement', () => runTenantIndexAgreement(deps.storage));
       await runIntegrityGaugesOnce(deps.storage).catch((err) =>
         log.warn('integrity gauge tick error', { error: err instanceof Error ? err.message : String(err) }));
       // ADR 1191 grade fix TDW-2 — expire teardown progress records on EVERY
@@ -859,6 +870,22 @@ export function startRetentionSweepDaemon(deps: RetentionSweepDeps): RetentionSw
       await sweepTeardownProgress(deps.storage)
         .then((r) => { if (r.expired > 0) log.info('teardown_progress_expired', { count: r.expired }); })
         .catch((err) => log.warn('teardown progress sweep tick error', { error: err instanceof Error ? err.message : String(err) }));
+      // ADR 1221 P2b — the class report, once a UTC day, outside every gate: it
+      // counts and deletes nothing, and Data Health reads the stored copy.
+      await runRetentionClassReportDailyOnce(deps.storage)
+        .then((r) => { if (r) log.info('retention_class_report_stored', { namespaces: r.rows.length, holdsUnreadable: r.holdsUnreadable === true }); })
+        .catch((err) => log.warn('retention_class_report_failed', { error: err instanceof Error ? err.message : String(err) }));
+      // ADR 1221 P3/P4 — the class sweep. Its own mode (OPENWOP_RETENTION_CLASS_SWEEP;
+      // the dry-run flag forces `report`) and its own hour lease. It deletes only
+      // where a confirmation or a system cover holds the (namespace, window).
+      await classCoverage(deps.storage)
+        .then((covered) => runRetentionClassSweepOnce({ storage: deps.storage, covered }))
+        .catch((err) => log.warn('retention class sweep tick error', { error: err instanceof Error ? err.message : String(err) }));
+      // ADR 1219 P6 — row-declared expiry with an owner's handler (media bytes).
+      // Default-on, like the list sweep it replaces; its own mode
+      // (OPENWOP_ROW_EXPIRY_SWEEP), and the dry-run flag forces `report`.
+      await runRowExpirySweepOnce({ storage: deps.storage })
+        .catch((err) => log.warn('row expiry sweep tick error', { error: err instanceof Error ? err.message : String(err) }));
       if (dryRun) {
         // Wins over OPENWOP_RETENTION_SWEEP_ENABLED: report, delete nothing.
         logRetentionDryRun(await reportRetentionDryRun(deps));
@@ -884,7 +911,7 @@ export function startRetentionSweepDaemon(deps: RetentionSweepDeps): RetentionSw
       // sweep-disabled returns included), so it can never delay the sweep; it is
       // time- and read-budgeted inside (ADR 1181 review).
       try {
-        await runOrphanScanOnce(deps.storage, Date.now(), deps.workflowCatalog ? { workflowCatalog: deps.workflowCatalog } : {}).catch((err) =>
+        await runOrphanScanOnce(deps.storage, Date.now(), { workflowOwners: workflowOwnerTenants, ...(deps.workflowCatalog ? { workflowCatalog: deps.workflowCatalog } : {}) }).catch((err) =>
           log.warn('orphan scan tick error', { error: err instanceof Error ? err.message : String(err) }));
       } finally {
         running = false;

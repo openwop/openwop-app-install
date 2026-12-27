@@ -46,6 +46,7 @@ describe('ADR 1180 P3 — sqlite file', () => {
     raw: async (k) =>
       (raw.prepare(`SELECT v, ns, tenant_id, version, updated_at FROM host_ext_kv WHERE k = ?`).get(k) as RawStampRow | undefined) ?? null,
     clear: async (keys) => { for (const k of keys) await storage.kvDelete(k); },
+    expiresAt: async (k) => ((raw.prepare(`SELECT expires_at FROM host_ext_kv WHERE k = ?`).get(k) as { expires_at: string | null } | undefined)?.expires_at ?? null),
   });
 });
 

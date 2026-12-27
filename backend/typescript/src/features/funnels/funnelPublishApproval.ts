@@ -24,7 +24,7 @@
  *
  * Who may decide: the org's writers (`workspace:write`), the bar the human publish route
  * sets. A requester who is also a writer cannot approve their own request while another
- * writer exists (the shared `selfApprovalBlockedCore`).
+ * writer exists (the shared `selfApprovalVerdict`).
  */
 import { createHash } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
@@ -33,7 +33,8 @@ import {
   type PendingApproval,
 } from '../../host/approvalService.js';
 import { getOrg, hasDistinctScopeHolder, resolveEffectiveAccess } from '../../host/accessControlService.js';
-import { selfApprovalBlockedCore } from '../../host/approvalSelfCheck.js';
+import { selfApprovalRefusal, selfApprovalVerdict, type SelfApprovalVerdict } from '../../host/approvalSelfCheck.js';
+import type { DeciderIdentity } from '../../host/approvalIdentity.js';
 import { canonicalDecider } from '../../host/delegatedSubject.js';
 import { canonicalReviewerUserId } from '../../host/approverResolution.js';
 import { createLogger } from '../../observability/logger.js';
@@ -175,24 +176,24 @@ async function autonomyGateFor(
   return { gate: `${v.policyHash}:${v.ruleId}`, policy: approvalPolicy, runId: v.runId };
 }
 
-async function selfApprovalBlocked(tenantId: string, orgId: string, decidedBy: string, approval: PendingApproval): Promise<boolean> {
-  return selfApprovalBlockedCore({
-    tenantId, approvalId: approval.approvalId, decidedBy, logTag: 'funnel_publish',
+async function selfApproval(tenantId: string, orgId: string, decider: DeciderIdentity, approval: PendingApproval): Promise<SelfApprovalVerdict> {
+  return selfApprovalVerdict({
+    tenantId, approvalId: approval.approvalId, decider, logTag: 'funnel_publish',
     // ADR 0859 D4 — a member who caused an actorless run counts as a submitter here.
     submitters: [...(approval.submitters ?? []), ...(approval.submitterCauses ?? [])],
-    otherApproverExists: (decider, exclude) => hasDistinctScopeHolder(tenantId, DECIDE_SCOPE, decider, { orgId, alsoExclude: exclude }),
+    otherApproverExists: (self, exclude) => hasDistinctScopeHolder(tenantId, DECIDE_SCOPE, self, { orgId, alsoExclude: exclude }),
   });
 }
 
 async function decideFunnelPublish(
-  tenantId: string, approvalId: string, outcome: 'approved' | 'rejected', opts: { decidedByUserId?: string; note?: string },
+  tenantId: string, approvalId: string, outcome: 'approved' | 'rejected', opts: { decider: DeciderIdentity | undefined; note?: string },
 ): Promise<{ approval: PendingApproval; changed: boolean } | null> {
   const approval = await getApproval(approvalId);
   if (!approval || approval.tenantId !== tenantId || approval.kind !== 'funnel-publish' || !approval.funnelPublish) return null;
   const orgId = approval.orgId ?? '';
   const { funnelId, digest } = approval.funnelPublish;
-  const decidedBy = opts.decidedByUserId;
-  if (!decidedBy) throw new OpenwopError('forbidden_scope', 'A signed-in member is required to decide an approval.', 403, {});
+  const decidedBy = opts.decider?.ref;
+  if (!opts.decider || !decidedBy) throw new OpenwopError('forbidden_scope', 'A signed-in member is required to decide an approval.', 403, {});
 
   // IDOR first: a cross-org/tenant row is a uniform not-found.
   const org = await getOrg(orgId);
@@ -216,9 +217,10 @@ async function decideFunnelPublish(
     if (funnelPublishDigest(f) !== digest) {
       throw new OpenwopError('conflict', 'This funnel changed after it was submitted for publishing. Request publishing again.', 409, { reason: 'stale_review', funnelId });
     }
-    if (await selfApprovalBlocked(tenantId, orgId, decidedBy, approval)) {
+    const verdict = await selfApproval(tenantId, orgId, opts.decider, approval);
+    if (verdict !== 'allowed') {
       log.info('funnel_publish_self_approval_refused', { tenantId, approvalId });
-      throw new OpenwopError('forbidden', 'You requested this publish, so someone else has to approve it.', 403, { reason: 'separation-of-duties' });
+      throw selfApprovalRefusal(verdict, 'You requested this publish, so someone else has to approve it.');
     }
     // Every refusal the publish can meet runs BEFORE the resolve, so it consumes
     // nothing; the publish below re-runs them under its CAS, and the reopen only

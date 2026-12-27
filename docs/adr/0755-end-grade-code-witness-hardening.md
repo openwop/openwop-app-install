@@ -69,6 +69,52 @@ webhooks or trigger subscriptions — the spec's allocation, the same reasoning 
 ADR 0745's `approvals:respond` follow-up. Enforcement is off by default and in
 production; the `*` operator key bypasses as before.
 
+> **CORRECTED 2026-12-23:** the membership half no longer waits for enforcement for
+> this one scope. In a shared workspace (`isMultiMemberWorkspace`: a `ws:` one, a
+> declared default, or the configured `OPENWOP_SAML_TENANT`) the caller must
+> hold `webhooks:manage`, which is admin tier, in every posture. A webhook sends the
+> workspace's events to an address its registrant chose, so "any member" was too wide.
+> The decision stays in `requireProtocolScopeIn`, so it covers `/webhooks`,
+> `/trigger-subscriptions`, `/host/events/test` and the A2A push configs together.
+> Unchanged: a personal workspace, a key from `OPENWOP_API_KEYS`, and any other
+> deployment-named tenant with enforcement off (it has no members to ask). An `owk_`
+> key acts as its issuer; that needs `OPENWOP_KEY_AUTHORITY=enforce`, the default.
+>
+> - The scope is asked for in the workspace the operation runs in. `resolveWebhookTenant`
+>   used to ask in the open one first, so an admin of B was refused while A was open,
+>   and so was a person naming their own personal workspace. What a key declares is
+>   still checked first, because that holds everywhere.
+> - The SAML tenant is not added to `isMembershipRootedWorkspace`: that also says only
+>   root membership counts, and an admin may be seated in any org of the SAML tenant. A
+>   refusal there names the README section while nobody holds the scope.
+> - A2A push `Get`/`List` take the same scope (they returned the address on
+>   `runs:read`), and the task read seam leaves `pushConfig` out for anyone without it.
+> - The email bounce-webhook list takes it too, as its writes already did.
+> - The per-org webhook summary covers the whole workspace, so it now also asks for
+>   the scope in the workspace, not only in the org named in the path.
+> - `webhooks.created_by` (sqlite 65, postgres 63) records the registrant. An older
+>   row names nobody: it keeps delivering and `/operations/webhooks` asks an admin to
+>   review it. A postgres boot held below 61 registers without the column.
+> - The admins of a shared workspace with such rows are told once
+>   (`features/operations/unknownRegistrantNotice.ts`): one pass per boot, with a durable
+>   marker per workspace, because a `claimOnce` row is pruned after a week. It is sent
+>   only where the `operations` feature is on, since the page it links to is behind it.
+>   A workspace without it is asked again on the next boot. "Keep it" records the admin
+>   (`POST …/operations/webhooks/:id/keep`, a compare-and-set on "nobody recorded");
+>   deleting is the protocol's own `DELETE /webhooks/{id}`. In the SAML tenant the notice
+>   reaches admins seated in its root org only, which is how role notices are addressed.
+> - Erasing a person replaces their id there with `[erased]`
+>   (`eraseOperatorAttributionSubject`). The webhook is the workspace's, so it keeps
+>   delivering; the page says a former member registered it.
+> - **Not done: a reduced delivery** for a registrant who may not read the run's
+>   payload (#4543). `spec/v2/core/webhooks.md` §Delivery requires the verbatim event
+>   and `events.md` §Payloads a byte-identical `payload`, so a reduced one is not
+>   valid on the wire. Skipping it would be, and is not done either (decided
+>   2026-12-23): only an admin can register one now, and a workspace's integration must
+>   not stop because the person who set it up leaves or changes role.
+> - Inbound provider hooks on a person's own connection keep their rule (its owner,
+>   plus `workspace:write`; ADR 0780 D1, ADR 1042): they send nothing out.
+
 The call-site parity test now scans `requireKeyLaneScope` and prompts.ts's wrapper too,
 compares against `SCOPES_SUPPORTED`, and **strips comments first** (WIT-AUTH-5: the doc
 comment ``requireProtocolScope(req, 'runs:read')`` in `runAccess.ts` kept `runs:read`

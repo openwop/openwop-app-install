@@ -40,7 +40,7 @@ const policies = new DurableCollection<StoredPolicy>(
   (p) => p.tenant,
 );
 declareCollection('agent-deployment-policies', { // ADR 1169 P2
-  owner: 'agent-deployments', description: 'The operator promotion policy of one agent (required eval, approval on activate), or its tombstone, with the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per agent; a delete, or the delete of its user agent, leaves a tombstone so the revision never restarts' },
+  owner: 'agent-deployments', description: 'The operator promotion policy of one agent (required eval, approval on activate), or its tombstone, with the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', eraser: 'eraseAgentDeploymentPolicySubject', retention: { kind: 'permanent', reason: 'one row per agent; a delete, or the delete of its user agent, leaves a tombstone so the revision never restarts' },
   references: [{ field: 'agentId', target: 'sql:user_agents', onDelete: 'cascade' }],
 });
 // Census wave G — `updatedBy` is the member who last saved (or deleted) the policy; eraseAgentDeploymentPolicySubject re-attributes it.

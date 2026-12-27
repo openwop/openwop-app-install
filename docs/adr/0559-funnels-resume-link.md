@@ -1,6 +1,11 @@
 # ADR 0559 — Funnel resume links (cross-device visitor continuation)
 
-Status: Accepted (decided 2026-12-19); build opt-in funnel resume links
+Status: implemented (A1), 2026-12-20: the opt-in "copy a link to continue on another device" button, PR #7089 (live).
+
+> **UPDATED 2026-12-20 (user):** A1 is built and live (#7089, verified on production at
+> 06c5879ebe). The token, email and stats phases in the table below were replaced by the A1
+> decision and are not built. Prior Status line, kept for the record: "Accepted (decided
+> 2026-12-19); build opt-in funnel resume links".
 
 > **DECIDED 2026-12-19 (user, release manager session 76):** accept and build funnel resume links, opt-in per funnel. Settle the privacy question in this ADR before code: a resume link carries the step position only, and no personal data is stored with or shown on resume.
 >

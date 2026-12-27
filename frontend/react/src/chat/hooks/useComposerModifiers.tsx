@@ -25,6 +25,7 @@ import { lazy, Suspense, useCallback, useEffect, useState, type MutableRefObject
 import { useTranslation } from 'react-i18next';
 import { GlobeIcon, WrenchIcon, KeyIcon, AlertIcon } from '../../ui/icons/index.js';
 import { buildAvailableTools } from '../lib/availableTools.js';
+import { retiredModelOf } from '../../byok/lib/providers.js';
 import type { ModelChoice } from '../ModelSwitcher.js';
 import type { SendOptions } from '../types.js';
 
@@ -47,6 +48,9 @@ export interface UseComposerModifiersOptions {
   /** ADR 0164 P3 — the conversation's configured provider (`config.provider`). Scopes
    *  the per-exchange model switcher to THAT provider's models. Omitted ⇒ all models. */
   activeProvider?: string;
+  /** The conversation's saved model (`config.model`). When it left the catalog, the
+   *  switcher's empty option says so; the choice itself is not changed. */
+  activeModel?: string;
   /** ADR 0834 D6 / FW2-UX-1 — the conversation's message count and whether a turn is in
    *  flight. The pending tool approvals are re-read when a turn SETTLES: the send adds
    *  rows (a read then is before the hold is recorded) and the completion swaps them 1:1
@@ -70,7 +74,7 @@ export interface ComposerModifiers {
   selectedModel: ModelChoice | null;
 }
 
-export function useComposerModifiers({ sessionId, supportsWebSearch, supportsTools, activeProvider, messageCount = 0, isSending = false, continueRef }: UseComposerModifiersOptions): ComposerModifiers {
+export function useComposerModifiers({ sessionId, supportsWebSearch, supportsTools, activeProvider, activeModel, messageCount = 0, isSending = false, continueRef }: UseComposerModifiersOptions): ComposerModifiers {
   const { t } = useTranslation('chat');
   const [webSearchEnabled, setWebSearchEnabled] = useState(false);
   const [toolsEnabled, setToolsEnabled] = useState(false);
@@ -155,8 +159,9 @@ export function useComposerModifiers({ sessionId, supportsWebSearch, supportsToo
     </>
   );
 
+  const savedModelRetired = Boolean(activeProvider && activeModel && retiredModelOf(activeProvider, activeModel));
   const modelSwitcher = (
-    <Suspense fallback={null}><ModelSwitcher value={selectedModel} onChange={setSelectedModel} {...(activeProvider ? { provider: activeProvider } : {})} /></Suspense>
+    <Suspense fallback={null}><ModelSwitcher value={selectedModel} onChange={setSelectedModel} {...(activeProvider ? { provider: activeProvider } : {})} {...(savedModelRetired ? { emptyOptionLabel: t('modelSwitcherDefaultRetired') } : {})} /></Suspense>
   );
 
   const getSubmitExtras = useCallback((): Partial<SendOptions> => ({

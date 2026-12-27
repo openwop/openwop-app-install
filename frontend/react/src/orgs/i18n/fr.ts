@@ -126,6 +126,15 @@ export const messages = {
   newRoleAriaLabel: 'Nom du nouveau rôle personnalisé',
   createRole: 'Créer un rôle',
   createRoleRequiresScope: 'Nécessite host:roles:manage',
+  roleStartersLabel: "Partir de :",
+  roleStarterPublisher: "Éditeur",
+  roleStarterReviewer: "Relecteur",
+  roleStarterDesigner: "Design",
+  roleStarterSpender: "Responsable des dépenses",
+  scopeContentPublish: "Publier des pages : publier, planifier, retirer, restaurer et approuver des pages",
+  scopeContentDesign: "Modifier l’apparence des pages et des sites",
+  scopeAdsSpend: "Approuver les dépenses publicitaires",
+  scopeCommentsWrite: "Commenter et annoter",
   noCustomRolesYet: 'Aucun rôle personnalisé pour le moment.',
   deleteRoleAriaLabel: 'Supprimer le rôle {{name}}',
   noScopes: 'aucune portée',
@@ -137,7 +146,7 @@ export const messages = {
   roleLabelOwner: 'propriétaire',
 
   // useOrgsController — confirm dialogs
-  confirmDeleteOrg: 'Supprimer l’organisation « {{name}} » ainsi que toutes ses équipes et tous ses membres ? Cette action est irréversible.',
+  confirmDeleteOrg: 'Supprimer l’organisation « {{name}} » avec ses équipes, ses membres, le style du site, ses composants de page et ses lancements de site ? Cette action est irréversible.',
   confirmDeleteTeam: 'Supprimer l’équipe « {{name}} » ?',
   confirmRemoveMember: 'Retirer le membre « {{name}} » ?',
   confirmDeleteGroup: 'Supprimer le groupe « {{name}} » ? Les membres conservent leurs rôles directs.',
@@ -247,4 +256,6 @@ export const messages = {
   // ADR 1034 — OrgAccessNotice
   accessReadFailed: 'Impossible de vérifier ce que vous pouvez modifier ici ; les commandes de gestion sont masquées pour l’instant.',
   accessReadRetry: 'Vérifier à nouveau',
+  inviteWorkspaceOnly: 'Vous vous êtes connecté via la connexion propre à cet espace de travail, vous ne pouvez donc pas inviter des personnes. Demandez à un propriétaire ou à un administrateur qui se connecte directement.',
+  errorWorkspaceOnlySession: 'Vous vous êtes connecté via la connexion propre à cet espace de travail, vous ne pouvez donc pas donner à quelqu’un un accès qui lui survivrait. Demandez à un propriétaire ou à un administrateur qui se connecte directement.',
 } as const;

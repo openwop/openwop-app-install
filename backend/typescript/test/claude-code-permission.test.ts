@@ -164,6 +164,7 @@ describe('ADR 0785 P4 — permission prompts as approval cards', () => {
 
     const byKey = await device.post(`${APPROVALS}/${card.approvalId}/claim`);
     expect(byKey.status, 'a device key must never answer its own permission prompt').toBe(403);
+    // The kind's own reason, not a missing scope: no scope would let a key answer.
     expect(byKey.body.message).toBe(OWNER_ONLY);
     expect((await coTenant.get(`${APPROVALS}?status=pending&kind=claude-code-permission`)).body.items).toEqual([]);
     const byCoTenant = await coTenant.post(`${APPROVALS}/${card.approvalId}/claim`);

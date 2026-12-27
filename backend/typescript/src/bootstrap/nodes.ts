@@ -67,6 +67,8 @@ import {
   buildTruncatedPayload,
 } from '../host/envelopeReliabilityEmit.js';
 import { dispatchSubRun, type SubRunResult } from '../subruns/subRunDispatcher.js';
+import type { SubWorkflowResult } from '../executor/subWorkflowDispatcher.js';
+import { currentEffectContext } from '../host/runEffectContext.js';
 
 import { registerMockAgentNode, conformanceNodesEnabled, CONFORMANCE_SECRET_REFS } from './conformanceMockAgent.js';
 import { hasMemoryAction, runMemoryProbe } from './conformanceMemoryProbe.js';
@@ -932,8 +934,13 @@ const subWorkflowNode: NodeModule = {
     const onChildFailure = cfg.onChildFailure === 'continue' ? 'continue' : 'fail-parent';
 
     const { dispatchSubWorkflow } = await import('../executor/subWorkflowDispatcher.js');
+    // ADR 1011 — a restart cut this step off after its child failed in doubt: report that
+    // child, because a new one could repeat what it did.
+    const inDoubt = currentEffectContext()?.childInDoubt;
     try {
-      const result = await dispatchSubWorkflow({
+      const result: SubWorkflowResult = inDoubt !== undefined
+        ? { childRunId: inDoubt, childStatus: 'failed', childVariables: {}, outputMappingSkipped: outputMapping !== undefined }
+        : await dispatchSubWorkflow({
         parentRunId: ctx.runId,
         parentTenantId: ctx.tenantId,
         ...(ctx.scopeId ? { parentScopeId: ctx.scopeId } : {}),

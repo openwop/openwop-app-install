@@ -74,7 +74,7 @@ describe('CMS-R2-3 — Edit this page', () => {
     cms.getAuthoredPageBySlug.mockResolvedValue(PAGE);
     view();
     const link = await screen.findByRole('link', { name: /Edit this page/i });
-    expect(link.getAttribute('href')).toBe('/cms/host-site/page%3Aabc');
+    expect(link.getAttribute('href')).toBe('/cms/p/host-site/page%3Aabc');
     expect(cms.getAuthoredPageBySlug).toHaveBeenCalledWith('host-site', 'about');
   });
 

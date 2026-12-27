@@ -13,11 +13,16 @@ import type { BackendFeature } from '../types.js';
 import { registerCustomDomainsRoutes } from './routes.js';
 import { startCustomDomainSweep } from '../../host/customDomainSweep.js';
 import { DESIGNED_PAGES_TOGGLE, SITE_RUNTIME_TOGGLE } from '../../host/boundSite.js';
+import { customDomainsAppMigrations } from './appMigrations.js';
+import { registerCustomDomainsClientSetupCheck } from './clientSetupCheck.js';
 
 export const customDomainsFeature: BackendFeature = {
   id: 'custom-domains',
+  hostContributions: { appMigrations: customDomainsAppMigrations }, // ADR 1241 S4
   registerRoutes: (deps) => {
     registerCustomDomainsRoutes(deps);
+    // ADR 1278 (PLT-01) — this feature's area of the client guided setup.
+    registerCustomDomainsClientSetupCheck();
     // Revocation-on-DNS-change: live domains are periodically re-verified
     // (a clean negative demotes to failed; resolver noise never does).
     startCustomDomainSweep();
@@ -40,7 +45,8 @@ export const customDomainsFeature: BackendFeature = {
     label: 'Designed pages on custom domains',
     description: 'Give the pages served from your own domain the designed look (typography, cards, motion) instead of plain text. A stylesheet only; no script runs.',
     category: 'Marketing',
-    status: 'off',
+    // ADR 1362 D5 — on for new sites; app migration 28 records existing ones as off.
+    status: 'on',
     bucketUnit: 'tenant',
     salt: DESIGNED_PAGES_TOGGLE,
   }],

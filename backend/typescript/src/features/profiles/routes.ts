@@ -30,6 +30,7 @@ import { getWorkspace } from '../../host/accessControlService.js';
 import { registerShareableKb } from '../../host/shareableKb.js';
 import { getRosterEntry } from '../../host/rosterService.js';
 import { resolveMediaAsset } from '../../host/inMemorySurfaces.js';
+import { passesOwnerScope } from '../../host/assetAccess.js';
 import { isInlineImageType } from '../../host/assetServeHeaders.js';
 import {
   addPortfolioToken,
@@ -314,12 +315,15 @@ export function registerProfilesRoutes(deps: RouteDeps): void {
   // row write commits (review F2: promoting here ran before the portfolio
   // capacity check, so every full-portfolio 409 stranded durable bytes). The
   // service also releases the byte ref on every reference-OUT path (review F1).
-  const requireImageToken = async (tenantId: string, token: unknown): Promise<string> => {
+  const requireImageToken = async (req: Request, tenantId: string, token: unknown, kept: ReadonlyArray<string | undefined>): Promise<string> => {
     if (typeof token !== 'string' || token.trim().length === 0) {
       throw new OpenwopError('validation_error', 'Field `token` is required (a media-asset token).', 400, { field: 'token' });
     }
     const asset = await resolveMediaAsset(token);
-    if (!asset || asset.tenantId !== tenantId) {
+    // ADR 1211 D5.1 — a profile picture is shown to everyone who can see the profile, so
+    // the person must be able to open the file: its organization and its project too. The
+    // picture already in that place is kept: sending it again shows nobody anything new.
+    if (!asset || asset.tenantId !== tenantId || !(kept.includes(token) || (await passesOwnerScope(req, asset)).ok)) {
       throw new OpenwopError('not_found', 'Media asset not found in this tenant.', 404, { token });
     }
     // ADR 0888 D5 — an image the asset exit serves INLINE (PNG/JPEG/GIF/WebP/AVIF/
@@ -334,7 +338,8 @@ export function registerProfilesRoutes(deps: RouteDeps): void {
   app.put('/host/openwop-app/profiles/me/avatar', async (req, res, next) => {
     try {
       const user = await resolveCallerUser(req);
-      const token = await requireImageToken(user.tenantId, (req.body as { token?: unknown })?.token);
+      const kept = [(await getProfile(user.tenantId, user.userId))?.avatarAssetToken];
+      const token = await requireImageToken(req, user.tenantId, (req.body as { token?: unknown })?.token, kept);
       res.json(viewOwnProfile(await setAvatarToken(user.tenantId, user.userId, token)));
     } catch (err) {
       next(err);
@@ -353,7 +358,8 @@ export function registerProfilesRoutes(deps: RouteDeps): void {
   app.post('/host/openwop-app/profiles/me/portfolio', async (req, res, next) => {
     try {
       const user = await resolveCallerUser(req);
-      const token = await requireImageToken(user.tenantId, (req.body as { token?: unknown })?.token);
+      const kept = (await getProfile(user.tenantId, user.userId))?.portfolioAssetTokens ?? [];
+      const token = await requireImageToken(req, user.tenantId, (req.body as { token?: unknown })?.token, kept);
       res.status(201).json(viewOwnProfile(await addPortfolioToken(user.tenantId, user.userId, token)));
     } catch (err) {
       next(err);

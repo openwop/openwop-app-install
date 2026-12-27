@@ -236,7 +236,10 @@ const HOST_RESIDUAL_CLASSIFICATION: Record<string, { bucket: Bucket; reason: str
   'campaign-connectors:delivery-state': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type DeliveryStateRow carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows (ADR 0571 D3)' },
   'campaign-connectors:sync-state': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type SyncStateRow carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'campaign-intel:pacing': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type PacingMemo carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
+  'campaign-intel:prediction': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type Prediction carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows (ADR 1305 D3)' },
   'campaign-journeys:enrollment': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type JourneyEnrollment carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
+  'funnels:visit': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type FunnelVisit carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows (ADR 1326 P5)' },
+  'campaign-orchestration:ad-upload-report': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type AdUploadImportReport carries a top-level tenantId field (ADR 1310 D8) → jsonTenantId reaches it on purgeTenantRows' },
   'campaign-orchestration:campaignversion': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type CampaignVersion carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'capability-firewall:platform-rules': { bucket: 'EXEMPT', reason: 'host-global singleton (key ()=>\'platform\'); no tenant dimension; updatedBy names the operator who saved it (declared PII, erasure tenant-only: a stated gap)' },
   'cdp:destination-sync-run': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type SyncRunRecord carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows (ADR 1268)' },
@@ -254,7 +257,7 @@ const HOST_RESIDUAL_CLASSIFICATION: Record<string, { bucket: Bucket; reason: str
   'cms:localegrant': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type CmsLocaleGrant carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'cms:page': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type Page carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'cms:pageexperiment': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type PageExperiment carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
-  'cms:redirect': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type Redirect carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
+  'cms:releasetimer': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type ReleaseTimer carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'cms:sharedsection': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type SharedSection carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'commerce-connect:webhook-event': { bucket: 'EXEMPT', reason: 'Stripe Connect event dedup marker keyed by event id; global idempotency, no subject data' },
   'commerce:catalog-index-day': { bucket: 'EXEMPT', reason: 'ADR 1110: host-global UTC-day lease for the catalog-index drift repair ({k, day}); no tenant dimension, no subject data' },
@@ -316,16 +319,64 @@ const RECORDED_DEBT_BASELINE = 0;
  *  `teardownResidualClassification`. A namespace classified twice is a boot of
  *  two owners and fails loudly rather than letting one row silently win. */
 let RESIDUAL_CLASSIFICATION: Record<string, { bucket: Bucket; reason: string }> = HOST_RESIDUAL_CLASSIFICATION;
+/** The classified namespaces that came from an ADOPTER feature package
+ *  (`src/adopter/features/`, ADR 1031). Empty in upstream's own tree. */
+let ADOPTER_CLASSIFIED = new Set<string>();
 beforeAll(async () => {
   const merged: Record<string, { bucket: Bucket; reason: string }> = { ...HOST_RESIDUAL_CLASSIFICATION };
+  const adopter = new Set<string>();
   for (const d of await collectFeatureRatchetDeclarations()) {
     for (const [ns, row] of Object.entries(d.declarations.teardownResidualClassification ?? {})) {
       if (ns in merged) throw new Error(`teardown store '${ns}' is classified twice (host map and ${d.srcRel})`);
       merged[ns] = row;
+      if (d.origin === 'adopter') adopter.add(ns);
     }
   }
   RESIDUAL_CLASSIFICATION = merged;
+  ADOPTER_CLASSIFIED = adopter;
 });
+
+type CatalogDecl = { tenantKey: string; pii: string[]; erasure: string; retention: { kind: string } };
+const DENIES_PII = /no subject|not subject PII|no tenant\/subject/i;
+
+/**
+ * ADR 1182 P4 (MAN-9) — each classification row against the catalog's
+ * declaration for its store. Pure, so the adopter seam can be witnessed with
+ * synthetic rows.
+ *
+ * An ADOPTER row whose store the catalog lacks is NOT a failure: the catalog
+ * read here is upstream's COMMITTED `docs/data-catalog.json`, and an adopter's
+ * own stores are never in it (ADR 1182 "White-label"; the same rule as
+ * `adr1169-data-catalog.test.ts` case 1c, where an operator collection the
+ * upstream catalog lacks passes and is reported as undeclared). Comparing such a
+ * row against the BUILT catalog would need a full app boot here, so it is
+ * returned in `adopterUndeclared` and skipped. An adopter row that IS in the
+ * catalog gets every check below, and a first-party row the catalog lacks
+ * still fails.
+ */
+function classificationCatalogDisagreements(
+  rows: Record<string, { bucket: Bucket; reason: string }>,
+  adopterNs: ReadonlySet<string>,
+  decl: ReadonlyMap<string, CatalogDecl | undefined>,
+  hookCovered: ReadonlySet<string>,
+): { wrong: string[]; adopterUndeclared: string[] } {
+  const wrong: string[] = [];
+  const adopterUndeclared: string[] = [];
+  for (const [ns, { bucket, reason }] of Object.entries(rows)) {
+    const d = decl.get(ns);
+    if (!d) {
+      if (adopterNs.has(ns)) adopterUndeclared.push(ns);
+      else wrong.push(`${ns}: not declared in the catalog`);
+      continue;
+    }
+    if (bucket === 'REACHABLE_ROW_TENANTID' && d.tenantKey === 'host-global') wrong.push(`${ns}: REACHABLE_ROW_TENANTID but declared host-global`);
+    if (bucket === 'REACHABLE_PURGE_HOOK' && !hookCovered.has(ns)) wrong.push(`${ns}: REACHABLE_PURGE_HOOK but no declared purge hook covers it`);
+    if (bucket === 'EXEMPT' && d.tenantKey !== 'host-global' && d.retention.kind !== 'scratch') wrong.push(`${ns}: EXEMPT but declared ${d.tenantKey} with ${d.retention.kind} retention (exempt needs host-global or scratch)`);
+    if (bucket === 'EXEMPT' && d.pii.length > 0 && d.erasure === 'not-subject-keyed') wrong.push(`${ns}: EXEMPT from teardown, declares PII ${d.pii.join(',')}, and no erasure`);
+    if (d.pii.length > 0 && DENIES_PII.test(reason)) wrong.push(`${ns}: the reason says it holds no subject data, but the catalog declares PII ${d.pii.join(',')}`);
+  }
+  return { wrong, adopterUndeclared };
+}
 
 describe('PROPC-ERASURE-RATCHET-BLINDSPOT — every feature DurableCollection is tenant-teardown-reachable or classified', () => {
   const sites = parseSites();
@@ -373,26 +424,42 @@ describe('ADR 1182 P4 (MAN-9) — every classification row agrees with the data 
   // A row whose bucket or reason contradicts its store's declaration is a stale claim.
   // Found on adding this: analytics:replay-toggle-writes was EXEMPT as "no subject data"
   // while the catalog declares its rows PII with an eraser (CHAN-F19 #12).
-  type Decl = { tenantKey: string; pii: string[]; erasure: string; retention: { kind: string } };
   const catalog = JSON.parse(readFileSync(join(import.meta.dirname, '..', '..', '..', 'docs', 'data-catalog.json'), 'utf8')) as {
-    entries: { namespace: string; declaration?: Decl }[]; purgeHooks: { id: string; covers: string[] }[];
+    entries: { namespace: string; declaration?: CatalogDecl }[]; purgeHooks: { id: string; covers: string[] }[];
   };
   const decl = new Map(catalog.entries.map((e) => [e.namespace, e.declaration]));
   const hookCovered = new Set(catalog.purgeHooks.flatMap((h) => h.covers));
-  const DENIES_PII = /no subject|not subject PII|no tenant\/subject/i;
 
   it('each bucket is consistent with its declaration', () => {
-    const wrong: string[] = [];
-    for (const [ns, { bucket, reason }] of Object.entries(RESIDUAL_CLASSIFICATION)) {
-      const d = decl.get(ns);
-      if (!d) { wrong.push(`${ns}: not declared in the catalog`); continue; }
-      if (bucket === 'REACHABLE_ROW_TENANTID' && d.tenantKey === 'host-global') wrong.push(`${ns}: REACHABLE_ROW_TENANTID but declared host-global`);
-      if (bucket === 'REACHABLE_PURGE_HOOK' && !hookCovered.has(ns)) wrong.push(`${ns}: REACHABLE_PURGE_HOOK but no declared purge hook covers it`);
-      if (bucket === 'EXEMPT' && d.tenantKey !== 'host-global' && d.retention.kind !== 'scratch') wrong.push(`${ns}: EXEMPT but declared ${d.tenantKey} with ${d.retention.kind} retention (exempt needs host-global or scratch)`);
-      if (bucket === 'EXEMPT' && d.pii.length > 0 && d.erasure === 'not-subject-keyed') wrong.push(`${ns}: EXEMPT from teardown, declares PII ${d.pii.join(',')}, and no erasure`);
-      if (d.pii.length > 0 && DENIES_PII.test(reason)) wrong.push(`${ns}: the reason says it holds no subject data, but the catalog declares PII ${d.pii.join(',')}`);
+    const { wrong, adopterUndeclared } = classificationCatalogDisagreements(RESIDUAL_CLASSIFICATION, ADOPTER_CLASSIFIED, decl, hookCovered);
+    if (adopterUndeclared.length > 0) {
+      process.stdout.write(`your classified stores, not in the upstream catalog (${adopterUndeclared.length}): ${adopterUndeclared.join(', ')}\n`);
     }
     expect(wrong, wrong.join('\n')).toEqual([]);
+  });
+
+  // The adopter seam, witnessed with synthetic rows (ADR 1182 "White-label").
+  const synthDecl = new Map<string, CatalogDecl | undefined>([
+    ['fixture:declared-adopter', { tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational' } }],
+  ]);
+  const row = (bucket: Bucket) => ({ bucket, reason: 'row type carries a top-level tenantId field' });
+
+  it('an adopter row whose store upstream\'s catalog lacks passes, and is reported', () => {
+    const r = classificationCatalogDisagreements({ 'fixture:adopter-own': row('REACHABLE_ROW_TENANTID') }, new Set(['fixture:adopter-own']), synthDecl, new Set());
+    expect(r.wrong).toEqual([]);
+    expect(r.adopterUndeclared).toEqual(['fixture:adopter-own']);
+  });
+
+  it('a first-party row whose store the catalog lacks still fails', () => {
+    const r = classificationCatalogDisagreements({ 'fixture:first-party-unknown': row('REACHABLE_ROW_TENANTID') }, new Set(), synthDecl, new Set());
+    expect(r.wrong).toEqual(['fixture:first-party-unknown: not declared in the catalog']);
+    expect(r.adopterUndeclared).toEqual([]);
+  });
+
+  it('an adopter row that IS in the catalog still gets every check (a contradictory bucket fails)', () => {
+    const r = classificationCatalogDisagreements({ 'fixture:declared-adopter': row('REACHABLE_ROW_TENANTID') }, new Set(['fixture:declared-adopter']), synthDecl, new Set());
+    expect(r.wrong).toEqual(['fixture:declared-adopter: REACHABLE_ROW_TENANTID but declared host-global']);
+    expect(r.adopterUndeclared).toEqual([]);
   });
 });
 

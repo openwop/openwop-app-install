@@ -28,7 +28,7 @@ import { ERASED_USER_REF, subjectKeyForms } from '../../host/subjectErasureRedac
 import { registerInboundObserver } from '../connections/inboundWebhooks.js';
 import { extractWaInbound, normalizeWaNumber } from '../whatsapp/whatsappService.js';
 import { ownerPublicRuntimeLapsed } from '../../host/publicLapse.js';
-import { registerSubmissionSink } from '../forms/submissionSinks.js';
+import { answerText, answersWithoutHidden, registerSubmissionSink } from '../forms/submissionSinks.js';
 import { resolveIdentity } from '../cdp/identityService.js';
 import { createTicket } from './tickets.js';
 import { OpenwopError } from '../../types.js';
@@ -52,7 +52,7 @@ export const intakeConfigs = new DurableCollection<IntakeConfig>(
   (c) => c.tenantId,
 );
 declareCollection('service-desk:config', { // ADR 1169 P2
-  owner: 'service-desk', description: 'The service desk intake config of a tenant: the org new tickets file under, per-priority SLA hours, and who last changed it', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per tenant, kept until changed' },
+  owner: 'service-desk', description: 'The service desk intake config of a tenant: the org new tickets file under, per-priority SLA hours, and who last changed it', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', eraser: 'eraseServiceDeskIntakeConfigSubject', retention: { kind: 'permanent', reason: 'one row per tenant, kept until changed' },
 });
 // Census wave G — `updatedBy` is the member who last saved the intake config; eraseServiceDeskIntakeConfigSubject re-attributes it.
 declarePiiFields('service-desk:config', ['updatedBy'], { maskGloballyByFieldName: false });
@@ -214,14 +214,17 @@ export function registerServiceDeskIntake(): void {
       const desk = await resolveToggle('service-desk', { tenantId: submission.tenantId });
       if (!desk || !desk.enabled) return undefined; // FRMWF-13 — the only sink that read no toggle
       const cfg = await getIntakeConfig(submission.tenantId);
-      const values = (submission.values ?? {}) as Record<string, unknown>;
+      // ADR 1323 D1 — the contact comes from what the person typed, never a link-filled value.
+      const values = answersWithoutHidden(form, submission.values ?? {}) as Record<string, unknown>;
       const email = typeof values.email === 'string' ? values.email : '';
       // Reuse the chain's contact marker when the CRM sink (registered before
       // us) resolved one; else best-effort by the submitted email.
       const contactId = submission.contactId ?? (email ? await contactIdFor(submission.tenantId, 'email', email, form.orgId) : undefined);
+      // ADR 1323 D1 — every answer, a multiple-choice one joined with commas. The link-filled
+      // values are left out above; they are on the submission for whoever reads it there.
       const summary = Object.entries(values)
-        .filter(([, v]) => typeof v === 'string' && v)
-        .map(([k, v]) => `${k}: ${String(v).slice(0, 200)}`)
+        .filter(([, v]) => (typeof v === 'string' && v) || (Array.isArray(v) && v.length > 0))
+        .map(([k, v]) => `${k}: ${answerText(v as Parameters<typeof answerText>[0]).slice(0, 200)}`)
         .join('\n')
         .slice(0, 4000);
       await createTicket({

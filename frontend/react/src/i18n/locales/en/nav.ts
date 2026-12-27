@@ -213,6 +213,8 @@ export const messages = {
   dataHealthHint: "Backups, storage and conversions",
   dataCatalogLabel: "Data catalog",
   dataCatalogHint: "Every store, its owner and personal data",
+  dataRetentionLabel: "Data retention",
+  dataRetentionHint: "What expires, and when it is deleted",
   dealersLabel: 'Dealers',
   dealersHint: 'Dealer network, outlets & partner registrations',
   commissionsLabel: 'Commissions',

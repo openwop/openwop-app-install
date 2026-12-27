@@ -263,7 +263,7 @@ export function registerConsentRoutes(deps: RouteDeps): void {
       // apply to this request, never the bare policy mode.
       const { mode } = visitorDefaultRegime(await getPolicy(tenantId), visitorRegionOf(req));
       res.setHeader('Cache-Control', 'private, no-store');
-      res.json({ recorded: false, defaultMode: mode, categories: { necessary: true, analytics: mode === 'opt-out', marketing: false, 'analytics.replay': false } });
+      res.json({ recorded: false, defaultMode: mode, categories: { necessary: true, analytics: mode === 'opt-out', marketing: false, 'analytics.replay': false, advertising: false } });
     } catch (err) { next(err); }
   });
 

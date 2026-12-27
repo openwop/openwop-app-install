@@ -17,6 +17,8 @@ import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { authorizeOrgScope, requireString, optionalString, publicBaseUrl } from '../featureRoute.js';
 import { getUser } from '../users/usersService.js';
 import { checkEntitlement } from '../../host/entitlementSeam.js';
+import { clientIp } from '../../host/clientIp.js';
+import { takeShared } from '../../host/sharedRateLimit.js';
 import { createLogger } from '../../observability/logger.js';
 import { resolveToggle } from '../../host/featureToggles/service.js';
 import {
@@ -36,6 +38,18 @@ const HONEYPOT = '_hp_ref';
 const log = createLogger('crm.booking.routes');
 
 type Scope = 'workspace:read' | 'workspace:write';
+
+// A booking, a move and a cancellation each send email to an address typed on a public
+// page, so they carry limits of their own (`bookingService` adds one per booking page and
+// one per recipient).
+const PER_IP = { limit: 30, windowS: 600 };
+
+/** Taken first, before the slug or token is looked up and before the request is validated,
+ *  so invalid requests and guesses are limited too. */
+async function limitVisitor(req: Request): Promise<void> {
+  const take = await takeShared({ scope: 'crm.booking.write.ip', key: clientIp(req) || 'unknown', ...PER_IP, failure: 'closed' });
+  if (!take.allowed) throw new OpenwopError('rate_limited', 'Too many attempts. Try again later.', 429, { retryAfterS: take.retryAfterS });
+}
 
 export function registerCrmBookingRoutes(deps: RouteDeps): void {
   const { app } = deps;
@@ -161,6 +175,7 @@ export function registerCrmBookingRoutes(deps: RouteDeps): void {
 
   app.post(`${PUB}/manage/:token/cancel`, async (req, res, next) => {
     try {
+      await limitVisitor(req);
       const { resourceId } = await resolveManaged(req.params.token);
       // R3-CP1 — optional visitor reason, bounded like every authored public
       // string (500 chars; whitespace-only clears to absent).
@@ -174,6 +189,7 @@ export function registerCrmBookingRoutes(deps: RouteDeps): void {
 
   app.post(`${PUB}/manage/:token/reschedule`, async (req, res, next) => {
     try {
+      await limitVisitor(req);
       const { resourceId } = await resolveManaged(req.params.token);
       const body = (req.body ?? {}) as Record<string, unknown>;
       const slotStartUtcMs = Number(body.slotStartUtcMs);
@@ -229,6 +245,7 @@ export function registerCrmBookingRoutes(deps: RouteDeps): void {
 
   app.post(`${PUB}/:slug/claim`, async (req, res, next) => {
     try {
+      await limitVisitor(req);
       const link = await resolvePublic(req.params.slug);
       const body = (req.body ?? {}) as Record<string, unknown>;
       // Honeypot: any non-empty decoy ⇒ silent success, no booking (forms posture).
@@ -246,6 +263,7 @@ export function registerCrmBookingRoutes(deps: RouteDeps): void {
         inviteeName: requireString(body.inviteeName, 'inviteeName'),
         inviteeEmail: requireString(body.inviteeEmail, 'inviteeEmail'),
         ...(optionalString(body.inviteeNote) ? { inviteeNote: optionalString(body.inviteeNote) } : {}),
+        ...(optionalString(body.inviteeTimezone) ? { inviteeTimezone: optionalString(body.inviteeTimezone) } : {}),
         ...(idempotencyKey ? { idempotencyKey } : {}),
         baseUrl: publicBaseUrl(req),
         nowMs: Date.now(),

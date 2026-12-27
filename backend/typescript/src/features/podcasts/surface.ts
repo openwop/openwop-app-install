@@ -35,7 +35,8 @@
  */
 
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
-import { resolveMediaAsset, storeMediaAsset } from '../../host/inMemorySurfaces.js';
+import { storeMediaAsset } from '../../host/inMemorySurfaces.js';
+import { OpenwopError } from '../../types.js';
 import { type FeatureSurface, surfaceStr, surfaceOptStr } from '../../host/featureSurfaces.js';
 import {
   getSpeakerProfile, getEpisodeProfile, getEpisode, listEpisodes, recordEpisodeResult, applyIngestDraft,
@@ -43,6 +44,7 @@ import {
 } from './podcastsService.js';
 import { aiIngestEnabled, episodeAccess, filterReadableEpisodes, generateTargetAccess, ingestAudioAccess, orgAllows } from './podcastsAccess.js';
 import { getProject } from '../projects/projectsService.js';
+import { assertReadablePicks, ownerOfDerived, readTokenAs, type MediaAsset, type MediaOwnerSubject } from '../media/mediaService.js';
 import { muxAudioClips, type AudioPart } from './audioMux.js';
 
 /** ADR 1115 D2 — the closed set of run-lane refusal codes. The nodes fail with them. */
@@ -58,7 +60,9 @@ export type PodcastRunRefusal =
   // ADR 0562 P3 — the AI ingest lane.
   | 'podcast_ingest_disabled'
   | 'podcast_not_ingest'
-  | 'podcast_ingest_audio_missing';
+  | 'podcast_ingest_audio_missing'
+  // ADR 1211 D5.1 — one audio file has one project.
+  | 'podcast_audio_projects';
 
 const REFUSAL_MESSAGE: Record<PodcastRunRefusal, string> = {
   podcast_run_needs_person: 'Only a run started by a person can generate a podcast episode.',
@@ -72,6 +76,7 @@ const REFUSAL_MESSAGE: Record<PodcastRunRefusal, string> = {
   podcast_ingest_disabled: 'Bringing in recorded audio is turned off for this workspace.',
   podcast_not_ingest: 'This episode was generated, not brought in from recorded audio.',
   podcast_ingest_audio_missing: "The episode's uploaded audio is gone, or it is not this workspace's audio.",
+  podcast_audio_projects: "This episode's audio comes from two different private projects, or from a project this person cannot add files to, so it cannot be joined into one file.",
 };
 
 const refusal = (code: PodcastRunRefusal): { error: { code: PodcastRunRefusal; message: string } } => ({
@@ -103,6 +108,18 @@ async function resolveForRun(scope: BundleScope, episodeId: string, need: 'read'
 const writeRefused = (code: PodcastRunRefusal): EpisodeResultWrite => ({
   found: false, recorded: false, applied: [], dropped: [], refused: code,
 });
+
+/** ADR 1211 D5.1 — the project the joined audio belongs to, or the refusal: two private
+ *  projects, or one the run's person may not add a file to. */
+async function joinedAudioOwner(tenantId: string, orgId: string, sources: ReadonlyArray<Pick<MediaAsset, 'ownerSubject'>>, person: string | undefined): Promise<{ ownerSubject?: MediaOwnerSubject } | { refused: PodcastRunRefusal }> {
+  try {
+    const ownerSubject = await ownerOfDerived(tenantId, orgId, sources, person);
+    return ownerSubject ? { ownerSubject } : {};
+  } catch (err) {
+    if (err instanceof OpenwopError && (err.httpStatus === 422 || err.httpStatus === 404)) return { refused: 'podcast_audio_projects' };
+    throw err;
+  }
+}
 
 export function buildPodcastsSurface(scope: BundleScope): FeatureSurface {
   const tenantId = scope.tenantId;
@@ -269,6 +286,23 @@ export function buildPodcastsSurface(scope: BundleScope): FeatureSurface {
           })
         : undefined;
       const errorCode = surfaceOptStr(args.errorCode);
+      // ADR 1211 D5.1 — the public episode routes check only the tenant, so audio this write
+      // ADDS must be audio the run's person can open. What the episode holds is kept.
+      const tokens = (urls: Array<string | undefined>): string[] => urls.flatMap((u) => { const t = u?.split('/').pop(); return t ? [t] : []; });
+      try {
+        await assertReadablePicks(tenantId, r.episode.orgId,
+          tokens([...(clips ?? []).map((c) => c.url), surfaceOptStr(args.audioMediaRef)]),
+          tokens([...r.episode.clips.map((c) => c.url), r.episode.audioMediaRef]), scope.actingUserId);
+      } catch (err) {
+        if (err instanceof OpenwopError && err.httpStatus === 404) return writeRefused('podcast_ingest_audio_missing');
+        throw err;
+      }
+      // Asked before the clips are saved, so an episode never holds clips that cannot be joined.
+      if (clips?.length) {
+        const sources = (await Promise.all(tokens(clips.map((c) => c.url)).map((t) => readTokenAs(tenantId, r.episode.orgId, t, scope.actingUserId)))).flatMap((a) => (a ? [a] : []));
+        const owner = await joinedAudioOwner(tenantId, r.episode.orgId, sources, scope.actingUserId);
+        if ('refused' in owner) return writeRefused(owner.refused);
+      }
       return recordEpisodeResult(tenantId, r.episode.id, {
         ...(surfaceOptStr(args.outlineDocRef) ? { outlineDocRef: surfaceOptStr(args.outlineDocRef)! } : {}),
         ...(surfaceOptStr(args.transcriptDocRef) ? { transcriptDocRef: surfaceOptStr(args.transcriptDocRef)! } : {}),
@@ -296,17 +330,22 @@ export function buildPodcastsSurface(scope: BundleScope): FeatureSurface {
       const r = await resolveForRun(scope, surfaceStr(args.episodeId), 'write');
       if ('refused' in r) return { url: '', refused: r.refused };
       const parts: AudioPart[] = [];
+      const sources: Array<Pick<MediaAsset, 'ownerSubject'>> = [];
       for (const c of r.episode.clips) {
         const token = c.url.split('/').pop();
         if (!token) return { url: '' };
-        const asset = await resolveMediaAsset(token);
-        if (!asset || asset.tenantId !== tenantId) return { url: '' };
+        const asset = await readTokenAs(tenantId, r.episode.orgId, token, scope.actingUserId); // ADR 1211 D5.1
+        if (!asset) return { url: '' };
+        sources.push(asset.ownerSubject ? { ownerSubject: asset.ownerSubject } : {});
         parts.push({ contentBase64: asset.contentBase64, contentType: asset.contentType });
       }
       if (parts.length === 0) return { url: '' };
       const muxed = muxAudioClips(parts);
       if (!muxed) return { url: '' };
-      const stored = await storeMediaAsset(tenantId, { contentBase64: muxed.contentBase64, contentType: muxed.contentType, owner: { orgId: r.episode.orgId } }); // ADR 1211 D4 — the show's org
+      // ADR 1211 D4 — the show's org; D5.1 — and the project its clips came from.
+      const owner = await joinedAudioOwner(tenantId, r.episode.orgId, sources, scope.actingUserId);
+      if ('refused' in owner) return { url: '', refused: owner.refused };
+      const stored = await storeMediaAsset(tenantId, { contentBase64: muxed.contentBase64, contentType: muxed.contentType, owner: { orgId: r.episode.orgId, ...owner } });
       return { url: stored.url, mimeType: muxed.contentType };
     },
   };

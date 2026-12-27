@@ -72,20 +72,30 @@ export function buildKbSurface(scope: BundleScope): FeatureSurface {
         args.mode === 'dense' || args.mode === 'hybrid' || args.mode === 'hybrid+rerank' ? args.mode : undefined;
       const col = await getCollection(tenantId, orgId, collectionId, caller);
       const mode = override ?? (col ? resolveRetrievalMode(col) : 'dense');
-      const { hits: results, skippedExpired } = await searchDetailed(tenantId, orgId, collectionId, args.query, args.topK, mode, caller,
-        parseDocumentFilter({ folder: args.folder, tags: args.tags })); // ADR 1250
+      const brandId = surfaceBrandId(args.brandId); // ADR 1285 D3
+      const { hits: results, skippedExpired, skippedRestricted, skippedOtherBrand } = await searchDetailed(tenantId, orgId, collectionId, args.query, args.topK, mode, caller,
+        parseDocumentFilter({ folder: args.folder, tags: args.tags }), brandId ? { brandId } : undefined); // ADR 1250
       // KNO-10 — how many documents were left out for being past their expiry date.
-      return { results, ...(skippedExpired ? { skippedExpired } : {}) };
+      // ADR 1285 — and for being restricted (a run with no person reads only
+      // unrestricted documents) or of another brand: the run's record of it.
+      return { results, ...(skippedExpired ? { skippedExpired } : {}), ...(skippedRestricted ? { skippedRestricted } : {}), ...(skippedOtherBrand ? { skippedOtherBrand } : {}) };
     },
     /** Retrieve → augmented prompt + citations (generation is the node's job). */
     rag: async (args) => {
       await readOrg(str(args.orgId));
+      const brandId = surfaceBrandId(args.brandId); // ADR 1285 D3
+      const ragOpts = typeof args.minScore === 'number' || brandId || args.questionTrust === 'untrusted'
+        ? { ...(typeof args.minScore === 'number' ? { minScore: args.minScore } : {}), ...(brandId ? { brandId } : {}), ...(args.questionTrust === 'untrusted' ? { questionTrust: 'untrusted' as const } : {}) } // AGT-14
+        : undefined;
       const r = await ragQuery(tenantId, str(args.orgId), str(args.collectionId), args.query, args.topK,
-        typeof args.minScore === 'number' ? { minScore: args.minScore } : undefined, caller,
+        ragOpts, caller,
         parseDocumentFilter({ folder: args.folder, tags: args.tags }));
       // ADR 0351 P2 — coverage + embedding ride the surface so generation nodes
       // can gate (strict) and label (honesty) without a second retrieval path.
-      return { query: r.query, contexts: r.contexts, citations: r.citations, augmentedPrompt: r.augmentedPrompt, coverage: r.coverage, embedding: r.embedding };
+      return {
+        query: r.query, contexts: r.contexts, citations: r.citations, augmentedPrompt: r.augmentedPrompt, coverage: r.coverage, embedding: r.embedding,
+        ...(r.skippedRestricted ? { skippedRestricted: r.skippedRestricted } : {}), ...(r.skippedOtherBrand ? { skippedOtherBrand: r.skippedOtherBrand } : {}), // ADR 1285
+      };
     },
     /** Tenant-wide retrieval across the tenant's collections (the host.knowledge
      *  shape); returns empty when the tenant has none. */
@@ -96,6 +106,7 @@ export function buildKbSurface(scope: BundleScope): FeatureSurface {
         ...(Array.isArray(args.collectionIds) ? { collectionIds: (args.collectionIds as unknown[]).map(str) } : {}),
         ...(typeof args.resultLimit === 'number' ? { resultLimit: args.resultLimit } : {}),
         ...(filter ? { filter } : {}),
+        ...(surfaceBrandId(args.brandId) ? { brandId: surfaceBrandId(args.brandId) } : {}), // ADR 1285 D3
       }, caller);
       const r = res ?? { chunks: [], sources: [], latencyMs: 0, hasResults: false };
       return { chunks: r.chunks, sources: r.sources, latencyMs: r.latencyMs, hasResults: r.hasResults };
@@ -229,4 +240,10 @@ function assertReindexWorkflow(scope: BundleScope, tenantId: string, orgId: stri
       { collectionId, verb },
     );
   }
+}
+
+/** ADR 1285 D3 — a run's optional brand id: a short string, else none. A run is not
+ *  refused for a bad one (it grounds as before); the REST door refuses it. */
+function surfaceBrandId(raw: unknown): string | undefined {
+  return typeof raw === 'string' && raw.length > 0 && raw.length <= 128 ? raw : undefined;
 }

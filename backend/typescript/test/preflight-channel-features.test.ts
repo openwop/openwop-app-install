@@ -110,6 +110,14 @@ describe('ISS-060 — the preflight names a channel whose feature is off', () =>
     expect(off.ready).toBe(false);
   });
 
+  it('ADR 1347 D9 — the texts channel needs Email, and says so before anything is drafted', async () => {
+    const id = await campaignWith([{ type: 'sms', enabled: true }, { type: 'social_posts', enabled: true }]);
+    expect(channelItem(await preflight(id))).toEqual({ id: 'channel-features', source: 'create',status: 'ok', blocking: true });
+    const off = await withOff(['email'], () => preflight(id));
+    expect(channelItem(off)).toEqual({ id: 'channel-features', source: 'create',status: 'missing', blocking: true, missing: ['sms:email'] });
+    expect(off.ready).toBe(false);
+  });
+
   it('a feature with no toggle is always on (CMS, ADR 0027), as at run admission', async () => {
     expect(getToggleDefault('cms')).toBeNull();
     const id = await campaignWith([{ type: 'landing_page', enabled: true }]);
@@ -164,5 +172,6 @@ describe('ISS-060 — the channel table is the chain pack, the features are the 
     expect(channelFeatureNeeds('email_sequence')).toEqual({ required: ['email'], optional: [] });
     expect(channelFeatureNeeds('social_posts')).toEqual({ required: ['documents'], optional: [] });
     expect(channelFeatureNeeds('creative_briefs')).toEqual({ required: [], optional: ['creative-briefs'] });
+    expect(channelFeatureNeeds('sms')).toEqual({ required: ['email'], optional: [] });
   });
 });

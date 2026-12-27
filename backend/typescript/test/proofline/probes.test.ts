@@ -34,6 +34,9 @@ beforeAll(async () => {
 describe('ADR 1237 P5 — generated probes', () => {
   it('1. org probe: every seeded org reference is gone or cleared after deleteOrg', () => {
     expect(report.org.probed).toBeGreaterThanOrEqual(5);
+    // A store whose synthetic row stops passing its validator drops out of the probe;
+    // that must fail here, not shrink the probe silently (review of #7763).
+    expect(report.org.skipped.filter((s) => /refuses a synthetic row/.test(s.why))).toEqual([]);
     expect(report.org.survivors).toEqual([]);
     // Witness: with a store no org-delete path covers, the probe goes red (the
     // refuse-while-populated guard then blocks the whole delete, so every row stays).

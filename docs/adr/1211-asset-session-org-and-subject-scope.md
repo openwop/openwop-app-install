@@ -290,6 +290,24 @@ its existing bytes at once, because privacy is read live.
 >   inline app) have no canvas record, so they take `ownerFromRun`. Route exports
 >   take the canvas's own `orgId`/`ownerSubject` through `mediaOwnerOf`.
 >
+> **CORRECTED 2026-12-23: the slides export stamped its output and never checked its
+> input.** `slidesExport.ts` read whatever token a slide's image URL named, with no
+> tenant comparison, so a copy went around the serve route. It now asks
+> `ownerIfCopyable` (`host/assetAccess.ts`) about each image: same tenant, the
+> D2.1 org floor, then `passesOwnerScope`. For bytes that name no owner, the library's own
+> record of the file decides, as in `readTokenAs`. It ignores both switches, because they
+> stage who may open a URL, not what may be copied into a file. A refused image is the
+> "Linked image" placeholder. Two limits: an image that only a public grant opens is
+> refused too, and a deck holding a private project's image was still stamped with the
+> deck's own owner (one hour, and only the exporter is given the address).
+>
+> **Closed the same day:** `ownerOfExport` gives an exported deck or document to the
+> private project of an image in it, when its source is not in that project already. A
+> file with images of two private projects is refused with 422, the `ownerOfDerived`
+> rule. **The app's own logo still embeds:** its bytes sit under the reserved tenant
+> `host:brand` (ADR 0511), which everyone sees, so that one exact id passes the tenant
+> check in `ownerIfCopyable` and `readTokenAs`.
+>
 > `put` takes `owner` as a member of its input, not a third argument, so both
 > doors have one shape (below).
 >
@@ -390,6 +408,12 @@ usage (`:416`), the `openwop:media.list` agent tool (`features/media/agentTools.
 and the node surface's `selectAssets` (`features/media/surface.ts:53-70`). They
 drop the row, or return 404, exactly as `documents/routes.ts:100` and `:539` do.
 
+> **CORRECTED 2026-12-23 — two readers were missing from this list.** The Library
+> (`host/artifactProjection.ts`: list, open, revisions, a run's and a chat turn's
+> outputs) checked the org only, and so did the knowledge import of a media folder
+> (`ingestMediaCollection`). Both now ask `assetReadFilter`. In the Library a check that
+> fails leaves its row out and is logged; the import stops.
+
 > **CORRECTED 2026-12-03 (P1 build) — three precisions.** (1) The library filter
 > is the serve route's own rule, not Documents': one function,
 > `assetProjectReader` (`host/assetAccess.ts`), answers both, so a `null` (no
@@ -400,6 +424,147 @@ drop the row, or return 404, exactly as `documents/routes.ts:100` and `:539` do.
 > 404 it, as a write on a document the caller cannot read does. (3) Org editors
 > outside a private project therefore cannot delete its assets; the project's
 > members with `workspace:write` and the org's admins can.
+
+> **CORRECTED 2026-12-23 — the rule also covers a feature that is given an asset id.**
+> The list above named Media's own routes. A feature that takes an id from a brief, a
+> campaign, a run or a request checked the org only. Three rules now hold:
+>
+> 1. **One lookup.** `readAssetAs(tenantId, orgId, assetId, subject)` answers an asset
+>    only if `subject` may read its project; "not yours" and "not there" are one answer.
+>    `subject` is the request's caller, the run's acting user, or the person who started
+>    the run (below), never the `actor` attribution string. With no subject (a public page, a run with no person) it reads
+>    everything except a private project's files.
+> 2. **What is made from a file keeps its project.** `ownerOfDerived` decides it for an
+>    AI edit, an upscale and a rendered creative, before the paid call or the drawing.
+>    Two different private projects in one picture are refused (422); a private and an
+>    open one give the private one; several open ones give none, as before.
+>    A picture made from several open projects therefore has no project, and it stays
+>    open to the organization if one of those projects becomes private later.
+> 3. **A stored id is not a grant.** A brief may hold an id its reader cannot open. Each
+>    reader is asked when the id is used, so someone who leaves the project loses it.
+>
+> **Who a run with no acting user reads for.** `orgScopeSubject` (ADR 0832 D3) names two
+> different people: someone who did something just now (pressed Run on a board card,
+> approved the proposal) and someone who set something up earlier (an event trigger, a
+> schedule, a card the daemon starts by itself). Only the first may open private files.
+> The host stamps the first kind with `orgScopeSubjectStartedRun`, a reserved key: the
+> manual board Run and the approval set it, a sub-workflow child inherits what its parent
+> could open, and a fork drops it. `runFileReader` reads it. Such a person is asked what
+> they can open and is not write-checked, because they did not write; the result keeps the
+> project either way. (Narrowed in the note below.) A run with no such person is told "This run has no person, so it
+> cannot open images from private projects", from the missing person alone, so the
+> answer is the same for a file that does not exist.
+>
+> **Note (2026-12-24): write access, and the background.** The steps that start a render, a
+> product shot, an edited scene or a video ask for `workspace:write` in the organization first
+> (ADR 0832 D1), for the run's acting user or the person it was started for, someone who
+> approved a proposal included. That was so before this note, and it does not answer for the
+> project, which has its own write check. `runFileMaker` (`host/actingRun.ts`) names the person
+> a sub-workflow or a board card's run acts for, so the project gives them the answer their
+> direct run gets, before anything is paid for. Two runs are still not asked about the project:
+> one with nobody behind it, and one someone only approved. Reading a video job's status asks
+> for read access only, as before. A product shot also reads its background together with its
+> photo, before the background removal is paid for: a background its person cannot open, one
+> that does not exist, or one from another private project ends the step there. Cases:
+> `test/adr1211-p1-media-write-seam.test.ts`, in real runs and sub-workflows.
+>
+> **A product's photo is read the same way.** `productShotSource` hands out the photo's
+> bytes, so it reads the photo as the run's person and answers the project that the
+> cut-out, the shot and the edited scene must carry. A photo of a private project can
+> therefore be used only by someone who can open it, even when the product is shared.
+>
+> Moved to this rule: AI edit and upscale, and creative briefs (mood board, PDF, public
+> page, agent tool, renders, product shot and product check). The organization-only
+> lookups that remain are counted per file in `adr1211-p0-writer-owners.test.ts`; that
+> count may only go down. Still open there: the photos the product check compares
+> with, ads, social posts, and the knowledge import by token. A page or an ad that is
+> already published keeps its picture: publishing it was the decision.
+>
+> Files made before this change were stored with no project. They are not re-stamped.
+>
+> **What is said about a file (same day).** These read a private project's file, or told
+> someone about it, on the organization check alone. Now they ask first:
+> - alt text (the tool and a run; the route already asked);
+> - comments on a file: reading, writing and being told. A comment on a project's file
+>   sends no host event, the ADR 0881 D8 rule. An admin's delete still works;
+> - asking for a creative review, with the same not-found as an unknown file. The approver
+>   is chosen by role, and still sees the file's name in the request even when they are
+>   outside the project. Such an approver cannot open the evidence, so the inbox leaves
+>   Approve disabled: a policy that picks only people outside the project can only be
+>   answered with a rejection;
+> - a campaign's linked files. One the reader cannot open and a deleted one are both
+>   `unavailable`, with no name;
+> - images in a film's presenter view and approved playback;
+> - `total` on a page of the media list. It counts hidden files, so someone who cannot
+>   open one of the organization's private projects gets none (`listReadablePage`);
+> - a page of the media list. The project check ran after the page was cut, so empty pages
+>   counted the hidden files, their cursors held the ids, and `q` or `tag` said whether a
+>   hidden file matched. `listAssetsPage` now passes over a hidden row before it matches,
+>   counts or points at it, so the answer never depends on what a hidden file is called. A
+>   page is read until it is full, at most to the end of the library, which
+>   `OPENWOP_MEDIA_ORG_MAX_ASSETS` limits. A full page always has a
+>   cursor for someone with a project check, so the page after the last visible file is empty
+>   for everyone and says nothing about hidden files. (The app's own screens do not page this
+>   list; another caller must accept an empty last page, as it already did with `q`.)
+>
+> **Product videos and ad variants (same day).** A video made from a still (`imageToVideo`)
+> reads the still as the run's person, before any spend. The job row carries the still's
+> project, because the video is often finished later by someone else's status check. The
+> video and its bytes get that project, and a job of a private project is listed and
+> answered only to someone who can open it. The project is part of the request hash:
+> otherwise the same picture in a project and outside it would be one job, and the second
+> person would be handed a video they cannot open. Hashes with no project are unchanged.
+> So an older video of a picture in ANY project, open or private, is not found under the new
+> hash. Asked for from the same still, the row is found by its still (below) and answers. Asked
+> for from another copy of the picture in a project, also by a workflow that runs again, it
+> sends and pays for one new job, and later requests reuse that.
+>
+> Like older files, older jobs are not re-stamped. They stay listed to the whole
+> organization. The exception is a job that was in flight: its row names no project, so when
+> it finishes it takes the project the still is in then, and the row is stamped with it. If
+> the still was deleted meanwhile, nothing says which project it was in and the video is open,
+> also when the still had joined a project while the job ran.
+> A still moved from an open to a private project mid-job leaves that one video in the open
+> project: the row names the project of the request, and only a row with none looks again.
+>
+> A row can so end in another project than its hash says. Its video is not given to somebody
+> asking from an open copy of the same picture: the request then uses the next hash
+> (`apart`), the same one each time, so they pay for one job of their own. The person whose
+> own still moved while they waited gets the job they paid for, not a second one.
+>
+> The project in the hash must not charge the same request twice either. Before the hash, a
+> request looks for a row it already made from this very still (`requestKey`, the hash with
+> no project), and uses it when that row's video is in, or going to, the project the still
+> is in now, or is finished and open to the whole organization (it then stays open: the asker
+> could open the still, and everyone can already open the video). So a still that joins a project after the request, or whose project is deleted
+> while the video is made, still means one job. The row holds the still from its first
+> write, so this also covers a submit that is still on its way or whose outcome is unknown.
+> A finished video counts as being where its FILE is now: one that somebody moved to another
+> project is no answer outside it, and the next request there makes one new video. A still
+> moved from one project to another, or taken out of a project that still exists, while its
+> video is made or after it finished, also needs one new job: the first video stays in the
+> first project. One narrow race is left: when the still moves between the read and the claim
+> of two simultaneous requests, each can claim its own row, so two jobs are paid for.
+>
+> A variant set takes a new image or video only from someone who can open it, and keeps the
+> files it already holds when someone else saves another field.
+>
+> **Files named by their token (same day).** Some features hold a file's serve token, not
+> its id, and checked only the tenant. `readTokenAs` is `readAssetAs` for them.
+> `assertReadablePicks` refuses a NEW choice of a file the person cannot open and keeps
+> what the record already holds, because a page's share image, a listed product's photo
+> and a published episode are public, and a product download goes to every buyer. Moved:
+> the page share image, product images and downloads, profile pictures, podcast clips
+> and mixes (a mix keeps its clips' project), and images in a document export. Which
+> photos a product has stays known to everyone who works on it; a photo's bytes go only
+> to someone who can open it (`productShotSource`, above). The brand logo is the workspace's own and is unchanged. Still open:
+> - images inside page sections, and a podcast show's cover, which publishing also makes
+>   public;
+> - audio a podcast run generates for a private notebook. `ownerFromRun` finds no project
+>   for it, because only campaigns register a `RunProjectResolver`. A podcast resolver
+>   would read `metadata.podcastEpisode`, which `POST /runs` does not strip from a caller
+>   and the ADR 1254 key list omits, and it would also decide who may read every podcast
+>   run (ADR 1133). That needs its own change.
 
 #### D5.2 Scratch upload: `POST /host/openwop-app/media/upload`
 
@@ -468,6 +633,13 @@ org). Promoting a scratch token into the library stamps its byte row with
 > mints a new library asset in P, so the caller needs write on P, exactly as when
 > naming P (`resolveAssetOwnerSubject`; the same 404). As first built, only a
 > named project was checked.
+
+> **Correction (2026-12-24): sub-workflows.** The person checked is the run's acting user, or
+> in a sub-workflow the person behind the run that started it (`actingPersonBehind`,
+> `host/actingRun.ts`). Run on a board card counts as the person who pressed it. A run started
+> by an approval, a trigger or a schedule has nobody behind it here, and still needs no project
+> write check. This covers the copy step (`createAssetFromServeUrl`) only. Case:
+> `test/adr1211-p1-media-write-seam.test.ts`, in a real child run.
 
 ### D6 — Backfill for rows written before this ADR
 

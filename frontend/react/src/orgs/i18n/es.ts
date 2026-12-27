@@ -126,6 +126,15 @@ export const messages = {
   newRoleAriaLabel: 'Nombre del nuevo rol personalizado',
   createRole: 'Crear rol',
   createRoleRequiresScope: 'Requiere host:roles:manage',
+  roleStartersLabel: "Empezar desde:",
+  roleStarterPublisher: "Publicador",
+  roleStarterReviewer: "Revisor",
+  roleStarterDesigner: "Diseño",
+  roleStarterSpender: "Responsable de gasto",
+  scopeContentPublish: "Publicar páginas: publicar, programar, retirar, restaurar y aprobar páginas",
+  scopeContentDesign: "Cambiar el aspecto de las páginas y los sitios",
+  scopeAdsSpend: "Aprobar gasto en anuncios",
+  scopeCommentsWrite: "Comentar y anotar",
   noCustomRolesYet: 'Aún no hay roles personalizados.',
   deleteRoleAriaLabel: 'Eliminar rol {{name}}',
   noScopes: 'sin ámbitos',
@@ -137,7 +146,7 @@ export const messages = {
   roleLabelOwner: 'propietario',
 
   // useOrgsController — confirm dialogs
-  confirmDeleteOrg: '¿Eliminar la organización "{{name}}" y todos sus equipos + miembros? Esto no se puede deshacer.',
+  confirmDeleteOrg: '¿Eliminar la organización "{{name}}" con sus equipos, miembros, estilo del sitio, componentes de página y lanzamientos del sitio? Esto no se puede deshacer.',
   confirmDeleteTeam: '¿Eliminar el equipo "{{name}}"?',
   confirmRemoveMember: '¿Quitar al miembro "{{name}}"?',
   confirmDeleteGroup: '¿Eliminar el grupo "{{name}}"? Los miembros conservan sus roles directos.',
@@ -247,4 +256,6 @@ export const messages = {
   // ADR 1034 — OrgAccessNotice
   accessReadFailed: 'No pudimos comprobar qué puedes cambiar aquí, así que por ahora los controles de gestión están ocultos.',
   accessReadRetry: 'Volver a comprobar',
+  inviteWorkspaceOnly: 'Se inició esta sesión con el acceso propio de este espacio de trabajo, por lo que no permite invitar a personas. Pídaselo a un propietario o administrador que inicie sesión directamente.',
+  errorWorkspaceOnlySession: 'Se inició esta sesión con el acceso propio de este espacio de trabajo, por lo que no permite dar a alguien un acceso que dure más que ella. Pídaselo a un propietario o administrador que inicie sesión directamente.',
 } as const;

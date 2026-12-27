@@ -33,11 +33,14 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createApp } from '../src/index.js';
-import { createWorkspace, createMember } from '../src/host/accessControlService.js';
+import { createMember, createOrg, createWorkspace, deleteOrg } from '../src/host/accessControlService.js';
 import { userIdFor } from '../src/features/users/usersService.js';
 import { listChain } from '../src/host/auditChainService.js';
 import { configureKmsClient, createLocalAesKmsClient, _resetKmsForTesting } from '../src/byok/kmsEncryption.js';
 import { randomBytes } from 'node:crypto';
+import { assertUserNameableRef } from '../src/byok/userNamedSecret.js';
+import { listSecretRefs, setSecret } from '../src/byok/secretResolver.js';
+import { listOrgKeyNames, orgKeyPrefix, resolveOrgCredential, setOrgKey } from '../src/byok/orgKeys.js';
 
 const B = '/host/openwop-app/byok';
 let server: Server;
@@ -172,5 +175,124 @@ describe('ADR 0711 — BYOK writes are admin-class in a shared workspace', () =>
     // reached the audit branch at all.
     expect((await call(`${B}/secrets/adr0711-plain`, admin, 'DELETE')).status).toBe(204);
     expect(await forceCount(), 'a non-force delete must NOT write a force-override record').toBe(before);
+  });
+});
+
+/**
+ * (Moved here from adr1375-org-byok-keys.test.ts: the test-file cap. Same harness recipe, its own app and
+ * server, scoped to this describe.)
+ *
+ * ADR 1375 — an org's own keys: one org's AI key never pays for, and is never readable by, another org in the same
+ * tenant.
+ *
+ * A route test (not a service test) because the defect it guards is authorization and isolation, observable only at
+ * the HTTP boundary. Harness: the ADR 0711 recipe (`adr0711-byok-operator-gate.test.ts`): `sharedWorkspace: true`
+ * logins, members created before login, a hermetic tenant KMS so writes really store.
+ *
+ * Legs: (1) an org admin saves, lists and removes the org's keys, and a value is never returned; (2) an org editor
+ * can list but not write; (3) another org's admin gets 404 on all three routes, so it can neither read names nor
+ * write nor delete; (4) the tenant Keys page refuses the `org-key:` namespace and a run cannot name it;
+ * (5) `resolveOrgCredential` uses the org's own key, never another org's, and falls back to the tenant key;
+ * (6) deleting an org removes its keys.
+ */
+describe('ADR 1375 — org keys', () => {
+  let server: Server; let BASE = ''; let WS = ''; let A = ''; let B = ''; let C = '';
+  const ADMIN_A = 'oidc:orgkeys-admin-a';
+  const EDITOR_A = 'oidc:orgkeys-editor-a';
+  const ADMIN_B = 'oidc:orgkeys-admin-b';
+  const keys = (org: string) => `/host/openwop-app/orgs/${encodeURIComponent(org)}/byok/secrets`;
+
+  async function login(subject: string): Promise<string> {
+    const res = await fetch(`${BASE}/host/openwop-app/test/login`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ subject, tenantId: WS, displayName: subject, sharedWorkspace: true }),
+    });
+    expect(res.status, 'test seam must mint a session').toBeLessThan(300);
+    return (res.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+  }
+  const call = (path: string, cookie: string, method = 'GET', body?: unknown): Promise<Response> => fetch(`${BASE}${path}`, {
+    method, headers: { cookie, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+
+  beforeAll(async () => {
+    process.env.OPENWOP_TEST_AUTH_ENABLED = 'true';
+    const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
+    await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
+    configureKmsClient(createLocalAesKmsClient(randomBytes(32), 'test/local-aes'));
+    const ws = await createWorkspace({ name: 'ADR 1375 workspace', ownerSubject: 'oidc:orgkeys-owner' });
+    WS = ws.orgId ?? ws.tenantId;
+    A = (await createOrg({ tenantId: WS, createdBy: 'oidc:orgkeys-owner', name: 'Firm A' })).orgId;
+    B = (await createOrg({ tenantId: WS, createdBy: 'oidc:orgkeys-owner', name: 'Firm B' })).orgId;
+    C = (await createOrg({ tenantId: WS, createdBy: 'oidc:orgkeys-owner', name: 'Firm C' })).orgId;
+    // Every firm's staff are members of the workspace (a viewer there, which grants nothing in another firm), as a
+    // signed-in session needs; each holds a role only in their own firm.
+    for (const s of [ADMIN_A, EDITOR_A, ADMIN_B]) await createMember({ orgId: WS, tenantId: WS, displayName: s, subject: userIdFor(WS, s), roles: ['viewer'] });
+    await createMember({ orgId: A, tenantId: WS, displayName: 'Admin A', subject: userIdFor(WS, ADMIN_A), roles: ['admin'] });
+    await createMember({ orgId: A, tenantId: WS, displayName: 'Editor A', subject: userIdFor(WS, EDITOR_A), roles: ['editor'] });
+    await createMember({ orgId: B, tenantId: WS, displayName: 'Admin B', subject: userIdFor(WS, ADMIN_B), roles: ['admin'] });
+  });
+  afterAll(async () => { _resetKmsForTesting(); await new Promise<void>((r) => server.close(() => r())); });
+
+  describe('ADR 1375 — an org\'s own keys', () => {
+    it('(1) an org admin saves, lists and removes the org\'s keys; no value is ever returned', async () => {
+      const admin = await login(ADMIN_A);
+      const saved = await call(keys(A), admin, 'POST', { credentialRef: 'google', value: 'key-of-firm-a-1234' });
+      expect(saved.status, await saved.clone().text()).toBe(201);
+      expect(JSON.stringify(await saved.json())).not.toContain('key-of-firm-a-1234');
+      await call(keys(A), admin, 'POST', { credentialRef: 'openai', value: 'key-of-firm-a-openai' });
+      const list = await call(keys(A), admin);
+      expect(list.status).toBe(200);
+      expect(await list.json()).toEqual({ credentialRefs: ['google', 'openai'] });
+      expect((await call(`${keys(A)}/openai`, admin, 'DELETE')).status).toBe(204);
+      expect((await call(`${keys(A)}/openai`, admin, 'DELETE')).status).toBe(404);
+      expect(await listOrgKeyNames(WS, A)).toEqual(['google']);
+    });
+
+    it('(2) an org editor can list the names but not write or delete', async () => {
+      const editor = await login(EDITOR_A);
+      expect((await call(keys(A), editor)).status).toBe(200);
+      expect((await call(keys(A), editor, 'POST', { credentialRef: 'anthropic', value: 'x' })).status).toBe(403);
+      expect((await call(`${keys(A)}/google`, editor, 'DELETE')).status).toBe(403);
+      expect(await listOrgKeyNames(WS, A)).toEqual(['google']);
+    });
+
+    it('(3) another org\'s admin can neither list, write nor delete them (404, so the org is not even confirmed)', async () => {
+      const other = await login(ADMIN_B);
+      expect((await call(keys(B), other)).status).toBe(200); // the fixture is honest: B's admin is signed in and in B
+      expect((await call(keys(A), other)).status).toBe(404);
+      expect((await call(keys(A), other, 'POST', { credentialRef: 'google', value: 'b-overwrites-a' })).status).toBe(404);
+      expect((await call(`${keys(A)}/google`, other, 'DELETE')).status).toBe(404);
+      expect((await call(keys('org-does-not-exist'), other)).status).toBe(404);
+      expect(await listOrgKeyNames(WS, A)).toEqual(['google']);
+    });
+
+    it('(4) the tenant Keys page refuses the namespace, and a run cannot name an org key', async () => {
+      const owner = await login('oidc:orgkeys-owner');
+      const ref = `${orgKeyPrefix(A)}google`;
+      const r = await call('/host/openwop-app/byok/secrets', owner, 'POST', { credentialRef: ref, value: 'sneak' });
+      expect(r.status).toBe(400);
+      expect(() => assertUserNameableRef(ref)).toThrow(/managed by/);
+    });
+
+    it('(5) a call uses the org\'s own key, never another org\'s, and falls back to the tenant key', async () => {
+      expect(await resolveOrgCredential({ tenantId: WS, orgId: A }, ['google'])).toMatchObject({ provider: 'google', apiKey: 'key-of-firm-a-1234', from: 'org' });
+      // B has no key of its own and the tenant has none: nothing, never A's key.
+      expect(await resolveOrgCredential({ tenantId: WS, orgId: B }, ['google'])).toBeNull();
+      await setSecret('google', 'tenant-shared-key', { tenantId: WS });
+      expect(await resolveOrgCredential({ tenantId: WS, orgId: B }, ['google'])).toMatchObject({ apiKey: 'tenant-shared-key', from: 'account' });
+      // A still uses its own key with a tenant key present.
+      expect(await resolveOrgCredential({ tenantId: WS, orgId: A }, ['google'])).toMatchObject({ apiKey: 'key-of-firm-a-1234', from: 'org' });
+    });
+
+    it('(6) deleting an org removes its keys', async () => {
+      await setOrgKey({ tenantId: WS, orgId: C }, 'google', 'key-of-firm-c');
+      expect(await listOrgKeyNames(WS, C)).toEqual(['google']);
+      const res = await deleteOrg(C);
+      expect(res.org).toBe(true);
+      expect(await listOrgKeyNames(WS, C)).toEqual([]);
+      expect((await listSecretRefs({ tenantId: WS })).some((r) => r.startsWith(orgKeyPrefix(C)))).toBe(false);
+      expect(await listOrgKeyNames(WS, A)).toEqual(['google']); // another org's keys stay
+    });
   });
 });

@@ -20,6 +20,7 @@ export const messages = {
   orgPickerLabel: 'Organización',
 
   // Resource-type display labels
+  typeCmsRelease: 'Vista previa de un lanzamiento',
   typeCmsPage: 'Página de CMS',
   typeKbCollection: 'Colección de KB',
 

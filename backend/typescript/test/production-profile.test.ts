@@ -60,6 +60,22 @@ describe('ADR 0981 D3 — every strict-profile row, reported together', () => {
     expect(deployProfile()).toBe('strict');
   });
 
+  it('SAML pointed at a personal workspace refuses to start; `default` and a shared name do not', () => {
+    strictEnv();
+    for (const k of ['IDP_SSO_URL', 'IDP_CERT', 'SP_ENTITY_ID', 'ACS_URL']) vi.stubEnv(`OPENWOP_SAML_${k}`, 'x');
+    for (const personal of ['user:abc', 'anon:abc', ' user:abc']) {
+      vi.stubEnv('OPENWOP_SAML_TENANT', personal);
+      expect(serverStartupErrors(PG)).toEqual([expect.stringContaining('OPENWOP_SAML_TENANT names a personal workspace')]);
+    }
+    for (const fine of [undefined, '', 'default', 'acme']) {
+      vi.stubEnv('OPENWOP_SAML_TENANT', fine);
+      expect(serverStartupErrors(PG)).toEqual([]);
+    }
+    vi.stubEnv('OPENWOP_SAML_TENANT', 'user:abc');
+    vi.stubEnv('OPENWOP_SAML_ACS_URL', '');
+    expect(serverStartupErrors(PG), 'SAML is off').toEqual([]);
+  });
+
   it('each missing row reports exactly its own error', () => {
     strictEnv();
     vi.stubEnv('NODE_ENV', 'test');

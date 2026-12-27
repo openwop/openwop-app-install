@@ -1,6 +1,6 @@
 # ADR 0949 — Unified experimentation engine: one experiment model, Decide and Optimize
 
-Status: Accepted (P0, P1a, P1b, P2a, P2b, P3a, P4a and P4b implemented 2026-10-20; P2c A1 implemented and deployed 2026-10-26 (`7412be26b`); P2c A2 implemented 2026-10-26 (`639a96514`; legacy step splits store the pointer; rollback floor A1); P3b implemented 2026-10-26 (#5254, `f217d9003`); P2c A3 implemented 2026-10-26 (a step stores the pointer wherever A2's `linkedStepExperiment` reads it back; rollback floor A2); P5 open)
+Status: Accepted (P0, P1a, P1b, P2a, P2b, P3a, P4a and P4b implemented 2026-10-20; P2c A1 implemented and deployed 2026-10-26 (`7412be26b`); P2c A2 implemented 2026-10-26 (`639a96514`; legacy step splits store the pointer; rollback floor A1); P3b implemented 2026-10-26 (#5254, `f217d9003`); P2c A3 implemented 2026-10-26 (a step stores the pointer wherever A2's `linkedStepExperiment` reads it back; rollback floor A2); P5 open) · **Additions 2026-12-22: accepted, phases open** (factorial tests and result honesty; adaptive comparison and context; surfaces api and ai ideas)
 
 Date: 2026-10-19
 
@@ -920,3 +920,600 @@ Not built: a reading for funnel steps and run-based surfaces; a rate for the
 plan's conversion (the baseline is still typed); telling the author when the
 measured rate later drifts from the figure they planned with.
 
+---
+
+## Addition 2026-12-22 — factorial tests, planned segments, guardrails, overlap and stored outcomes
+
+> Append the text below to `docs/adr/0949-unified-experimentation-engine.md`, after its last
+> section. It writes the MVT half of phase P5 and closes the engine gaps found on 2026-12-22.
+
+### Addition 2026-12-22 — phases P6 to P10
+
+Status of this addition: Accepted (2026-12-22, user direction: build all planned work).
+Requirements: EXP-10 (R2), EXP-11, EXP-12, EXP-13 (R3), EXP-14 (R4), EXP-18, EXP-20, EXP-22 (R2).
+
+#### What exists, checked on `f3d6e28813` (paths under `backend/typescript/src/`)
+
+| Seam | Where |
+|---|---|
+| `design.type: 'mvt'` and `Factor`, declared and never read | `host/experiments/types.ts` |
+| Arm cap of 8; plan parse, hash, lock, verdict | `host/experiments/decide.ts:24`, `:41`, `:82`, `:125`, `:187` |
+| Plan fingerprint check | `host/experiments/decide.ts` |
+| mSPRT, BH, SRM, sample size, log-gamma | `host/experiments/stats.ts:169`, `:222`, `:256`, `:364`, `:36` |
+| Whole-percent arm weights | `features/experiments/experimentsService.ts:44` `parseArms` |
+| Assignment over 10,000 buckets | `host/variantAssignment.ts:51`, `:65` |
+| Daily cells: arm × day × metric | `host/experiments/rollup.ts:19`, `:67` |
+| Hourly watch that stops broken splits | `features/experiments/splitWatchSweep.ts:36`, `experimentsService.ts:457` |
+| Guardrail metrics, only on `journey.split` | `host/experiments/adapters.ts` `supportedMetrics` |
+| One-change page versions (PR #7282, ADR-1290) | `features/cms/pageExperimentsService.ts` on that branch |
+| Lessons, with outcome won / lost / no clear difference (ADR-1298) | branch `feat/cs-cmp14-lessons` |
+
+#### D7 — A combination is an arm (corrects D2's per-factor bucketing)
+
+D2 said each factor is bucketed with its own salt. **Changed:** a multivariate test has one arm per
+combination and one bucket per visitor. Equal cells make the factors orthogonal, which is all the
+separate salts were for. Per-factor bucketing also cannot express a fractional design. With one arm
+per cell, assignment, stickiness, exposure stamps, the split check and the rollup need no change.
+
+- `MAX_ARMS` stays 8 for `ab` and `abn`. `MAX_CELLS = 16` applies only when `design.type === 'mvt'`.
+- 2 to 4 factors, 2 to 4 levels each, at most 16 cells. Level 0 of every factor is the control's.
+  Cell 0 is all level 0 and is the control arm. More is a typed 400 that states the cell count.
+- Cells are equally weighted. The server derives weights in basis points that sum to 10,000
+  (remainder to the first cells); a caller cannot set them. So `Arm.weight` may hold hundredths of a
+  percent for `mvt` only. The split check uses the weights as given.
+- `Arm.cell?: Record<factorId, levelKey>` names the combination.
+- `planHash` adds `design` only when it is `mvt`, so every stored hash stays valid.
+
+**Page surface.** A level is a one-change edit (`{sectionId, fields}`). The server composes each cell
+from the published page plus its levels and stores it as one page version of origin `variant`, through
+the ADR-1290 function extended to several changes. Two factors may not edit the same field. The page
+cap of 6 arms rises to 16 for `mvt` only, and the per-page limit on `variant` versions must exempt
+versions a draft or running test uses, as it does today. Funnel steps do not offer it.
+
+**Previews.** Every combination is listed and each opens in `PublicPreviewFrame`. Launch requires
+the person to confirm the list, because a combination nobody looked at can contradict itself.
+
+#### D8 — Analysis: effects first, combinations second
+
+All effects are differences in conversion rate, in points. For cells with rate p and n visitors, an
+effect is a contrast L = Σ c·p with variance Σ c²·p(1−p)/n, passed to `msprtDifference`. It is
+therefore always valid, like every Decide result.
+
+- **Main effect** of a level against level 0: the mean of the cells with it minus the mean of the
+  cells with level 0, averaged over the other factors.
+- **Two-way interaction**: the difference between the two simple effects (difference of
+  differences). Three-way and higher are not estimated; the screen says so.
+- **Families.** Benjamini–Hochberg at `fdrQ` runs over the main effects as one family and the
+  interactions as another. The screen states both counts. Main effects of a balanced design are
+  uncorrelated; levels sharing a reference are positively correlated. BH holds for the first and is
+  expected to be conservative for the second; the P6 simulation must confirm it at our cell counts.
+- **Reading rule.** When an interaction is called, the main effects of its two factors carry
+  "depends on <factor>" and the simple effects are shown. A main effect is never presented alone then.
+- **Validity floor.** No effect is called while any cell in its contrast has fewer than 10 converted
+  or 10 unconverted visitors. The normal approximation is not trustworthy below that.
+- **No winning combination.** Picking the best of 16 cells is a selection effect, so the verdict enum
+  gains `effects_ready`, never `winner`, for `mvt`. The result names a **suggested combination**: each
+  factor's best called level, else level 0; if an interaction is called, the best cell over those two
+  factors. One press drafts an A/B test of it against the control. That test can be promoted. An
+  `mvt` row fails promotion gate G1 with `design_not_promotable`.
+
+**Sample size, and a correction to the design page.** With N visitors in total, a two-level main
+effect has variance 4p(1−p)/N, the same as an A/B test with N/2 per side, whatever the number of
+factors. So:
+
+- Main effects need about the visitors of one A/B test, before the family correction.
+- An interaction has variance 16p(1−p)/N, so the same size in points needs about four times as many.
+- Halving the combinations does **not** halve the wait for main effects. It halves the versions to
+  write and check, and the wait to fill each cell. The design's sentence "testing 4 of the 8 halves
+  the wait" is wrong and is replaced by that.
+
+`lockPlan` sizes for the main effects at `min(alpha, fdrQ / number of main effects)` and shows the
+interaction figure beside it. `feasibility.ts` then says "Not with this traffic" and proposes the
+single factor to test first, as an A/B test.
+
+#### D9 — Fractional designs state what they cannot separate
+
+Two-level factors only. The server owns a closed table; there is no free generator input.
+
+| Factors | Cells | Generator | Resolution | What is mixed |
+|---|---|---|---|---|
+| 3 | 4 of 8 | C = AB | III | each main effect with a two-way interaction |
+| 4 | 8 of 16 | D = ABC | IV | main effects with three-way; AB with CD, AC with BD, AD with BC |
+
+- The defining relation and full alias table are computed from the generator and stored in the locked,
+  hashed plan. A unit test multiplies the words and checks the table.
+- Every estimate is labelled with its whole alias chain: "Button, or headline and picture together".
+  The resolution III design may not report a bare main effect.
+- A resolution IV two-way result is shown as a pair and never as one interaction.
+- The control must be a cell. The generator's sign is chosen so all-level-0 is in the fraction.
+- "Separate these" drafts the complementary half. The two halves run at different times, so they are
+  analysed as two blocks: contrasts are taken within each half and then combined by inverse variance.
+
+#### D10 — The split check stops being a repeated fixed-size test
+
+The hourly watch applies a fixed-size chi-square at 0.001 on every pass and stops the test on the
+first hit. Repeated looks raise the false-stop rate above 0.001, by an amount nobody has measured.
+
+- `sequentialSrm(observed, weights, alpha)` in `stats.ts`: a Dirichlet–multinomial Bayes factor
+  against the planned split, with prior weight 100 spread as planned. Mismatch when it reaches
+  1/alpha. This bounds the chance of ever stopping a healthy test at alpha, at any number of looks.
+- `decideVerdict` and the watch use the same function. The result adds `method: 'sequential'`.
+  `legacyHealth.ts` keeps the chi-square and its label.
+- Promotion gate G1 also fails when `planIsIntact` is false (`plan_changed`).
+
+#### D11 — Guardrails for pages and funnels
+
+`cms.page` and `funnel.step` gain `supportedMetrics`. Each is yes or no per visitor and counted from
+the first exposure.
+
+| Metric | Yes when | Source | Bad |
+|---|---|---|---|
+| `refunded` | an order with this visitor key was refunded, in part or whole | orders, `source.visitorKey` (`features/commerce/orderSource.ts:33`) | up |
+| `qualified_lead` | the visitor's linked contact got a deal in this client | `contactForSession` and CRM deals | down |
+| `slow_page` | the first LCP reading within 30 minutes of exposure is above 2.5 s | `web-vital` events by session key | up |
+
+- Lead quality is per **visitor**, not per lead as the design draws it. Dividing by leads compares two
+  groups the variants themselves selected. The screen says "visitors who became an opportunity".
+- `refunded` and `qualified_lead` wait: only visitors exposed at least 14 days ago count, and the
+  screen shows how many are waiting.
+- `slow_page` counts only visitors with a reading. `UnitObservation.metrics` already allows a missing
+  key and the cell keeps its own `n`; `ArmTotals` gains `guardrailUnits` so the rate uses it. If the
+  share with a reading differs between arms (0.001), it is `not_evaluable`.
+- `not_evaluable` never passes promotion gate checks. It is not a breach.
+- Commerce and CRM read through host ports registered by those features, so there is no
+  feature-to-feature import. An absent feature makes the metric unavailable in the form.
+- The hourly watch also checks guardrails and follows the client's own stop or notice-only choice.
+  `autoStop.reason` and `splitNotice.reason` gain `guardrail_breach`, with the metric.
+- The plan form gets a guardrail editor. **Defect fixed with it:** `planFromForm` in
+  `ExperimentDetailPage.tsx` always sends `guardrails: []`, so saving the plan on screen erases
+  guardrails set by API.
+
+#### D12 — Planned segments and exploratory ones
+
+- `UnitObservation.slices?: Record<dimension, value>`, read at first exposure: `device`, `country`,
+  `source` (first UTM source, else referrer host), `visitorType` (new or returning). Closed list, no
+  personal field. Values after the 10 largest fold into `other`.
+- Slice cells use the existing store, with an additive `slice?: {dimension, value}` and an id suffix.
+  Existing cells keep their ids. `totalsByArm` ignores slice cells unless asked.
+- The plan may name up to 2 dimensions and 6 values in total (`plannedSegments`, hashed only when
+  present). Those get a verdict with BH over arms × segments, sized at lock time, separately from
+  the main verdict.
+- Every other breakdown shows rates and ranges, with "For ideas only. This split wasn't planned." It
+  has no p-value, no winner mark and no path to promotion. Below 100 visitors per arm a row says "too
+  few to show".
+
+#### D13 — Overlapping tests
+
+- **Exclusion group:** `exclusionGroup?: { name, startPct, widthPct }`, whole percents. A visitor's place
+  is `bucketOf(unit, orgId + ':' + name, 'experiments-layer-v1', 'sha256-v1')`. A test assigns only
+  visitors in its band, then buckets them with its own salt. Others get the published page, unstamped.
+- Launch first writes `reservedAt` on the draft, then lists the group. If its band overlaps a running or
+  earlier-reserved member it clears the reservation and answers 409 `group_full`, naming it. Only then
+  does it start serving, so two launches at once cannot both win. No new store.
+- Traffic estimates multiply by the band's width.
+- **Warning:** without a group, launch lists this client's other running tests with the share of
+  recent visitors they have in common (`pageVisitorsInWindow`). It is a warning: salts are independent,
+  so results stay unbiased unless the two changes interact.
+
+#### D14 — Every test keeps its outcome
+
+`outcome?: { kind, arm?, delta?, range?, cellsHash, planIntact, at, final }` on the row. Written on
+stop, refreshed by the hourly watch until the 30-day conversion window has passed, then `final`.
+`lost` is a called difference in the control's favour. Kinds: won, lost, no clear difference, invalid,
+not enough data, effects ready. The list gains an outcome filter and searches name, hypothesis and
+change. ADR-1298 owns the lesson; this row links to it and copies nothing.
+
+#### Matrix changes
+
+| # | Change |
+|---|---|
+| 1, 2 | None. Extends `host/experiments/` and its adapters; rides `experiments`. |
+| 3 | `createDraft` accepts `design`, `plannedSegments`, `exclusionGroup`. |
+| 4 | `results` output is additive. Pack minor version. |
+| 5, 6, 7, 8 | None. Composing page versions keeps `host:members:manage`. |
+| 9 | `design`, bands and segments are fixed on the row at launch, and assignment stays pure over the row and `asOf`. Old rows are byte-identical. |
+| 10 | Multivariate builder, combination list, effects view, guardrail editor, segment table, outcome filter. |
+
+**RFC verdict:** none; host-extension routes only. **Consent, erasure, export.** No new store. Slices are aggregates without a visitor key. Visitor
+rows stay in `experiments:first-exposure`, which has an eraser and exporter. Erased visitors leave the
+rollup at the next rebuild; a `final` outcome is an aggregate and stays.
+
+#### Alternatives weighed
+
+- **Logistic model for effects.** Interactions would then be on the odds scale and disagree with every
+  other result on the screen. Rejected; the scale is stated instead.
+- **Adaptive multivariate tests.** Unequal cells break orthogonality. Refused: `mvt` requires `decide`.
+
+#### Phases, one PR each
+
+| Phase | Scope and files | Accept when | Test to extend, and the break it must catch |
+|---|---|---|---|
+| P6 | D10, `planIsIntact` in G1. `stats.ts`, `decide.ts`, `gates.ts`, `experimentsService.ts` | Simulated healthy tests checked hourly for 28 days stop at or below 0.1%; the old rate is recorded here | `adr0949-experiment-stats`, `adr0949-p2a-decide`, `adr0950-p0-gates`. Break: threshold 1/alpha → 1/(10·alpha) |
+| P7 | D11, D14. `adapters.ts`, `rollup.ts`, cms, funnels, commerce and crm ports, detail page | An API guardrail survives a save on screen; a seeded breach stops or notifies; a lost test is found by filter | `cms-page-experiments`, `adr0949-p1b-funnel-experiments`, FE `experimentDetail`, `experimentListFilters`. Break: use all visitors as the `slow_page` denominator |
+| P8 | D12, D13 | Unplanned slice carries no verdict field; two grouped tests share no visitor over 100,000 keys | `adr0949-p2b-surface`, `adr0949-assignment-hash`, FE `resultReading`. Break: skip the band check |
+| P9 | D7, D8. After #7282 | Seeded 2×2×2 recovers known effects; false calls at or below `fdrQ` over 2,000 null runs; 16 cells pass the split check; every cell previews | `adr0949-experiment-stats`, `adr0949-decide-power`, `cms-page-experiments`, FE `experimentsCreate`. Break: flip one contrast sign |
+| P10 | D9 | Alias tables match a hand-written fixture; no bare main effect at resolution III | `adr0949-experiment-stats`, FE `resultReading`. Break: generator D = AB |
+
+**Overlaps.** adr-pages (`cms/pageExperimentsService.ts`), adr-commerce (refund port), adr-crm (deal
+port), adr-forms (`funnels/experimentSurface.ts`). P9 waits for #7282; D14 links to ADR-1298.
+
+#### Open questions, with the default taken
+
+1. Guardrail margins. Default: +2 points for refunds, −2 for opportunities, +5 for slow pages; editable.
+2. Is 14 days right for lead quality? Default yes; the plan may set 7 to 60.
+3. May someone launch an underpowered multivariate test? Default: yes, with a recorded reason, as D2 says.
+
+---
+
+## Addition 2026-12-22 — adaptive traffic: schedule, comparison group, explanations and context
+
+> Append the text below to `docs/adr/0949-unified-experimentation-engine.md`, after its last
+> section and after the "factorial tests" addition. It completes Optimize mode (P4).
+
+### Addition 2026-12-22 — phases P11 to P13
+
+Status of this addition: Accepted (2026-12-22, user direction: build all planned work).
+Requirements: RTE-02, RTE-03, RTE-05, RTE-06 (R2), RTE-04 (R3).
+
+#### What exists, checked on `f3d6e28813`
+
+Paths are under `backend/typescript/src/`.
+
+| Seam | Where |
+|---|---|
+| Seeded Thompson shares with a floor per arm | `host/experiments/stats.ts:481` `thompsonWeights` |
+| One idempotent reallocation, keyed by epoch number | `features/experiments/experimentsService.ts:324` `optimizeEpoch` |
+| First exposure kept per visitor, erasable | `host/experiments/sticky.ts:55` |
+| Epoch in force at an instant | `host/experiments/runFreeze.ts:42`, `:63` |
+| Hourly sweep, claimed once per slot across instances | `features/experiments/splitWatchSweep.ts:36` |
+| Device class from the user agent; region from the operator's header | `features/analytics/botTraffic.ts:37`, `features/consent/visitorRegion.ts:58` |
+| Return everyone to the default (RTE-07, done) | `host/experiments/serveDefaults.ts:72` |
+
+Missing: nothing runs `optimizeEpoch` unless a person presses a button or schedules the chain. There
+is no comparison group, no record of why shares moved, and no context.
+
+#### D15 — The schedule starts with the test
+
+The hourly sweep also visits running Optimize tests. `listRunningDecideClients` becomes
+`listRunningClients(mode)`. The sweep calls `optimizeEpoch` with `asOf` set to the slot time. The
+service's own `too_soon` answer enforces `epochMinutes`, and a repeated slot returns `existing`.
+
+- A client who already scheduled `experiments.optimize-loop` keeps it. Both paths meet at the same
+  epoch number and compare-and-swap, so whichever comes second does nothing.
+- One failing client is logged and the rest continue.
+- `epochMinutes` below 60 is already refused, so hourly is enough.
+- While `servingDefaults` is on, no reallocation happens: no one is being assigned.
+
+#### D16 — A comparison group that adaptive traffic never touches
+
+`optimize.comparisonPct`: whole percent, 5 to 50, default 10, required on every new test. A visitor is
+in it when `bucketOf(unit, experimentId + ':comparison', salt, 'sha256-v1')` is below
+`comparisonPct × 100`. Members are always assigned at the **launch** weights. The rest follow the
+current epoch.
+
+- It is fixed for the life of the test, cannot be reduced while running, and has no off setting.
+- Membership is a pure function of the row, so it is sticky, needs no store and forks safely.
+- Rows without the field behave exactly as today and show "No comparison group".
+- The original keeps its floor share in the adaptive group as well.
+- `GET …/results` recomputes membership from the unit key while it is being counted. The unit key
+  never leaves the observer.
+
+**Learning reads only the adaptive group.** Feeding it the comparison outcomes would make the two
+groups dependent and spoil the comparison. The cost is slower learning by about the comparison share.
+
+#### D17 — Is adaptive better than an even split?
+
+Units are randomised between the two groups at a fixed ratio, so the groups can be compared like two
+arms, whatever the policy did inside its own.
+
+- Gain = conversion rate of the adaptive group minus that of the comparison group, with the
+  always-valid range from `msprtProportions`. Copy: "Likely. 2.9% against 2.6%, not yet certain."
+- The adaptive rate is an average over the life of the test, including the time it was still learning.
+  The screen says so. It is not a forecast.
+- The group split gets its own sequential split check (D10). A mismatch hides the gain.
+- **"Better" needs the range to exclude zero.** Otherwise: "Not certain yet".
+- Per-arm rates from adaptive traffic are biased when conversion drifts over time, because a
+  favoured arm collects more of its visitors on later days. So arm-against-arm rates come from the
+  comparison group only. The adaptive shares keep "chance of being best", labelled a model estimate.
+- An Optimize test still never declares a winner (D2). Q3 is answered: "Confirm this" drafts a Decide
+  test with the leading arm; a person launches it.
+
+**Drift.** Beta–Bernoulli counts pool every epoch. A clear drift makes them stale. Each epoch
+reports the comparison group's rate by week, and the explanation says when the last two weeks differ
+beyond their ranges. Default: no automatic discounting.
+
+#### D18 — Why shares moved
+
+Each epoch gains an additive `why`: `{ inputs: {arm: {trials, successes}}, probabilityBest,
+expectedLoss, floorPct, seed, limited: string[] }`. `limited` lists closed codes: `at_floor`,
+`too_few_visitors`, `sticky_cap`. The screen writes the sentence from them; no model is involved.
+Example: "B went from 40% to 62%. 41 of 1,020 visitors converted, against 28 of 1,015 for A. A keeps
+its 15% minimum." History is the epoch list. It holds counts and no person.
+
+`limited: ['too_few_visitors']` also stops the move: weights stay as they were until every arm has
+100 adaptive visitors.
+
+#### D19 — Context, from approved signals only (RTE-04)
+
+`optimize.contextBy?: ContextSignal[]`, at most 2, from the list in ADR 1318 D3:
+`device`, `sourceType`, `country`, `visitorType`. Segment, account and every personal field are
+refused here, even with consent. At most 12 contexts; the smallest fold into `other`.
+
+- An epoch may carry `byContext: {context: weights}`. A context with fewer than 200 adaptive visitors
+  or 20 conversions uses the pooled weights and says so.
+- The context is read at first exposure and stored with the assignment, so a visitor who later comes
+  back on a phone keeps their version.
+- The comparison group ignores context.
+
+**Checked offline before it is switched on.** Turning context on requires a passed check on this
+test's own history. No visitor sees anything.
+
+1. Split past days in half. Learn context shares on the first half.
+2. Score them on the second half by inverse-probability weighting, against the pooled shares. The
+   probability of what each visitor got is known exactly from their group and epoch.
+3. Weights are capped at 20, and the report says how much was capped.
+4. Pass: at least 1,000 comparison visitors in the scoring half, a positive estimated gain, and a 95%
+   lower bound no worse than −10% of the pooled rate. The range is a day-block bootstrap with a
+   recorded seed.
+
+The report is stored on the row with its inputs' hash. A failed or missing check is 409
+`context_check_required`. No override exists. A change of signals needs a new check.
+The pass rule limits harm; it is not evidence of a gain. D17 measures the gain after it starts.
+
+#### Matrix changes
+
+| # | Change |
+|---|---|
+| 1, 5, 6, 7 | None. |
+| 2 | None. Rides `experiments`. |
+| 3 | `optimizeEpoch` output gains `why`. |
+| 4 | Pack minor version. The optimize-loop chain is unchanged. |
+| 8 | Reads `workspace:read`; settings and the context check `workspace:write`; launch as today. |
+| 9 | Seeded and keyed by epoch. The sweep is a daemon, not a run. A fork reads the epoch at `asOf`, including `byContext`. |
+| 10 | `OptimizePanel.tsx`: comparison group, gain with range, share history with reasons, context check. |
+
+**RFC verdict:** none.
+
+**Consent, tenancy, erasure.** Assignment still needs the visitor key and analytics consent, else the
+published page. The first-exposure row gains `context`, a coarse value, covered by its existing eraser
+and exporter. All reads are by tenant and org, with a uniform 404.
+
+#### Alternatives weighed
+
+- **Use the original as the comparison.** It answers "better than A", not "better than an even split",
+  and its share can shrink to the floor.
+- **Simulate the even split from adaptive data.** Possible by weighting, but noisy at low shares. A
+  real group is simpler to explain and to check.
+- **A linear contextual bandit.** Harder to explain per decision, which RTE-05 requires.
+
+#### Phases, one PR each
+
+| Phase | Scope and files | Accept when | Test to extend, and the break it must catch |
+|---|---|---|---|
+| P11 | D15, D18. `splitWatchSweep.ts` (renamed job, same file), `store.ts`, `experimentsService.ts`, panel | A launched test reallocates with no person; two instances append one epoch; the sentence matches the stored inputs | `adr0949-p4a-optimize`, `adr0949-p4a-optimize-loop-e2e`. Break: remove the claim and the epoch check |
+| P12 | D16, D17 | Over 100,000 keys no comparison member changes arm across 20 epochs; with equal arms and hourly looks the gain is called at most 5% of the time; drifted data does not bias arm rates | `adr0949-p4a-optimize`, `adr0949-p3-run-freeze`. Break: assign comparison members by the current epoch |
+| P13 | D19. After ADR 1318 P1 (signal list) | A planted context effect passes; noise passes at most 5% of the time; a refused signal is a typed 400 | `adr0949-p4a-optimize`. Break: learn and score on the same half |
+
+If noise passes P13's check more often than 5%, raise the lower-bound rule until it does not, and
+record the value here.
+
+**Overlaps.** adr-pages (none in code), adr-analytics (`sourceType` naming follows ADR 1276).
+
+#### Open questions, with the default taken
+
+1. Comparison share. Default 10%, as the design draws it ("one in ten").
+2. May a client remove the comparison group? Default no: the requirement says permanent.
+3. The floor. The design shows 15%; the engine's default is 5%. Default: new page tests start at 15%
+   when they have at most 4 arms, else 5%.
+
+---
+
+## Addition 2026-12-22 — whole-funnel, other-page, email, journey and API tests, and AI ideas
+
+> Append the text below to `docs/adr/0949-unified-experimentation-engine.md`, after its last
+> section and after the "adaptive traffic" addition. It writes the surface and agent half of P5.
+
+### Addition 2026-12-22 — phases P14 to P19
+
+Status of this addition: Accepted (2026-12-22, user direction: build all planned work).
+Requirements: EXP-03, EXP-16, EXP-17 (R2), EXP-21, EXP-23 (R3).
+
+#### What exists, checked on `f3d6e28813`
+
+Paths are under `backend/typescript/src/`.
+
+| Seam | Where |
+|---|---|
+| Surface registry; three surfaces registered | `host/experiments/adapters.ts`; `features/{cms,funnels,campaign-journeys}/experimentSurface.ts` |
+| Contact assignment, with no caller | `host/experiments/contactAssign.ts:42` |
+| Funnel entry and step serving | `features/funnels/routes.ts`, `funnelsService.ts:1015` |
+| Email send, approval pin, send ledger | `features/email/emailService.ts:1268`, `:99`, `:1062` |
+| Own-domain pages: prerendered, no visitor key, so **no test or rule is served there** | `features/publishing/routes.ts`, `frontend/react/src/site-runtime/main.ts` |
+| Collected events, with erasure | `features/cdp/collectService.ts:139`; reserved prefixes `:50` |
+| Scoped keys, and a hook for a feature's own scopes | `features/developer-keys/keyPolicy.ts` `registerMintableScopePattern` |
+| `status: 'proposed'`, in the model and never written | `host/experiments/types.ts:10` |
+| CRO Analyst agent, told to propose tests in chat, with no experiment tool | `packs/vendor.openwop-app.campaign-studio.agents` |
+| One-change versions | ADR-1290, #7282 |
+
+#### D20 — Another page's content (split address)
+
+A page test may use another page of the same client as a version. At draft time the server copies that
+page's **published** content into a `variant` version of the tested page, with
+`variantOf: { pageId, contentHash }`. Serving, review, results and promotion then need nothing new.
+
+- The visitor stays on the tested address and the canonical address does not change. That avoids a
+  redirect that loses the visit's tags and a second page view.
+- The copy counts as reviewed when the source page was published through review and the hash matches.
+- If the source page changes later, the test keeps the copy and says so.
+- An address on another site is refused: we could neither serve nor measure it.
+
+#### D21 — Two whole funnels
+
+Surface `funnel.path`. The ref is the funnel people enter; arm refs are other funnels of the client,
+`null` for itself.
+
+- Assigned once, at the entry route, with analytics consent. The answer carries the chosen funnel's own
+  slug and steps, and the visitor stays in it because later calls use that slug.
+- The entry event carries the stamp. Every later event is joined by visitor key.
+- **Outcome:** a paid order from any step of the funnel served, or completing it when it sells
+  nothing. The plan fixes which. "Paid" is ADR-1290 D3's set.
+- **Revenue per visitor** is reported with a range beside the verdict. It is net of refunds, in one
+  currency, and capped per visitor at an amount fixed in the plan so one order cannot decide it. It
+  never makes the verdict in this phase. Mixed currencies hide it, with the reason.
+- Refused while a step of either funnel is under test, and the reverse (409 `funnel_under_test`).
+- Every arm funnel must be published and stay so. An arm that is unpublished stops the test.
+- Promotion: a finished test names the better funnel. A person changes the campaign's address. `finalize`
+  is not registered, so gate G8 stays not evaluable and the promote chain refuses.
+
+#### D22 — Email
+
+Surface `email.campaign`, unit `contact`. The ref is an email campaign; arm refs are pinned template
+versions (`templateId@version`).
+
+- The approval pin gains `arms: [{key, templateId, templateVersion, contentHash}]` and the plan hash.
+  The approver sees every version and the shares. Changing any of them makes the approval stale, as a
+  template change does now. **Nothing is sent without that approval.**
+- The launch epoch is frozen on the campaign at approval. The send loop calls `assignContactArm` for
+  each contact with it. A resend or retry gives the same version. If the arm cannot be read, the person
+  is retried on the next pass, never sent the default.
+- All existing checks stay in front: consent, suppression, frequency, stopped campaign, erased contact.
+- **Outcome:** a click by a person, from the engagement store, or a page goal reached after that click.
+  Opens are never an outcome. Guardrails: `unsubscribe`, `complaint`, `hard_bounce`.
+- The denominator is people the message was sent to. Bounce or suppression after assignment stays in.
+- Sending to a test share and then the better version to the rest is ADR 0955's open
+  `test-then-winner` chain. It waits for this phase and keeps an approval before the second send.
+- With the approval gate off, a tested email still needs one.
+
+**Journeys.** `journey.split` works and only the API can create it. The create form gains it: journey,
+split step, two paths, guardrails.
+
+**Ads.** The platform splits the audience, so the engine records and does not assign. That is ADR 0952
+with `unit: 'platform'`, and it needs live ad accounts. This addition builds nothing for it.
+
+#### D23 — Apps and servers
+
+Surface `app.custom`, unit `visitor`. The ref is a name the client registers on the draft. Arm refs are
+opaque strings the app understands.
+
+| Route under `/host/openwop-app/experiments/orgs/:orgId/app` | Body | Answer |
+|---|---|---|
+| `POST /assign` | `experimentKey, unitId, mayMeasure` | `arm`, `ref`, `measured` |
+| `POST /exposures` | `experimentKey, unitId` | 202 |
+| `POST /outcomes` | `experimentKey, unitId, outcomeId` | 202 |
+
+- Key scopes `experiments:assign` and `experiments:report`, registered through the pattern hook. A key
+  is bound to its workspace and the org is checked on every call, with a uniform 404. A person's
+  session does not get in by these scopes.
+- `mayMeasure` is the app's own statement that this unit consented. False or absent returns the control
+  with `measured: false` and stores nothing. The host has no consent record for these units, so it
+  cannot check, and the guide says that.
+- `unitId` must pass `isLinkableSessionKey`, which refuses emails and phone numbers.
+- Assigning is not an exposure. Counting starts when the app reports one. The server derives the arm; a
+  body that names an arm is a 400.
+- Events are `experiment.exposed` and `experiment.outcome` through `collectEvent`, so existing erasure,
+  export and retention cover them. The prefix `experiment.` becomes reserved. `outcomeId` dedupes.
+- Unknown or stopped test, or `servingDefaults` on: control, `measured: false`.
+- Client: one dependency-free file in `clients/experiments-js/`, with a time limit that returns the
+  control. It never throws.
+
+#### D24 — Tests and rules on a client's own domain
+
+Own-domain pages are prerendered and shared-cached, so today everyone there sees the published page.
+For most live clients that is the site itself.
+
+- After consent, `site-runtime/main.ts` sets a first-party cookie `owp_vk` with the same visitor key:
+  `Secure`, `SameSite=Lax`, host-only, 180 days. Withdrawing consent deletes it. It is not a session and
+  grants nothing.
+- With the cookie, the prerender route passes the key to the same `publicPageBySlug` decision, and
+  puts the stamp on the page's script tag for `trackPageview`. A page with no running test or rule is
+  byte-identical to today's, with or without the cookie, and stays shareable.
+- Some browsers keep a script-set cookie for 7 days only. A returning visitor may then count as new,
+  which weakens stickiness equally in every arm. The result screen says so for own-domain tests.
+- The server re-checks consent; the cookie alone proves nothing.
+- `Vary: Cookie` is not enough if a shared cache sits in front, because the plain page is stored under
+  the same address. So while a page has a running test or rule, every response is `private, no-store`.
+- The first visit gets the published page and no exposure, because consent comes after it.
+- It needs the workspace's `custom-domains.visitor-runtime` toggle. Without it, launching a test on a
+  page served by an own domain shows "Visitors on <domain> will not be in this test".
+
+#### D25 — Ideas, ranked, that become drafts
+
+The CRO Analyst gets the three tools matrix row 6 already named, registered in `features/experiments/agentTools.ts`
+through `registerFeatureAgentTool`: `openwop:experiments.get-results`, `openwop:experiments.power-calc`
+and `openwop:experiments.propose-draft`. Each calls the same service and access helper as its route and
+returns empty without an acting user. They are listed in that agent's pack only.
+
+- `propose-draft` writes an experiment with `status: 'proposed'` and `idea: { impact, confidence, effort,
+  evidence[] }`. No new store. It cannot lock, launch or stop.
+- **Evidence is checked.** Each item is `{ kind, ref, window }` for a page, funnel step, friction
+  finding or past test. The server opens it in this client and stores the value it read. An unknown ref
+  is a typed error the model may correct once. No evidence, no proposal.
+- **The host scores, not the model.** Impact comes from the page's measured visitors times the expected
+  lift; effort from the kind of change; confidence from the kinds of evidence, capped at "low" with one
+  kind. The model gives reasons in words. The screen shows all three parts and the rule.
+- Ideas too small for the traffic say "Not with this traffic", from `feasibility.ts`.
+- At most 20 open ideas per client. A repeat for the same page, section and change is refused as
+  existing. A past losing test on the same change is shown on the idea (ADR-1298).
+- A person presses "Make a draft" (`proposed` → `draft`, `workspace:write`) or "Not now" with a reason
+  (`abandoned`). ADR 0951's weekly behaviour review calls the same function; there is one list.
+- Asking for ideas opens the one chat with this agent, through `EmbeddedChatPanel`.
+
+#### D26 — AI makes the version, a person compares
+
+`openwop:experiments.propose-variant`: `{ experimentId, changes: [{ sectionId, fields }] }`. It calls
+the ADR-1290 function as the acting user, so it needs that user's publish right, and it only accepts
+fields the section already has. It never touches the page or its working copy.
+
+- The model reads the page first (`openwop:cms` read tools). Output goes through `validateSections`,
+  brand and claims checks. Failure is a typed error with one retry, never a partly applied version.
+- The version is marked AI-made, with the run that made it.
+- **A person must approve it even where the client has no approval gate.** The screen shows both
+  versions side by side at phone and desktop width, with the changed section outlined and the changed
+  words listed. Approval records who, when and the content hash. An unapproved AI version cannot be an
+  arm: `assertVariantSnapshotReviewed` refuses it.
+- Where the client has an approval gate, this goes through that approval and its approvers.
+- The maker of the request may approve it only where the client's own page rules allow that.
+
+#### Matrix changes
+
+| # | Change |
+|---|---|
+| 1 | None new. `email`, `funnels` and `features/experiments` register adapters. |
+| 2 | None. `experiments` gates all; the email surface also needs `email`. |
+| 3 | `accept` and `propose` operations on the existing surface. No launch operation. |
+| 4 | `create-draft` accepts `idea`. Pack minor version. |
+| 5 | Four tools, closed schemas generated from the service's own validators and pinned by the parity test. |
+| 6 | Same agent; pack version, prompt and eval updated. |
+| 7 | Key-authenticated app routes (D23). |
+| 8 | As above. Uniform 404. |
+| 9 | Email freezes its epoch at approval; a fork re-reads recorded output and sends nothing. |
+| 10 | Create form surfaces, ideas list, side-by-side review. |
+
+**RFC verdict:** none. The app routes are host extensions; nothing here is advertised.
+
+#### Alternatives weighed
+
+- **Browser redirect for a split address.** It loses tags and slows one arm only, which biases results.
+- **A findings store for ideas.** The `proposed` status already exists for this.
+- **Swapping content in the browser on own domains.** It flickers and slows only the changed version.
+
+#### Phases, one PR each
+
+| Phase | Scope | Accept when | Test to extend, and the break it must catch |
+|---|---|---|---|
+| P14 | D20, journey form. After #7282 | The other page's content is served at the tested address, with one page view | `cms-page-experiments`, FE `experimentsCreate`. Break: copy the working copy, not the published page |
+| P15 | D21 | A visitor stays in one funnel through every step; refunds lower revenue | `adr0949-p1b-funnel-experiments`, `funnels-phase4`. Break: re-assign at step 2 |
+| P16 | D24 | No response of a tested page is shared-cacheable; an untested page's bytes are unchanged; withdrawal deletes the cookie | `adr1015-site-runtime`, `custom-domains`. Break: leave `public, max-age` on a varied page |
+| P17 | D25, D26 | An invented ref is refused; an unapproved AI version cannot launch | `campaign-studio-agent-tools`, `agent-prompt-tool-ids`, agent eval. Break: skip the evidence read |
+| P18 | D22 | No send without an approval naming every version; a retry gives the same version | `email-campaign-send`, `adr0949-p3-run-freeze`. Break: read the live epoch during the send |
+| P19 | D23 | Wrong scope, other org and email-shaped ids are refused; the arm in a body is refused | `cdp-developer-keys`, `adr1185-iso10-cross-tenant-routes`. Break: accept a session without the scope |
+
+**Overlaps.** adr-pages and adr-platform (own domains), adr-forms (`funnels/routes.ts`), adr-crm
+(`emailService.ts`), adr-intel (ideas and findings), adr-ads (platform splits).
+
+#### Open questions, with the default taken
+
+1. Order. Default: P16 first after P14, because it decides whether live clients' sites are tested at all.
+2. Email outcome. Default: click.
+3. Is a first-party cookie acceptable on client domains? Default yes, only after consent; the privacy
+   text on those sites must name it.

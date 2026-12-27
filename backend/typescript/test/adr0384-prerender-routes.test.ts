@@ -20,6 +20,8 @@
  * is indistinguishable from not guessing.
  */
 import http from 'node:http';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { getSetCookies } from './headerCookies.js';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
@@ -121,6 +123,17 @@ describe('ADR 0384 — prerender route (custom-domain door)', () => {
     expect(res.body).toContain('Prerender Co');
   });
 
+  // ADR 1279 (BEH-09) — the visitor runtime on a custom domain reads the version these
+  // sections are from the head, the same number the page JSON gives the SPA.
+  it('names the page version it rendered, the same one the page JSON names', async () => {
+    const { orgId, slug } = await siteOrg();
+    const json = JSON.parse((await rawGet(`/host/openwop-app/public/${encodeURIComponent(orgId)}/pages/${encodeURIComponent(slug)}`, {})).body) as { layoutVersion?: number };
+    expect(json.layoutVersion).toBeGreaterThan(0);
+    const res = await rawGet(prerenderPath(orgId, slug), {});
+    expect(res.body).toContain(`<meta name="owp-layout-version" content="${json.layoutVersion}">`);
+    expect(res.body.match(/owp-layout-version/g)).toHaveLength(1);
+  });
+
   it('no-cloaking: every visible body text is present in the projected page JSON', async () => {
     const { orgId, slug } = await siteOrg();
     const [html, json] = await Promise.all([
@@ -134,6 +147,53 @@ describe('ADR 0384 — prerender route (custom-domain door)', () => {
     for (const t of texts) {
       expect(projected, `prerendered text "${t}" must come from the projection`).toContain(t.replace(/&amp;/g, '&'));
     }
+  });
+
+  // ADR 1351 (PAG-10) — dynamic text renders its default in one cacheable document;
+  // the visitor runtime fills the span from the visitor's own link.
+  it('dynamic text: text tokens become fillable spans, attribute and title tokens their default, and the link is never reflected', async () => {
+    const owner = client();
+    await owner.post('/host/openwop-app/test/login', { email: `pre-dt-${Date.now()}-${n++}@acme.test` });
+    const orgId = (await owner.post<OrgBody>('/host/openwop-app/orgs', { name: 'Dynamic Co' })).body.orgId;
+    const page = await owner.post<PageBody>(cms(orgId, '/pages'), {
+      title: '{{utm_term|Shoes}} sale',
+      sections: [
+        { type: 'hero', data: { heading: '{{utm_term|Running shoes}} for every run', subheading: 'From {{utm_source|our store}} & more' } },
+        { type: 'richText', data: { heading: 'Body', text: 'Bad {{utm_term}} and {{name|x}} stay as written.' } },
+      ],
+    });
+    expect(page.status, JSON.stringify(page.body)).toBe(201);
+    expect((await owner.post(cms(orgId, `/pages/${page.body.pageId}/publish`))).status).toBe(200);
+    const res = await rawGet(`${prerenderPath(orgId, page.body.slug)}?utm_term=%3Cscript%3Ex%3C%2Fscript%3E&utm_source=Evil`, {});
+    expect(res.status).toBe(200);
+    expect(res.body).toContain('<h1><span data-owp-dt="utm_term">Running shoes</span> for every run</h1>');
+    expect(res.body).toContain('<span data-owp-dt="utm_source">our store</span> &amp; more');
+    expect(res.body).toContain('<title>Shoes sale</title>');
+    expect(res.body).toMatch(/<meta property="og:title" content="Shoes sale">/);
+    expect(res.body).not.toMatch(/\{\{utm_\w+\|/);
+    expect(res.body).toContain('Bad {{utm_term}} and {{name|x}} stay as written.');
+    expect(res.body).not.toContain('Evil');
+    expect(res.body).not.toContain('<script>x');
+    // The platform door (a crawler on the app's own origin) renders the defaults too.
+    process.env.OPENWOP_PUBLIC_SITE_ORG_ID = orgId;
+    const bot = await rawGet(`/p/${encodeURIComponent(page.body.slug)}?utm_term=Evil`, { 'user-agent': 'Mozilla/5.0 (compatible; ClaudeBot/1.0)' });
+    expect(bot.status).toBe(200);
+    expect(bot.body).toContain('<span data-owp-dt="utm_term">Running shoes</span> for every run');
+    expect(bot.body).not.toMatch(/\{\{utm_\w+\|/);
+    expect(bot.body).not.toContain('Evil');
+    // Security review F2/F4: a default never changes where a link goes (the link was
+    // checked with the token in it), and a page that documents a token shows it.
+    const { renderDynamicText } = await import('../src/features/publishing/dynamicText.js');
+    expect(renderDynamicText('<a href="/{{utm_term|/evil.com}}" title="{{utm_term|Shoes}}">Buy</a>'))
+      .toBe('<a href="/{{utm_term|/evil.com}}" title="Shoes">Buy</a>');
+    expect(renderDynamicText('<img src=x{{utm_term|y}} alt={{utm_term|Pic}}><meta http-equiv="refresh" content="0;url=/{{utm_term|/x}}">'))
+      .toBe('<img src=x{{utm_term|y}} alt=Pic><meta http-equiv="refresh" content="0;url=/{{utm_term|/x}}">');
+    expect(renderDynamicText('<pre>{{utm_term|X}}</pre><code>{{utm_term|Y}}</code><p>{{utm_term|Z}}</p>'))
+      .toBe('<pre>{{utm_term|X}}</pre><code>{{utm_term|Y}}</code><p><span data-owp-dt="utm_term">Z</span></p>');
+    // One grammar: the server's token pattern is the editor's and the runtime's.
+    const { DYNAMIC_TOKEN_SOURCE } = await import('../src/features/publishing/dynamicText.js');
+    const fe = readFileSync(resolve(__dirname, '../../../frontend/react/src/features/cms/dynamicText.ts'), 'utf8');
+    expect(fe).toContain(`export const DYNAMIC_TOKEN_SOURCE = String.raw\`${DYNAMIC_TOKEN_SOURCE}\`;`);
   });
 
   it('published-only + uniform 404: draft slug and unknown org both 404', async () => {

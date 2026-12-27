@@ -1,6 +1,6 @@
 # ADR 0946 — Creative variant factory
 
-Status: Accepted (P0–P3/P5 recovered; P4/P6 open; integration qualification pending)
+Status: Accepted (P0–P3/P5 recovered; P4/P6 open; integration qualification pending) · **Additions 2026-12-22: accepted, phases open** (variant factory completion; creative preflight and uploads)
 
 > **Recovery correction (2026-10-25, P0 erasure):** discovery snapshots are not
 > write authority. Campaign attribution erasure uses the existing
@@ -577,3 +577,186 @@ P4/P6 remain open.
 > double-weight characters (emoji, CJK). Test:
 > `backend/typescript/test/campaign-limits-hashtags-cta.test.ts`.
 
+---
+
+## Addition: finish the factory and date the spec table (CRV-06, CRV-10, CRV-11) — 2026-12-22
+
+Status: Accepted (2026-12-22, user direction: build all planned work). Requirements: CRV-10 (R2), CRV-11
+(R2, residue), CRV-06 (R2). This splits P4, defines P6, and adds P7 and P8. P9 to P11 are the BRD-11 addition.
+
+### State on `origin/main` `f3d6e28813`
+
+- Sets are stored, versioned and hashed, and diversity is scored on every save (`variantDiversity.ts`), so
+  CRV-11's score is done. Pictures are not compared (`imageMeasure: 'not_measured'`), and nothing acts on a
+  cluster before approval.
+- The board (`CampaignVariantsSection.tsx`) is read-only. A set can be made only by a raw API call.
+- A set says what differs between concepts. It has no field for what is held constant, a name or a budget share.
+- `checkCreative` (`host/contentRules/creative/index.ts`) has no caller outside its test. `preflightSet` (D10, P4b) becomes
+  that caller. The BRD-11 addition extends it with brand locks and upload facts and builds no second one.
+- `channelSpecs.json` has one date for the whole table. Text limits carry `source.retrieved`; media rules and
+  safe areas carry no date, and nothing notices when a stored picture stops meeting a changed rule.
+
+### D8 — The plan is part of the set (CRV-10)
+
+`VariantSetRow.plan?` is added, in the hash only when present, so existing hashes do not change:
+
+```ts
+plan?: {
+  heldConstant: Array<'offer' | 'audience' | 'landing' | 'cta' | 'brand' | 'product' | 'budget'>;
+  hypothesis?: string;                    // max 300
+  naming: { pattern: string };            // tokens: {campaign} {concept} {channel} {n}
+  budgetShareBps: Record<string, number>; // conceptId → basis points; sums to 10,000
+  dailyBudgetMinor?: number; currency?: string;
+}
+```
+
+- `memberName(plan, member)` is pure, unique in a set, and at most 100 characters. It becomes the ad name and
+  the `utm_content` value.
+- The service refuses a plan whose held-constant list is contradicted by the members it can check: two landing
+  members under `landing`, two CTA texts under `cta`, two products under `product`. The code is
+  `plan_constant_broken` and names the members. Under `cta`, "no call to action" counts as a value. The answer
+  says how many members were compared, because a member the check cannot read is not a match.
+- Member names are stored with each version of the set. They are not in the hash.
+- `budgetShareBps` is a plan. It spends nothing. The spend gate and caps in `adsAdapter` decide spend.
+
+The board gets **create and edit**: concepts as columns, channels as rows, plan fields above. Every save is a
+version through the existing POST and PUT. A stale edit shows the existing 409 and keeps the person's text.
+
+### D9 — The chain, in two sizes (P4)
+
+`examples/workflow-chain-packs/variant-factory` holds `campaign-studio.variant-factory` and its sub-chain
+`variant-factory.concept`, as D6 describes. (D6 said `packs/`; chain packs live in `examples/`.)
+
+`propose-concepts` → `autonomy-gate` (`plan.approve`) → `estimate-cost` → one sub-chain per concept →
+`assemble-set` → `preflight` → the ADR 0947 review.
+
+- New nodes in `feature.campaign-orchestration.nodes`: `propose-concepts`, `estimate-variant-cost`,
+  `assemble-set`, `preflight` (calls `preflightSet`). `score-diversity` is dropped from D6's list: the service scores on save.
+- `setId` is `vs_` plus a hash of run id and node id, and every concept and member id is supplied, which the
+  P0 replay rule requires. A fork finds its own version 1.
+- Defaults (Q1): 4 concepts, 24 members. The estimate uses ADR 0106's budget. Over budget is
+  `variant_budget_exceeded` before anything is generated.
+- Concepts come from a schema generated from `HOOK_TYPES`, `VISUAL_TREATMENTS` and `FORMAT_FAMILIES`, with one
+  repair and then a typed failure.
+- A failed concept is reported by name; the rest continue. Fewer than two finished concepts is a failure.
+
+### D10 — Pre-flight runs, and look-alikes are seen before approval (CRV-11)
+
+`preflightSet` runs `checkCreative` over every member and stores the report on the set. **This addition owns it**; BRD-11 (V1, P9) extends it. It gets `perceptualHash` for image members,
+from the asset's `pHash` (ADR 0352 addition, D9), and makes approval use it: the report is recomputed when a
+person approves, and compared by digest.
+
+| Finding at approval | Result |
+|---|---|
+| `block` | approval refused, `preflight_blocked` |
+| look-alike cluster | `needs_review` (Q2): the reviewer sees the two side by side and ticks "Keep both" |
+| anything not measured | shown as not measured, never as passed |
+
+### D11 — Members become experiment arms (P6)
+
+A member's reference is `setId@version#memberId`. It is passed as `adRef`, so AdMap, the ad-level results
+(ADR 1311) and an ADR 0949 arm use one id. An arm stores the reference and content hash;
+when the hash no longer matches, the launch is refused. ADR 0950 records the winner on its own decision log,
+and the board reads it from there. The set is never rewritten. The experiments area owns the arm field; this
+area owns the reference and the board.
+
+### D12 — Every platform rule has dates (CRV-06)
+
+- `spec`, `sizes` and `safeZones` gain `{ source, verifiedAt, effectiveFrom, effectiveUntil? }`, the shape text
+  limits already have. A future rule sits beside the current one. `channelSpec(id, asOf)` picks the row in
+  force; without `asOf` it behaves as today.
+- Rows are dated from the sources listed now. A row with no official source is `unsourced`, and its media
+  findings become `needs_review`, the rule D5 set for text.
+- **Refresh.** `scripts/check-channel-spec-sources.mjs` fetches each official source, compares a hash of its
+  text with the one stored, and prints the rows to re-read. It runs weekly from the operator's scheduler, never
+  in a gate and never in the app. A person edits the table in a PR. No model or page changes a limit by itself.
+- **Existing assets.** `specStatus(render | member, today)` compares a stored picture with the row in force:
+  `ok`, `changed` (what differs) or `ending_soon` (a future rule it will fail). It is computed on read, so
+  nothing goes stale. The renders list, the board and the launch checklist (a check registered through
+  `registerCampaignPreflightCheck`) show it with "Render again".
+
+### Matrix and RFC changes
+
+Package, toggle (`campaign-orchestration.variant-factory`, OFF), RBAC and org scope are unchanged. Node pack
+and chain pack as above. Existing agents only. No new store. **Host extension, no RFC** (chains on RFC 0013 and 0118).
+Generation keeps the `creative.generate` and `plan.approve` gates; nothing here publishes.
+
+### Phases (one PR each; this replaces P4 and P6)
+
+| P | Scope | Acceptance | Tests to extend | Sabotage |
+|---|---|---|---|---|
+| P4a | D8 fields, checks, board create and edit | Old hashes are unchanged; a set can be made and revised by keyboard; a broken constant is named | `adr0946-variant-sets.test.ts`, FE `campaignVariantsSection.test.tsx` | Put `plan` in the hash always: the old-hash case reddens |
+| P4b | D10 | A colour-only pair is flagged from its pictures; a block stops approval; a changed render changes the digest | `adr0946-creative-rules.test.ts`, `adr0946-variant-sets.test.ts` | Skip the recompute at approval |
+| P4c | D9 | The chain is in the builder and `/`; a fork generates nothing; over budget makes zero provider calls | `chain-config-conformance.test.ts`, `adr0946-variant-sets.test.ts` | Mint a random `setId`: the fork case makes two sets |
+| P6 | D11 | An arm resolves to its member; a changed member refuses launch | `adr0946-variant-sets.test.ts`, `adr0949-p2a-decide.test.ts` | Skip the hash compare |
+| P7 | D12 dates and `asOf` | A rule dated next month does not apply today and does then; the generated pack copies match | `adr0946-channel-specs.test.ts` | Ignore `effectiveFrom` |
+| P8 | D12 status, checklist row, source script | Tightening one rule in a fixture marks exactly the affected renders | `adr0946-channel-specs.test.ts`, `creative-briefs-render.test.ts` | Compare with the row at render time |
+
+> **BUILD NOTE 2026-12-22 (P4a, #7354).** P4a does not wait for #7282; they share one line. A
+> `PUT` that omits `plan` keeps it and `null` clears it. Only landing page, `cta` and product can
+> be checked; offer, audience, brand and budget read "stated, not checked". `memberName` is
+> shown, and using it as the ad name or `utm_content` is left to ADS-02. Nothing sets a set to
+> `approved` yet, so the rule for editing an approved set is tested with a written row.
+
+Order: P4a → P4b → P4c → P6; P7 → P8 at any time. P4b needs `pHash` (ADR 0352 phase 9). BRD-11's P9 follows P4b.
+
+### Overlaps
+
+Open PR #7282 (EXP-02) edits `variantSetService.ts`: P4a lands after it. ADS-02 consumes members for several
+ad groups and should read this set, not a second structure. Video members use ADR 1313.
+
+---
+
+## Addition 2026-12-22: visual checks on real assets (Campaign Studio BRD-11)
+
+### What exists
+
+- The visual rules have an editor (`BrandVisualRulesDialog.tsx`, BRD-01) and the ad renderer obeys them (`creative-briefs/render/brandLocks.ts`, P3).
+- `checkCreative` (`host/contentRules/creative/index.ts:25`) checks channel limits, accessibility, fidelity, brand locks and diversity. **It has no caller.** Only `scoreDiversity` is used, by `campaign-orchestration/variants/variantDiversity.ts`.
+- P4's `preflight` is not built; the variant-factory addition plans it (D10). An uploaded image, and a page's own colours and fonts, are never compared with the brand.
+
+### V1 — One pre-flight, owned by the variant factory
+
+`checkCreative` gets its first caller in **D10 of the variant-factory addition** (the ADR 0946 addition (variant factory completion), `preflightSet`, phase P4b, CRV-11). This addition does not build a second one. It adds three things to it:
+
+- `preflightSet` takes `brandLocks` from the effective brand (`resolveEffectiveBrand`, the ADR 0354 addition), so a child brand's inherited visual rules count.
+- It takes the upload facts of V2 for members that were uploaded, not rendered. A missing fact gives `needs_review`, never a pass.
+- Ad dispatch reads the member's stored report as a provider of the publish check (the ADR 0354 addition E1): `block` findings ask for the reasoned override. With no report, or an out-of-date digest, it asks for review only when the brand has visual rules.
+
+### V2 — Uploaded images
+
+What can be measured honestly from bytes, when an image is attached to a creative, an ad or a page: size, aspect ratio, file type, transparency, and up to eight main colours. The colours come from the host's one image decoder, `host/creativeFidelity/raster.ts` (`isRasterisable`, `rasteriseFull` at a 64 px grid), in a small `host/creativeFidelity/colourFacts.ts` beside it; no new dependency. The existing byte guards apply, and the facts are stored on the media row beside `width` and `height`. The decoder takes PNG, JPEG and GIF; any other format is `not_measured`.
+
+| Check | On an upload |
+|---|---|
+| Size, ratio, safe area for the placement | Full, from the channel table |
+| Colours | `info` when no main colour is near a brand colour (ΔE ≤ 12). A photograph has many colours, so this never blocks |
+| Logo, typeface, text contrast, disclaimer | **Not detected.** `brand-lock.unverified`, `needs_review`, with a checklist: "Logo is right", "Fonts are right", "Text can be read", "Disclaimer is present" |
+
+A person's answers are stored on the set member or creative with who and when, bound to the asset's content hash, so a new file needs new answers. No image model decides a brand rule: its answer would vary between runs, and a gate has to be repeatable. A model's opinion may be added later as `info`.
+
+### V3 — Pages
+
+Pages are structured, so facts come from the document, not a screenshot. `cms/pageStyleFacts.ts` reads section styles, theme colours, fonts, the logo image and known text and background pairs for the page as published. The brand provider compares them with `creativeLocks`: a colour or font outside the lists is `needs_review`, contrast under WCAG is `needs_review`, a missing required disclaimer is `block`. Text over an image is `info` ("not computed"). Logo zones are measured in a fixed frame and do not apply to a page that reflows; the result says "not checked on pages". The browser's accessibility panel (`contentA11y.ts`) is unchanged; contrast uses the one ratio function in `creative/accessibility.ts`.
+
+### Matrix changes
+
+1: campaign-orchestration, media and cms supply facts; the rules stay in the host library. 2: none. 3 and 4: none of its own. 5 and 6: none. 7: none. 8: the owners' existing gates. 9: `asOf` stored; facts are stored with the content hash, so a fork reads them and re-measures nothing. 10: Variants tab, media detail, publish checklist, 4 locales. RFC: none. New stored person field: `checkedBy` on a checklist, erased and exported by the owning row's eraser (`variants/erasure.ts`).
+
+### Phases (one PR each)
+
+| Phase | Scope | Accept when | Tests to extend, and sabotage |
+|---|---|---|---|
+| P9 | V2, and V1's locks and upload facts | A wrong-ratio upload is found; an undecodable file is `not_measured`; a new file clears the checklist; an inherited colour rule applies | `adr0946-brand-locks.test.ts`, `adr0946-creative-rules.test.ts`. Sabotage: key answers by asset id only ⇒ red; drop `brandLocks` from the input ⇒ red |
+| P10 | V3 | An off-brand button colour is named with its section; a missing disclaimer blocks | `adr0946-brand-locks.test.ts`, `cms-approval-gate.test.ts`. Sabotage: skip shared sections ⇒ red |
+| P11 | V1's dispatch leg | An ad with a blocked member asks for a reasoned override | `ads-spend-gate-fail-closed.test.ts`. Sabotage: treat no report as a pass when visual rules exist ⇒ red |
+
+Numbers continue from the variant-factory addition (P4a to P8). P9 needs P4b and the ADR 0354 addition P8; P10 needs the ADR 0354 addition P6; P11 needs P9 and the ADR 0354 addition P7.
+
+### Overlaps
+
+Media-and-creative area: CRV-06, CRV-09, CRV-10, the media row and the Variants tab. Pages area: `PublishChecklist.tsx`. ADR 1316 runs advisory page checks; V3's page findings are publish-check findings, and its checklist shows both.
+
+### Open question (default chosen)
+
+Should uploads be blocked until the checklist is answered? **Only when the brand has visual rules and its publish rule is not `off`**; an admin can override with a reason.

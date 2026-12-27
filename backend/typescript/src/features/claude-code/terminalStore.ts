@@ -42,7 +42,7 @@ export const PRESENCE_STALE_MS = 90_000;
 
 const sessions = new DurableCollection<TerminalSessionRecord>('claude-code:terminal', (s) => s.sessionId, undefined, (s) => s.tenantId);
 declareCollection('claude-code:terminal', { // ADR 1169 P2
-  owner: 'claude-code', description: 'One terminal session opened on a paired device: the user who opened it, status, exit code and tab title (never the terminal bytes)', tenantKey: 'indexed', pii: ['subject'], erasure: 'eraser', retention: { kind: 'operational', days: 30 },
+  owner: 'claude-code', description: 'One terminal session opened on a paired device: the user who opened it, status, exit code and tab title (never the terminal bytes)', tenantKey: 'indexed', pii: ['subject'], erasure: 'eraser', eraser: 'eraseClaudeCodeSubjectKey', retention: { kind: 'operational', days: 30 },
 });
 const presence = new DurableCollection<PresenceRecord>('claude-code:presence', (p) => p.deviceId, undefined, (p) => p.tenantId);
 declareCollection('claude-code:presence', { // ADR 1169 P2

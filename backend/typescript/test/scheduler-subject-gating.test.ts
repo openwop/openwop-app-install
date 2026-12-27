@@ -38,7 +38,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { getSetCookies } from './headerCookies.js';
 import { createApp } from '../src/index.js';
 import { createMember } from '../src/host/accessControlService.js';
-import { registerJob, resetScheduling } from '../src/host/schedulingService.js';
+import { getJob, registerJob, resetScheduling } from '../src/host/schedulingService.js';
 
 let BASE: string;
 let server: http.Server;
@@ -195,6 +195,44 @@ describe('scheduler door — a project-owned job is gated by the project, not by
     expect((await owner.patch(`${S}/${jobId}`, { enabled: false })).status).toBe(200);
     expect((await owner.post(`${S}/${jobId}/trigger`)).status).toBe(200);
     expect((await owner.del(`${S}/${jobId}`)).status).toBe(200);
+  });
+
+  it('posting over a private project\'s job keeps it the project\'s: the workspace still cannot see it', async () => {
+    const { jobId, projectId, owner, stranger } = await scenario();
+    const replaced = await owner.post<JobRow>(S, { jobId, cronExpr: '0 7 * * *', workflowId: 'wf.demo' });
+    expect(replaced.status, JSON.stringify(replaced.body)).toBe(201);
+    expect(replaced.body.cronExpr).toBe('0 7 * * *');
+    expect(jobIds(await stranger.get<JobList>(S))).not.toContain(jobId);
+    const still = await owner.get<{ schedules: Array<{ jobId: string }> }>(`${P}/${projectId}/schedules`);
+    expect(still.body.schedules.map((s) => s.jobId)).toContain(jobId);
+  });
+
+  it('posting over a paused job is not a resume, unless it says so or changes when it runs', async () => {
+    const { jobId, owner } = await scenario();
+    const pause = async () => expect((await owner.patch(`${S}/${jobId}`, { enabled: false })).status).toBe(200);
+    const repost = async (body: Record<string, unknown>) =>
+      (await owner.post<{ enabled: boolean }>(S, { jobId, cronExpr: '0 9 * * *', workflowId: 'wf.demo', ...body })).body.enabled;
+    await pause();
+    expect(await repost({ metadata: { label: 'Renamed' } })).toBe(false);
+    expect(await repost({ enabled: true })).toBe(true);
+    await pause();
+    expect(await repost({ timezone: 'America/New_York' })).toBe(true);
+    await pause();
+    expect(await repost({}), 'a time zone left out is the one it has').toBe(false);
+    expect((await getJob(jobId))?.timezone).toBe('America/New_York');
+    expect(await repost({ cronExpr: '0 7 * * *' })).toBe(true);
+  });
+
+  it('a replace checked against one owner is refused when the job has another by the time it writes', async () => {
+    const { tenantId, projectId, jobId } = await scenario();
+    const write = (owner: { kind: 'project'; id: string } | null, id = jobId) =>
+      registerJob({ jobId: id, tenantId, cronExpr: '0 7 * * *', workflowId: 'wf.mine', replaces: { owner } });
+    expect(await write(null)).toMatchObject({ ok: false, error: { code: 'owner_changed' } });
+    expect(await write({ kind: 'project', id: 'another' })).toMatchObject({ ok: false, error: { code: 'owner_changed' } });
+    expect((await getJob(jobId))?.workflowId).toBe('wf.demo');
+    // Deleted in between: writing it back would give it no owner at all.
+    expect(await write({ kind: 'project', id: projectId }, 'gone')).toMatchObject({ ok: false, error: { code: 'owner_changed' } });
+    expect(await write({ kind: 'project', id: projectId })).toMatchObject({ ok: true });
   });
 
   it('a job with NO ownerSubject: any co-tenant READS it, only a workspace writer changes it (ADR 0787 D3)', async () => {

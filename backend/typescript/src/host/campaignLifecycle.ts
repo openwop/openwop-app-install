@@ -16,6 +16,7 @@
  * Default = no handlers ⇒ `deleteCampaign` is byte-identical when nothing is wired.
  */
 import { afterEntityDeleted } from './entityDeleted.js';
+import { noteTestWipe, restoreMapUnion } from './testWipes.js';
 
 export interface CampaignDeletedEvent {
   tenantId: string;
@@ -45,7 +46,15 @@ export async function fireCampaignDeleted(e: CampaignDeletedEvent, opts: { remov
   return ran;
 }
 
+/** Test-only: the registered delete-handler keys, sorted. */
+export function __campaignLifecycleHookKeysForTests(): string[] {
+  return [...handlers.keys()].sort();
+}
+
 /** Test-only: drop all registrations so suites don't leak handlers across files. */
 export function __resetCampaignLifecycleHooks(): void {
+  // ADR 1237 P2 class 9: delete handlers register at module import (onCampaignDeleted at top level).
+  const saved = new Map(handlers);
+  noteTestWipe('campaignLifecycleHooks', () => restoreMapUnion(handlers, saved));
   handlers.clear();
 }

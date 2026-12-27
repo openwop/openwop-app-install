@@ -34,11 +34,11 @@ const refused = (): OpenwopError => new OpenwopError('conflict', 'Collected even
 const log = createLogger('features.cdp.eventOwner');
 const index = new DurableCollection<ForwardRow>('cdp:visitor-event', (r) => r.key, undefined, (r) => r.tenantId);
 declareCollection('cdp:visitor-event', { // ADR 1169 P2
-  owner: 'cdp', description: 'The forward index from a hashed visitor to one collected event (legacy rows hold the plaintext visitor), or a deleted marker', tenantKey: 'indexed', pii: ['visitor', 'visitorHash'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'follows its collected event; a delete leaves a deleted marker row' },
+  owner: 'cdp', description: 'The forward index from a hashed visitor to one collected event (legacy rows hold the plaintext visitor), or a deleted marker', tenantKey: 'indexed', pii: ['visitor', 'visitorHash'], erasure: 'eraser', eraser: 'eraseCdpCollectedEvents', retention: { kind: 'permanent', reason: 'follows its collected event; a delete leaves a deleted marker row' },
 });
 const reverse = new DurableCollection<Receipt>('cdp:visitor-event-of', (r) => r.reservationId ?? r.eventId, undefined, (r) => r.tenantId);
 declareCollection('cdp:visitor-event-of', { // ADR 1169 P2
-  owner: 'cdp', description: 'The admission and deletion receipt of one collected event: state, payload digest, subject hashes, forward key and PII field names', tenantKey: 'indexed', pii: ['subjectHashes'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a receipt never expires; a delete leaves it in state deleted as a fence' },
+  owner: 'cdp', description: 'The admission and deletion receipt of one collected event: state, payload digest, subject hashes, forward key and PII field names', tenantKey: 'indexed', pii: ['subjectHashes'], erasure: 'eraser', eraser: 'eraseCdpCollectedEvents', retention: { kind: 'permanent', reason: 'a receipt never expires; a delete leaves it in state deleted as a fence' },
 });
 const backfilled = new DurableCollection<{ tenantId: string; at: string; format?: 'receipt-hash-v1' }>('cdp:visitor-index-built', (r) => r.tenantId, undefined, (r) => r.tenantId);
 declareCollection('cdp:visitor-index-built', { // ADR 1169 P2
@@ -53,7 +53,7 @@ export const collectedEvents = new DurableCollection<CollectedEvent | DeletedEve
   },
 );
 declareCollection('cdp:collected-event', { // ADR 1169 P2
-  owner: 'cdp', description: 'One raw CDP collected event of a tenant: event type, payload, PII field names and schema version, or a deleted tombstone', tenantKey: 'indexed', pii: ['payload'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges events older than it, and a delete leaves a tombstone row' },
+  owner: 'cdp', description: 'One raw CDP collected event of a tenant: event type, payload, PII field names and schema version, or a deleted tombstone', tenantKey: 'indexed', pii: ['payload'], erasure: 'eraser', eraser: 'eraseCdpCollectedEvents', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges events older than it, and a delete leaves a tombstone row' },
 });
 // CHAN-F19 follow-up C (ADR 0464 §9) — the collected event payload holds the identity; eraseCdpCollectedEvents tombstones it.
 declarePiiFields('cdp:collected-event', ['payload'], { maskGloballyByFieldName: false });

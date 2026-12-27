@@ -254,7 +254,7 @@ export function registerGoalsRoutes(deps: RouteDeps): void {
       try {
         // ADR 0908 D2 — the service refuses to replace a continuation a FEATURE
         // armed (FeatureArmedContinuationError → 409).
-        const { actingUserId, causedBy } = goalActorOf(req);
+        const { actingUserId, causedBy, personalTenant } = goalActorOf(req);
         const g = await armContinuation(
           tenant,
           id,
@@ -264,6 +264,7 @@ export function registerGoalsRoutes(deps: RouteDeps): void {
             ...(typeof body.timezone === 'string' ? { timezone: body.timezone } : {}),
             ...(actingUserId !== undefined ? { actingUserId } : {}),
             ...(causedBy !== undefined ? { causedBy } : {}),
+            ...(personalTenant !== undefined ? { personalTenant } : {}),
           },
           await actingSpellings(req),
         );

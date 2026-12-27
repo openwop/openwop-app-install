@@ -36,6 +36,13 @@ export interface ActiveWorkspacePref {
   /** The tenant id the subject last switched into. */
   workspaceId: string;
   updatedAt: string;
+  /** ADR 1360 D9 — who wrote the row. `switch` = the subject chose it through
+   *  the switch route; `auto-join` = a feature's default-workspace auto-join
+   *  wrote it on their behalf. Only a `switch` row moves a cookieless OIDC
+   *  bearer (user decision 2026-12-23). A row written before this field existed
+   *  has no `via` and reads as NOT deliberate, so it never moves a bearer. The
+   *  cookie sign-in lane honours every row, as it did before. */
+  via?: 'switch' | 'auto-join';
 }
 
 const store = new DurableCollection<ActiveWorkspacePref>(
@@ -46,14 +53,86 @@ declareCollection('workspaces:active-pref', { // ADR 1169 P2
   owner: 'host', description: 'The workspace a subject last switched into, keyed by the subject (not the tenant), honoured at session mint only while they are still a member', tenantKey: 'host-global', pii: ['subject'], erasure: 'eraser', eraser: 'eraseOperatorAttributionSubject', retention: { kind: 'permanent', reason: 'kept until the subject switches, leaves that workspace or deletes their account' },
 });
 
+/**
+ * ADR 1360 D5 — the bearer lane's per-process read cache: the row (or its
+ * absence) per subject, for 30 s, at most 10,000 entries. Every writer in this
+ * module drops the subject's entry, so no caller can forget to (review R5).
+ * Membership is NEVER cached here: the auth middleware re-checks it on every
+ * request, so a revocation bites on the next request whatever this holds.
+ */
+const PREF_CACHE_TTL_MS = 30_000;
+const PREF_CACHE_MAX = 10_000;
+const prefCache = new Map<string, { row: ActiveWorkspacePref | null; at: number }>();
+
+function dropCached(subject: string): void {
+  prefCache.delete(subject);
+}
+
+/** Drop the whole bearer-lane cache (tests; a storage swap). */
+export function invalidateActiveWorkspacePrefCache(): void {
+  prefCache.clear();
+}
+
 /** Record the subject's active workspace. Best-effort: a failure here must
- *  never break the switch itself, which has already succeeded on the session. */
-export async function setActiveWorkspace(subject: string, workspaceId: string): Promise<void> {
+ *  never break the switch itself, which has already succeeded on the session.
+ *  `via` says who chose it (ADR 1360 D9): only `switch` moves a cookieless
+ *  bearer. */
+export async function setActiveWorkspace(subject: string, workspaceId: string, via: 'switch' | 'auto-join'): Promise<void> {
   try {
-    await store.put({ subject, workspaceId, updatedAt: new Date().toISOString() });
+    await store.put({ subject, workspaceId, updatedAt: new Date().toISOString(), via });
   } catch (err) {
     log.warn('active-workspace preference not persisted', { subject, workspaceId, err: String(err) });
+  } finally {
+    dropCached(subject);
   }
+}
+
+/** ADR 1360 D7 — the kill switch, read per request so an env update applies
+ *  without a rebuild. Default ON (user decision 2026-12-23). */
+export function bearerActiveWorkspacePrefEnabled(): boolean {
+  return String(process.env['OPENWOP_BEARER_ACTIVE_WORKSPACE_PREF'] ?? '').trim().toLowerCase() !== 'off';
+}
+
+/**
+ * ADR 1360 D1/D4/D9 — the DELIBERATE preference a cookieless OIDC bearer may be
+ * moved by: the first of `spellings` (in order) that has a row, and only when
+ * that row was written by the switch route (`via === 'switch'`). An auto-join
+ * row, or a row older than the `via` field, returns null. So does any read
+ * error: the caller falls back to the personal tenant.
+ *
+ * This decides NOTHING about access. The caller feeds the result into the auth
+ * middleware's one membership check (review R1), which re-runs on every
+ * request. `fromCache` lets the caller log the first fill only (D6).
+ */
+export async function readDeliberateActiveWorkspace(
+  spellings: ReadonlyArray<string | undefined>,
+  now: number = Date.now(),
+): Promise<{ subject: string; workspaceId: string; fromCache: boolean } | null> {
+  for (const subject of spellings) {
+    if (!subject) continue;
+    let row: ActiveWorkspacePref | null;
+    let fromCache = false;
+    const hit = prefCache.get(subject);
+    if (hit && now - hit.at < PREF_CACHE_TTL_MS) {
+      row = hit.row;
+      fromCache = true;
+    } else {
+      try {
+        row = (await store.get(subject)) ?? null;
+      } catch (err) {
+        log.warn('active-workspace preference read failed; using personal tenant', { subject, err: String(err) });
+        return null;
+      }
+      if (prefCache.size >= PREF_CACHE_MAX) prefCache.clear();
+      prefCache.set(subject, { row, at: now });
+    }
+    if (!row) continue;
+    // The first spelling WITH a row wins (D4), deliberate or not: an auto-join
+    // row under the first spelling is not skipped to find a switch row under a
+    // later one, because it is the newer record of where this subject is.
+    return row.via === 'switch' ? { subject, workspaceId: row.workspaceId, fromCache } : null;
+  }
+  return null;
 }
 
 /**
@@ -92,7 +171,9 @@ export async function resolveActiveWorkspace(
 export async function clearActiveWorkspace(subject: string): Promise<void> {
   try {
     await store.delete(subject);
-  } catch { /* best-effort */ }
+  } catch { /* best-effort */ } finally {
+    dropCached(subject);
+  }
 }
 
 /**
@@ -107,7 +188,9 @@ export async function clearActiveWorkspaceIfPointingAt(
   try {
     const pref = await store.get(subject);
     if (pref?.workspaceId === workspaceId) await store.delete(subject);
-  } catch { /* best-effort — resolution fail-closes regardless */ }
+  } catch { /* best-effort — resolution fail-closes regardless */ } finally {
+    dropCached(subject);
+  }
 }
 
 /** ADR 1169/1170 CAT-10 — DSAR erasure: the row IS the subject's preference
@@ -123,6 +206,7 @@ export async function eraseActiveWorkspacePrefSubject(tenantId: string, forms: R
   for (const f of forms) {
     const p = await store.get(f);
     if (p && p.workspaceId === tenantId && (await store.compareAndDelete(p))) touched += 1;
+    dropCached(f);
   }
   return touched;
 }

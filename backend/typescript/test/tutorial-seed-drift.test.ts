@@ -8,8 +8,8 @@
  * ratchet on it ("an audit is a snapshot, a test is a ratchet", ADR 0419).
  *
  * It reads the frontend sources from disk rather than importing them (separate
- * packages, separate tsconfigs) and compares the two things that actually break
- * a binding if they diverge: WHICH tutorials exist, and WHICH step ids they
+ * packages, separate tsconfigs) and compares what breaks if it diverges: the
+ * pages that offer a tutorial, WHICH tutorials exist, and WHICH step ids they
  * contain — step ids are the progress keys AND the ADR 0488 D1 `run` binding
  * anchors, so a silent rename would strand progress and unbind "Show me".
  *
@@ -23,22 +23,27 @@ import { SEED_TUTORIALS } from '../src/features/tutorials/seedTutorials.js';
 
 const FE_CONTENT = join(import.meta.dirname, '../../../frontend/react/src/features/tutorials/content');
 
-/** Tutorial id + its step ids, parsed from one authored frontend module. */
-function parseFrontendTutorial(src: string): { id: string | null; stepIds: string[] } {
+interface FrontendTutorial { stepIds: string[]; surfaces: string[] }
+
+/** Tutorial id, step ids and surfaces, parsed from one authored frontend module. */
+function parseFrontendTutorial(src: string): FrontendTutorial & { id: string | null } {
   // The top-level `id: 'slug',` of the exported TutorialData — the FIRST id in
   // the module, before any phase/step object.
   const id = src.match(/^\s{2}id:\s*'([^']+)'/m)?.[1] ?? null;
   // Step ids are dotted ("3.1") — distinguishable from the tutorial slug.
   const stepIds = [...src.matchAll(/\bid:\s*'(\d+(?:\.\d+)+)'/g)].map((m) => m[1]!);
-  return { id, stepIds };
+  // The top-level `surfaces: ['/route', …]`: the pages that offer the tutorial.
+  const list = src.match(/^\s{2}surfaces:\s*\[([^\]]*)\]/m)?.[1] ?? '';
+  const surfaces = [...list.matchAll(/'([^']+)'/g)].map((m) => m[1]!);
+  return { id, stepIds, surfaces };
 }
 
-function frontendTutorials(): Map<string, string[]> {
-  const out = new Map<string, string[]>();
+function frontendTutorials(): Map<string, FrontendTutorial> {
+  const out = new Map<string, FrontendTutorial>();
   for (const f of readdirSync(FE_CONTENT)) {
     if (!f.endsWith('.ts')) continue;
-    const { id, stepIds } = parseFrontendTutorial(readFileSync(join(FE_CONTENT, f), 'utf8'));
-    if (id) out.set(id, stepIds);
+    const { id, ...rest } = parseFrontendTutorial(readFileSync(join(FE_CONTENT, f), 'utf8'));
+    if (id) out.set(id, rest);
   }
   return out;
 }
@@ -58,7 +63,16 @@ describe('ADR 0488 — backend seed ↔ frontend content drift', () => {
     const fe = frontendTutorials();
     for (const t of SEED_TUTORIALS) {
       const seedSteps = t.phases.flatMap((p) => p.steps.map((s) => s.id)).sort();
-      expect(seedSteps, `step ids drifted for "${t.id}"`).toEqual([...(fe.get(t.id) ?? [])].sort());
+      expect(seedSteps, `step ids drifted for "${t.id}"`).toEqual([...(fe.get(t.id)?.stepIds ?? [])].sort());
+    }
+  });
+
+  it('every tutorial is offered on the SAME pages on both sides', () => {
+    // The page reads the frontend list; the tutorials API and the agent tool read the seed's.
+    const fe = frontendTutorials();
+    for (const t of SEED_TUTORIALS) {
+      expect(fe.get(t.id)?.surfaces.length, `no surfaces read for "${t.id}"`).toBeGreaterThan(0);
+      expect([...(t.surfaces ?? [])].sort(), `surfaces drifted for "${t.id}"`).toEqual([...(fe.get(t.id)?.surfaces ?? [])].sort());
     }
   });
 

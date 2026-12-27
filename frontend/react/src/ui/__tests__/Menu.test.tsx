@@ -138,4 +138,16 @@ describe('Menu', () => {
       expect(screen.queryByRole('menu')).toBeNull();
     });
   });
+
+  it('a checked item is a menuitemradio with aria-checked; plain items stay menuitem', () => {
+    render(<Menu label="Tabs" triggerContent="Tabs" items={[
+      { id: 'a', label: 'One', checked: true, onSelect: vi.fn() },
+      { id: 'b', label: 'Two', checked: false, onSelect: vi.fn() },
+      { id: 'n', label: 'New', onSelect: vi.fn() },
+    ]} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Tabs' }));
+    expect(screen.getByRole('menuitemradio', { name: 'One' }).getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByRole('menuitemradio', { name: 'Two' }).getAttribute('aria-checked')).toBe('false');
+    expect(screen.getByRole('menuitem', { name: 'New' }).hasAttribute('aria-checked')).toBe(false);
+  });
 });

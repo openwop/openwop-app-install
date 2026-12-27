@@ -21,7 +21,8 @@ export const campaignStudioFirstBrief: TutorialData = {
   prerequisites: ['Campaign Studio enabled', 'Walkthroughs enabled (for “Show me”)'],
   estimatedMinutes: 5,
   difficulty: 'beginner',
-  surfaces: ['/campaign-studio'],
+  // The brief has its own page since ADR 1154 P6; the offer follows it there.
+  surfaces: ['/campaign-studio', '/campaign-brief'],
   phases: [
     {
       number: 1,

@@ -69,6 +69,7 @@ import type { HostAdapterSuite } from '../src/host/index.js';
 import type {
   AdsAdapter, DispatchLedgerRow, GetCampaignBudgetArgs, GetCampaignBudgetResult, UpdateBudgetArgs, UpdateBudgetResult,
 } from '../src/host/adsAdapter.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 /** A fake ad platform behind the real adapter: per-campaign daily budgets, counting reads and WRITES. */
 const fake = vi.hoisted(() => ({
@@ -144,7 +145,7 @@ const setAgents = (orgId: string, externalAgents: string) => req(agency, 'PATCH'
 const planIds = async (): Promise<string[]> => (await listPlans(TENANT, orgA)).map((p) => p.planId).sort();
 const mcpRunIds = async (): Promise<string[]> => (await storage.listRuns({ tenantId: TENANT, workflowId: CHAIN_ID, limit: 500 })).map((r) => r.runId);
 const decide = (approvalId: string, decidedBy: string, humanSession = false) =>
-  claimApproval({ storage, hostSuite }, { tenantId: TENANT, decidedBy, ...(humanSession ? { decidedByHumanSession: true } : {}) }, approvalId);
+  claimApproval({ storage, hostSuite }, { tenantId: TENANT, decider: actor(decidedBy), ...(humanSession ? { decidedByHumanSession: true } : {}) }, approvalId);
 
 beforeAll(async () => {
   process.env.OPENWOP_STORAGE_DSN = 'memory://';

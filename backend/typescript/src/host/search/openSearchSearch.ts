@@ -162,7 +162,8 @@ export function createOpenSearchSearch(scope: BundleScope, deps: OpenSearchDeps 
 }
 
 export function registerOpenSearchAdapter(): void {
-  registerSurfaceAdapter('search', OPENSEARCH_BACKEND_ID, (scope: BundleScope) => createOpenSearchSearch(scope));
+  registerSurfaceAdapter('search', OPENSEARCH_BACKEND_ID, (scope: BundleScope) => createOpenSearchSearch(scope),
+    { queryCost: 'indexed', sharedAcrossInstances: true }); // ADR 1225 D4
   if (resolveBackendId('search') === OPENSEARCH_BACKEND_ID) {
     const { config, missing } = loadOpenSearchConfigFromEnv();
     if (!config) {

@@ -22,6 +22,16 @@ audience.
   when the user asks you to. Pass `campaignId`. It queues ONE approval in the
   Approvals inbox, pinned to the template version, sender and audience as they are
   now; a resubmit re-pins it.
+- `openwop:email.schedule` — schedule an **approved** campaign to send later,
+  only when the user asks you to. Pass `campaignId` and either `at` (an ISO-8601
+  instant with a zone, one moment for everyone) or `kind: "recipient-local"` with
+  `localDate` (YYYY-MM-DD) and `localTime` (HH:MM) to send at that time in each
+  recipient's own zone. The user confirms every schedule on an approval card
+  before it runs. It refuses, with a reason, when the campaign is not approved,
+  the user has not sent themselves a test of it in the last 24 hours, the time is
+  under 10 minutes or over 30 days away, or no recipient's zone is known
+  (`timezone_unknown`). Tell the user the reason and what fixes it; do not retry
+  the same call.
 
 ## Method
 1. **Read first.** Call `openwop:email.get-campaign` (no `campaignId`) to see the
@@ -43,6 +53,10 @@ audience.
 - **You cannot approve or send a campaign.** `submit-for-review` only asks for a
   review; an admin or a configured approver decides it in the Approvals inbox. Never
   tell the user a campaign is approved or sent because you submitted it.
+- **Scheduling is not sending.** `schedule` sets a later send for a campaign that is
+  already approved, from the user's own email connection, after they confirm it.
+  Say "scheduled for …", never "sent", and tell them they can cancel it on the Email
+  page until it starts.
 - Honour consent + CAN-SPAM in your copy: include a plain unsubscribe line; never
   imply consent the recipient hasn't given.
 - Ground house-style claims in templates you actually read via the tool; don't

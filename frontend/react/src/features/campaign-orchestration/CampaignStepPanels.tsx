@@ -21,10 +21,11 @@
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { InlineState } from '../../ui/InlineState.js';
+import { SearchArticlePanel } from './SearchArticlePanel.js';
 import { formatDateTime } from '../../i18n/format.js';
 import { campaignStepPath, type CampaignProgress, type StepProgress } from './progressClient.js';
 import { ChannelRetry } from './ChannelRetry.js';
-import type { CampaignPersonaOption } from './progressClient.js';
+import type { CampaignLabelOptions } from './progressClient.js';
 import { ChannelChecksPanel } from './ChannelChecksPanel.js';
 import { AdUploadPanel } from './AdUploadPanel.js';
 import { ChannelGenerate } from './ChannelGenerate.js';
@@ -106,8 +107,8 @@ const DRAFTED = new Set(['awaiting-review', 'approved', 'published']);
  * Review on their own (D4), so the board says how many wait there and links to
  * it; there is nothing to send.
  */
-export function CreateBoard({ progress, reviewPath, campaignId, onRetried, personas, brief, briefPath: briefStepPath }: {
-  progress: CampaignProgress; reviewPath: string; campaignId?: string; onRetried?: () => void; personas?: CampaignPersonaOption[] | 'failed';
+export function CreateBoard({ progress, reviewPath, campaignId, orgId, onRetried, labelOptions, brief, briefPath: briefStepPath }: {
+  progress: CampaignProgress; reviewPath: string; campaignId?: string; /** KNO-06 — the campaign's org, for links to cited passages. */ orgId?: string; onRetried?: () => void; labelOptions?: CampaignLabelOptions | 'failed';
   /** The campaign's brief, for the core-message banner: absent = no banner, null = none, 'failed' = could not be read. */
   brief?: WorkspaceBrief | null | 'failed';
   /** Where "Change in Brief" leads (the Brief step). */
@@ -157,18 +158,21 @@ export function CreateBoard({ progress, reviewPath, campaignId, onRetried, perso
                   {how
                     ? <span className={how === 'rejected' ? 'chip chip--danger' : 'chip chip--warning'}>{t(`channelEnded_${how}`)}</span>
                     : <span className={CHANNEL_CHIP[c.state] ?? 'chip chip--muted'}>{t(`channelState_${camel(c.state)}`, { defaultValue: c.state })}</span>}
+                  {/* CMP-06 (ADR 1274 D3) — drafted from a kernel the brief no longer holds. */}
+                  {c.outOfDate ? <span className="chip chip--warning" data-testid="channel-out-of-date">{t('channelOutOfDate')}</span> : null}
                 </div>
                 <p className="muted u-m-0">
                   {how ? t(`createCardEnded_${how}`) : t(`createCard_${camel(c.state)}`, { defaultValue: '' })}
                   {c.at ? <> <span className="u-fs-13">{formatDateTime(c.at)}</span></> : null}
                 </p>
+                {c.outOfDate ? <p className="u-fs-13 u-m-0">{t('channelOutOfDateExplain')}</p> : null}
                 <div className="u-flex u-wrap u-gap-2 u-items-center u-mt-auto">
-                  {notStarted && campaignId ? <ChannelGenerate campaignId={campaignId} channel={c.channel} channelLabel={label} onStarted={reread} /> : null}
+                  {notStarted && campaignId ? <ChannelGenerate campaignId={campaignId} channel={c.channel} channelLabel={label} onStarted={reread} {...(labelOptions ? { options: labelOptions } : {})} /> : null}
                   {c.state === 'awaiting-review' && !how ? <Link className="u-fs-13" to={reviewPath}>{t('createBoardReview')}</Link> : null}
                   {c.runId ? <Link className="u-fs-13" to={`/runs/${encodeURIComponent(c.runId)}`}>{t(c.state === 'drafting' && !how ? 'createWatchRun' : 'createBoardRun')}</Link> : null}
                   {/* AGT-03 — a retry is offered exactly where the server says the run ended. */}
                   {how && campaignId ? (
-                    <ChannelRetry key={c.runId ?? c.channel} campaignId={campaignId} channel={c.channel} channelLabel={label} how={how} onRetried={reread} {...(personas ? { personas } : {})} />
+                    <ChannelRetry key={c.runId ?? c.channel} campaignId={campaignId} channel={c.channel} channelLabel={label} how={how} onRetried={reread} {...(labelOptions ? { options: labelOptions } : {})} />
                   ) : null}
                   {/* ADS-14 — approved ad copy as a file to upload by hand. */}
                   {c.channel === 'ad_variants' && (c.state === 'approved' || c.state === 'published') && !how && campaignId ? (
@@ -176,7 +180,8 @@ export function CreateBoard({ progress, reviewPath, campaignId, onRetried, perso
                   ) : null}
                   {/* GEN-05 — the draft's checks, by name. Keyed by run: a new run closes the old panel. */}
                   {c.runId && campaignId ? (
-                    <ChannelChecksPanel key={`checks-${c.runId}`} campaignId={campaignId} channel={c.channel} channelLabel={label} />
+                    <ChannelChecksPanel key={`checks-${c.runId}`} campaignId={campaignId} channel={c.channel} channelLabel={label} {...(orgId ? { orgId } : {})}
+                      {...(how ? { onMoreLikeThis: reread } : {})} />
                   ) : null}
                 </div>
               </li>
@@ -184,6 +189,8 @@ export function CreateBoard({ progress, reviewPath, campaignId, onRetried, perso
           })}
         </ul>
       )}
+      {/* ADR 1347 D9 — search copy is not a channel: the SEO chains, from the brief. */}
+      {campaignId && channels.length > 0 ? <SearchArticlePanel campaignId={campaignId} /> : null}
       {/* ADR 1246 D4 — drafts go to Review on their own; say how many wait there. */}
       {waiting > 0 ? (
         <div className="action-bar u-wrap create-footer">
@@ -210,6 +217,13 @@ const RANK = (r: { status: 'ok' | 'missing' | 'warn'; blocking: boolean }): numb
 function checkMissingText(t: ReturnType<typeof useTranslation>['t'], code: string): string {
   const [head, arg] = code.split(':');
   return t(`preflightMissing_${keyOf(head ?? code)}`, { defaultValue: code, platform: arg ? t(`platform_${arg}`, { defaultValue: arg }) : '' });
+}
+
+/** The `channel-features` item's codes: `<channel>:<feature>` → "Social posts needs the cms feature turned on". */
+function channelFeatureText(t: ReturnType<typeof useTranslation>['t'], code: string): string {
+  const [channel, feature] = code.split(':');
+  if (!channel || !feature) return code;
+  return t('missingChannelFeature', { channel: t(`channel_${keyOf(channel)}`, { defaultValue: channel }), feature });
 }
 
 /**
@@ -244,7 +258,7 @@ export function PreflightChecklist({ progress, campaignId }: { progress: Campaig
                   <span className={PREFLIGHT_CHIP[row.status]}>{t(row.kind === 'check' && row.status === 'warn' ? 'preflightStatus_advice' : `preflightStatus_${row.status}`)}</span>
                   <span>{label}{row.blocking && row.status !== 'ok' ? <span className="muted"> · {t('preflightBlocking')}</span> : null}</span>
                   {row.missing?.length ? (
-                    <span className="muted u-fs-13">— {row.missing.map((m) => (row.kind === 'check' ? checkMissingText(t, m) : t(`missing_${keyOf(m)}`, { defaultValue: m }))).join(', ')}</span>
+                    <span className="muted u-fs-13">— {row.missing.map((m) => (row.kind === 'check' ? checkMissingText(t, m) : row.id === 'channel-features' ? channelFeatureText(t, m) : t(`missing_${keyOf(m)}`, { defaultValue: m }))).join(', ')}</span>
                   ) : null}
                   {row.source ? <span className="chip chip--muted u-fs-12">{t('preflightFrom', { step: t(`step_${row.source}`) })}</span> : null}
                   {fixTo ? <Link className="u-fs-13" to={fixTo}>{t('preflightFix')}</Link> : null}

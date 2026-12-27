@@ -17,6 +17,8 @@
  * `workspace:write` in the list's org. WITHOUT an actor (a webhook-fired or system run —
  * the `forms-intake` chain is one) the surface stays tenant-trusted, as before: there is
  * no person to narrow to, and narrowing to "nobody" would stop the forms bridge filing.
+ * A sub-workflow has no actor of its own and asks as the person behind the run that
+ * started it (`actingPersonBehind`); a sub-workflow of a webhook-fired run has nobody.
  * Every verb is classified in `adr0842-priority-matrix-access.test.ts`; a new one fails
  * that ratchet until it is.
  *
@@ -24,6 +26,7 @@
  */
 
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
+import { actingPersonOnce } from '../../host/actingRun.js';
 import { type FeatureSurface, surfaceStr, surfaceOptStr } from '../../host/featureSurfaces.js';
 import { listLists, listRankedIdeas, submitIdea, setIdeaScore, createPlanningSession, buildPortfolio, getScheduleStatus, getList, getSessionRow } from './priorityMatrixService.js';
 import { addScenario } from './scenarios.js';
@@ -35,11 +38,12 @@ import type { PriorityList } from './types.js';
 
 export function buildPriorityMatrixSurface(scope: BundleScope): FeatureSurface {
   const tenantId = scope.tenantId;
-  const actor = scope.actingUserId;
+  const behind = actingPersonOnce(scope);
+  const actorOf = async (): Promise<string | undefined> => (await behind())?.subject;
   const notFound = (listId: string): OpenwopError => new OpenwopError('not_found', 'Priority list not found.', 404, { listId });
   /** ADR 0842 D1 — the lists this run may read (all of them for an actorless run). */
   const readableLists = async (): Promise<PriorityList[]> => {
-    const all = await listLists(tenantId);
+    const [all, actor] = [await listLists(tenantId), await actorOf()];
     if (!actor) return all;
     // The org half of the rule is per-org: resolve it once per org, the project half per row.
     const orgRead = new Map<string, Promise<boolean>>();
@@ -53,7 +57,7 @@ export function buildPriorityMatrixSurface(scope: BundleScope): FeatureSurface {
   };
   /** A list this run may read, or null — null is exactly what a missing id yields. */
   const readList = async (listId: string): Promise<PriorityList | null> => {
-    const list = await getList(tenantId, listId);
+    const [list, actor] = [await getList(tenantId, listId), await actorOf()];
     if (!list || !actor) return list;
     return (await listAccessLevel(tenantId, list, actor)) === 'none' ? null : list;
   };
@@ -65,6 +69,7 @@ export function buildPriorityMatrixSurface(scope: BundleScope): FeatureSurface {
   const writeList = async (listId: string): Promise<PriorityList> => {
     const list = await getList(tenantId, listId);
     if (!list) throw notFound(listId);
+    const actor = await actorOf();
     if (!actor) return list;
     const level = await listAccessLevel(tenantId, list, actor);
     if (level === 'none') throw notFound(listId);

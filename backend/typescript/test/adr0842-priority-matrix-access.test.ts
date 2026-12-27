@@ -45,6 +45,7 @@ import { listIdeaScoreHistory, type VisibleScoreChange } from '../src/features/p
 import { getIdeaIntake, upsertIdeaIntake, addIdeaEvidence, listIdeaEvidence, markPromoted } from '../src/features/priority-matrix/intake.js';
 import { deleteCard } from '../src/host/kanbanService.js';
 import { DurableCollection } from '../src/host/hostExtPersistence.js';
+import { stepInSubWorkflow } from './helpers/subWorkflowStep.js';
 import { getSetCookies } from './headerCookies.js';
 
 let BASE: string;
@@ -221,6 +222,23 @@ describe('ADR 0842 D1 — the run lane gates a human-started run like the HTTP d
     expect((await getIdeaIntake(listB.id, ideaB.id))?.notes).toBe('B-intake-secret');
     expect((await listIdeaEvidence(listB.id, ideaB.id)).map((e) => e.ref)).toEqual(['https://b-secret.test']);
     await expect(s.generateAgenda!({ listId: listB.id, n: 1 })).rejects.toThrow(/not found/i);
+  });
+
+  it('a sub-workflow lists and files only where the person behind it can; one nobody is behind keeps every list', async () => {
+    const listA = (await buildPriorityMatrixSurface({ tenantId: T, actingUserId: 'ed-a' }).listLists!({}) as { lists: Array<{ listId: string }> }).lists[0]!;
+    const seen = async (parent: Record<string, unknown>): Promise<string> =>
+      JSON.stringify((await stepInSubWorkflow(T, parent, 'feature.priority-matrix.nodes.list-lists')).outputs);
+    const file = async (parent: Record<string, unknown>, listId: string): Promise<string> =>
+      (await stepInSubWorkflow(T, parent, 'feature.priority-matrix.nodes.submit-idea', { listId, title: 'From a sub-workflow' })).status;
+    for (const parent of [{ actingUserId: 'ed-a' }, { orgScopeSubject: 'ed-a', orgScopeSubjectStartedRun: true, kanbanWorkItem: { workItemId: 'w1' } }]) {
+      expect(await seen(parent)).toContain('Org A roadmap');
+      expect(await seen(parent)).not.toContain('zebra');
+      expect([await file(parent, listA.listId), await file(parent, listB.id)]).toEqual(['completed', 'failed']);
+    }
+    for (const parent of [{}, { orgScopeSubject: 'ed-a' }]) {
+      expect(await seen(parent)).toContain('zebra');
+      expect(await file(parent, listB.id)).toBe('completed');
+    }
   });
 
   it('a SYSTEM run (no acting user) stays tenant-trusted — the forms-intake bridge keeps filing', async () => {

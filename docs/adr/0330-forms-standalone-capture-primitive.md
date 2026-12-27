@@ -1,6 +1,6 @@
 # ADR 0330 — Forms as a standalone capture primitive (CRM decouple + re-home)
 
-**Status:** implemented (2026-07-10 — Phases 1–4; same-day acceptance)
+**Status:** implemented (2026-07-10 — Phases 1–4; same-day acceptance) · **Addition 2026-12-22: accepted, phases open** (form alerts and lead rules)
 
 ## Implementation record
 
@@ -359,4 +359,117 @@ that depends on a score; endings on form templates in content packs.
   lead stored, a fall back to the link after the domain is removed.
   `PublicFormRenderer.test.tsx` covers follows, link-only, bad address and embed.
 
+---
 
+## Addition 2026-12-22 — who is told about a response, and lead rules by form and answer
+
+> Append the text below to `docs/adr/0330-forms-standalone-capture-primitive.md`, after its
+> last section. ADR 0330 owns the submission sinks; ADR 0954 owns lead routing.
+
+### Addition 2026-12-22 — alerts and routing rules for new responses (Campaign Studio FRM-11)
+
+Status of this addition: Accepted (2026-12-22, user direction: build all planned work).
+Requirement: FRM-11 (R1).
+
+#### What exists, checked on `f3d6e28813` (paths under `backend/typescript/src/`)
+
+| Seam | Where |
+|---|---|
+| One alert to the form's creator, no answers in it, off by default | `features/forms/submissionAlert.ts:35` (`alertFormOwner`), `:55` |
+| In-app notice and web push for any type, with mutes | `notifications/emitter.ts`; known types in `features/notifications/preferencesRoutes.ts` |
+| Email to a member who opted in, **approval types only** (`form.submitted` returns early) | `host/emailApprovalDelivery.ts:137`, `:156` |
+| A message to Slack from a workflow | `core.openwop.integration.slack-message` in `packs/core.openwop.integration` |
+| Access check of a recipient at send time | `resolveEffectiveAccess`, used in `submissionAlert.ts` |
+| Lead routing rules, matched by band and lead source | `features/crm/leadIntel/routingPolicy.ts:21`, `routing.ts` (`ruleMatches`) |
+| A form lead is bound, graded and routed on arrival, with caps | planned: ADR 0954 addition, D13 / P9 (area crm) |
+| Forms open a ticket | `features/service-desk/intake.ts` |
+
+Missing: anyone but the creator cannot be told, and a routing rule cannot see which form or
+which answer brought the lead.
+
+#### A1 — People to tell
+
+`FormDef.alertUserIds?: string[]` (max 10), used when `alertOnSubmission` is true. Absent
+means the creator, as today. The picker lists members who can read the org. Each person is
+checked with `resolveEffectiveAccess` at send time, so someone who left is skipped. The
+notification id becomes `(submission, recipient)`; the creator's id form is kept, so a
+retry after the deploy does not repeat an alert.
+
+- **App and push:** today's emitter. `form.submitted` joins the known types and their
+  frontend mirror, so a person can mute it.
+- **Email:** `FormDef.alertEmail?: true`. The opt-in email lane is extended to this one type.
+  It keeps its rules: only to the address the member saved, only while that preference is on,
+  through the workspace's own mail connection, once per notification. The text is a new
+  registered template `form.response-notice` with a link to the form, not the approval text.
+  A muted type sends no email. The form page names each person who has email off.
+- **Chat:** a new chain `forms-intake.notify-chat` in the forms-intake pack, started by
+  `host.forms.submission.created`, posts "New response: <form title>" and the link through the
+  Slack node. The builder's "Post to Slack" button opens it with the form filled in, and a
+  person picks the channel and connection. Forms itself has no Slack code.
+
+The text still has no answers and no name. A held submission alerts nobody until release;
+the form page shows the held count.
+
+#### A2 — Rules by form and answer
+
+`LeadRoutingRule.match` gains `forms?: string[]` and
+`answers?: Array<{ formId: string; when: FieldWhen }>` (max 5). A rule matches when every
+given part matches. `when` is checked by `sanitizeAnswerCondition`
+(`host/formFieldConditions.ts:112`) against that form's fields, so there is one condition
+grammar. The answers read are those of the submission that started the routing round, by
+id, through `getSubmission`. The round's reservation freezes `submissionId`; a re-route and
+a fork read the same submission. If it was erased or deleted, an answer rule does not match.
+
+`validateRoutingRules` refuses a form of another org. A deleted form leaves a rule that
+never matches, and the settings screen marks it.
+
+Campaign source is already on the lead (`leadSourceOf`); a rule by UTM is an `answers` rule
+on a `hidden` field (ADR 1323 D1). No third way is added.
+
+#### A3 — The response target
+
+The design's "Tell a team member within 5 minutes" is two existing things: the alert, which
+is sent at once, and ADR 0954's first-touch target. The form page shows both and links to
+the lead settings. No timer is added to forms.
+
+#### Matrix, in short
+
+Package: forms and crm. Toggle: `forms`, `crm.lead-intelligence`. One chain is added to the
+forms-intake pack. Workflow surface, node pack, chat tool, agent pack, public route: none changed. RBAC: form edit needs
+`workspace:write`; rules keep `authorizeModelEditor`. Replay: the decision row is stored
+once per round and read back. Frontend: alert panel on `FormDetailPage.tsx`; rule editor on
+the lead settings page of area crm.
+
+**RFC verdict:** none. Host-extension fields on host records.
+
+**Erasure:** `alertUserIds` is a person on `forms:def`; `eraseFormDefinitionsSubject`
+(`formsService.ts:1308`) removes that person and the export lists the forms. The catalog
+entry gains the field. Rules hold no visitor data; an authored match value is staff text.
+
+#### Phases (each one PR)
+
+- **P-A1 — people to tell, and email.** Files: `submissionAlert.ts`, `formsService.ts`,
+  `emailApprovalDelivery.ts`, `preferencesRoutes.ts` and its frontend mirror, builder. Accept:
+  two people are told once each after a retry; a removed member is not; a person with email
+  off gets none. Tests: `forms-submission-alert.test.ts`. Sabotage: skip the access check;
+  ignore the email preference.
+- **P-A3 — chat chain.** Files: `examples/workflow-chain-packs/forms-intake/pack.json`,
+  builder button. Accept: a response posts once, with no answers in the text. Tests:
+  `forms-intake-chain-execution.test.ts`. Sabotage: put `values` in the message.
+  The chain has no approval step: the server writes the text (title and link, no answer and no
+  model output), and switching the notice on is the approval. The repo-wide gate rule names it as
+  its one exception and pins that the post carries only that text.
+- **P-A2 — rules by form and answer (after ADR 0954 P9).** Files: `routingPolicy.ts`,
+  `routing.ts`, `runAdmission.ts`. Accept: an answer routes to the named owner; a fork gives
+  the same owner after the form is edited. Tests: `adr0954-p2-lead-routing.test.ts`.
+  Sabotage: read the newest submission instead of the frozen one.
+
+#### Overlaps
+
+Area crm P9 edits `formsSubmissionSink.ts` and `routingPolicy.ts`: P-A2 waits for it, and
+P9 should pass the submission id into the route ask.
+
+#### Open question, with the default taken
+
+Email every response at once? Yes, for up to 20 per form per hour; above that one summary
+notice says how many more arrived. A busy form must not flood a mailbox.

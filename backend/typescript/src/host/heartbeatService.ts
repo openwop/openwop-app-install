@@ -233,8 +233,8 @@ export async function runHeartbeatOnce(deps: StartRunDeps, entry: RosterEntry): 
       //     twin neither runs NOR proposes a forbidden action class);
       //   - `hitl` ⊇ workflowId → force an approval regardless of level;
       //   - un-ready required connections → force review (ADR 0033 fail-closed);
-      //   - `auto` + `withinPolicyActions` allowlist → run only listed workflow
-      //     ids; off-list (or empty/absent allowlist) → propose.
+      //   - `auto` + a non-empty `withinPolicyActions` allowlist → run only listed
+      //     workflow ids, propose the rest; an empty/absent allowlist → run any.
       // The verdict's `auto` means "permitted to auto-run"; this layer then
       // applies the existing `guided` middle-rule (run routine, propose only
       // HIGH-priority picks) on top. The action class is the card's workflowId;

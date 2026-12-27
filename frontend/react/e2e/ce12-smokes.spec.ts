@@ -25,8 +25,8 @@
  *     member and is refused the BYOK writes with `host:byok:manage` named). Kept, not
  *     an A claim: it runs as written on any backend without DEV_OPEN.
  */
-import { test, expect, type APIRequestContext, type Browser } from '@playwright/test';
-import { API } from './support/session';
+import { test, expect, type APIRequestContext, type Browser, type FrameLocator } from '@playwright/test';
+import { API, pinTenantToggle } from './support/session';
 
 const OPENAI_MODEL = 'gpt-5.6-terra';
 const uniq = (): string => `${Date.now()}${Math.floor(Math.random() * 1e6)}`;
@@ -154,5 +154,156 @@ test.describe('CE-12 smokes', () => {
     }
     await owner.close();
     await member.close();
+  });
+});
+
+/**
+ * ADR 1361 — the CMS site studio, in a real browser: text typed on the page, the same on
+ * the visitor's own document, an upload's smaller copies, one launch of two pages, and a
+ * component made and used. jsdom has no layout, no editing and no canvas, so only this run
+ * proves them together.
+ *
+ * "Your site" needs the backend to serve sites on an address of their own
+ * (`OPENWOP_PAGES_HOST`). Without it that part says so and is skipped.
+ *
+ * Sabotage: a box that never saves; a copy the server refuses; a launch that skips a page.
+ */
+test.describe('CMS site studio', () => {
+  const PAGE = (title: string, heading: string): Record<string, unknown> => ({ title, sections: [
+    { type: 'hero', data: { heading, subheading: 'With a **bold** line', ctaLabel: 'Go', ctaUrl: '/p/next' } },
+    { type: 'columns', data: { heading: 'Columns', columns: [{ title: 'Alpha', text: 'one' }, { title: 'Beta', text: 'two' }] } },
+  ] });
+
+  async function studio(ctx: APIRequestContext, tag: string, toggles: string[]): Promise<{ org: string; make: (title: string, heading: string, live?: boolean) => Promise<string>; read: (id: string) => Promise<{ status: string; sections: Array<{ type: string; data: Record<string, unknown> }> }> }> {
+    const login = await ctx.post(`${API}/test/login`, { data: { email: `cms-${tag}-${uniq()}@e2e.test` } });
+    await ok(login, 'sign in');
+    // This tenant is this test's own, so its toggles need no putting back.
+    const { tenantId } = ((await login.json()) as { user: { tenantId: string } }).user;
+    for (const id of toggles) await pinTenantToggle(ctx, id, tenantId);
+    const res = await ctx.post(`${API}/orgs`, { data: { name: `Studio ${tag}` } });
+    await ok(res, 'make an organization');
+    const org = ((await res.json()) as { orgId: string }).orgId;
+    const pages = `${API}/cms/orgs/${org}/pages`;
+    return {
+      org,
+      make: async (title, heading, live = false) => {
+        const made = await ctx.post(pages, { data: PAGE(title, heading) });
+        await ok(made, `make the page ${title}`);
+        const id = ((await made.json()) as { pageId: string }).pageId;
+        if (live) await ok(await ctx.post(`${pages}/${id}/publish`), `publish ${title}`);
+        return id;
+      },
+      read: async (id) => (await ctx.get(`${pages}/${id}`)).json(),
+    };
+  }
+
+  test('a headline is typed on the page with the keyboard alone, and is one undo step (ADR 1364)', async ({ page }) => {
+    const s = await studio(page.request, 'type', ['cms-inline-editing', 'custom-domains']);
+    const id = await s.make('Typed', 'First words');
+    const saved = (): Promise<unknown> => s.read(id).then((p) => p.sections[0]?.data.heading);
+    await page.goto(`/cms/p/${s.org}/${id}`);
+
+    const type = async (frame: FrameLocator, words: string): Promise<void> => {
+      const heading = frame.locator('h1[data-cms-field="heading"]');
+      await expect(heading).toHaveAttribute('tabindex', '0', { timeout: 60_000 });
+      await heading.focus();
+      await page.keyboard.press('Enter');
+      await expect(frame.getByRole('textbox')).toBeFocused();
+      await page.keyboard.press('ControlOrMeta+a');
+      await page.keyboard.type(words);
+      await page.keyboard.press('Enter');
+      await expect(frame.locator('h1[data-cms-field="heading"]')).toHaveText(words);
+    };
+    await type(page.frameLocator('iframe[title="Public"]'), 'Typed on the canvas');
+    await expect.poll(saved, { timeout: 15_000 }).toBe('Typed on the canvas');
+    await page.getByRole('button', { name: 'Undo', exact: true }).click();
+    await expect.poll(saved, { timeout: 15_000 }).toBe('First words');
+
+    const drawn = await page.request.post(`${API}/publishing/orgs/${s.org}/pages/${id}/render`, { data: { sections: [] } });
+    test.skip(!((await drawn.json()) as { available: boolean }).available, 'this backend serves no sites (OPENWOP_PAGES_HOST)');
+    await page.getByRole('tab', { name: 'Preview' }).click();
+    const site = page.frameLocator('iframe[title="Your site"]');
+    await type(site, 'Typed on the site');
+    await expect.poll(saved, { timeout: 15_000 }).toBe('Typed on the site');
+    // Drawn again in the same document, with the reader where they were.
+    await expect(site.locator('h1[data-cms-field="heading"]')).toBeFocused();
+    await site.locator('[data-cms-field="columns/0/title"]').focus();
+    await page.keyboard.press('Alt+ArrowDown');
+    await expect(site.locator('[data-cms-field$="/title"]')).toHaveText(['Beta', 'Alpha']);
+    // The page's own undo key, pressed inside the visitor's document; the button is here too.
+    await page.keyboard.press('ControlOrMeta+z');
+    await expect(site.locator('[data-cms-field$="/title"]')).toHaveText(['Alpha', 'Beta']);
+    await expect(page.getByRole('button', { name: 'Undo', exact: true })).toBeVisible();
+  });
+
+  test('an uploaded photo gets smaller copies, each served through the photo (ADR 1370 D2)', async ({ page }) => {
+    await studio(page.request, 'photo', []);
+    await page.goto('/media');
+    const jpeg = await page.evaluate(() => {
+      const c = document.createElement('canvas');
+      c.width = 2000; c.height = 1000;
+      const x = c.getContext('2d')!;
+      for (let i = 0; i < 4000; i += 1) { x.fillStyle = `hsl(${(i * 47) % 360} 60% 50%)`; x.fillRect((i * 131) % 2000, (i * 77) % 1000, 50, 50); }
+      return c.toDataURL('image/jpeg', 0.92).split(',')[1]!;
+    });
+    const stored = page.waitForResponse((r) => r.request().method() === 'PUT' && r.url().endsWith('/sizes'), { timeout: 60_000 });
+    await page.locator('input[type="file"]').first().setInputFiles({ name: 'photo.jpg', mimeType: 'image/jpeg', buffer: Buffer.from(jpeg, 'base64') });
+    const asset = (await (await stored).json()) as { serveToken: string; sizeBytes: number; sizes: Array<{ width: number; height: number; bytes: number }> };
+    expect(asset.sizes.map((x) => [x.width, x.height])).toEqual([[480, 240], [960, 480], [1600, 800]]);
+    const small = await page.request.get(`${API}/assets/${asset.serveToken}?w=480`);
+    expect((await small.body()).length).toBe(asset.sizes[0]!.bytes);
+    expect(asset.sizes[0]!.bytes).toBeLessThan(asset.sizeBytes / 2);
+  });
+
+  test('two pages go live together in one release, and come back together (ADR 1366)', async ({ page }) => {
+    const s = await studio(page.request, 'release', ['cms-site-releases']);
+    const [a, b] = [await s.make('Spring', 'Spring is here'), await s.make('Offers', 'All offers')];
+    const states = async (): Promise<string[]> => [(await s.read(a)).status, (await s.read(b)).status];
+    await page.goto(`/cms/releases/${s.org}`);
+    await page.getByRole('button', { name: 'New release' }).first().click({ timeout: 60_000 });
+    await page.getByRole('dialog').getByLabel('Release name').fill('Spring launch');
+    await page.getByRole('dialog').getByRole('button', { name: 'Create release' }).click();
+    for (const title of ['Spring', 'Offers']) {
+      await page.getByRole('combobox', { name: 'Add page' }).selectOption(title);
+      await page.getByRole('button', { name: 'Add page' }).click();
+      await expect(page.getByRole('button', { name: `Take ${title} out of the release` })).toBeVisible();
+    }
+    expect(await states()).toEqual(['draft', 'draft']);
+    await page.getByRole('button', { name: 'Publish all' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Publish all' }).click();
+    await expect.poll(states, { timeout: 30_000 }).toEqual(['published', 'published']);
+    await page.getByRole('button', { name: 'Undo this release' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: /undo/i }).click();
+    await expect.poll(async () => (await states()).includes('published'), { timeout: 30_000 }).toBe(false);
+  });
+
+  test('a component is made, published and ready to use on a page (ADR 1365)', async ({ page }) => {
+    const s = await studio(page.request, 'component', ['cms-components']);
+    const id = await s.make('Team', 'Our team');
+    await page.goto(`/cms/components/${s.org}`);
+    await page.getByRole('button', { name: 'New component' }).first().click({ timeout: 60_000 });
+    await page.getByRole('dialog').getByLabel('Component name').fill('Person card');
+    await page.getByRole('dialog').getByRole('button', { name: 'Create component' }).click();
+    await page.getByRole('button', { name: 'Publish version' }).click();
+    const list = async (): Promise<string> => JSON.stringify(await (await page.request.get(`${API}/cms/orgs/${s.org}/components`)).json());
+    await expect.poll(list, { timeout: 15_000 }).toMatch(/"(latestVersion|version)":1/);
+    await page.goto(`/cms/p/${s.org}/${id}`);
+    await page.frameLocator('iframe[title="Public"]').getByRole('button', { name: 'Add a section at the top' }).click({ timeout: 60_000 });
+    await page.getByRole('dialog').getByRole('button', { name: /Person card/ }).click();
+    await expect.poll(async () => (await s.read(id)).sections.map((x) => x.type), { timeout: 15_000 }).toEqual(['component', 'hero', 'columns']);
+  });
+
+  test('All sizes lays the page out at each real width, side by side, with nothing off the edge (ADR 1364 D3)', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const s = await studio(page.request, 'sizes', ['cms-inline-editing']);
+    const id = await s.make('Wide', 'One page, three sizes');
+    await page.goto(`/cms/p/${s.org}/${id}`);
+    await page.getByRole('combobox', { name: 'Viewport' }).selectOption('all', { timeout: 60_000 });
+    for (const [device, width] of [['mobile', 390], ['tablet', 834], ['desktop', 1280]] as const) {
+      const heading = page.frameLocator(`[data-size="${device}"] iframe`).locator('h1');
+      await expect(heading).toHaveText('One page, three sizes');
+      expect(await heading.evaluate((e) => e.ownerDocument.documentElement.clientWidth), device).toBe(width);
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
   });
 });

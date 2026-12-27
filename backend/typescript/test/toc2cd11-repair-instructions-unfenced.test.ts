@@ -28,7 +28,7 @@ import { toolError } from '../src/host/agentToolKit.js';
 
 const UNTRUSTED = 'openwop:toc2cd11.repair-probe';
 registerFeatureAgentTool({
-  contentTrust: 'untrusted', effect: 'read',
+  contentTrust: 'untrusted', contentOrigin: 'workspace', effect: 'read',
   def: { name: UNTRUSTED, description: 'probe', inputSchema: { type: 'object' } },
   async run() { return { content: '{}' }; },
 });

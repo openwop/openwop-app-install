@@ -25,8 +25,10 @@ import type { Request } from 'express';
 import type { Scope } from '../../host/accessControlService.js';
 import type { User } from '../users/usersService.js';
 import { OpenwopError } from '../../types.js';
-import { requireOrgScope } from '../featureRoute.js';
+import { deciderIdentityOf, requireOrgScope } from '../featureRoute.js';
+import type { DeciderIdentity } from '../../host/approvalIdentity.js';
 import { isSuperadmin } from '../../host/superadmin.js';
+import { getLocaleGrant } from './cmsService.js';
 import { ensureSystemSite, SYSTEM_SITE_ORG, SYSTEM_SITE_TENANT } from '../../host/systemSite.js';
 
 /** The subset of caller identity every CMS handler reads (grep-verified).
@@ -61,6 +63,17 @@ export async function requireCmsScope(req: Request, scope: Scope): Promise<CmsSc
 }
 
 /**
+ * ADR 1355 — who is deciding a page review, matching the authority `requireCmsScope`
+ * used. An ordinary org authorizes the caller as their durable user, so they decide as
+ * that user. The reserved system site authorizes the request itself, and an operator
+ * key or a self-service key has no user of its own, so there the request's own id
+ * decides: the id the submit lane records.
+ */
+export function cmsDeciderOf(req: Request): Promise<DeciderIdentity | undefined> {
+  return req.params.orgId === SYSTEM_SITE_ORG ? deciderIdentityOf(req) : deciderIdentityOf(req, { canonical: true });
+}
+
+/**
  * ADR 0836 D3 — does the caller hold `scope` here? A NON-throwing probe for a
  * decision that is not a refusal (e.g. "does this edit keep the admin's
  * scheduled publish, or cancel it?"). Only a scope refusal reads as `false`;
@@ -86,11 +99,20 @@ export async function holdsCmsScope(req: Request, scope: Scope): Promise<boolean
  */
 export async function requireLiveTier(req: Request): Promise<void> {
   try {
-    await requireCmsScope(req, 'host:members:manage');
+    await requireCmsScope(req, 'host:content:publish');
   } catch (err) {
     if (err instanceof OpenwopError && err.code === 'forbidden_scope') {
       throw new OpenwopError(err.code, err.message, err.httpStatus, { ...(err.details ?? {}), reason: 'live_tier' });
     }
     throw err;
+  }
+}
+
+/** ADR 0205 D1 — a translator grant covers locale overlays and nothing else. Every write
+ *  of base content, or of a page's or a release's state, asks this first. */
+export async function denyIfTranslator(tenantId: string, orgId: string, subject: string): Promise<void> {
+  const grant = await getLocaleGrant(tenantId, orgId, subject);
+  if (grant) {
+    throw new OpenwopError('forbidden_scope', 'Your translator grant covers locale overlays only.', 403, { grantedLocales: grant.locales });
   }
 }

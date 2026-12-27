@@ -50,6 +50,8 @@ import { registerTenantKeyBackfills } from '../src/host/backfill/tenantKeyBackfi
 import { registerMediaBytesBackfill, registerMediaLegacyRowsBackfill } from '../src/host/backfill/mediaBytesBackfill.js';
 import { registerKvNamespaceBackfill } from '../src/host/backfill/kvNamespaceBackfill.js';
 import { registerKvJsonCopyBackfill } from '../src/host/backfill/kvJsonCopyBackfill.js';
+import { registerKvExpiryBackfill } from '../src/host/backfill/kvExpiryBackfill.js';
+import { registerRunCostHistoryBackfill } from '../src/host/backfill/runCostHistoryBackfill.js';
 import { registerSecretEnvelopeBackfill, SECRET_ENVELOPE_FINISH_ON, SECRET_ENVELOPE_JOB_ID } from '../src/byok/secretEnvelopeMigration.js';
 import { registerLocalKeyRewrapBackfill, LOCAL_KEY_REWRAP_JOB_PREFIX } from '../src/byok/localKeyRewrap.js';
 import { configureSecretResolver } from '../src/byok/secretResolver.js';
@@ -60,6 +62,8 @@ import {
   readManifest,
   readNextFragment,
   validateNextFragment,
+  upgradingNotesProblems,
+  UPGRADING_NOTES_FROM,
   type ReleaseEntry,
   type ReleaseManifest,
 } from '../../../scripts/upgrade-plan.mjs';
@@ -77,16 +81,24 @@ const REGISTRARS: Record<string, (storage: Storage) => unknown> = {
   registerMediaLegacyRowsBackfill: () => registerMediaLegacyRowsBackfill(),
   registerKvNamespaceBackfill: (s) => registerKvNamespaceBackfill(s),
   registerKvJsonCopyBackfill: (s) => registerKvJsonCopyBackfill(s),
+  registerKvExpiryBackfill: (s) => registerKvExpiryBackfill(s),
+  registerRunCostHistoryBackfill: () => registerRunCostHistoryBackfill(),
 };
 /** The only files allowed to call `registerBackfill(` (besides its definition). */
 const REGISTERING_FILES = [
   'byok/localKeyRewrap.ts',
   'byok/secretEnvelopeMigration.ts',
+  'host/backfill/kvExpiryBackfill.ts',
   'host/backfill/kvJsonCopyBackfill.ts',
   'host/backfill/kvNamespaceBackfill.ts',
   'host/backfill/mediaBytesBackfill.ts',
+  'host/backfill/runCostHistoryBackfill.ts',
   'host/backfill/tenantKeyBackfills.ts',
 ];
+/** Jobs on the same runner that no release ships and no upgrade waits for, so the
+ *  manifest does not list them: each applies only after an operator starts it.
+ *  - `host/orphanCleanup.ts` (ADR 1222 P7b): only while a confirmed cleanup waits. */
+const OPERATOR_STARTED_FILES = ['host/orphanCleanup.ts'];
 const isRotationId = (id: string): boolean => id.startsWith(LOCAL_KEY_REWRAP_JOB_PREFIX);
 
 function srcFiles(dir: string): string[] {
@@ -237,7 +249,7 @@ describe('ADR 1215 D3 — registered conversions and the release manifest agree'
       .filter((f) => /\bregisterBackfill\(/.test(readFileSync(f, 'utf8')))
       .map((f) => relative(SRC, f).split('\\').join('/'))
       .sort();
-    expect(callers).toEqual(REGISTERING_FILES);
+    expect(callers).toEqual([...REGISTERING_FILES, ...OPERATOR_STARTED_FILES].sort());
   });
 });
 
@@ -282,5 +294,50 @@ describe('ADR 1215 D4 — a removal gate names the required stop its conversion 
       .toEqual(["x.ts: finishOn '1.2.0' for b: releases.json has no required stop at or after the release that starts b, below 1.4.0"]);
     expect(finishOnProblems(src('STOP'), m, '1.4.0')).toEqual(['x.ts: finishOn STOP is not a string literal']);
     expect(finishOnProblems(src("'1.2.0'", 'IDS'), m, '1.4.0')).toEqual(["x.ts: finishOn '1.2.0' is not in a call with a literal id array"]);
+  });
+});
+
+describe('ADR 1217 D6 (P8) — the latest release carries its "Upgrading from" notes', () => {
+  const entry = (over: Record<string, unknown>) => ({
+    version: '0.27.0', date: '2027-01-05', requiredStop: false, requiredStopReason: null, rollingSafe: true, rollingUnsafeReason: null,
+    schemaVersion: { sqlite: 70, postgres: 68 }, appMigrationVersion: 30, breakingConfig: [], notes: 'CHANGELOG.md#0270', ...over,
+  });
+  const manifest = (over: Record<string, unknown>) => ({ latest: '0.27.0', releases: [entry(over)] });
+  const ACTION = 'Set OPENWOP_X=1 before the first boot, then restart once the conversion is done.';
+  const notes = (block: string) => `## [Unreleased]\n\n## [0.27.0] — 2027-01-05\n\nIntro.\n\n${block}\n## [0.26.1] — 2026-12-20\n`;
+
+  it('the real repo passes, and the floor exempts notes already published', () => {
+    const changelog = readFileSync(join(ROOT, 'CHANGELOG.md'), 'utf8');
+    const real = JSON.parse(readFileSync(join(ROOT, 'releases.json'), 'utf8'));
+    expect(upgradingNotesProblems(real, changelog)).toEqual([]);
+    expect(compareVersions(UPGRADING_NOTES_FROM, '0.26.1')).toBeGreaterThan(0);
+  });
+
+  it('a release that needs nothing needs no block', () => {
+    expect(upgradingNotesProblems(manifest({}), notes(''))).toEqual([]);
+  });
+
+  it('a conversion or an action with no block fails; a block missing one id or one sentence fails', () => {
+    const m = manifest({ backfills: ['kv-json-copy'], operatorActions: [ACTION] });
+    expect(upgradingNotesProblems(m, notes(''))).toEqual([expect.stringContaining('no "#### Upgrading from" block')]);
+    expect(upgradingNotesProblems(m, notes('#### Upgrading from 0.26.1\n\nRun it.\n'))).toEqual([
+      expect.stringContaining('conversion id "kv-json-copy"'),
+      expect.stringContaining('operatorActions sentence missing verbatim'),
+    ]);
+  });
+
+  it('a block holding every id and the sentence (wrapped) passes; a block in the wrong release does not count', () => {
+    const m = manifest({ backfills: ['kv-json-copy'], requiresBackfills: [], operatorActions: [ACTION] });
+    const wrapped = '#### Upgrading from 0.26.1\n\n- `kv-json-copy` runs after the boot.\n- Set OPENWOP_X=1 before the first\n  boot, then restart once the conversion is done.\n';
+    expect(upgradingNotesProblems(m, notes(wrapped))).toEqual([]);
+    const elsewhere = `## [0.27.0] — 2027-01-05\n\nIntro.\n\n## [0.26.1] — 2026-12-20\n\n${wrapped}`;
+    expect(upgradingNotesProblems(m, elsewhere)).toEqual([expect.stringContaining('no "#### Upgrading from" block')]);
+  });
+
+  it('a required stop or a rolling-unsafe release needs the block even with no ids', () => {
+    for (const over of [{ requiredStop: true, requiredStopReason: 'x' }, { rollingSafe: false, rollingUnsafeReason: 'y' }, { breakingConfig: ['OPENWOP_Y'] }]) {
+      expect(upgradingNotesProblems(manifest(over), notes(''))).toHaveLength(1);
+      expect(upgradingNotesProblems(manifest(over), notes('#### Upgrading from 0.26.1\n\nStop first.\n'))).toEqual([]);
+    }
   });
 });

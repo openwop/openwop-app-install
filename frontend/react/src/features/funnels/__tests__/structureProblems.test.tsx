@@ -124,6 +124,25 @@ describe('FUN-06 — routing mistakes on the funnel page', () => {
     expect(screen.queryByText(/can never be reached/i)).toBeNull();
   });
 
+  it('the Flow tab\'s path check says a sound funnel passes, counts the problems otherwise, and claims nothing without a check', async () => {
+    api.getFunnel.mockResolvedValue({ ...FUNNEL, structureProblems: [] });
+    view();
+    const card = await screen.findByRole('region', { name: 'Path check' });
+    expect(card.textContent).toContain('Every step can be reached');
+    expect(card.textContent).toContain('No loops or dead ends');
+    cleanup();
+    api.getFunnel.mockResolvedValue({ ...FUNNEL, structureProblems: BLOCKING });
+    view();
+    const bad = await screen.findByRole('region', { name: 'Path check' });
+    expect(bad.textContent).toContain('2 problems, listed above.');
+    expect(bad.textContent).not.toContain('Every step can be reached');
+    cleanup();
+    api.getFunnel.mockResolvedValue(FUNNEL); // an older server sends no check
+    view();
+    await screen.findByRole('button', { name: /save steps/i });
+    expect(screen.queryByRole('region', { name: 'Path check' })).toBeNull();
+  });
+
   it('the client carries the problems the read sent, and claims none when an older server sent none', async () => {
     const orig = await vi.importActual<typeof FC>('../funnelsClient.js');
     const transport = vi.fn(async () => new Response(JSON.stringify({ funnel: FUNNEL, publicUrl: 'https://host.example/fn/o1/summer-launch', structureProblems: BLOCKING }), { status: 200 }));

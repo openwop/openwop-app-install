@@ -37,10 +37,14 @@ export interface Rollout {
 }
 
 export class PlaybooksError extends Error {
-  constructor(message: string, readonly status: number, readonly reason?: string) {
+  constructor(message: string, readonly status: number, readonly reason?: string, readonly feature?: string) {
     super(message);
     this.name = 'PlaybooksError';
   }
+
+  /** The feature is switched off for this workspace: the server answers 404 and names the
+   *  feature (`details.feature`). That is not a failed read, and must not be shown as one. */
+  get featureOff(): boolean { return this.status === 404 && this.feature !== undefined; }
 }
 
 const base = `${config.baseUrl}/host/openwop-app/campaign-playbooks`;
@@ -50,12 +54,14 @@ async function asJson<T>(res: Response): Promise<T> {
   if (!res.ok) {
     let message = '';
     let reason: string | undefined;
+    let feature: string | undefined;
     try {
-      const body = (await res.json()) as { message?: string; details?: { reason?: string; code?: string } };
+      const body = (await res.json()) as { message?: string; details?: { reason?: string; code?: string; feature?: string } };
       message = body?.message ?? '';
       reason = body?.details?.reason ?? body?.details?.code;
+      feature = typeof body?.details?.feature === 'string' ? body.details.feature : undefined;
     } catch { /* non-JSON body */ }
-    throw new PlaybooksError(message, res.status, reason);
+    throw new PlaybooksError(message, res.status, reason, feature);
   }
   return (await res.json()) as T;
 }

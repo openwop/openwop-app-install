@@ -26,7 +26,7 @@
  */
 import { DurableCollection } from './hostExtPersistence.js';
 import { declareCollection } from './dataCatalog.js';
-import { registerKvAgeOut } from './kvAgeOut.js';
+import { foldAgeOutIntoClassSweep } from './retentionClassSweep.js';
 import type { Storage } from '../storage/storage.js';
 import type { AiToolCallRequest, AiToolCallResult } from '../executor/types.js';
 import type { ChatMessage } from '../providers/dispatch.js';
@@ -78,7 +78,8 @@ declareCollection('collab:turn:day', { // ADR 1169 P2
   owner: 'host', description: 'The collaborator turn count of one grant or tenant on one day', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 2 },
 });
 // A counter's window is one day; two days loses nothing a live cap needs.
-registerKvAgeOut({ id: 'collab:turn:day', prefix: 'hostext:collab:turn:day:', ttlDays: 2, timestampField: 'updatedAt' });
+// ADR 1221 D7 / P7a — folded from kvAgeOut (2 days on `updatedAt`, which every write sets).
+foldAgeOutIntoClassSweep('collab:turn:day', { days: 2 });
 
 function capFromEnv(name: string, fallback: number): number {
   const n = Number(process.env[name]);

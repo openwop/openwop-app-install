@@ -18,16 +18,20 @@ import { StateCard } from '../../ui/StateCard.js';
 import { TextField, SelectField } from '../../ui/Field.js';
 import { ActivityIcon, SparklesIcon, ArrowUpIcon, ArrowDownIcon, CheckIcon, AlertIcon, BanIcon, MailIcon } from '../../ui/icons/index.js';
 import { WhatIfPanel } from './WhatIfPanel.js';
+import { AdvicePanel } from './AdvicePanel.js';
 import { formatNumber, formatCurrency, formatDate, formatDateTime } from '../../i18n/format.js';
 import {
   getBudget,
   getAnomalies,
   type Anomaly, getForecast, getAttribution, getPacing, listOrgs, FeatureDisabledError, INTELLIGENCE_ANALYST_AGENT,
   type BudgetRecommendation, type CampaignForecast, type OrgRef, type AttributionReport, type PacingReport,
-  planBudget, type BudgetPlanDto, type BudgetGoalInput,
+  planBudget, type BudgetPlanDto, type BudgetGoalInput, type BudgetLimitInput, CampaignIntelError,
+  saveBudgetPlan, saveForecast,
 } from './campaignIntelClient.js';
+import { SavedPredictionsPanel } from './SavedPredictionsPanel.js';
 import { MultiTouchSection } from './MultiTouchSection.js';
 import { ReconciliationSection } from './ReconciliationSection.js';
+import { CustomerCohortsSection } from './CustomerCohortsSection.js';
 import { AdMapSection } from './AdMapSection.js';
 import { ReallocationPlansPanel } from './ReallocationPlansPanel.js';
 import { SpendCapsPanel } from './SpendCapsPanel.js';
@@ -72,6 +76,13 @@ export function CampaignIntelPage(): JSX.Element {
   const [goalBudget, setGoalBudget] = useState('');
   const [goalConversions, setGoalConversions] = useState('');
   const [goalDays, setGoalDays] = useState('90');
+  // ADR 1305 D1 — limits per platform, in MAJOR units as typed, for the whole horizon.
+  const [limitDraft, setLimitDraft] = useState<Record<string, { min: string; max: string }>>({});
+  // ADR 1305 D3 — save the shown plan (optionally as a campaign's plan) or the forecast.
+  const [saveCampaign, setSaveCampaign] = useState('');
+  const [saving, setSaving] = useState<'plan' | 'forecast' | null>(null);
+  const [saveNote, setSaveNote] = useState<{ variant: 'success' | 'error'; text: string } | null>(null);
+  const [savedKey, setSavedKey] = useState(0);
   // PERF-3: results, errors and pending work belong to one client/request.
   // Scope the rendered state as well as guarding asynchronous commits: an
   // effect-only reset would briefly label the old client's plan as the new one.
@@ -94,13 +105,55 @@ export function CampaignIntelPage(): JSX.Element {
         targetConversions: Math.floor(Number(goalConversions)),
         horizonDays: Math.floor(Number(goalDays)) || 90,
       };
+      // ADR 1305 D1 — only the limits someone typed; the server's one parser
+      // refuses a malformed one with a reason the page translates.
+      const minor = (v: string): number | undefined => (v.trim() === '' ? undefined : Math.round(Number(v) * 100));
+      const limits: BudgetLimitInput[] = Object.entries(limitDraft)
+        .map(([platform, d]) => ({ platform, minMinor: minor(d.min), maxMinor: minor(d.max) }))
+        .filter((l) => l.minMinor !== undefined || l.maxMinor !== undefined)
+        .map((l) => ({ platform: l.platform, ...(l.minMinor !== undefined ? { minMinor: l.minMinor } : {}), ...(l.maxMinor !== undefined ? { maxMinor: l.maxMinor } : {}) }));
+      if (limits.length > 0) goal.limits = limits;
       const r = await planBudget(requestedOrg, goal);
       if (ownsRequest()) setPlanner((current) => current ? { ...current, plan: r.plan, goal } : current);
     } catch (e) {
-      if (ownsRequest()) setPlanner((current) => current ? { ...current, plan: null, error: e instanceof Error && e.message ? e.message : t('planFailed') } : current);
+      // ADR 1305 D1 — a limit set the planner cannot honour, said in the page's language.
+      const limitsErr = e instanceof CampaignIntelError && e.reason === 'budget_limits_invalid' && typeof e.details?.limitsReason === 'string' ? e : null;
+      const message = limitsErr
+        ? t(`limitsError_${String(limitsErr.details?.limitsReason)}`, { platform: String(limitsErr.details?.platform ?? ''), defaultValue: limitsErr.message })
+        : e instanceof Error && e.message ? e.message : t('planFailed');
+      if (ownsRequest()) setPlanner((current) => current ? { ...current, plan: null, error: message } : current);
     } finally {
       if (ownsRequest()) setPlanner((current) => current ? { ...current, busy: false } : current);
     }
+  };
+  /** A refused save in the page's words; an unknown reason keeps the server's message. */
+  const saveErrorText = (e: unknown): string => {
+    const reason = e instanceof CampaignIntelError
+      ? (typeof e.details?.reason === 'string' ? e.details.reason : e.reason)
+      : undefined;
+    return reason ? t(`saveError_${reason}`, { defaultValue: e instanceof Error ? e.message : t('planFailed') }) : e instanceof Error && e.message ? e.message : t('planFailed');
+  };
+  const savePlan = async (goal: BudgetGoalInput): Promise<void> => {
+    if (!orgId) return;
+    setSaving('plan'); setSaveNote(null);
+    try {
+      await saveBudgetPlan(orgId, goal, saveCampaign || undefined);
+      setSaveNote({ variant: 'success', text: t(saveCampaign ? 'savePlanDoneCampaign' : 'savePlanDone') });
+      setSavedKey((k) => k + 1);
+    } catch (e) {
+      setSaveNote({ variant: 'error', text: saveErrorText(e) });
+    } finally { setSaving(null); }
+  };
+  const saveTheForecast = async (): Promise<void> => {
+    if (!orgId) return;
+    setSaving('forecast'); setSaveNote(null);
+    try {
+      await saveForecast(orgId, 30);
+      setSaveNote({ variant: 'success', text: t('saveForecastDone') });
+      setSavedKey((k) => k + 1);
+    } catch (e) {
+      setSaveNote({ variant: 'error', text: saveErrorText(e) });
+    } finally { setSaving(null); }
   };
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -121,7 +174,8 @@ export function CampaignIntelPage(): JSX.Element {
     const sequence = planSeq;
     ++sequence.current;
     setPlanner(null);
-    setGoalBudget(''); setGoalConversions(''); setGoalDays('90');
+    setGoalBudget(''); setGoalConversions(''); setGoalDays('90'); setLimitDraft({});
+    setSaveCampaign(''); setSaveNote(null);
     return () => { ++sequence.current; };
   }, [orgId]);
   const focusCampaign = searchParams.get('campaign');
@@ -357,6 +411,28 @@ export function CampaignIntelPage(): JSX.Element {
                     value={goalConversions} onChange={(e) => setGoalConversions(e.target.value)} placeholder="500" />
                   <TextField label={t('goalDays')} help={t('goalDaysHelp')} type="number" min="7"
                     value={goalDays} onChange={(e) => setGoalDays(e.target.value)} />
+                  {/* ADR 1305 D1 — limits per platform, inside the planner form so Enter
+                      plans with them. Offered once a plan has named the platforms with
+                      history (a limit on any other platform is refused). */}
+                  {plan && plan.platforms.length > 0 ? (
+                    <details className="u-w-full" data-testid="goal-limits">
+                      <summary className="u-fs-13">{t('limitsTitle')}</summary>
+                      <p className="u-label-sm muted u-m-0">{t('limitsHelp')}</p>
+                      <div className="u-grid u-gap-1 u-mt-1">
+                        {plan.platforms.map((pl) => (
+                          <div key={pl.platform} className="u-flex u-gap-2 u-wrap u-items-end">
+                            <span className="u-fs-13">{pl.platform}</span>
+                            <TextField label={t('limitMin', { platform: pl.platform })} type="number" min="0"
+                              value={limitDraft[pl.platform]?.min ?? ''}
+                              onChange={(e) => { const v = e.target.value; setLimitDraft((d) => ({ ...d, [pl.platform]: { min: v, max: d[pl.platform]?.max ?? '' } })); }} />
+                            <TextField label={t('limitMax', { platform: pl.platform })} type="number" min="0"
+                              value={limitDraft[pl.platform]?.max ?? ''}
+                              onChange={(e) => { const v = e.target.value; setLimitDraft((d) => ({ ...d, [pl.platform]: { min: d[pl.platform]?.min ?? '', max: v } })); }} />
+                          </div>
+                        ))}
+                      </div>
+                    </details>
+                  ) : null}
                   <Button variant="primary" type="submit" disabled={planBusy || !goalBudget || !goalConversions}>{planBusy ? t('common:loading') : t('goalPlan')}</Button>
                 </form>
                 {planError ? <Notice variant="error">{planError}</Notice> : null}
@@ -382,10 +458,23 @@ export function CampaignIntelPage(): JSX.Element {
                     ) : plan.note ? (
                       <p className="muted u-fs-13 u-m-0">{plan.note}</p>
                     ) : null}
+                    {plan.unallocatedMinor ? <Notice variant="warning">{t('goalUnallocated', { amount: orgMoneyMinor(plan.unallocatedMinor) })}</Notice> : null}
                     {plan.platforms.length > 0 ? (
                       <ul className="u-m-0">
                         {plan.platforms.map((pl) => (
-                          <li key={pl.platform} className="u-fs-13">{pl.platform}: {orgMoneyMinor(pl.allocationMinor)} → <Approx value={formatNumber(pl.expectedConversions)} /> {t('goalConvUnit')}</li>
+                          <li key={pl.platform} className="u-fs-13">
+                            {pl.platform}: {orgMoneyMinor(pl.allocationMinor)} → <Approx value={formatNumber(pl.expectedConversions)} /> {t('goalConvUnit')}
+                            {pl.limit?.atMax && pl.limit.maxMinor !== undefined ? <> · {t('limitHeldAtMax', { amount: orgMoneyMinor(pl.limit.maxMinor) })}</> : null}
+                            {pl.limit?.atMin && pl.limit.minMinor !== undefined ? <> · {t('limitRaisedToMin', { amount: orgMoneyMinor(pl.limit.minMinor) })}</> : null}
+                            {pl.beyondHistory ? <> <span className="chip chip--warning">{t('beyondHistory')}</span></> : null}
+                            {/* ADR 1305 D2 — falling returns: measured, or said to be unmeasured. */}
+                            {pl.returns === 'not_measured' ? <span className="u-label-sm muted u-block">{t('returnsNotMeasured')}</span>
+                              : pl.returns === 'measured' && pl.highestWeekMinor !== undefined ? (
+                                <span className="u-label-sm muted u-block">{typeof pl.marginalCpaMinor === 'number'
+                                  ? t('returnsMeasured', { week: orgMoneyMinor(pl.highestWeekMinor), cost: orgMoneyMinor(pl.marginalCpaMinor) })
+                                  : t('returnsNoExtra', { week: orgMoneyMinor(pl.highestWeekMinor) })}</span>
+                              ) : null}
+                          </li>
                         ))}
                       </ul>
                     ) : null}
@@ -413,9 +502,22 @@ export function CampaignIntelPage(): JSX.Element {
                     {/* INT-05 — compare other splits beside this plan. Keyed by the plan
                         so a new plan starts with no rows. */}
                     {orgId && planGoal ? <WhatIfPanel key={`${orgId}:${JSON.stringify(planGoal)}:${plan.expectedConversions}`} orgId={orgId} plan={plan} goal={planGoal} money={orgMoneyMinor} /> : null}
+                    {/* ADR 1305 D3 — keep this plan; the server re-computes it from the same goal. */}
+                    {orgId && planGoal && plan.platforms.length > 0 ? (
+                      <div className="u-flex u-gap-2 u-wrap u-items-end u-mt-2" data-testid="save-plan">
+                        <SelectField label={t('savePlanCampaign')} value={saveCampaign} onChange={(e) => setSaveCampaign(e.target.value)}>
+                          <option value="">{t('savePlanNone')}</option>
+                          {(pacing?.rows ?? []).map((r) => <option key={r.campaignId} value={r.campaignId}>{r.name}</option>)}
+                        </SelectField>
+                        <Button variant="secondary" type="button" disabled={saving !== null} onClick={() => void savePlan(planGoal)}>{saving === 'plan' ? t('common:loading') : t('savePlanButton')}</Button>
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
+                {saveNote ? <Notice variant={saveNote.variant}>{saveNote.text}</Notice> : null}
               </section>
+
+              {orgId ? <SavedPredictionsPanel orgId={orgId} refreshKey={savedKey} campaigns={(pacing?.rows ?? []).map((r) => ({ id: r.campaignId, name: r.name }))} /> : null}
 
               {!hasData ? (
                 // R2 CI-SP-1 — "Not enough data yet" is a claim about the DATA;
@@ -457,6 +559,9 @@ export function CampaignIntelPage(): JSX.Element {
                 )}
               </section>
               ) : null}
+
+              {/* ADR 1305 D5 — advice per campaign, by rule, with its evidence. */}
+              {orgId ? <AdvicePanel orgId={orgId} money={orgMoneyMinor} /> : null}
 
               {pacing && pacing.rows.length > 0 ? (
                 <section className="surface-card u-mb-4">
@@ -534,11 +639,15 @@ export function CampaignIntelPage(): JSX.Element {
 
               {orgId && attribution ? <MultiTouchSection orgId={orgId} /> : null}
               {orgId && attribution ? <ReconciliationSection orgId={orgId} /> : null}
+              {orgId ? <CustomerCohortsSection orgId={orgId} /> : null}
               {orgId && attribution ? <AdMapSection orgId={orgId} /> : null}
 
               {forecasts && forecasts.length > 0 ? (
                 <section className="surface-card">
-                  <h2 className="u-mt-0 u-fs-15">{t('forecastTitle')}</h2>
+                  <div className="u-flex u-items-center u-gap-2 u-wrap">
+                    <h2 className="u-mt-0 u-fs-15">{t('forecastTitle')}</h2>
+                    <Button variant="secondary" size="sm" className="u-ml-auto" disabled={saving !== null} onClick={() => void saveTheForecast()}>{saving === 'forecast' ? t('common:loading') : t('saveForecastButton')}</Button>
+                  </div>
                   <ul className="u-list-none u-m-0 u-p-0">
                     {forecasts.map((f) => (
                       <li key={`${f.platform}-${f.campaignName}`} className="u-flex u-items-center u-gap-3 u-py-2 u-flex-wrap">
@@ -546,6 +655,9 @@ export function CampaignIntelPage(): JSX.Element {
                         <span className="chip chip--muted">{t(`platform_${f.platform}`, { defaultValue: f.platform })}</span>
                         {f.creativeFatigue.detected ? <span className="chip chip--warning"><AlertIcon size={12} /> {t('fatigueFlag', { drop: pct(f.creativeFatigue.dropPercent) })}</span> : <span className="chip chip--success"><CheckIcon size={12} /> {t('healthy')}</span>}
                         <span className="u-fs-13 muted u-ml-auto">{t('projectionLabel', { spend: orgMoney(f.projection.projectedSpend), conv: formatNumber(f.projection.projectedConversions), days: f.projection.days })}</span>
+                        {/* ADR 1305 D4 — the likely range, or why there is none. */}
+                        {f.range ? <span className="u-label-sm u-w-full" data-testid="forecast-range">{t('forecastRange', { low: formatNumber(f.range.conversions.low), high: formatNumber(f.range.conversions.high) })}</span>
+                          : f.assumptions ? <span className="u-label-sm muted u-w-full">{t('forecastNoRange')}</span> : null}
                       </li>
                     ))}
                   </ul>

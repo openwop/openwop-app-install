@@ -277,6 +277,28 @@ describe('campaign-studio — finalize route', () => {
     expect(calls).toHaveLength(40);
   });
 
+  // ADR 0952 D10 — the value before a change comes from its intent row; an intent
+  // with no result is listed as not confirmed, never as done.
+  it('ADS-08: a recorded intent supplies the value before, and an intent with no result is not confirmed', async () => {
+    const row = (i: number, action: string, payload: Record<string, unknown>) => ({ auditId: `a${i}`, timestamp: `2026-12-23T00:00:${String(i).padStart(2, '0')}.000Z`, principalId: 'user:ana', action: `campaign.ads.${action}`, resource: 'pc-1', outcome: 'success', payload: { tenantId: 't', platform: 'meta', ...payload } });
+    const rows = [
+      row(1, 'budget-updated', { dailyBudgetMinor: 500 }),
+      // Changed on the platform to 900 since: the intent recorded what the platform answered.
+      row(2, 'intent', { changeId: 'c1', action: 'budget-updated', from: 900, to: 400 }),
+      row(3, 'budget-updated', { dailyBudgetMinor: 400, changeId: 'c1' }),
+      row(4, 'intent', { changeId: 'c2', action: 'delivery-paused', from: 'active', to: 'paused' }),
+      row(5, 'delivery-paused', { reason: 'operator', changeId: 'c2' }),
+      row(6, 'intent', { changeId: 'c3', action: 'budget-updated', from: 400, to: 2000 }),
+    ];
+    const out = await listCampaignAdChanges({ listAudit: async () => rows }, 't', 'org', [{ platform: 'meta' as const, platformCampaignId: 'pc-1', platformAdSetId: 'as', platformAdId: 'ad', createdAt: '2026-12-23T00:00:00.000Z' }]);
+    expect(out.changes.map((c) => [c.kind, c.budget ?? c.delivery, c.fromRecorded ?? false, c.unconfirmed ?? false])).toEqual([
+      ['budget', { from: 400, to: 2000 }, true, true],
+      ['paused', { from: 'active', to: 'paused' }, true, false],
+      ['budget', { from: 900, to: 400 }, true, false],
+      ['budget', { to: 500 }, false, false],
+    ]);
+  });
+
   it('a SAME-tenant non-member gets 404 on the campaign, its dispatches and its PATCH, and the list omits it', async () => {
     const { owner, orgId, tenantId } = await ownerWithOrg();
     const brief = await owner.post<{ brief: CampaignBrief }>('/host/openwop-app/campaign-brief/briefs', { orgId, name: 'Members only', productName: 'P' });
@@ -329,7 +351,7 @@ describe('campaign-studio — finalize route', () => {
       const result = await owner.post<CampaignRes>('/host/openwop-app/campaign-orchestration/finalize', { briefId });
       expect(result.status).toBe(409);
       expect(result.body.error).toBe('conflict');
-      expect(result.body.message).toContain('stale');
+      expect(result.body.message).toContain('out of date');
     } else {
       const surface = buildCampaignStudioSurface({ tenantId });
       await expect(surface.finalizeFromBrief!({ briefId })).rejects.toMatchObject({ httpStatus: 409, details: { reason: 'kernel_stale' } });
@@ -477,7 +499,7 @@ describe('campaign-studio — orchestration workflow (the chain-backed definitio
   const bare = (id: string): string => id.replace(/^.*_/, '');
   const node = (id: string) => def.nodes.find((nd) => bare(nd.nodeId) === id)!;
 
-  it('the spine is supervisor → core.dispatch(parallel) over the five channels, same workflowId', () => {
+  it('the spine is supervisor → core.dispatch(parallel) over the six channels, same workflowId', () => {
     expect(errors).toEqual([]);
     expect(campaignOrchestrationParallel.workflowId).toBe(ORCHESTRATION_ID);
     expect(def.nodes.map((nd) => bare(nd.nodeId))).toEqual(['validate', 'kernel', 'kernel-approve', 'promote-kernel', 'channel-supervisor', 'channel-dispatch', 'production-plan', 'consistency', 'finalize']); // ADR 0356 P1

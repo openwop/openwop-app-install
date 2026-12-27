@@ -1,6 +1,8 @@
 # ADR 1242 — Observed data: alerts from Data Health and the gauges, on every deploy pack
 
 Status: Accepted — P0a (the alert catalog, its coverage ratchet and the backup and drill signals) is implemented in #6763; P0b (the D4 backups / restore-drill split) is implemented; P1 onward is not started
+
+> **CORRECTED 2026-12-25:** "P1 onward is not started" is stale. P1a–P1c, P2, P5a, P5b and P6 are recorded as implemented below (2026-12-17); P3's two-severity test was run on the reference install on 2026-12-18 (page 259 s, ticket 196 s); P4 is implemented 2026-12-25 (record below). Open: P5h (only if spend), P7 (fly, render), P8 (funded drills), P9 (thresholds after 30 days).
 Date: 2026-12-11
 Plan tasks: REC-7 (the backup alert), RET-6 (the growth gauge's alert), QUA-6 and
 WL-17 (pack qualification, the alerting row), and A+ condition 4 for all 17 data
@@ -419,6 +421,7 @@ plus the codes this ADR and #6722 add:
 | `alerting` | `test-stale` | `data.alerting.test-stale` | — / ticket / ticket | > 100 days; reuses ADR 1218 D4's line |
 | `storage-growth` | `over-budget` | `data.storage.over-budget` | — / ticket / ticket | **Added by ADR 1221** with its check. Silent until ADR 1221 P6 makes it `attention`. |
 | `run-child-integrity` | its non-zero code | `data.run-children.orphaned` | — / ticket / ticket | **Added by ADR 1222** with its check. |
+| `run-cost` | `mismatch` | `data.cost.run-mismatch` | — / ticket / ticket | a sampled cost stamp differs from its events on the last daily check. **Added by ADR 1226 P5b** with its check. |
 | `contract-steps` | its attention codes | per ADR 1216 | per ADR 1216 | **Added by ADR 1216 P6** with its check. |
 
 **Exempt attention pairs.** These are configuration states, shown by the page
@@ -465,6 +468,22 @@ register, so a new gauge needs an entry or an exemption.
 > the check gets a catalog entry and this exemption is removed. The pin rises by
 > this one name.
 
+> **Addition 2026-12-24 (ADR 1226 P5b):** `run-cost` is a fifth registered gauge
+> (`retentionSweepDaemon.ts`), the daily run-cost reconcile. It is exempt by
+> name for the reason `run-children` is: its result is the `run-cost` check, the
+> single source, and that check's `mismatch` code carries `data.cost.run-mismatch`.
+> Alerting on the gauge as well would raise the same fact twice. The pin rises by
+> this one name.
+
+> **Addition 2026-12-25 (ADR 1220 P10):** `tenant-index-agreement` is a sixth
+> registered gauge (`retentionSweepDaemon.ts`), the daily check that the
+> `(ns, tenant_id)` columns and the per-tenant index markers agree. It is exempt
+> by name for the reason `run-children` is: its result is the
+> `tenant-index-agreement` check, the single source, whose codes are never
+> `attention`. ADR 1220 D5 keeps `differ` at `info` until the index has agreed
+> for 30 days, so the gauge has no failing value yet. The pin rises by this one
+> name.
+
 **Platform-scoped.**
 
 | Source | Signal | Severity | Threshold and source |
@@ -507,6 +526,8 @@ default and prints what it would create**, like `deploy/gcp/up.sh`.
 | **fly** | The notifier as a scheduled Fly Machine, which also calls the evaluate endpoint | The notifier's webhook; a README step for Fly's health-check notifications. | **Needs spend** (machine seconds). Fly's notification behaviour is **not verified**. |
 | **render** | The notifier as a Render cron job | The notifier's webhook; Render's service notifications for liveness. | **Needs spend** (the cron job). Render's notifications are **not verified**. |
 | **compose** | The `alert-notify` sidecar (`docker-compose.alerts.yml`), every 15 min: POST evaluate, then GET alerts | `scripts/alert-notify.mjs` keeps no edge state of its own; it reads the stored state, applies `silences.json`, remembers which `(signal, state, since)` it already posted, and posts JSON to `OPENWOP_ALERT_WEBHOOK_URL` (ntfy, Slack-compatible, or any HTTPS webhook the operator owns). A backend that does not answer is a page. | **Zero.** The README states the limit: if the whole host is down, so is the sidecar. |
+
+> **CORRECTED 2026-12-25 (P7):** the fly row is one always-on machine running the loop (Fly schedules are hourly at best), and the render row is a background worker with a disk (a cron job keeps no state). See the P7 record.
 
 **The zero-spend fallback for gcp (`notifier-home`).** The same notifier, on the
 steward's home machine under launchd, every 15 minutes against the reference
@@ -1336,3 +1357,72 @@ back, then deleted by exact key and refused unless exactly 13 rows went.
 Committed: 13 deleted. A read-only re-check then found 0 cross-tenant version
 rows. The next nightly orphan scan should clear both alerts; if it reports a
 cross-tenant row again, the cause is new and is not this one.
+
+## P7 record — 2026-12-25
+
+The notifier for the fly and render packs. Off unless the operator creates it,
+because it costs money on both.
+
+1. **One image for both:** `deploy/notifier/Dockerfile` copies
+   `scripts/alert-notify.mjs` into `node:22-alpine` and runs the Compose
+   sidecar's loop (900 s), with its state under `/state`. The backend image does
+   not carry the script (the root `Dockerfile` copies only `backend/typescript`).
+2. **fly:** `deploy/fly/fly.alerts.toml` is a second app, with a 1 GB volume at
+   `/state`, no `[http_service]` and no secret in the file. **Correction to D10's
+   fly row:** it said "a scheduled Fly Machine". Fly's machine schedules run
+   hourly at best, and D6 asks for a pass every 15 minutes, so it is one small
+   always-on machine running the loop.
+3. **render:** `deploy/render/render.alerts.yaml` is a second Blueprint, so the
+   main `render.yaml` never provisions it. **Correction to D10's render row:** it
+   said "a Render cron job". The notifier must remember what it already posted
+   (D6), and a Render cron job has no persistent disk (per Render's docs; not
+   verified here). A cron job would re-post every firing alert on each run and
+   could never post a recovery. So it is a background worker with a 1 GB disk.
+   The three values the operator supplies are `sync: false`.
+4. **READMEs:** each pack has an "Alerts" section with the D7 line (still
+   `unobservable … until a two-severity alert drill is recorded`), the backend
+   switch (`OPENWOP_ALERT_DELIVERY=notifier`), the spend, the drill, and the limit
+   (the notifier shares the platform with the app). D9 item 7 now covers all six
+   packs.
+5. **Not done:** no live deploy on either platform. That needs an account and
+   spend, so both packs stay "unobservable" until an operator runs the drill (P8).
+
+| Phase | Date | What landed | Tests | Commit / PR |
+|---|---|---|---|---|
+| P7 | 2026-12-25 | the notifier image, `fly.alerts.toml`, `render.alerts.yaml`, the fly and render README "Alerts" sections | `adr1242-pack-alerts-parity.test.ts`: D9 item 7 over six packs, and four "P7" cases (the image, fly, render, the READMEs). Sabotages: the render README claims "delivered" with no record file (item 7 red, the ADR's own recipe); the render notifier made a `cron` job (the render case red) | this PR |
+
+## P4 record — 2026-12-25
+
+The five instance-scoped log signals (D5) are counted where they are logged and
+judged by the instance tick.
+
+1. **The window:** `observability/alertSignalWindow.ts`, a core module with no
+   imports, so the core sites call it without importing a feature (ADR 0001). It
+   keeps the time of each event per message for one hour, at most 1,024 per
+   message (a burst keeps its newest). No id, path or tenant is kept.
+2. **The sites:** `countAlertLogEvent(msg)` beside `tenant_scope_refused`
+   (`middleware/errorEnvelope.ts`), `pg_pool_pressure`
+   (`observability/saturationProbe.ts`), `delete_engine_shutdown_cap_hit`
+   (`host/deleteEngine.ts`), `integrity_gauge_failed` (`host/integrityGauges.ts`)
+   and `surface_rows_gauge` (`host/storageGrowthGauge.ts`), the last only for a
+   line whose `tenantsAtOrOverTrigger` is above 0, which is the catalog's
+   `field`.
+3. **The judgement:** `evaluateAlerts` takes `ctx.logCount(msg, window)`. A log
+   signal fires at or over its threshold, at the tier's severity (`null` is
+   quiet). Its condition carries `checkId: 'log'` and `code: <msg>`, so the
+   `app_alert` line names its source and nothing else. The install pass passes
+   no `logCount`: these signals are instance-scoped. The instance tick passes
+   this process's counts. Damping is unchanged (`stepAlertEdges`).
+4. **A ratchet:** `adr1242-alert-coverage` now requires a
+   `countAlertLogEvent('<msg>')` call in `src/` for every log-sourced catalog
+   signal, so a log signal cannot be declared and never counted.
+5. **Not added:** `data.lock.fenced` (D5's table, ADR 1223). Its line exists and
+   `tenantOpFenceStats()` counts it, but it has no catalog entry yet; adding it
+   moves the coverage pins and is left to its own change.
+6. **Not measured:** how often production writes these lines. The read was
+   attempted and refused for an expired gcloud login, so nothing is claimed about
+   how often the new alerts will fire.
+
+| Phase | Date | What landed | Tests | Commit / PR |
+|---|---|---|---|---|
+| P4 | 2026-12-25 | the window, the five counter calls, the `logCount` branch of `evaluateAlerts`, the tick wiring, the counted-where-logged ratchet | `adr1242-instance-alerts.test.ts` "P4" cases (a refusal pages at once and is named by its message; pool pressure needs 3 windows in 15 minutes and ignores older ones; the evaluation tier stays quiet; the cap holds and the hour expires); `adr1242-alert-coverage.test.ts` the ratchet. Sabotages: the evaluator's log branch off (both behaviour cases red); the counter beside `tenant_scope_refused` removed (the ratchet red) | this PR |

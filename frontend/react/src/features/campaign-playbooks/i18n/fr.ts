@@ -3,6 +3,8 @@ export const messages = {
   title: "Playbooks",
   lede: "Publiez une méthode de campagne une fois, voyez quelle version utilise chaque client et mettez à jour les clients avec un plan approuvé.",
   loading: "Chargement…",
+  notEnabledTitle: "Les playbooks ne sont pas activés",
+  notEnabledBody: "Demandez à un administrateur de l’espace de travail d’activer les playbooks de campagne.",
   loadFailedTitle: "Impossible de charger vos playbooks",
   loadFailedBody: "Rien ci-dessous n'a été chargé. C'est une lecture échouée, pas une liste vide.",
   retry: "Réessayer",

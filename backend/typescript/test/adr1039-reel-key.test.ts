@@ -30,7 +30,8 @@ vi.mock('../src/providers/dispatchVideo.js', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
   dispatchVideoReplicate: async (args: { apiKey: string }) => {
     dispatched.push({ apiKey: args.apiKey });
-    return { base64: 'AAAAGGZ0eXBpc29t', mimeType: 'video/mp4', sizeBytes: 12 };
+    // The smallest header the MP4 signature check accepts (host/allowedUploadMime.ts): box size, `ftyp`, brand, version.
+    return { base64: 'AAAAGGZ0eXBpc29tAAAAAA==', mimeType: 'video/mp4', sizeBytes: 16 };
   },
 }));
 

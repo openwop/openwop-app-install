@@ -42,7 +42,7 @@ export function registerJobSearchAgentTools(): void {
     // whole vertical. ADR 0542 D3 screens the worst of it out at ingest, but
     // screening is a filter and fencing is the boundary; treating this as
     // trusted because "we stored it" would confuse provenance with safety.
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'outside',
     effect: 'read',
     def: {
       name: JOB_SEARCH_LISTINGS_TOOL_ID,
@@ -94,7 +94,7 @@ export function registerJobSearchAgentTools(): void {
   registerFeatureAgentTool({
     // UNTRUSTED for the same reason: a deal title is built from a posting's
     // title and company, so board-authored text rides through the CRM record.
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     // ADR 0784: read. the first call's lazy pipeline bootstrap is an empty container, not a user-visible change.
     effect: 'read',
     def: {

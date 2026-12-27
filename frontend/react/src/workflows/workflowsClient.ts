@@ -45,9 +45,14 @@ export interface WorkflowSummaryDTO {
 
 /** The caller's owned workflows (scoped + IDOR-safe on the backend). Throws on
  *  a non-OK response; callers add their own fallback where needed. */
-export async function listWorkflowSummaries(opts: { includeArchived?: boolean } = {}): Promise<WorkflowSummaryDTO[]> {
-  const qs = opts.includeArchived ? '?includeArchived=true' : '';
-  const res = await fetch(`${config.baseUrl}/host/openwop-app/workflows${qs}`, fetchOpts({ headers: authedHeaders() }));
+export async function listWorkflowSummaries(opts: { includeArchived?: boolean; includeManaged?: boolean } = {}): Promise<WorkflowSummaryDTO[]> {
+  // `includeManaged` adds the workflows the host runs for a sync or a rebuild. Only a
+  // name lookup asks for them: nobody can edit one, so no picker offers it.
+  const params = new URLSearchParams();
+  if (opts.includeArchived) params.set('includeArchived', 'true');
+  if (opts.includeManaged) params.set('includeManaged', 'true');
+  const qs = params.toString(); // not `.size`: Safari before 17 has no such property
+  const res = await fetch(`${config.baseUrl}/host/openwop-app/workflows${qs ? `?${qs}` : ''}`, fetchOpts({ headers: authedHeaders() }));
   // ADR 0434 — MUST be the typed `SyncFailureError`, not a plain Error: callers
   // distinguish "server refused" from "offline" via `isOfflineError`, and a
   // plain Error reads as offline, which is what let a 401/429 silently render

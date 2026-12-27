@@ -27,9 +27,9 @@ import { openStorage } from '../src/storage/index.js';
 import { DurableCollection, initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { __clearToggleStore, getEffectiveConfig, saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
-import { __resetInsightsSuiteStore, applyConfig, getConfig } from '../src/features/insights-suite/insightsSuiteService.js';
+import { __resetInsightsSuiteStore, applyConfig, eraseInsightsSuiteSubject, getConfig } from '../src/features/insights-suite/insightsSuiteService.js';
 import { configPrincipalSpellings } from '../src/features/insights-suite/routes.js';
-import { getJob, listJobs, registerJob, resetScheduling, setJobEnabled } from '../src/host/schedulingService.js';
+import { deleteJob, getJob, listJobs, registerJob, resetScheduling, setJobEnabled, updateJob } from '../src/host/schedulingService.js';
 import type { Request } from 'express';
 
 let BASE: string;
@@ -174,6 +174,119 @@ describe('D5 — a save leaves exactly the intended rows', () => {
     expect((await getJob(`${WEEKLY}${me}`))?.enabled).toBe(false);
     const view = (await (await fetch(URL_(), { headers: H })).json()) as { scheduleArmed: boolean };
     expect(view.scheduleArmed).toBe(false);
+  });
+
+  it('a weekly run stopped in Schedules stays stopped through a save, until it is resumed or moved', async () => {
+    const id = `${WEEKLY}${me}`;
+    const resume = () => fetch(URL_().replace(/config$/, 'schedule/resume'), { method: 'POST', headers: H });
+    const enabled = async (jobId = id) => (await getJob(jobId))?.enabled;
+    expect((await resume()).status, 'nothing to resume yet').toBe(409);
+    await put(ARMED);
+    await setJobEnabled(id, false);
+    expect((await put({ ...ARMED, businessUnit: 'TX' })).status).toBe(200);
+    expect(await enabled(), 'saving the business unit restarted a paused run').toBe(false);
+    expect((await resume()).status).toBe(200);
+    expect(await enabled()).toBe(true);
+    // Deleted there instead: a save leaves it off, and Resume makes it again.
+    await deleteJob(id);
+    await put({ ...ARMED, businessUnit: 'CA' });
+    expect(await enabled(), 'saving restarted a deleted run').toBe(false);
+    expect((await resume()).status).toBe(200);
+    expect(await enabled()).toBe(true);
+    // A new time is a new schedule.
+    await setJobEnabled(id, false);
+    await put({ ...ARMED, scheduleCron: '0 9 * * 3' });
+    expect(await enabled()).toBe(true);
+  });
+
+  it('Resume writes the job only: a save or an erasure that lands meanwhile stands', async () => {
+    const id = `${WEEKLY}${me}`;
+    const resumeDuring = async (meanwhile: () => Promise<unknown>) => {
+      await put(ARMED);
+      await setJobEnabled(id, false);
+      // Hook the read, not the swap: the scheduler wraps `jobs.compareAndSwap` on the
+      // instance (ADR 0803), so a prototype spy on the swap never sees the call.
+      const real = DurableCollection.prototype.get;
+      const spy = vi.spyOn(DurableCollection.prototype, 'get').mockImplementation(async function (this: DurableCollection<unknown>, key: string) {
+        const row = await real.call(this, key);
+        if (key === id && row !== null) { spy.mockRestore(); await meanwhile(); }
+        return row;
+      });
+      try {
+        const res = await fetch(URL_().replace(/config$/, 'schedule/resume'), { method: 'POST', headers: H });
+        expect(res.status).toBe(409);
+        expect(((await res.json()) as ErrBody).details?.reason).toBe('changed');
+      } finally { spy.mockRestore(); }
+    };
+    await resumeDuring(() => put({ ...ARMED, businessUnit: 'TX' }));
+    expect((await getConfig('default'))?.businessUnit, 'Resume undid the save').toBe('TX');
+    expect(await getJob(id), 'the job no longer matches what is saved').toMatchObject({ enabled: false, inputs: { businessUnit: 'TX' } });
+    await resumeDuring(() => put({ ...ARMED, scheduleCron: '0 9 * * 3' }));
+    expect(await getJob(id)).toMatchObject({ enabled: true, cronExpr: '0 9 * * 3' });
+    await resumeDuring(() => eraseInsightsSuiteSubject('default', me));
+    expect(await getConfig('default'), 'Resume brought an erased person\'s settings back').toBeNull();
+    expect(await weeklyJobs()).toEqual([]);
+  });
+
+  it.each([
+    ['time', { scheduleCron: '0 9 * * 3' }, { cronExpr: '0 9 * * 3' }],
+    ['time zone', { scheduleTimezone: 'Europe/Paris' }, { timezone: 'Europe/Paris' }],
+    ['business unit', { businessUnit: 'TX' }, { inputs: { businessUnit: 'TX' } }],
+  ])('a Resume inside a save does not leave the old %s on the job', async (_what, change, expected) => {
+    const id = `${WEEKLY}${me}`;
+    await put(ARMED);
+    await setJobEnabled(id, false);
+    const real = DurableCollection.prototype.put;
+    const spy = vi.spyOn(DurableCollection.prototype, 'put').mockImplementation(async function (this: DurableCollection<unknown>, row: unknown) {
+      if (typeof (row as { principalUserId?: unknown }).principalUserId === 'string') {
+        spy.mockRestore();
+        expect((await fetch(URL_().replace(/config$/, 'schedule/resume'), { method: 'POST', headers: H })).status).toBe(200);
+      }
+      return real.call(this, row);
+    });
+    try { expect((await put({ ...ARMED, ...change })).status).toBe(200); } finally { spy.mockRestore(); }
+    expect(await getJob(id)).toMatchObject({ enabled: true, ...expected });
+  });
+
+  it.each([
+    ['pause', (id: string) => updateJob(id, { enabled: false, pausedBy: 'person' }), { enabled: false, pausedBy: 'person', cronExpr: '0 9 * * 3' }],
+    ['delete', (id: string) => deleteJob(id), null],
+  ] as const)('a %s that lands while a save corrects the job stands', async (_what, stop, expected) => {
+    const id = `${WEEKLY}${me}`;
+    await put(ARMED);
+    const { put: realPut, get: realGet } = DurableCollection.prototype;
+    let swap: { mockRestore: () => void } | undefined;
+    const spy = vi.spyOn(DurableCollection.prototype, 'put').mockImplementation(async function (this: DurableCollection<unknown>, row: unknown) {
+      if (typeof (row as { principalUserId?: unknown }).principalUserId === 'string') {
+        spy.mockRestore();
+        // The Resume puts the old time back, so the save has something to correct.
+        expect((await fetch(URL_().replace(/config$/, 'schedule/resume'), { method: 'POST', headers: H })).status).toBe(200);
+        // The save's correction reads the job, then swaps; the stop lands between.
+        const s = vi.spyOn(DurableCollection.prototype, 'get').mockImplementation(async function (this: DurableCollection<unknown>, key: string) {
+          const row = await realGet.call(this, key);
+          if (key === id && row !== null) { s.mockRestore(); await stop(id); swap = undefined; }
+          return row;
+        });
+        swap = s;
+      }
+      return realPut.call(this, row);
+    });
+    try {
+      expect((await put({ ...ARMED, scheduleCron: '0 9 * * 3' })).status).toBe(200);
+      expect(swap, 'the save corrected nothing, so the window was never entered').toBeUndefined();
+    } finally { spy.mockRestore(); swap?.mockRestore(); }
+    const job = await getJob(id);
+    if (expected === null) expect(job).toBeNull(); else expect(job).toMatchObject(expected);
+  });
+
+  it('taking over a paused weekly run keeps it paused, and only its own person resumes it', async () => {
+    await applyConfig({ tenantId: 'default', principalUserId: 'u-other', ...ARMED, updatedAt: '2026-11-01T00:00:00.000Z' });
+    await setJobEnabled(`${WEEKLY}u-other`, false);
+    const res = await fetch(URL_().replace(/config$/, 'schedule/resume'), { method: 'POST', headers: H });
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as ErrBody).details?.reason).toBe('principal_conflict');
+    expect((await put({ ...ARMED, takeOver: true })).status).toBe(200);
+    expect((await weeklyJobs()).map((j) => [j.jobId, j.enabled])).toEqual([[`${WEEKLY}${me}`, false]]);
   });
 
   it('removes a stray insights-weekly job for this tenant, whatever its principal', async () => {

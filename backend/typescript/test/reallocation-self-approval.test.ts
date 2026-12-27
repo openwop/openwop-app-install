@@ -65,6 +65,7 @@ import type { HostAdapterSuite } from '../src/host/index.js';
 import type {
   AdsAdapter, DispatchLedgerRow, GetCampaignBudgetArgs, GetCampaignBudgetResult, UpdateBudgetArgs, UpdateBudgetResult,
 } from '../src/host/adsAdapter.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 /** A fake ad platform behind the real adapter: per-campaign daily budgets; the dispatch ledger per tenant. */
 const fake = vi.hoisted(() => ({
@@ -131,10 +132,10 @@ async function post<T = Record<string, unknown>>(cookie: string, path: string, b
   return { status: res.status, body: (text ? JSON.parse(text) : undefined) as T };
 }
 const decide = (tenantId: string, approvalId: string, decidedBy: string, humanSession = false) =>
-  claimApproval({ storage, hostSuite }, { tenantId, decidedBy, ...(humanSession ? { decidedByHumanSession: true } : {}) }, approvalId);
+  claimApproval({ storage, hostSuite }, { tenantId, decider: actor(decidedBy), ...(humanSession ? { decidedByHumanSession: true } : {}) }, approvalId);
 const reject = (tenantId: string, approvalId: string, decidedBy: string, humanSession = false, wildcardOperator = false) =>
   rejectApproval({ storage, hostSuite }, {
-    tenantId, decidedBy,
+    tenantId, decider: actor(decidedBy),
     ...(humanSession ? { decidedByHumanSession: true } : {}),
     ...(wildcardOperator ? { decidedByWildcardOperator: true } : {}),
   }, approvalId);

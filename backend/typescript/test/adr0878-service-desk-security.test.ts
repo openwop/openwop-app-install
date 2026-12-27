@@ -44,6 +44,8 @@ import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { createTicket, getTicket, eraseSubjectTickets, listTickets } from '../src/features/service-desk/tickets.js';
+import { actor } from './helpers/deciderIdentity.js';
+import { registerContactLinkCheck } from '../src/host/contactLinkCheck.js';
 
 let BASE: string;
 let server: http.Server;
@@ -112,6 +114,32 @@ async function twoOrgTenant(): Promise<{ tenantId: string; owner: Client; mallor
 }
 
 describe('ADR 0878 — service desk security floor', () => {
+  it('a ticket names only a contact the caller can see, in the ticket\'s own client (ADR 1256 D2)', async () => {
+    const { createContact } = await import('../src/features/crm/contactsService.js');
+    const { tenantId, owner, alice, orgA, orgB } = await twoOrgTenant();
+    const a = (await createContact({ tenantId, orgId: orgA, name: 'Ann' })).contactId;
+    const b = (await createContact({ tenantId, orgId: orgB, name: 'Bob' })).contactId;
+    const none = (await createContact({ tenantId, name: 'Nia' })).contactId;
+    const elsewhere = (await createContact({ tenantId: `org:sd2-other-${n++}`, name: 'Eve' })).contactId;
+    const file = async (who: Client, contactId: string): Promise<unknown[]> => {
+      const r = await who.post(sd(orgA, '/tickets'), { subject: `T ${n++}`, contactId });
+      return r.status === 201 ? [201, (r.body!.ticket as { contactId?: string }).contactId] : [r.status, r.body!.error, r.body!.message];
+    };
+    const missing = [404, 'not_found', 'Contact not found.'];
+    for (const id of ['crm:does-not-exist', elsewhere, b, none]) expect(await file(alice, id)).toEqual(missing);
+    for (const id of [elsewhere, b]) expect(await file(owner, id), 'an admin').toEqual(missing);
+    expect(await file(alice, a)).toEqual([201, a]);
+    expect(await file(owner, none), 'an admin, not assigned').toEqual([201, none]);
+    expect((await listTickets(tenantId, orgA)).map((t) => t.contactId).sort(), 'a refusal files nothing').toEqual([a, none].sort());
+    expect((await alice.post(sd(orgA, '/tickets'), { subject: 'No contact' })).status).toBe(201);
+    // A build without the CRM: no contact can be named, and a ticket without one is still filed.
+    const crm = registerContactLinkCheck(null);
+    try {
+      expect(await file(alice, a), 'no CRM').toEqual(missing);
+      expect((await alice.post(sd(orgA, '/tickets'), { subject: 'No CRM' })).status).toBe(201);
+    } finally { registerContactLinkCheck(crm); }
+  });
+
   it('SD2-S1: the node surface refuses a ticket in an org the run\'s person is not in', async () => {
     const { tenantId, aliceId, orgB } = await twoOrgTenant();
     const { ticket } = await createTicket({ tenantId, orgId: orgB, subject: 'Org B secret', channel: 'manual', externalKey: 's1', createdBy: 'system',
@@ -211,7 +239,7 @@ describe('ADR 0878 — service desk security floor', () => {
     const { mayViewApproval } = await import('../src/host/approvalAudience.js');
     const approval = (await getApproval(action.approvalId!))!;
     expect(await mayViewApproval(tenantId, aliceId, approval)).toBe(false);
-    await expect(assertApprovalEligibility(tenantId, aliceId, approval)).rejects.toMatchObject({ code: 'forbidden_scope' });
+    await expect(assertApprovalEligibility(tenantId, actor(aliceId), approval)).rejects.toMatchObject({ code: 'forbidden_scope' });
     // The assistant's OWN decide route never reaches eligibility (pre-code review
     // Blocker 1) — it must refuse too, for a reject as much as an approve, and its
     // list must not show the draft.

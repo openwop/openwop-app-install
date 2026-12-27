@@ -89,7 +89,6 @@ test/dispatch-per-item-input-executor.test.ts              # observed warm: Type
 test/effect-seam-fire-absent-without-seams.test.ts         # observed warm: AssertionError: the node must not exist on a normal boot: expected true to be false // Object.is equality
 test/email-erasure.test.ts                                 # observed warm: AssertionError: expected { Object (tenantId, campaignId, ...) } to be null
 test/email-preference-widening.test.ts                     # observed warm: AssertionError: expected 409 to be 404 // Object.is equality
-test/host-event-v2-spelling.test.ts                        # observed warm: AssertionError: {"error":"workflow_not_found","message":"Workflow not found: adr0977-door-other-tool","details":{"workflowId":"adr0977-door-
 test/issue5764-run-default-byok-key.test.ts                # observed warm: AssertionError: No AI provider is configured for this call. A workflow node must set `provider` (and `model`) in its config — chain packs su
 test/job-search-answer-bank.test.ts                        # observed warm: AssertionError: expected [ 'recordingEraser', …(425) ] to include 'eraseSubjectAnswers'
 test/kb-enrichment.test.ts                                 # observed warm: AssertionError: expected 'provider' to be 'lexical-only' // Object.is equality
@@ -155,3 +154,21 @@ test/adr1227-business-export-coverage.test.ts              # inventory over the 
 test/adr1170-exporters-batch13a.test.ts                    # empties the import-time registry: __resetSubjectExporters() (polluted batch8, batch11, cat11-subject-erasure, adr1169-cat9-cat10-erasure warm)
 test/hostext-tenant-index-adoption.test.ts                 # empties the import-time registry: __resetTenantIndexAdoptionRegistry() (polluted kanban-card-index-adoption warm)
 test/adr1099-p2-audience.test.ts                           # empties the import-time registry: __resetGrantAudiencesForTests() (polluted adr1099-p1-project-grant warm)
+# 2026-12-22 (merge train for #7274, #7271, #7270): red warm in the full lane.
+test/seed-workflows-cold-boot.test.ts                      # observed warm: the cold re-seed rewrote the durable definition (different node ids). Polluter not traced
+# 2026-12-23 (KickTodo #201 follow-up: shuffled warm sweep, seed 7491, at 458585cc22 plus this
+# branch). Red warm, green alone both cold and warm. Polluters not traced: an ordered run of
+# every likely polluter before each victim stayed green.
+test/core-shrink-s6-well-known-snapshot.test.ts            # byte-compares the whole advert; an earlier file left a pack-registered artifact type (canvas.document, registrationSource "pack") in the registry. #7452 said to put this line back if it reddened warm for another reason
+test/production-profile.test.ts                            # observed warm: its D5 boot ran under OPENWOP_DEPLOY_POSTURE=auth and refused the in-memory surfaces; none of the 21 files that set that posture reproduces it
+test/monetization-g4-share-mint.test.ts                    # observed warm: a freshly logged-in member answered 401 account_erased; none of the 13 files that touch the session authority reproduces it
+# 2026-12-23: polluters, not victims. Both register probe tools in host/clientProjectTools.ts, which
+# has no unregister. After adr1099-p3-propose, adr1099-p2-collab-turn was offered four tools where it
+# expects two. A worker-start restore would lose the real client message tool:
+# registerProjectClientThread latches per process, so a later boot does not register it again.
+test/adr1099-p3-propose.test.ts                            # leaves answer-probe and lead-only-probe
+test/adr1099-p2-collab-turn.test.ts                        # leaves probe and its comment probe
+# 2026-12-24 (KickTodo #201 train 201f, warm full lane): red warm, green alone at the same tree.
+test/adr1056-footer-cta.test.ts                            # observed warm: the published page was missing from the public host-site pages list (nav undefined). Polluter not traced
+# 2026-12-25 (KickTodo #201 train 201m, warm full lane): red warm, green alone at the same tree.
+test/adr1062-site-chrome.test.ts                           # observed warm: the published page's featured card was missing from the public host-site pages list (featured undefined), the same symptom as adr1056-footer-cta. Polluter not traced; a published-list cache reset did not reproduce it

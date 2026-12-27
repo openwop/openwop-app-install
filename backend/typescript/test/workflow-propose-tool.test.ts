@@ -62,6 +62,7 @@ import type { WorkflowDefinition } from '../src/executor/types.js';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { actor } from './helpers/deciderIdentity.js';
 
 const TENANT = 'org:propose-test';
 let storage: Storage;
@@ -113,7 +114,7 @@ async function propose(extra: Record<string, unknown> = {}): Promise<{ workflowI
   return { workflowId, approvalId: body.approvalId as string };
 }
 
-const ctx = { tenantId: TENANT, decidedBy: 'user:reviewer' };
+const ctx = { tenantId: TENANT, decider: actor('user:reviewer') };
 
 /** Wait until the dispatched run reaches a terminal state (bounded). */
 async function waitForRun(runId: string): Promise<string> {
@@ -232,7 +233,7 @@ describe('workflows.propose (ADR 0473 Phase 1)', () => {
     const { approvalId } = await propose();
     const results = await Promise.allSettled([
       claimApproval(deps, ctx, approvalId),
-      claimApproval(deps, { ...ctx, decidedBy: 'user:other' }, approvalId),
+      claimApproval(deps, { ...ctx, decider: actor('user:other') }, approvalId),
     ]);
     const wins = results.filter((r) => r.status === 'fulfilled' && (r.value as { status: string }).status === 'approved');
     const losses = results.filter((r) => r.status === 'rejected');
@@ -288,7 +289,7 @@ describe('workflows.propose (ADR 0473 Phase 1)', () => {
   it('approve without an attributed decider is refused (F4)', async () => {
     const { workflowId, approvalId } = await propose();
     // `forbidden` is also thrown by the quorum/eligibility checks: pin THIS refusal's message.
-    await expect(claimApproval(deps, { tenantId: TENANT }, approvalId))
+    await expect(claimApproval(deps, { tenantId: TENANT, decider: undefined }, approvalId))
       .rejects.toMatchObject({ code: 'forbidden', message: 'An attributed decider is required to approve a composed workflow.' });
     expect((await getApproval(approvalId))?.status).toBe('pending');
     expect(await storage.hasRunForWorkflow(workflowId)).toBe(false);

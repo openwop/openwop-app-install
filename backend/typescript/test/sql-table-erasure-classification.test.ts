@@ -15,6 +15,9 @@
  *  - ERASED        — a registered, manifest-listed `SubjectEraser` deletes its
  *                    subject rows; each storage method named is pinned to a
  *                    `DELETE FROM <table>` in BOTH adapters.
+ *  - REATTRIBUTED  — the row belongs to the workspace and one column names a person:
+ *                    a manifest-listed eraser replaces that column. Pinned: its storage
+ *                    method UPDATEs the column in BOTH adapters.
  *  - TORN_DOWN     — no subject data beyond the tenant; tenant teardown is its
  *                    delete path. Pinned: it has a `tenant_id` column (so the ADR
  *                    0284 introspection reaches it). First entry:
@@ -61,14 +64,29 @@ const ERASED = new Map<string, Erased>([
     methods: ['deleteDeliveryLogForConversation', 'deleteDeliveryLogForRelay', 'pruneDeliveryLog'],
     why: 'conversation_id is the contact a relay talked to: erased on an exact match (and the device owner\'s rows via eraseRelayOwnerSubject); aged out at 7 days; deleted on revoke',
   }],
+  // ADR 1186 D7 / ANA-7a. Moved from TORN_DOWN: the subject eraser deletes the
+  // tenant's rows whose subject_ref is one of the key's prefixed forms. The
+  // exported Parquet files are ANA-7b (ADR 1192 D8).
+  ['analytics_event_outbox', {
+    eraser: 'eraseAnalyticsOutboxSubject',
+    methods: ['deleteAnalyticsOutboxForSubject'],
+    why: 'subject_ref names what an event is about (run:, visitor:, contact:, user:); erased on an exact match of the key\'s prefixed forms; tenant teardown deletes the rest',
+  }],
+]);
+
+const REATTRIBUTED = new Map<string, Erased & { column: string }>([
+  ['webhooks', {
+    eraser: 'eraseOperatorAttributionSubject',
+    methods: ['setWebhookCreator'],
+    column: 'created_by',
+    why: 'ADR 0755: the workspace keeps the integration when the person who registered it is erased; created_by becomes [erased]. The rest of the row is the address, the events and the sealed secret',
+  }],
 ]);
 
 const TORN_DOWN = new Map<string, string>([
-  // ADR 1186 (WS14 ANA-2). Only run events write it today: `subject_ref` is
-  // `run:<id>` and `properties` never carries the event payload, so a row holds
-  // no person-subject data beyond its tenant. ANA-7 moves it to ERASED (an
-  // eraser on `subject_ref`) BEFORE any visitor- or contact-keyed stream writes it.
-  ['analytics_event_outbox', 'run-event rows only (subject_ref = run:<id>, no payload); tenant teardown deletes it via tenant_id introspection; ANA-7 adds the subject eraser before a person-keyed stream writes it'],
+  // ADR 1219 D3. The bytes of a media asset; the asset's row in `media:bytes` names it,
+  // and every delete of that row goes through `removeMediaEntry`, which deletes the bytes too.
+  ['media_bytes', 'a media asset\'s bytes, keyed (tenant_id, token); deleted with its media:bytes row; tenant teardown deletes it via tenant_id introspection'],
 ]);
 
 const EXEMPT = new Map<string, string>([
@@ -88,11 +106,12 @@ const UNCLASSIFIED_PRE_EXISTING = new Set([
   'managed_provider_usage', 'media_provider_usage', 'messaging_allowlist', 'messaging_connectors',
   'messaging_identities', 'messaging_pairings', 'messaging_policies', 'messaging_routing_rules', 'messaging_sessions',
   'messaging_turns', 'notifications', 'push_subscriptions', 'relay_devices', 'relay_outbound', 'run_budget', 'runs',
-  'user_agents', 'user_agents_v2', 'webhook_deliveries', 'webhooks', 'workflows', 'workspace_files',
+  'user_agents', 'user_agents_v2', 'webhook_deliveries', 'workflows', 'workspace_files',
 ]);
 /** Measured 2026-11-04 (40). Lower it when an entry is classified; never raise it.
- *  39 since ADR 1008 dropped `envelope_correlations` on both backends. */
-const UNCLASSIFIED_CEILING = 39;
+ *  39 since ADR 1008 dropped `envelope_correlations` on both backends; 38 since ADR 0755
+ *  classified `webhooks`. */
+const UNCLASSIFIED_CEILING = 38;
 
 const CREATE_RE = /CREATE TABLE (?:IF NOT EXISTS )?([a-z_0-9]+)/gi;
 /** A table whose LAST statement in the source is a DROP is gone for good (ADR 1008:
@@ -121,7 +140,7 @@ function methodBody(src: string, name: string): string {
 describe('SQL tables are classified for subject erasure (RELAY-LOG-RETENTION-1)', () => {
   // Arrays, not `.keys()` iterators: an iterator is spent by the first case that reads it.
   const lists: Array<[string, readonly string[]]> = [
-    ['ERASED', [...ERASED.keys()]], ['TORN_DOWN', [...TORN_DOWN.keys()]], ['EXEMPT', [...EXEMPT.keys()]],
+    ['ERASED', [...ERASED.keys()]], ['REATTRIBUTED', [...REATTRIBUTED.keys()]], ['TORN_DOWN', [...TORN_DOWN.keys()]], ['EXEMPT', [...EXEMPT.keys()]],
     ['UNCLASSIFIED_PRE_EXISTING', [...UNCLASSIFIED_PRE_EXISTING]],
   ];
 
@@ -163,11 +182,24 @@ describe('SQL tables are classified for subject erasure (RELAY-LOG-RETENTION-1)'
     expect(broken).toEqual([]);
   });
 
-  it('a TORN_DOWN or ERASED table has a tenant_id column, so tenant teardown reaches it', () => {
+  it('a REATTRIBUTED table names a manifest-listed eraser and storage methods that update its column in both backends', () => {
+    const broken: string[] = [];
+    for (const [table, e] of REATTRIBUTED) {
+      if (!EXPECTED_SUBJECT_ERASERS.has(e.eraser)) broken.push(`${table}: ${e.eraser} is not in EXPECTED_SUBJECT_ERASERS`);
+      for (const m of e.methods) {
+        for (const [backend, src] of Object.entries(ADAPTERS)) {
+          if (!methodBody(src, m).includes(`UPDATE ${table} SET ${e.column} =`)) broken.push(`${table}: ${backend} ${m} does not UPDATE ${table}.${e.column}`);
+        }
+      }
+    }
+    expect(broken).toEqual([]);
+  });
+
+  it('a TORN_DOWN, ERASED or REATTRIBUTED table has a tenant_id column, so tenant teardown reaches it', () => {
     const db = new Database(':memory:');
     applyMigrations(db);
     const cols = (t: string): string[] => (db.prepare(`SELECT name FROM pragma_table_info(?)`).all(t) as Array<{ name: string }>).map((r) => r.name);
-    const missing = [...TORN_DOWN.keys(), ...ERASED.keys()].filter((t) => !cols(t).includes('tenant_id'));
+    const missing = [...TORN_DOWN.keys(), ...ERASED.keys(), ...REATTRIBUTED.keys()].filter((t) => !cols(t).includes('tenant_id'));
     expect(missing).toEqual([]);
   });
 });

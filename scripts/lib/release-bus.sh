@@ -1,7 +1,9 @@
 # release-bus.sh — shell side of the cross-machine release bus (ADR 0991).
 # Source it; every function is ADVISORY and returns 0 whatever happens, so a
-# caller under `set -euo pipefail` can never be changed by it. Output goes to
-# stderr, so a caller's stdout stays its own.
+# caller under `set -euo pipefail` can never be changed by it, with ONE
+# exception: release_bus_acquire_hold returns 75 when OPENWOP_DEPLOY_UNATTENDED=1
+# and the same-target queue refused the run (see below). Output goes to stderr,
+# so a caller's stdout stays its own.
 #
 #   release_bus <command> [args…]          run scripts/lib/release-bus.mjs
 #   release_bus_hold <id> <kind> [args…]   claim, renew it while we run (heartbeat), and
@@ -52,6 +54,9 @@ release_bus_targets() {
 release_bus_hold() { _release_bus_hold claim "$@"; }
 # release_bus_acquire_hold: the same, but it may WAIT (bounded, fail-open) for a
 # live lease on one of its --targets. See release-bus.mjs `acquire`.
+# The ONE non-zero return in this file: with OPENWOP_DEPLOY_UNATTENDED=1 an acquire
+# that could not check the queue, or gave up waiting, returns 75 and the caller
+# must not deploy. Anything else (a hand deploy, a bus turned off) returns 0.
 release_bus_acquire_hold() { _release_bus_hold acquire "$@"; }
 
 _release_bus_hold() {
@@ -67,7 +72,14 @@ _release_bus_hold() {
   if [ -n "$prev" ]; then eval "_RELEASE_BUS_PREV_EXIT=$prev"; else _RELEASE_BUS_PREV_EXIT=""; fi
   # shellcheck disable=SC2064 # expand the previous trap now; it is fixed text
   trap "_release_bus_rc=\$?; ${_RELEASE_BUS_PREV_EXIT:+$_RELEASE_BUS_PREV_EXIT; }_release_bus_on_exit \"\$_release_bus_rc\"" EXIT
-  release_bus "$verb" --id "$_RELEASE_BUS_ID" --kind "$kind" "$@"
+  if [ "$verb" = acquire ] && [ "${OPENWOP_DEPLOY_UNATTENDED:-}" = 1 ] \
+     && [ "${OPENWOP_RELEASE_BUS:-on}" != off ] && command -v node >/dev/null 2>&1; then
+    local rc=0
+    node "$_RELEASE_BUS_MJS" "$verb" --id "$_RELEASE_BUS_ID" --kind "$kind" "$@" >&2 2>&1 || rc=$?
+    [ "$rc" -eq 75 ] && return 75   # refused: no heartbeat, the EXIT hook takes our entry off
+  else
+    release_bus "$verb" --id "$_RELEASE_BUS_ID" --kind "$kind" "$@"
+  fi
   _release_bus_heartbeat
 }
 

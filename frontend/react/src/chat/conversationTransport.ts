@@ -29,6 +29,7 @@ import {
 } from './conversationClient.js';
 import type { ContentPart } from './types.js';
 import type { WorkflowRunState } from './types.js';
+import { modelIdList } from '../client/classifyHttpError.js';
 
 /** The synthesized host workflow holding a single `core.conversationGate`. */
 export const CONVERSATION_WORKFLOW_ID = 'openwop-app.conversation';
@@ -248,6 +249,32 @@ export interface ConversationFetch {
   lastSeq: number;
 }
 
+type RunEventDocs = Awaited<ReturnType<typeof pollEvents>>['events'];
+
+/** The route's own ceiling: a log of 10,000 events is 10 reads, not 100. */
+const EVENTS_PER_READ = 1000;
+
+/**
+ * Every event after `sinceSeq`, to the end of the log. The events route returns a limited
+ * number a read; stopping at the first page left the cursor short of the end, so an older
+ * failure past it was taken as the answer to the next message. Stops when a page brings
+ * nothing newer. Pass `events` to keep the pages already read when a later one fails.
+ */
+export async function readRunEvents(runId: string, sinceSeq: number, lifetime?: ConversationLifetime, events: Array<RunEventDocs[number]> = []): Promise<{ events: RunEventDocs; lastSeq: number }> {
+  let lastSeq = sinceSeq;
+  for (;;) {
+    checkLifetime(lifetime);
+    const page = await pollEvents(runId, lastSeq, EVENTS_PER_READ);
+    checkLifetime(lifetime);
+    const before = lastSeq;
+    for (const e of page.events) {
+      events.push(e);
+      if (typeof e.sequence === 'number' && e.sequence > lastSeq) lastSeq = e.sequence;
+    }
+    if (lastSeq === before || !(lastSeq < page.lastSequence)) return { events, lastSeq };
+  }
+}
+
 /**
  * Fetch conversation turns from the run's event log, tailing from `sinceSeq`
  * (ADR 0067 §Phase 4). Uses the UNGATED core event-poll (`GET /v1/runs/{id}/events`),
@@ -256,14 +283,9 @@ export interface ConversationFetch {
  * returned turns into its accumulated thread.
  */
 export async function fetchTurns(runId: string, sinceSeq = 0, lifetime?: ConversationLifetime): Promise<ConversationFetch> {
-  checkLifetime(lifetime);
-  const polled = await pollEvents(runId, sinceSeq);
-  checkLifetime(lifetime);
-  let lastSeq = sinceSeq;
-  const events = polled.events.map((e) => {
-    if (typeof e.sequence === 'number' && e.sequence > lastSeq) lastSeq = e.sequence;
-    return toRunEvent({ type: e.type, payload: e.payload });
-  });
+  const read = await readRunEvents(runId, sinceSeq, lifetime);
+  const { lastSeq } = read;
+  const events = read.events.map((e) => toRunEvent({ type: e.type, payload: e.payload }));
   const clarification = clarificationStateFromEvents(events);
   return { turns: reconstructConversation(events), lastSeq, ...(clarification.asks.length || clarification.answered.length || clarification.held?.length || clarification.settled?.length ? { clarification } : {}) };
 }
@@ -526,14 +548,37 @@ export function recallUsedFromEvent(
   return typeof ev.sequence === 'number' && ev.sequence > startSeq;
 }
 
+/** What the provider's own answer said served this reply. */
+export interface ServedModelReport { requested: string; reported: string }
+
+/**
+ * The model the provider REPORTED for this exchange's reply, from the host event
+ * `openwop-app.conversation.model-served`. A provider can answer a request for a
+ * deprecated model with a newer one, and only its answer says so. Null when it named
+ * none, and for replayed or malformed events.
+ */
+export function modelServedFromEvent(
+  ev: { type?: string; sequence?: number; payload?: unknown },
+  startSeq: number,
+): ServedModelReport | null {
+  if (ev.type !== 'openwop-app.conversation.model-served') return null;
+  if (typeof ev.sequence !== 'number' || ev.sequence <= startSeq) return null;
+  const p = ev.payload as { model?: unknown; servedModel?: unknown } | undefined;
+  return typeof p?.model === 'string' && p.model && typeof p.servedModel === 'string' && p.servedModel
+    ? { requested: p.model, reported: p.servedModel }
+    : null;
+}
+
 /** The async-exchange error payload (best-effort fields off `openwop-app.ai.message-error`). */
-export function exchangeErrorPayload(ev: { payload?: unknown }): { code?: string; message?: string; reason?: string } {
-  const p = ev.payload as { code?: unknown; message?: unknown; reason?: unknown } | undefined;
+export function exchangeErrorPayload(ev: { payload?: unknown }): { code?: string; message?: string; reason?: string; modelsCalled?: string[] } {
+  const p = ev.payload as { code?: unknown; message?: unknown; reason?: unknown; modelsCalled?: unknown } | undefined;
+  const modelsCalled = modelIdList(p?.modelsCalled);
   return {
     ...(typeof p?.code === 'string' ? { code: p.code } : {}),
     ...(typeof p?.message === 'string' ? { message: p.message } : {}),
     // ADR 1238 — the machine cause (e.g. `turn_deadline_exceeded`) the card keys on.
     ...(typeof p?.reason === 'string' && p.reason ? { reason: p.reason } : {}),
+    ...(modelsCalled ? { modelsCalled } : {}),
   };
 }
 

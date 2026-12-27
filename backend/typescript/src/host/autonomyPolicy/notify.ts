@@ -23,6 +23,7 @@ import { getNotificationEmitter } from '../../notifications/emitter.js';
 import { resolveNotificationRecipients } from '../approverResolution.js';
 import { currentEffectContext } from '../runEffectContext.js';
 import { registerJob } from '../schedulingService.js';
+import { registerScheduledJobFireGate } from '../scheduledJobFireGates.js';
 import { createLogger } from '../../observability/logger.js';
 import type { ActionClass, NotifySpec } from './types.js';
 
@@ -33,7 +34,18 @@ export const AUTONOMY_DIGEST_TYPE = 'campaign.autonomy.digest';
 /** The digest chain (a chain pack, chain-backed same-id) and its per-tenant job. */
 export const DIGEST_CHAIN_ID = 'campaign-autonomy.daily-digest';
 export const DIGEST_CRON = '0 8 * * *';
-export const digestJobId = (tenantId: string): string => `autonomy-digest:${tenantId}`;
+const DIGEST_JOB_PREFIX = 'autonomy-digest:';
+export const digestJobId = (tenantId: string): string => `${DIGEST_JOB_PREFIX}${tenantId}`;
+
+// The digest job's ids are the host's to mint. Its fire-time check is the job's
+// `featureId`, so the gate lets every fire through.
+registerScheduledJobFireGate('autonomy-digest', {
+  owns: (job) => job.jobId.startsWith(DIGEST_JOB_PREFIX),
+  gate: async () => null,
+  refusal: 'dispatch-error',
+  reservedJobIdPrefix: DIGEST_JOB_PREFIX,
+  managedBy: { id: 'autonomy-digest', message: 'This schedule sends the daily campaign digest. Change it in the campaign autonomy policy.' },
+});
 
 interface DigestItem {
   key: string;
@@ -146,7 +158,7 @@ export async function deliverAutonomyDigest(tenantId: string, now = new Date()):
 export async function ensureDigestJob(tenantId: string): Promise<void> {
   const r = await registerJob({
     jobId: digestJobId(tenantId), tenantId, cronExpr: DIGEST_CRON, workflowId: DIGEST_CHAIN_ID,
-    featureId: 'campaign-orchestration', enabled: true,
+    featureId: 'campaign-orchestration', enabled: true, keepPause: true,
   });
   if (!r.ok) log.warn('autonomy_digest_job_register_failed', { tenantId, error: r.error.code });
 }

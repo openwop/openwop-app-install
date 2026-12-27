@@ -24,7 +24,7 @@ const assets = new DurableCollection<CampaignAsset>(
   (a) => a.tenantId,
 );
 declareCollection('campaign-ops:asset', { // ADR 1169 P2
-  owner: 'campaign-ops', description: 'A client campaign asset: destination page or email template, locator, label, editable fields, last known version and hash, and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user removes the asset, which also deletes its claim' },
+  owner: 'campaign-ops', description: 'A client campaign asset: destination page or email template, locator, label, editable fields, last known version and hash, and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseCampaignOpsSubject', retention: { kind: 'permanent', reason: 'kept until a user removes the asset, which also deletes its claim' },
 });
 
 /** One row per destination target per tenant: the target's owning asset. */

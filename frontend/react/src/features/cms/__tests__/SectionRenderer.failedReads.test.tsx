@@ -50,14 +50,16 @@ describe('entityDetail — failed ≠ missing (SITE-R2-3)', () => {
     vi.stubGlobal('fetch', fetchMock);
     renderSection(DETAIL);
     await settle();
-    expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('/entities/cs-1'), expect.anything());
+    expect(fetchMock).toHaveBeenCalledWith(expect.stringMatching(/\/record\?section=.*cs-1/), expect.anything());
     expect(screen.queryByText('Couldn’t load this section.')).toBeNull();
   });
 
   it('renders the entity when the read succeeds', async () => {
-    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async () => json({ entityId: 'cs-1', values: { name: 'Acme case study' } })));
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async () => json({ items: [{ title: 'Acme case study', imageToken: 'pic-1', meta: [{ label: 'Year', value: '2026' }, { label: 'Size', value: '' }] }] })));
     renderSection(DETAIL);
     await screen.findByText('Acme case study');
+    expect(document.querySelector('img')?.getAttribute('src')).toContain('pic-1');
+    expect(screen.getAllByRole('listitem').map((x) => x.textContent), 'an empty detail is left out').toEqual(['Year: 2026']);
   });
 });
 

@@ -15,6 +15,7 @@ import type { HeadlessDispatch } from '../headlessAi.js';
 import { OpenwopError } from '../../types.js';
 import { scrubSecretShaped } from '../redactSecrets.js';
 import { providerErrorCodes, type ProviderHttpError } from '../../providers/dispatch.js';
+import { ManagedProviderError } from '../../providers/managedProvider.js';
 import { JUDGE_EVAL_FIXTURE, type JudgeEvalCase } from './judgeEvalFixture.js';
 import { STAGE_A_RULES } from './rules.js';
 import { rasteriseFull } from './raster.js';
@@ -59,6 +60,7 @@ const PROVIDER_CODE = /^(?:[A-Z][A-Z0-9_]{2,63}|[a-z][a-z0-9_]{2,63})$/;
 export function summariseProviderError(err: unknown): ProviderErrorSummary {
   if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) return { codes: ['timeout'] };
   if (err instanceof OpenwopError) return { codes: [err.code] };
+  if (err instanceof ManagedProviderError) return { ...(err.status !== undefined ? { status: err.status } : {}), codes: [err.reason ?? err.code] };
   const message = err instanceof Error ? err.message : '';
   const head = /^([a-z]+)_(\d{3}):/.exec(message);
   if (!head) {

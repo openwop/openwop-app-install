@@ -54,6 +54,7 @@ import { registerSubjectEraser } from './subjectErasure.js';
 import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { ERASED, subjectKeyForms } from './subjectErasureRedaction.js';
 import { isPersonalTenantId } from './requestSubject.js';
+import { samlEnv } from './auth/samlEnv.js';
 import { delegationOf, isConfiguredOperatorIssuerFor, isDelegatedSubject, isNarrowingDeclaration, keyPolicyMode, notifyIssuerRemoved, notifySubjectRekeyed, reportKeyPolicy } from './delegatedSubject.js';
 import { isSessionAuthorityRegistered, resolveSessionSubject } from './sessionAuthority.js';
 import { appendAudit, AUDIT_KIND_GOVERNANCE_DECISION } from './auditChainService.js';
@@ -61,6 +62,8 @@ import { registerDefaultWindowSweep } from './retentionPurger.js';
 import { getRetentionHold } from './retentionHold.js';
 import { afterEntityDeleted } from './entityDeleted.js';
 import { recordEntry } from './tracegateEntry.js';
+import { bumpSiteContent } from './siteState.js';
+import { noteTestWipe, restoreArrayUnion } from './testWipes.js';
 
 const accessLog = createLogger('host.accessControl');
 
@@ -226,16 +229,30 @@ export const MANAGEMENT_SCOPES = [
  * scopes, so NOT the RFC 0049 protocol vocabulary (adding to `PROTOCOL_SCOPES` is a
  * wire change — RFC 0154 delegated credentials validate against it), but unlike the
  * management scopes it administers nothing, so an org may hand it to a role of its
- * own making. Each entry MUST grant strictly less than `workspace:write` on one
- * feature's own records; anything that administers access, credentials, billing or
- * shared policy belongs in `MANAGEMENT_SCOPES` instead.
+ * own making. Each entry MUST administer nothing: it may not manage people, roles,
+ * credentials, billing or shared policy (those belong in `MANAGEMENT_SCOPES`). It
+ * may act on one feature's own records, including acts that today need an admin,
+ * when that act is a job someone holds without running the workspace.
+ *
+ * > CORRECTED 2026-12-23 (ADR 0942 addition D13, Campaign Studio GOV-01): this rule
+ * > said "strictly less than `workspace:write`". What it protects is that an entry
+ * > administers nothing; publishing a page and approving ad spend are jobs, not
+ * > administration, and the only way to grant them was `host:members:manage`.
  *
  *  - `host:comments:write` — post, reply to, edit own and resolve comments (and the
  *    proofing annotations that ride them). The "reviewer who may annotate but not
  *    edit" permission ADR 0933 D8 recorded. Implied by `workspace:write` (see
  *    `unionScopes`), never the reverse.
+ *  - `host:content:publish` — publish, schedule, unpublish and roll back a page,
+ *    change a live page, and decide its review (ADR 0942 D13). Held by admin and
+ *    owner, and implied by `host:members:manage`, so nobody lost anything.
+ *  - `host:ads:spend` — decide a `campaign-spend` approval when the workspace's
+ *    governance asks for a spender (ADR 0942 D13). Held by admin and owner, and
+ *    implied by `host:members:manage`.
+ *  - `host:content:design` — change how pages look where the organisation keeps design
+ *    to designers (ADR 1365 D5). Unused while that setting is off. Held and implied the same way.
  */
-export const DELEGABLE_HOST_SCOPES = ['host:comments:write'] as const;
+export const DELEGABLE_HOST_SCOPES = ['host:comments:write', 'host:content:publish', 'host:content:design', 'host:ads:spend'] as const;
 
 /**
  * ADR 1031 P2 (security) — management scopes a composed FEATURE registers
@@ -262,8 +279,15 @@ export function managementScopes(): string[] {
 }
 
 /** ADR 0947 D2 — a scope implied by another, applied wherever role scopes are
- *  unioned. One direction only: writing the workspace includes commenting on it. */
-const IMPLIED_SCOPES: ReadonlyArray<readonly [Scope, Scope]> = [['workspace:write', 'host:comments:write']];
+ *  unioned. One direction only: writing the workspace includes commenting on it.
+ *  ADR 0942 D13 — managing members includes publishing pages and approving spend,
+ *  so a key declared with `host:members:manage` keeps both. */
+const IMPLIED_SCOPES: ReadonlyArray<readonly [Scope, Scope]> = [
+  ['workspace:write', 'host:comments:write'],
+  ['host:members:manage', 'host:content:publish'],
+  ['host:members:manage', 'host:content:design'],
+  ['host:members:manage', 'host:ads:spend'],
+];
 
 /** A scope list plus what it implies (ADR 0947 D2). The ONE expansion: role unions
  *  and a key's declared (narrowing) scopes both go through it, so a key that
@@ -314,6 +338,11 @@ const ADMIN_SCOPES_HEAD: Scope[] = [
   'packs:yank',
   'host:teams:manage',
   'host:members:manage',
+  // ADR 0942 D13 — the two delegable job rights, held by admin and owner on every
+  // path (the tenant-owner basis does not run the implication below).
+  'host:content:publish',
+  'host:content:design',
+  'host:ads:spend',
   'host:groups:manage',
   'host:roles:manage',
   // ADR 0024 D2 — admin both manages org connections and may use them.
@@ -754,7 +783,7 @@ export async function assertRunOrgScope(tenantId: string, actingUserId: string |
   // The root shortcut is for a tenant with ONE principal. `default` is that only in
   // demo mode: outside it, `default` is also the SAML tenant every SSO user shares
   // (`samlSso.ts`), so there the root org is answered by membership like any other.
-  if (orgId === tenantId && (isPersonalTenantId(tenantId) || (tenantId === 'default' && demoMode()))) return;
+  if (orgId === tenantId && (isPersonalTenantId(tenantId) || (demoMode() && isSinglePrincipalTenant(tenantId)))) return;
   await assertOrgScope(tenantId, actingUserId, orgId, scope, isPersonalTenantId(tenantId) && !opts.cause ? { personalTenant: tenantId } : {});
 }
 
@@ -766,6 +795,19 @@ export async function assertRunOrgScope(tenantId: string, actingUserId: string |
  *  run's actor. */
 export function runOrgScopeSubject(scope: { actingUserId?: string | undefined; orgScopeSubject?: string | undefined }): string | undefined {
   return scope.actingUserId ?? scope.orgScopeSubject;
+}
+
+/** ADR 1211 D5.1 — who opens a project's files for a run: its acting user, else the
+ *  person who STARTED it (pressed Run on a board card, approved the proposal). That is
+ *  `orgScopeSubject` only when the host stamped `orgScopeSubjectStartedRun`: on a
+ *  trigger, a schedule or an auto-dispatched card the field names whoever set it up, and
+ *  they are not here, so such a run has no person. `causedOnly` says the person did not
+ *  act, so no write check runs on them; a step that MAKES a file asks `runFileMaker`
+ *  (`host/actingRun.ts`), which tells who did. The one reader that gives a run more than
+ *  `undefined` would: use it for `readAssetAs`-style reads only. */
+export function runFileReader(scope: { actingUserId?: string | undefined; orgScopeSubject?: string | undefined; orgScopeSubjectStartedRun?: boolean | undefined }): { subject?: string; causedOnly?: true } {
+  if (scope.actingUserId) return { subject: scope.actingUserId };
+  return scope.orgScopeSubject && scope.orgScopeSubjectStartedRun === true ? { subject: scope.orgScopeSubject, causedOnly: true } : {};
 }
 
 /** ADR 0832 — `assertRunOrgScope` for a run scope: the actor if there is one,
@@ -845,6 +887,30 @@ export async function ensureWorkspaceRootOrg(input: {
   return { action: 'created' };
 }
 
+/**
+ * ADR 1360 D10 — the operator's "make my own tenant enterable" ensure. Unlike
+ * `ensureWorkspaceRootOrg` it NEVER repairs: an org row already keyed by this id
+ * that is not a workspace root belongs to some other tenant's history, and
+ * deleting or rebinding it from an HTTP route is not this route's call. It
+ * answers `conflict` instead.
+ *
+ * On CREATE only, the creating principal (the env key's `bearer:<id>`) is seeded
+ * as the root's owner, exactly as `POST /orgs` seeds an env key that creates an
+ * org (`createOrg` `ownerSubject`). Without that row the operator holds no
+ * `host:members:manage` in the root it just made (a membership-rooted org grants
+ * nothing to a subject with no row), so it could not add the first member. An
+ * EXISTING root is never given a row: the route does not escalate anyone into a
+ * workspace that already exists.
+ */
+export async function ensureOperatorWorkspaceRoot(input: {
+  tenantId: string; name: string; createdBy: string;
+}): Promise<{ action: 'created' | 'unchanged' | 'conflict'; org?: Organization }> {
+  const existing = await getOrg(input.tenantId);
+  if (existing) return isWorkspaceOrg(existing) ? { action: 'unchanged', org: existing } : { action: 'conflict' };
+  const org = await createOrg({ tenantId: input.tenantId, orgId: input.tenantId, createdBy: input.createdBy, name: input.name, ownerSubject: input.createdBy, ownerDisplayName: 'Operator' });
+  return { action: 'created', org };
+}
+
 export async function updateOrg(
   orgId: string,
   patch: { name?: string; description?: string | null },
@@ -861,8 +927,15 @@ export async function updateOrg(
   }
   org.updatedAt = nowIso();
   await orgs.put(org);
+  // ADR 1370 — the name is on the organisation's public pages.
+  if (patch.name !== undefined) await bumpSiteContent(org.tenantId, orgId, 'org-name');
   return org;
 }
+
+/** What a site keeps beside its pages (ADRs 1363, 1365, 1366, 1368, 1370). Its hooks remove these with the
+ *  organisation. A live release, the site's look or the design setting has no delete of its own, so counting them
+ *  here would keep the organisation for good. Its pages still count. */
+const SITE_RECORDS = ['site:state', 'site:brand', 'cms:designpolicy', 'cms:component', 'cms:release', 'cms:proposal'];
 
 /** Delete an org and CASCADE its teams + members + groups (architect finding 7
  *  — no orphaned tenant-scoped rows). Returns the deleted counts. */
@@ -877,7 +950,10 @@ export async function deleteOrg(
   // only access-control scaffolding, so everything org-scoped would orphan.
   // Count via the live-collection walk, EXCLUDING our own namespaces (which this
   // function legitimately deletes) — the caller maps `blocked` to a 409.
-  const businessRows = await countOrgHostExtRows(org.tenantId, orgId, ['access-', 'orgs:invite']);
+  // A hook's own rows in a shared collection are skipped in that same read. Subtracting a
+  // second count could cancel out a real row, and lose it.
+  const businessRows = await countOrgHostExtRows(org.tenantId, orgId, ['access-', 'orgs:invite', ...SITE_RECORDS],
+    (ns, row) => orgDeletedHooks.some((h) => h.sharedRows?.[ns]?.(row)));
   if (businessRows > 0) {
     return { org: false, teams: 0, members: 0, groups: 0, roles: 0, blocked: { rows: businessRows } };
   }
@@ -1182,9 +1258,8 @@ export async function relationshipRoles(memberId: string): Promise<string[]> {
     ? (await members.list()).filter((m) => m.tenantId === row.tenantId && m.orgId === row.orgId && m.subject === row.subject)
     : [row];
   if (!rows.some((m) => m.memberId === row.memberId)) rows.push(row);
-  const ids = new Set(rows.map((m) => m.memberId));
   const groupRoles = (await groups.list())
-    .filter((g) => g.tenantId === row.tenantId && g.orgId === row.orgId && g.memberIds.some((id) => ids.has(id)))
+    .filter((g) => rows.some((m) => groupCountsFor(g, m)))
     .flatMap((g) => g.roles);
   return [...new Set([...rows.flatMap((m) => m.roles), ...groupRoles])];
 }
@@ -1200,8 +1275,7 @@ export async function holdsOwnerRoleInTenant(tenantId: string, subject: string):
   if (isDelegatedSubject(subject)) return false;
   const mine = (await members.list()).filter((m) => m.tenantId === tenantId && m.subject === subject);
   if (mine.some((m) => m.roles.includes('owner'))) return true;
-  const ids = new Set(mine.map((m) => m.memberId));
-  return (await groups.list()).some((g) => g.tenantId === tenantId && g.roles.includes('owner') && g.memberIds.some((id) => ids.has(id)));
+  return (await groups.list()).some((g) => g.roles.includes('owner') && mine.some((m) => groupCountsFor(g, m)));
 }
 
 /**
@@ -1280,15 +1354,18 @@ export interface OrgDeletedHookOptions {
    *  not a field, so no catalog reference can declare it: `true` for every
    *  collection the hook names, or the keyed ones by name. */
   keyedByOrg?: boolean | readonly string[];
+  /** ADR 1366 — by collection: which rows this hook removes from one it shares with others.
+   *  The refuse-while-populated guard does not count them. */
+  sharedRows?: Readonly<Record<string, (row: unknown) => boolean>>;
 }
 type OrgDeletedHookInfo = { id: string; collections?: readonly string[]; keyedByOrg?: boolean | readonly string[] };
-const orgDeletedHooks: Array<OrgDeletedHookInfo & { hook: OrgDeletedHook }> = [];
+const orgDeletedHooks: Array<OrgDeletedHookInfo & { hook: OrgDeletedHook; sharedRows?: OrgDeletedHookOptions['sharedRows'] }> = [];
 /** Register by id (a repeated boot registration is ignored). */
 export function onOrgDeleted(id: string, hook: OrgDeletedHook, opts: OrgDeletedHookOptions = {}): void {
   if (orgDeletedHooks.some((h) => h.id === id)) return;
   const keyed = opts.keyedByOrg;
   orgDeletedHooks.push({
-    id, hook,
+    id, hook, ...(opts.sharedRows ? { sharedRows: opts.sharedRows } : {}),
     ...(opts.collections ? { collections: [...opts.collections] } : {}),
     ...(keyed !== undefined && keyed !== false ? { keyedByOrg: keyed === true ? true : [...keyed] } : {}),
   });
@@ -1307,7 +1384,12 @@ export function listOrgDeletedHooks(): OrgDeletedHookInfo[] {
  *  hooks run (the org row itself excluded). Kept beside the code that does it. */
 export const ORG_DELETE_OWN_CASCADE: readonly string[] = ['access-teams', 'access-members', 'access-groups', 'access-custom-roles'];
 /** Test-only: forget registered hooks. */
-export function __resetOrgDeletedHooksForTests(): void { orgDeletedHooks.length = 0; }
+export function __resetOrgDeletedHooksForTests(): void {
+  // ADR 1237 P2 class 9: several hooks register at module import (onOrgDeleted at top level).
+  const saved = [...orgDeletedHooks];
+  noteTestWipe('orgDeletedHooks', () => restoreArrayUnion(orgDeletedHooks, saved, (h) => h.id));
+  orgDeletedHooks.length = 0;
+}
 
 /** A hook run that failed, kept until it succeeds or runs out of attempts. Ids only. */
 interface OrgDeletedRetry { key: string; tenantId: string; orgId: string; hookId: string; attempts: number; firstFailedAt: string; lastFailedAt: string; gaveUp?: true }
@@ -1473,7 +1555,10 @@ export function newWorkspaceTenantId(): string {
  *   - `anon:<sid>`  — an ephemeral anonymous demo session
  *   - `user:<hash>` — a signed-in human's personal workspace (ADR 0015)
  *   - `default`     — the single-principal demo / unauthenticated tenant
- *                     (`host/requestSubject.ts:21-27`)
+ *                     (`host/requestSubject.ts:21-27`), but ONLY while SAML does
+ *                     not put people there. `OPENWOP_SAML_TENANT` falls back to
+ *                     `default`, and then every SAML user shares it: treating it as
+ *                     one person's made each of them its owner (2026-12-22).
  *
  * FALSE for a shared `ws:` workspace, which ADR 0015 defines as multi-member, and
  * false for any other shape by construction — an allowlist, so an unrecognised
@@ -1484,7 +1569,8 @@ export function newWorkspaceTenantId(): string {
  * second copy cannot drift from this one.
  */
 export function isSinglePrincipalTenant(tenantId: string): boolean {
-  return tenantId === 'default' || tenantId.startsWith('anon:') || tenantId.startsWith('user:');
+  if (tenantId === 'default') return samlEnv()?.tenantId !== 'default';
+  return tenantId.startsWith('anon:') || tenantId.startsWith('user:');
 }
 
 /**
@@ -1523,6 +1609,23 @@ export function registerMembershipRootedWorkspaces(ids: readonly string[]): void
  */
 export function isMembershipRootedWorkspace(tenantId: string): boolean {
   return isSharedWorkspaceTenant(tenantId) || membershipRootedDefaults.has(tenantId);
+}
+
+/**
+ * ADR 0755 correction (2026-12-23) — a workspace several people share, for a rule that
+ * must hold wherever more than one person works: every membership-rooted workspace,
+ * plus the tenant this deployment's SAML users sign in to (`OPENWOP_SAML_TENANT`).
+ * Kept apart from {@link isMembershipRootedWorkspace}, which also says that only ROOT
+ * membership counts: in the SAML tenant an admin may be seated in any of its orgs
+ * (README "Who administers the SAML tenant").
+ */
+export function isMultiMemberWorkspace(tenantId: string): boolean {
+  return isMembershipRootedWorkspace(tenantId) || isSamlTenant(tenantId);
+}
+
+/** The tenant this deployment's SAML users share, while SAML is configured. */
+export function isSamlTenant(tenantId: string): boolean {
+  return samlEnv()?.tenantId === tenantId;
 }
 
 /** ADR 0910 — a feature-declared default workspace (not a `ws:` one): where an
@@ -1621,19 +1724,36 @@ export async function createWorkspace(input: {
 }
 
 
-/** Idempotently ensure a personal workspace record exists for `tenantId`
- *  (the caller's own `user:<hash>` / `anon:<sid>` tenant), seeding `ownerSubject`
- *  as owner. Returns the workspace. Safe under concurrent first-access: BOTH the
- *  org key (`orgId === tenantId`) AND the owner-member key (deterministic from
- *  `tenantId`/`subject`) are stable, so a racing caller upserts the SAME rows
- *  (last-writer-wins on identical content) rather than minting duplicates. */
-export async function ensurePersonalWorkspace(input: {
+/** Ensure the caller's own PERSONAL workspace exists, with them as its owner.
+ *
+ *  Refuses a tenant without a personal shape. A session's `personalTenant` is a
+ *  claim the sign-in makes, and the SAML sign-in names ONE tenant every SAML user
+ *  shares: seeding an owner there made every visitor a real `owner` member of it
+ *  (USERS-19 removed the implied owner, not this written row). */
+export async function ensurePersonalWorkspace(input: WorkspaceRootInput): Promise<Organization> {
+  if (!isPersonalTenantId(input.tenantId)) {
+    throw new Error('ensurePersonalWorkspace: the tenant is shared, so it has no personal owner.');
+  }
+  return ensureWorkspaceRootWithOwner(input);
+}
+
+interface WorkspaceRootInput {
   tenantId: string;
   ownerSubject: string;
   name?: string;
   ownerDisplayName?: string;
   ownerEmail?: string;
-}): Promise<Organization> {
+}
+
+/** Idempotently ensure the root record of `tenantId` exists and `ownerSubject` is
+ *  its owner. It GRANTS ownership and checks nothing, so a caller must already have
+ *  decided that: `ensurePersonalWorkspace` (by shape), an operator seating the
+ *  owner of a shared sign-on tenant (`routes/ssoTenantOwners.ts`), and the auth
+ *  test seam. Returns the workspace. Safe under concurrent first-access: BOTH the
+ *  org key (`orgId === tenantId`) AND the owner-member key (deterministic from
+ *  `tenantId`/`subject`) are stable, so a racing caller upserts the SAME rows
+ *  (last-writer-wins on identical content) rather than minting duplicates. */
+export async function ensureWorkspaceRootWithOwner(input: WorkspaceRootInput): Promise<Organization> {
   const existing = await getWorkspace(input.tenantId);
   const now = nowIso();
   const workspace: Organization = existing ?? {
@@ -1666,6 +1786,86 @@ export async function ensurePersonalWorkspace(input: {
     await members.put(member);
   }
   return workspace;
+}
+
+/** The role ids `subject` holds anywhere in `tenantId`, directly or through a
+ *  group. Descriptive (what a listing shows); authority is the scope resolvers'.
+ *  Text-narrowed reads, not the tenant index: they return every row a full scan
+ *  would, and an index marker can be missing for a while. */
+export async function rolesHeldInTenant(tenantId: string, subject: string): Promise<string[]> {
+  const mine = await members.listContainingText(subject, (m) => m.tenantId === tenantId && m.subject === subject);
+  if (mine.length === 0) return [];
+  const viaGroups = await groups.listContainingText(tenantId, (g) => mine.some((m) => groupCountsFor(g, m)));
+  return [...new Set([...mine.flatMap((m) => m.roles), ...viaGroups.flatMap((g) => g.roles)])];
+}
+
+export interface SharedTenantOwner {
+  tenantId: string;
+  /** The organization the role is held in; equal to `tenantId` for the root. */
+  orgId: string;
+  memberId: string;
+  /** Set when the role comes from this group and not from the member row itself. */
+  viaGroupId?: string;
+  subject?: string;
+  createdAt: string;
+  updatedAt: string;
+  /** Who the tenant's root record names as its creator: its first visitor, when
+   *  the record was made automatically. */
+  tenantCreatedBy?: string;
+  /** The row looks exactly like the ones the workspace list used to write: the
+   *  derived id, the default name, no email, never edited. NOT proof: an owner
+   *  added on purpose can look the same. */
+  looksAutomatic: boolean;
+}
+
+/** Read-only: every way someone is an owner in the SAML tenant, whatever its id looks
+ *  like, and in every other shared tenant that is not a workspace of its own, so an
+ *  operator can review rows an earlier version wrote for each visitor. Nothing here
+ *  changes a row: a real owner looks the same.
+ *
+ *  Not the root rows alone: outside a workspace, an owner role in ANY organization of
+ *  the tenant, held directly or through a group, is an owner role in all of it
+ *  ({@link holdsOwnerRoleInTenant}). Someone made a root owner could also create an
+ *  organization, which wrote a second owner row; with only the root row removed they
+ *  would still own the tenant.
+ *
+ *  It covers several tenants whose ids nothing lists (one SAML used before, say), so
+ *  no single tenant's slice answers it. The member rows are walked a page at a time and
+ *  only shared tenants' rows are kept; an operator asks this by hand, no page load does. */
+export async function listSharedTenantOwners(pageSize = 500): Promise<SharedTenantOwner[]> {
+  const samlTenant = samlEnv()?.tenantId;
+  const inScope = (tenantId: string): boolean => !isPersonalTenantId(tenantId) && (tenantId === samlTenant || !isMembershipRootedWorkspace(tenantId));
+  const ownerGroups = await groups.listContainingText('owner', (g) => inScope(g.tenantId) && g.roles.includes('owner'));
+  const shared: OrgMember[] = [];
+  for (let afterId: string | undefined; ;) {
+    const page = await members.listByPrefixPage('', { ...(afterId !== undefined ? { afterId } : {}), limit: pageSize });
+    shared.push(...page.items.filter((m) => inScope(m.tenantId)));
+    if (page.lastId === undefined) break;
+    afterId = page.lastId;
+  }
+  const roots = new Map<string, Organization | null>(); // one read per tenant, not per member
+  const out: SharedTenantOwner[] = [];
+  for (const m of shared) {
+    const direct = m.roles.includes('owner');
+    const viaGroups = ownerGroups.filter((g) => groupCountsFor(g, m));
+    if (!direct && viaGroups.length === 0) continue;
+    let root = roots.get(m.tenantId);
+    if (root === undefined) roots.set(m.tenantId, root = await getWorkspace(m.tenantId));
+    const row = {
+      tenantId: m.tenantId, memberId: m.memberId, createdAt: m.createdAt, updatedAt: m.updatedAt,
+      ...(m.subject ? { subject: m.subject } : {}),
+      ...(root ? { tenantCreatedBy: root.createdBy } : {}),
+    };
+    if (direct) {
+      out.push({
+        ...row, orgId: m.orgId,
+        looksAutomatic: m.subject !== undefined && isWorkspaceRootMembership(m) && m.memberId === workspaceRootMemberId(m.tenantId, m.subject)
+          && m.displayName === 'Owner' && !m.email && m.updatedAt === m.createdAt,
+      });
+    }
+    for (const g of viaGroups) out.push({ ...row, orgId: g.orgId, viaGroupId: g.groupId, looksAutomatic: false });
+  }
+  return out.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
 
 /** Is `subject` a member of the workspace identified by `workspaceId` (the
@@ -1856,6 +2056,13 @@ export async function rekeyMemberSubject(
 
 // ── Groups (cross-cutting RBAC units) ──────────────────────────────────────────
 
+/** Does this group's roles count for this member row? A group belongs to one
+ *  organization, so its roles count only for that organization's own member rows. Every
+ *  reader of group roles asks this. */
+function groupCountsFor(g: Group, m: Pick<OrgMember, 'tenantId' | 'orgId' | 'memberId'>): boolean {
+  return g.tenantId === m.tenantId && g.orgId === m.orgId && g.memberIds.includes(m.memberId);
+}
+
 export async function createGroup(input: {
   orgId: string;
   tenantId: string;
@@ -1938,11 +2145,11 @@ export async function getUsersByGroup(tenantId: string, orgId: string, groupId: 
  *  (tenantId, orgId). Empty if no holder. */
 export async function getMembersWithRole(tenantId: string, orgId: string, roleId: string): Promise<string[]> {
   const orgMembers = await listMembers(tenantId, orgId);
-  const orgGroups = (await groups.list()).filter((g) => g.tenantId === tenantId && g.orgId === orgId);
+  const allGroups = await groups.list();
   const subjects: string[] = [];
   for (const m of orgMembers) {
     if (typeof m.subject !== 'string' || m.subject.length === 0) continue;
-    const groupRoles = orgGroups.filter((g) => g.memberIds.includes(m.memberId)).flatMap((g) => g.roles);
+    const groupRoles = allGroups.filter((g) => groupCountsFor(g, m)).flatMap((g) => g.roles);
     const effective = new Set([...m.roles, ...groupRoles]);
     if (effective.has(roleId)) subjects.push(m.subject);
   }
@@ -2287,9 +2494,7 @@ async function resolveEffectiveAccessDirect(
     const customById = new Map(orgCustom.map((r) => [r.roleId, r]));
     const directRoles = [...member.roles];
     // Roles inherited via group membership (batch permission management).
-    const memberGroups = (await groups.list()).filter(
-      (g) => g.tenantId === tenantId && g.memberIds.includes(member.memberId),
-    );
+    const memberGroups = (await groups.list()).filter((g) => groupCountsFor(g, member));
     const groupRoles = [...new Set(memberGroups.flatMap((g) => g.roles))];
     const roles = [...new Set([...directRoles, ...groupRoles])];
     return { roles, scopes: unionScopes(roles, customById), basis: 'member', memberId: member.memberId, directRoles, groupRoles };
@@ -2317,7 +2522,8 @@ async function resolveEffectiveAccessDirect(
  * ADR 0731 — tenant-level (NON-org-scoped) authority for a SESSION caller.
  *
  * The union of the subject's scopes across their org memberships, PLUS the one
- * documented exit: a **single-principal tenant is its own owner**. An ADR 0372
+ * documented exit: a **single-principal tenant is its own owner** (`default` is one
+ * only on a host where SAML does not share it). An ADR 0372
  * anonymous sandbox (`anon:`), a personal tenant (`user:`) and `default` each hold
  * exactly one principal by construction, so there is nobody to escalate over —
  * this is the same rationale `resolveEffectiveAccess` states at its demo branch,
@@ -2382,6 +2588,10 @@ export async function hasDistinctScopeHolder(
      *  than the decider?" let two submitting admins each be refused for the other,
      *  and the page stuck with nobody able to approve it. */
     alsoExclude?: readonly string[];
+    /** ADR 0942 D13 — a further right the SAME person must hold, asked by subject. A
+     *  member row nobody has signed in to cannot be asked, so it does not count. If it
+     *  throws, the answer is `true`, like any other failed read here. */
+    alsoHolds?: (subject: string) => Promise<boolean>;
   } = {},
 ): Promise<boolean> {
   try {
@@ -2391,7 +2601,7 @@ export async function hasDistinctScopeHolder(
       groups.list(),
       customRoles.list(),
     ]);
-    const holderIn = (rows: readonly OrgMember[]): boolean => {
+    const holderIn = async (rows: readonly OrgMember[]): Promise<boolean> => {
     for (const m of rows) {
       if (m.tenantId !== tenantId || (m.subject !== undefined && excluded.has(m.subject))) continue;
       if (opts.orgId !== undefined) {
@@ -2406,17 +2616,18 @@ export async function hasDistinctScopeHolder(
           .map((r) => [r.roleId, r] as const),
       );
       const groupRoles = allGroups
-        .filter((g) => g.tenantId === tenantId && g.memberIds.includes(m.memberId))
+        .filter((g) => groupCountsFor(g, m))
         .flatMap((g) => g.roles);
       const roles = [...new Set([...m.roles, ...groupRoles])];
-      if (unionScopes(roles, customById).includes(scope)) return true;
+      if (!unionScopes(roles, customById).includes(scope)) continue;
+      if (!opts.alsoHolds || (m.subject !== undefined && (await opts.alsoHolds(m.subject)))) return true;
     }
     return false;
     };
     // ADR 0866 — `false` grants the self-approval exemption, so the index may
     // only answer `true`; a `false` is confirmed against the full scan.
-    if (indexed !== null && holderIn(indexed)) return true;
-    return holderIn(await scanTenantMembers(tenantId));
+    if (indexed !== null && (await holderIn(indexed))) return true;
+    return await holderIn(await scanTenantMembers(tenantId));
   } catch (err) {
     accessLog.error('hasDistinctScopeHolder failed — assuming a distinct approver exists', {
       tenantId,
@@ -2473,7 +2684,7 @@ async function resolveSubjectScopesUnionDirect(
           .map((r) => [r.roleId, r] as const),
       );
       const groupRoles = allGroups
-        .filter((g) => g.tenantId === tenantId && g.memberIds.includes(m.memberId))
+        .filter((g) => groupCountsFor(g, m))
         .flatMap((g) => g.roles);
       const roles = [...new Set([...m.roles, ...groupRoles])];
       for (const s of unionScopes(roles, customById)) scopeSet.add(s);

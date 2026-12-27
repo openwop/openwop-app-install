@@ -273,6 +273,56 @@ describe('app shell tokens (ADR 1107 D4)', () => {
     }
   });
 
+  it('ADR 1267: a disabled field in the app is not faded (its opacity reset outranks the stock fade)', () => {
+    // Specificity as [ids, classes, types]: :where() counts nothing, :is()/:not() count their heaviest argument.
+    const spec = (sel: string): [number, number, number] => {
+      const out: [number, number, number] = [0, 0, 0];
+      let i = 0;
+      const add = (v: [number, number, number]) => { out[0] += v[0]; out[1] += v[1]; out[2] += v[2]; };
+      while (i < sel.length) {
+        const fn = /^:(where|is|not|has)\(/.exec(sel.slice(i));
+        if (fn) {
+          let depth = 0; let j = i + fn[0].length - 1;
+          for (; j < sel.length; j++) { if (sel[j] === '(') depth++; else if (sel[j] === ')' && --depth === 0) break; }
+          const inner = sel.slice(i + fn[0].length, j);
+          if (fn[1] !== 'where') {
+            const args: string[] = []; let d = 0; let start = 0;
+            for (let k = 0; k < inner.length; k++) {
+              if (inner[k] === '(') d++; else if (inner[k] === ')') d--; else if (inner[k] === ',' && d === 0) { args.push(inner.slice(start, k)); start = k + 1; }
+            }
+            args.push(inner.slice(start));
+            add(args.map((a) => spec(a.trim())).reduce((m, v) => (v[0] * 1e6 + v[1] * 1e3 + v[2] > m[0] * 1e6 + m[1] * 1e3 + m[2] ? v : m), [0, 0, 0]));
+          }
+          i = j + 1; continue;
+        }
+        const tok = /^(#[\w-]+|\.[\w-]+|\[[^\]]*\]|::?[\w-]+|[a-z][\w-]*|\*|[\s>+~]+)/i.exec(sel.slice(i));
+        if (!tok) { i++; continue; }
+        const t = tok[0];
+        if (t.startsWith('#')) out[0]++;
+        else if (t.startsWith('.') || t.startsWith('[') || (t.startsWith(':') && !t.startsWith('::'))) out[1]++;
+        else if (t.startsWith('::') || /^[a-z]/i.test(t)) out[2]++;
+        i += t.length;
+      }
+      return out;
+    };
+    const weight = (v: [number, number, number]) => v[0] * 1e6 + v[1] * 1e3 + v[2];
+    const fadeAt = globalCss.indexOf('\nselect:disabled,\ninput:disabled,\ntextarea:disabled {');
+    expect(fadeAt, 'the stock fade rule').toBeGreaterThan(-1);
+    const fade = Math.max(...['select:disabled', 'input:disabled', 'textarea:disabled'].map((x) => weight(spec(x))));
+    const m3 = read('../primitives/material3.css').replace(/\/\*[\s\S]*?\*\//g, '');
+    const resets = [...m3.matchAll(/^([^{}\n][^{}]*:disabled)\s*\{([^}]*)\}/gm)]
+      .filter((r) => /(^|;|\s)opacity:\s*1\s*;/.test(r[2] ?? ''))
+      .map((r) => (r[1] ?? '').trim());
+    expect(resets.length, 'an opacity: 1 reset for disabled fields in material3.css').toBeGreaterThan(0);
+    for (const sel of resets) {
+      expect(sel.startsWith(':where(body:has(.app-shell, .app-gate))'), sel).toBe(true);
+      expect(weight(spec(sel)), `${sel} must be at least as specific as the stock fade`).toBeGreaterThanOrEqual(fade);
+    }
+    // Equal weight wins only by coming later.
+    const imports = [...read('../index.css').matchAll(/@import '([^']+)'/g)].map((x) => x[1]);
+    expect(imports.indexOf('./primitives/material3.css')).toBeGreaterThan(imports.indexOf('./global.css'));
+  });
+
   it('check-css-tokens resolves every reference, the new tokens included', () => {
     const out = execFileSync(process.execPath, [resolve(here, '../../../scripts/check-css-tokens.mjs')], { encoding: 'utf8' });
     expect(out).toMatch(/✓ check-css-tokens: all \d+ referenced CSS custom properties resolve/);
@@ -620,6 +670,141 @@ describe('material3-nav.css', () => {
     expect(bare).not.toMatch(/box-shadow:\s*[1-9]/);
   });
 });
+
+/**
+ * ADR 1350 — Material 3 window classes for the navigation. Under 600px the
+ * bottom bar and a modal drawer; 600–839px the rail; 840px and up the drawer
+ * (collapsible to the rail). The admin rail is a disclosure under 840px.
+ *
+ * jsdom has no layout, so this evaluates the real stylesheets' width media
+ * queries at each width and checks which shell rules apply. Known positive: the
+ * same evaluator puts the old `(max-width: 860px)` bar at 840, so reverting a
+ * breakpoint turns the table red (witnessed by hand: putting the global.css
+ * phone block back to 860 reddens the 600/839/840 rows).
+ */
+const globalSheet = read('../global.css').replace(/\/\*[\s\S]*?\*\//g, '');
+const adminSheet = read('../chrome/admin.css').replace(/\/\*[\s\S]*?\*\//g, '');
+const overlaysSheet = read('../primitives/material3-overlays.css').replace(/\/\*[\s\S]*?\*\//g, '');
+
+/** Width-only media evaluation: `(min-width: Npx)`, `(max-width: Npx)`, `and`,
+ *  and a leading `not all and`. Anything else throws, so a query this cannot
+ *  read never passes by accident. */
+function widthMatches(query: string, w: number): boolean {
+  let q = query.replace(/^@media\s*/, '').trim();
+  let negate = false;
+  if (q.startsWith('not all and')) { negate = true; q = q.slice('not all and'.length); }
+  const ok = q.split(/\band\b/).map((s) => s.trim()).filter(Boolean).every((p) => {
+    const m = p.match(/^\((min|max)-width:\s*(\d+)px\)$/);
+    if (!m) throw new Error(`not a width feature: ${p}`);
+    return m[1] === 'min' ? w >= Number(m[2]) : w <= Number(m[2]);
+  });
+  return negate ? !ok : ok;
+}
+
+/** Top-level `@media … { … }` blocks of a sheet. */
+function mediaBlocks(src: string): { prelude: string; body: string }[] {
+  const out: { prelude: string; body: string }[] = [];
+  let i = 0;
+  while ((i = src.indexOf('@media', i)) !== -1) {
+    const open = src.indexOf('{', i);
+    let depth = 0; let j = open;
+    for (; j < src.length; j++) {
+      if (src[j] === '{') depth++;
+      else if (src[j] === '}' && --depth === 0) break;
+    }
+    out.push({ prelude: src.slice(i, open).trim(), body: src.slice(open + 1, j) });
+    i = j + 1;
+  }
+  return out;
+}
+
+/** The width blocks whose body matches `rule`; it must find at least one. */
+function widthBlocksWith(src: string, rule: RegExp): string[] {
+  const found = mediaBlocks(src).filter((b) => /width/.test(b.prelude) && !/prefers|pointer|hover/.test(b.prelude) && rule.test(b.body)).map((b) => b.prelude);
+  expect(found.length, String(rule)).toBeGreaterThan(0);
+  return found;
+}
+const appliesAt = (preludes: string[], w: number): boolean => preludes.some((p) => widthMatches(p, w));
+
+const LAYOUT = {
+  phoneBar: widthBlocksWith(globalSheet, /\.app-mobile-nav \{[^}]*display: flex/),
+  offCanvasDrawer: widthBlocksWith(globalSheet, /\.app-sidebar \{[^}]*position: fixed/),
+  m3Bar: widthBlocksWith(bare, /\.app-mobile-nav__item\.is-active > svg/),
+  rail: widthBlocksWith(bare, /\.nav-rail-item-rail-label/),
+  railFooter: widthBlocksWith(globalSheet, /\.app-sidebar\.is-collapsed \.app-sidebar-foot/),
+  adminDisclosure: widthBlocksWith(adminSheet, /\.admin-rail-mobile-toggle \{[^}]*display: flex/),
+  adminRail: widthBlocksWith(bare, /\.admin-shell\.is-collapsed \{[^}]*grid-template-columns/),
+  toastOverBar: widthBlocksWith(overlaysSheet, /\.toast-stack \{[^}]*--app-mobile-nav-reserve/),
+};
+const sidebarSrc = read('../../chrome/Sidebar.tsx');
+const adminLayoutSrc = read('../../chrome/AdminLayout.tsx');
+const MEDIUM_QUERY = sidebarSrc.match(/const MEDIUM_WINDOW = '([^']+)'/)?.[1] ?? '';
+const COMPACT_QUERY = sidebarSrc.match(/const COMPACT_WINDOW = '([^']+)'/)?.[1] ?? '';
+const ADMIN_QUERY = adminLayoutSrc.match(/useMediaQuery\('([^']+)'\)/)?.[1] ?? '';
+
+describe('navigation by window class (ADR 1350)', () => {
+  // width → [phone bar + modal drawer, rail rules, admin disclosure]
+  const table: [number, boolean, boolean, boolean][] = [
+    [599, true, false, true],
+    [600, false, true, true],
+    [839, false, true, true],
+    [840, false, true, false],
+    [1200, false, true, false],
+  ];
+
+  it.each(table)('at %ipx: bar %s, rail %s, admin disclosure %s', (w, bar, rail, adminDisclosure) => {
+    expect(appliesAt(LAYOUT.phoneBar, w)).toBe(bar);
+    expect(appliesAt(LAYOUT.offCanvasDrawer, w)).toBe(bar);
+    expect(appliesAt(LAYOUT.m3Bar, w)).toBe(bar);
+    expect(appliesAt(LAYOUT.toastOverBar, w)).toBe(bar);
+    expect(appliesAt(LAYOUT.rail, w)).toBe(rail);
+    expect(appliesAt(LAYOUT.railFooter, w)).toBe(rail);
+    expect(appliesAt(LAYOUT.adminDisclosure, w)).toBe(adminDisclosure);
+    expect(appliesAt(LAYOUT.adminRail, w)).toBe(!adminDisclosure);
+    // The components agree with the sheets: Sidebar forces the rail exactly at
+    // medium, and AdminLayout's disclosure query is the sheet's.
+    expect(widthMatches(MEDIUM_QUERY, w)).toBe(rail && !appliesAt(LAYOUT.adminRail, w));
+    expect(widthMatches(COMPACT_QUERY, w)).toBe(bar);
+    expect(widthMatches(ADMIN_QUERY, w)).toBe(adminDisclosure);
+  });
+
+  it('known positive: the old 860 breakpoint would put the bar at 840, and no shell query names 860 or 861 now', () => {
+    expect(widthMatches('(max-width: 860px)', 840)).toBe(true);
+    expect(widthMatches('not all and (max-width: 860px)', 840)).toBe(false);
+    const shell = /\.(app-sidebar|app-mobile-nav|admin-shell|admin-rail|nav-rail|toast-stack)\b/;
+    for (const sheet of [globalSheet, adminSheet, bare, overlaysSheet]) {
+      for (const b of mediaBlocks(sheet)) {
+        if (shell.test(b.body)) expect(b.prelude, b.prelude).not.toMatch(/\b86[01]px/);
+      }
+    }
+  });
+
+  it('draws the rail with logical properties (RTL) and token colours (light and dark)', () => {
+    const rail = mediaBlocks(bare).find((b) => b.body.includes('.nav-rail-item-rail-label'));
+    expect(rail).toBeTruthy();
+    const body = rail?.body ?? '';
+    expect(body).not.toMatch(/(^|[;{\s])(left|right|(margin|padding|border)-(left|right))\s*:/);
+    for (const m of body.matchAll(/(?:^|[;{\s])(?:color|background):\s*([^;]+);/g)) {
+      expect((m[1] ?? '').trim(), m[0]).toMatch(/^(transparent|var\(--[\w-]+\)|linear-gradient\(var\(--[\w-]+\), var\(--[\w-]+\)\), var\(--[\w-]+\))$/);
+    }
+  });
+
+  it('uses one active-indicator role in the bar, the rail and the drawer, and fades disabled menu items to 0.38', () => {
+    const fill = (re: RegExp) => bare.match(re)?.[1];
+    const drawer = fill(/\.app-nav-link\.is-active,[\s\S]*?\{\s*background: (var\(--[\w-]+\));/);
+    const railPill = fill(/\.app-sidebar\.is-collapsed \.app-nav-link\.is-active \.app-nav-icon,[^{]*\{ background: (var\(--[\w-]+\)); \}/);
+    const barPill = fill(/\.app-mobile-nav__item\.is-active > svg \{\s*background: (var\(--[\w-]+\));/);
+    expect(drawer).toBe('var(--app-container)');
+    expect(railPill).toBe(drawer);
+    expect(barPill).toBe(drawer);
+    // ADR 1350 D4 corrected 2026-12-23: a pinned child takes the same role (owner: one role everywhere).
+    const subitem = fill(/\.app-nav-link\.app-nav-subitem\.is-active \{\s*background: (var\(--[\w-]+\));/);
+    expect(subitem).toBe(drawer);
+    expect(bare).not.toMatch(/\.app-nav-subitem\.is-active[^{]*\{[^}]*container-2/);
+    expect(overlaysSheet).toMatch(/:where\(body:has\(\.app-shell, \.app-gate\)\) \.tb-menu-item:disabled \{ opacity: var\(--app-disabled-opacity\); \}/);
+    expect(root[`${ALIAS}disabled-opacity`]).toBe('0.38');
+  });
+});
 }
 
 // ── Folded from src/styles/__tests__/material3Overlays.test.ts (test-file cap) ──
@@ -842,3 +1027,606 @@ describe('material3-text.css (ADR 1267 wave 2)', () => {
   });
 });
 }
+
+// ── Folded from chatCompactM3.test.ts (test-file cap) ──
+describe('chatCompactM3', () => {
+/**
+ * Material 3 compact window class (< 600px) for the shared chat (ADR 1267).
+ * Claims, read from the real global.css:
+ *
+ *  1. Bubbles: on a phone the user's bubble tucks its end-end corner and the
+ *     assistant's is outlined and tucks its start-start corner. Corners are
+ *     logical (RTL mirrors) and come from the M3 shape scale. The compact block
+ *     sets no colour on the bubble fill, so a brand's --color-msg-* tokens keep
+ *     painting it.
+ *  2. Offer buttons: in a chat card, a secondary (outlined) button becomes an
+ *     M3 text button only in a row that also holds a filled one; a destructive
+ *     outlined button is excluded. 40px tall, the primary label colour.
+ *  3. Both blocks sit inside `@media (max-width: 599px)`, so wider windows keep
+ *     their look, and carry no colour literal.
+ *
+ * Sabotage that turns it red (witnessed 2026-12-20): dropping `:not(.u-text-danger)`
+ * from the offer rule, moving a rule out of the media block, or a physical
+ * `border-bottom-right-radius` in place of `border-end-end-radius`.
+ */
+
+const here = dirname(fileURLToPath(import.meta.url));
+const css = readFileSync(join(here, '..', 'global.css'), 'utf8');
+
+/** Every `@media (max-width: 599px) { … }` block's body, brace-matched. */
+function compactBlocks(src: string): string[] {
+  const out: string[] = [];
+  const opener = '@media (max-width: 599px) {';
+  let at = src.indexOf(opener);
+  while (at !== -1) {
+    let depth = 1;
+    let i = at + opener.length;
+    for (; i < src.length && depth > 0; i++) {
+      if (src[i] === '{') depth++;
+      else if (src[i] === '}') depth--;
+    }
+    out.push(src.slice(at + opener.length, i - 1));
+    at = src.indexOf(opener, i);
+  }
+  return out;
+}
+
+/** The declarations of `selector { … }` inside a block, or null. */
+function rule(block: string, selector: string): string | null {
+  const at = block.indexOf(`${selector} {`);
+  if (at === -1) return null;
+  const open = block.indexOf('{', at);
+  return block.slice(open + 1, block.indexOf('}', open));
+}
+
+const blocks = compactBlocks(css);
+const bubbleBlock = blocks.find((b) => b.includes(".msgbubble-box[data-role='user']")) ?? '';
+const OFFER = '.msgfeed-card-indent :has(> button:is(:not([class]), [class^="u-"], .btn-accent-solid)) > button.secondary:not(.u-text-danger)';
+const offerBlock = blocks.find((b) => b.includes(OFFER)) ?? '';
+
+describe('chat bubbles, compact window class', () => {
+  it('tucks the user bubble end-end corner and outlines the assistant bubble', () => {
+    expect(rule(bubbleBlock, '.msgbubble-box')).toContain('border-radius: var(--app-shape-lg)');
+    expect(rule(bubbleBlock, ".msgbubble-box[data-role='user']")).toContain('border-end-end-radius: var(--app-shape-xs)');
+    const assistant = rule(bubbleBlock, ".msgbubble-box[data-role='assistant']") ?? '';
+    expect(assistant).toContain('border-color: var(--app-outline-variant)');
+    expect(assistant).toContain('border-start-start-radius: var(--app-shape-xs)');
+  });
+
+  it('leaves the bubble fill to the brand tokens', () => {
+    expect(bubbleBlock).not.toMatch(/background|(?<!border-)color:/);
+  });
+});
+
+describe('chat offer buttons, compact window class', () => {
+  it('draws the secondary beside a filled button as a text button', () => {
+    const decl = rule(offerBlock, OFFER) ?? '';
+    expect(decl).toContain('background: transparent');
+    expect(decl).toContain('border-color: transparent');
+    expect(decl).toContain('color: var(--clay-text)');
+    expect(decl).toContain('min-block-size: 40px');
+  });
+
+  it('gives the text button an M3 hover layer on the primary colour', () => {
+    expect(rule(offerBlock, `${OFFER}:hover:not(:disabled)`)).toContain('color-mix(in oklab, var(--clay-text) 8%, transparent)');
+  });
+});
+
+describe('scope', () => {
+  it('keeps both blocks compact-only and free of colour literals', () => {
+    expect(bubbleBlock).not.toBe('');
+    expect(offerBlock).not.toBe('');
+    for (const b of [bubbleBlock, offerBlock]) expect(b).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(/i);
+    // Nothing of this outside the media blocks.
+    const outside = blocks.reduce((s, b) => s.replace(b, ''), css);
+    expect(outside).not.toContain("border-end-end-radius: var(--app-shape-xs)");
+    expect(outside).not.toContain(OFFER);
+  });
+});
+
+/**
+ * CHAT-1 (CasaVoga's M3 grade) — on a touch screen the composer's 40px icon
+ * buttons answer to M3's 48dp target without growing. Computed from the real
+ * rules: the visual size, the ::after overhang, the field's gap and block
+ * padding. Known positive: the pre-fix 4px gap (`--space-1`) makes the 48px
+ * targets overlap, so the same arithmetic reds when the gap reverts; and
+ * deleting the coarse block reds the first case.
+ */
+const coarseBlock = (() => {
+  const opener = '@media (pointer: coarse) {';
+  let at = css.indexOf(opener);
+  while (at !== -1) {
+    let depth = 1; let i = at + opener.length;
+    for (; i < css.length && depth > 0; i++) {
+      if (css[i] === '{') depth++;
+      else if (css[i] === '}') depth--;
+    }
+    const body = css.slice(at + opener.length, i - 1);
+    if (body.includes('.chatinput-attach-btn::after')) return body;
+    at = css.indexOf(opener, i);
+  }
+  return '';
+})();
+const SPACE: Record<string, number> = { '--space-1': 4, '--space-2': 8 };
+const decl = (body: string, prop: string): string => body.match(new RegExp(`(?:^|[;{\\s])${prop}:\\s*([^;]+);`))?.[1]?.trim() ?? '';
+const pxOf = (v: string): number => {
+  const sp = v.match(/^var\((--space-\d)\)$/);
+  if (sp) return SPACE[sp[1] ?? ''] ?? NaN;
+  const c = v.match(/^calc\(\((\d+)px - (\d+)px\) \/ 2\)$/);
+  if (c) return (Number(c[1]) - Number(c[2])) / 2;
+  const p = v.match(/^(\d+)px$/);
+  return p ? Number(p[1]) : NaN;
+};
+
+describe('composer touch targets (CHAT-1)', () => {
+  const ICONS = ['.chatinput-attach-btn', '.chatinput-mic-btn', '.chatinput-sigil-btn'];
+
+  it('keeps each icon button 40px and gives it a 48px target on coarse pointers', () => {
+    expect(coarseBlock).not.toBe('');
+    for (const sel of ICONS) {
+      const base = rule(css, sel) ?? '';
+      expect(decl(base, 'width'), sel).toBe('40px');
+      expect(decl(base, 'height'), sel).toBe('40px');
+      const after = coarseBlock.match(new RegExp(`${sel.replace('.', '\\.')}::after[^{]*\\{([^}]*)\\}`))?.[1] ?? '';
+      const inset = pxOf(decl(after, 'inset'));
+      expect(40 - 2 * inset, sel).toBeGreaterThanOrEqual(48);
+      expect(decl(after, 'position')).toBe('absolute');
+      expect(coarseBlock).toMatch(new RegExp(`${sel.replace('.', '\\.')}[,\\s][^{]*\\{ position: relative; \\}`));
+    }
+    const remove = coarseBlock.match(/\.chatinput-voice-remove::after \{([^}]*)\}/)?.[1] ?? '';
+    expect(32 - 2 * pxOf(decl(remove, 'inset-block'))).toBeGreaterThanOrEqual(48);
+    expect(css).toContain('.chatinput-file-remove { min-height: 48px; min-width: 48px; }');
+  });
+
+  it('spaces neighbouring targets so they meet, not overlap, and keeps them inside the field', () => {
+    const overhang = -pxOf(decl(coarseBlock.match(/\.chatinput-attach-btn::after[^{]*\{([^}]*)\}/)?.[1] ?? '', 'inset'));
+    const targetsOverlap = (gapPx: number) => gapPx < 2 * overhang;
+    const gap = pxOf(decl(coarseBlock.match(/\.chatinput-field \{([^}]*)\}/)?.[1] ?? '', 'column-gap'));
+    expect(targetsOverlap(gap)).toBe(false);
+    // Known positive: the base field gap (4px) would overlap.
+    expect(targetsOverlap(pxOf(decl(rule(css, '.chatinput-field') ?? '', 'gap')))).toBe(true);
+    // The field's block padding, (56 - 40 - 2) / 2 = 7px, holds the 4px overhang.
+    expect((56 - 40 - 2) / 2).toBeGreaterThanOrEqual(overhang);
+    expect(decl(rule(css, '.chatinput-field') ?? '', 'padding-block')).toBe('calc((var(--chatinput-field-block) - 40px - 2px) / 2)');
+  });
+
+  it('M3 chips and cards in the chat: 32px reaction chips, outlined welcome cards with state layers and 0.38 disabled', () => {
+    expect(decl(rule(css, '.msgbubble-reaction-chip') ?? '', 'min-height')).toBe('32px');
+    const card = rule(css, '.welcome-card') ?? '';
+    expect(decl(card, 'border-radius')).toBe('var(--app-card-radius)');
+    expect(decl(card, 'border')).toBe('1px solid var(--app-outline-variant)');
+    expect(decl(rule(css, '.welcome-card:hover') ?? '', 'background')).toBe('linear-gradient(var(--app-state-hover), var(--app-state-hover)), var(--paper)');
+    expect(decl(rule(css, '.welcome-card:disabled') ?? '', 'opacity')).toBe(['var(', `${ALIAS}disabled-opacity)`].join(''));
+  });
+});
+});
+
+// ── Folded from chatMotion.test.ts (test-file cap) ──
+describe('chatMotion', () => {
+/**
+ * ADR 1267 CHAT-9 (owner decision 2026-12-22) — chat motion.
+ *
+ * Claims:
+ *  1. Things appearing in the chat (the pocket, the channel empty state's glyph
+ *     and title) enter with Material 3 emphasized motion: `--app-dur-emphasized`
+ *     (400ms) on `--app-ease-emphasized-decelerate` (cubic-bezier(0.05, 0.7, 0.1, 1)).
+ *  2. The mic recording / live pulse runs `--app-dur-pulse` (2s) on the standard
+ *     curve `--app-ease`.
+ *  3. Durations and easings come from tokens: each animation's duration and
+ *     easing is an app motion token, never a literal, and the tokens hold the decided
+ *     values in tokens.json and foundations/tokens.css alike.
+ *  4. Reduced motion turns both off: each selector has `animation: none` under
+ *     `prefers-reduced-motion: reduce` AND under the in-app override
+ *     `:root[data-reduce-motion="reduce"]` (ADR 0363 P4).
+ *  Known positive: the same checks reject the pre-decision rules (a literal
+ *  `1.2s ease-in-out` pulse; a reduce block without the mic), so a revert reds.
+ *
+ * Ceiling: reads declarations from the stylesheets; it does not run animations.
+ */
+
+const here = dirname(fileURLToPath(import.meta.url));
+const read = (rel: string): string => readFileSync(resolve(here, rel), 'utf8');
+const css = read('../global.css');
+
+const ENTER = ['.chat-pocket', '.chanempty-glyph', '.chanempty-title'] as const;
+const PULSE = ['.chatinput-mic-btn.is-recording', '.chatinput-mic-btn.is-live'] as const;
+
+const esc = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** The `animation` value of the top-level rule whose selector is exactly `sel`. */
+function animationOf(sheet: string, sel: string): string | null {
+  const m = new RegExp(`(?:^|\\n)${esc(sel)}\\s*\\{([^}]*)\\}`).exec(sheet);
+  const decl = m ? /(?:^|;)\s*animation:\s*([^;]+);/.exec(m[1] ?? '') : null;
+  return decl ? (decl[1] ?? '').trim() : null;
+}
+
+/** [name, duration, easing] of a single-animation shorthand. */
+function parts(value: string): [string, string, string] {
+  const [name = '', duration = '', easing = ''] = value.split(/\s+/);
+  return [name, duration, easing];
+}
+
+/** Every selector that `animation: none` reaches under `prefers-reduced-motion: reduce`. */
+function reducedByMedia(sheet: string): Set<string> {
+  const out = new Set<string>();
+  for (const m of sheet.matchAll(/@media \(prefers-reduced-motion: reduce\)\s*\{/g)) {
+    let depth = 0;
+    let j = (m.index ?? 0) + m[0].length - 1;
+    const start = j + 1;
+    for (; j < sheet.length; j++) {
+      if (sheet[j] === '{') depth++;
+      else if (sheet[j] === '}' && --depth === 0) break;
+    }
+    for (const r of sheet.slice(start, j).matchAll(/([^{}]+)\{([^}]*)\}/g)) {
+      if (/animation:\s*none/.test(r[2] ?? '')) for (const s of (r[1] ?? '').split(',')) out.add(s.trim());
+    }
+  }
+  return out;
+}
+
+/** Every selector that `animation: none` reaches under the in-app override. */
+function reducedByPref(sheet: string): Set<string> {
+  const out = new Set<string>();
+  for (const r of sheet.matchAll(/([^{}]+)\{([^}]*)\}/g)) {
+    if (!/animation:\s*none/.test(r[2] ?? '')) continue;
+    for (const s of (r[1] ?? '').split(',')) {
+      const m = /^:root\[data-reduce-motion="reduce"\]\s+(.+)$/.exec(s.trim());
+      if (m) out.add((m[1] ?? '').trim());
+    }
+  }
+  return out;
+}
+
+const tokens = JSON.parse(read('../tokens.json')) as { tokens: Record<string, { $value: string }> };
+const tokensCss = read('../foundations/tokens.css');
+
+describe('CHAT-9 chat motion', () => {
+  it('the tokens hold the decided values, in the graph and in the CSS', () => {
+    const want = {
+      'app-dur-emphasized': '400ms',
+      'app-ease-emphasized-decelerate': 'cubic-bezier(0.05, 0.7, 0.1, 1)',
+      'app-dur-pulse': '2s',
+      'app-ease': 'cubic-bezier(0.2, 0, 0, 1)',
+    };
+    for (const [name, value] of Object.entries(want)) {
+      expect(tokens.tokens[name]?.$value, name).toBe(value);
+      expect(tokensCss, name).toContain(`--${name}: ${value};`);
+    }
+  });
+
+  it('things appearing in the chat use emphasized motion from tokens', () => {
+    for (const sel of ENTER) {
+      const value = animationOf(css, sel);
+      expect(value, sel).not.toBeNull();
+      const [, duration, easing] = parts(value ?? '');
+      expect(duration, sel).toBe('var(--app-dur-emphasized)');
+      expect(easing, sel).toBe('var(--app-ease-emphasized-decelerate)');
+    }
+  });
+
+  it('the mic pulse is 2s on the standard curve, from tokens', () => {
+    for (const sel of PULSE) {
+      const [name, duration, easing] = parts(animationOf(css, sel) ?? '');
+      expect(name, sel).toBe('openwop-mic-pulse');
+      expect(duration, sel).toBe('var(--app-dur-pulse)');
+      expect(easing, sel).toBe('var(--app-ease)');
+    }
+  });
+
+  it('reduced motion (the OS setting and the in-app override) turns both off', () => {
+    const media = reducedByMedia(css);
+    const pref = reducedByPref(css);
+    for (const sel of [...ENTER, ...PULSE]) {
+      expect(media.has(sel), `${sel} under prefers-reduced-motion`).toBe(true);
+      expect(pref.has(sel), `${sel} under data-reduce-motion`).toBe(true);
+    }
+  });
+
+  it('known positive: the pre-decision rules fail the same checks', () => {
+    const before = `.chatinput-mic-btn.is-recording { background: var(--color-danger); animation: openwop-mic-pulse 1.2s ease-in-out infinite; }
+.chanempty-glyph { animation: openwop-chanempty-rise var(--dur-enter, 240ms) var(--ease-enter, ease-out) both; }
+@media (prefers-reduced-motion: reduce) {
+  .chanempty-glyph, .chanempty-title { animation: none; }
+}`;
+    expect(parts(animationOf(before, '.chatinput-mic-btn.is-recording') ?? '')[1]).toBe('1.2s');
+    expect(parts(animationOf(before, '.chanempty-glyph') ?? '')[1]).not.toBe('var(--app-dur-emphasized)');
+    expect(reducedByMedia(before).has('.chanempty-glyph')).toBe(true);
+    expect(reducedByMedia(before).has('.chatinput-mic-btn.is-recording')).toBe(false);
+    expect(reducedByPref(before).has('.chanempty-glyph')).toBe(false);
+  });
+});
+});
+
+// ── ADR 1352: Material 3 role names (type roles, tertiary, elevation 4–5) ──
+/**
+ * Why this exists: adopters (CasaVoga's `--cv-<role>`, `--cv-tertiary*`,
+ * `--cv-elev-4/5`) carried stand-ins for M3 roles the host did not name. These
+ * cases pin the names, their M3 stock values, the claim that the shared type
+ * scale did not move, the tertiary contrast in both themes, and the DTCG
+ * graph's copy. Sabotage that turns it red: dropping a role from tokens.css
+ * (the presence case), editing `--text-display` (the "scale did not move"
+ * case), setting `--app-on-tertiary` to `var(--ink-3)` (the dark contrast
+ * case), or editing a value in only one of tokens.css / tokens.json.
+ */
+describe('Material 3 role names (ADR 1352)', () => {
+  const TYPE: Array<[string, Array<[number, number]>]> = [
+    ['display', [[57, 64], [45, 52], [36, 44]]],
+    ['headline', [[32, 40], [28, 36], [24, 32]]],
+    ['title', [[22, 28], [16, 24], [14, 20]]],
+    ['body', [[16, 24], [14, 20], [12, 16]]],
+    ['label', [[14, 20], [12, 16], [11, 16]]],
+  ];
+  const SIZES = ['large', 'medium', 'small'] as const;
+  const dark: Scope = decls(block(tokensCss, ':root.theme-dark {'));
+  const at = (name: string, chain: Scope[]): string | undefined => {
+    const got = substitute(`var(${name})`, chain);
+    return got === undefined ? undefined : evaluate(got);
+  };
+  const graph = JSON.parse(read('../tokens.json')) as { tokens: Record<string, { $value: string; $extensions?: { openwop?: { cssName?: string } } }> };
+  const NEW: string[] = [
+    ...TYPE.flatMap(([role]) => SIZES.flatMap((s) => [`${ALIAS}${role}-${s}`, `${ALIAS}${role}-${s}-line`])),
+    `${ALIAS}tertiary`, `${ALIAS}on-tertiary`, `${ALIAS}tertiary-container`, `${ALIAS}on-tertiary-container`,
+    `${ALIAS}elev-4`, `${ALIAS}elev-5`,
+  ];
+
+  it('names the 15 type roles with a size and a line height at the M3 stock values', () => {
+    for (const [role, steps] of TYPE) {
+      steps.forEach(([px, line], i) => {
+        const n = `${ALIAS}${role}-${SIZES[i]}`;
+        expect(root[n], n).toBe(`calc(${px}px * var(--font-scale, 1))`);
+        expect(at(n, [root]), n).toBe(`${px}px`);
+        expect(at(`${n}-line`, [root]), `${n}-line`).toBe(`${line}px`);
+      });
+    }
+    // Known positive: the same lookup on a name that is not declared does not resolve.
+    expect(at(`${ALIAS}display-huge`, [root])).toBeUndefined();
+  });
+
+  it('follows the font-scale pref', () => {
+    expect(at(`${ALIAS}body-medium`, [{ ...root, '--font-scale': '1.25' }])).toBe('17.5px');
+    expect(at(`${ALIAS}body-medium-line`, [{ ...root, '--font-scale': '1.25' }])).toBe('25px');
+  });
+
+  it('maps the shared scale onto the roles without moving it', () => {
+    const SAME: Array<[string, string]> = [
+      ['--text-display', 'headline-medium'], ['--text-title', 'title-large'], ['--text-lg', 'title-medium'],
+      ['--text-lg', 'body-large'], ['--text-body', 'body-medium'], ['--text-body', 'label-large'], ['--text-eyebrow', 'label-small'],
+    ];
+    for (const [step, role] of SAME) expect(at(step, [root]), `${step} = ${role}`).toBe(at(`${ALIAS}${role}`, [root]));
+    // The stock steps and their app aliases keep their values (nothing re-pointed).
+    const STOCK: Record<string, string> = { display: '28px', title: '22px', subtitle: '18px', lg: '16px', body: '14px', sm: '13px', eyebrow: '11px' };
+    for (const [k, v] of Object.entries(STOCK)) {
+      expect(root[`--text-${k}`], k).toBe(v);
+      expect(root[`${ALIAS}text-${k}`], k).toBe(['var(', `--text-${k})`].join(''));
+    }
+    // Known positive: a step with no M3 role does not match any role.
+    const all = TYPE.flatMap(([role]) => SIZES.map((s) => at(`${ALIAS}${role}-${s}`, [root])));
+    expect(all).not.toContain(at('--text-sm', [root]));
+  });
+
+  /** WCAG contrast of two colours given as hex, `oklch(L% C H)` or `color-mix(in oklab, <either> N%, <either>)`. */
+  const contrast = (a: string, b: string): number => {
+    const hex = (h: string): number[] => [1, 3, 5].map((i) => Number.parseInt(h.slice(i, i + 2), 16) / 255);
+    const lin = (c: number): number => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+    const unlin = (c: number): number => (c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055);
+    const toLab = ([r, g, b2]: number[]): number[] => {
+      const [R, G, B] = [r, g, b2].map((c) => lin(c ?? 0)) as [number, number, number];
+      const l = Math.cbrt(0.4122214708 * R + 0.5363325363 * G + 0.0514459929 * B);
+      const m = Math.cbrt(0.2119034982 * R + 0.6806995451 * G + 0.1073969566 * B);
+      const s = Math.cbrt(0.0883024619 * R + 0.2817188376 * G + 0.6299787005 * B);
+      return [0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s, 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s, 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s];
+    };
+    const fromLab = ([L, A, B]: number[]): number[] => {
+      const l = (L! + 0.3963377774 * A! + 0.2158037573 * B!) ** 3;
+      const m = (L! - 0.1055613458 * A! - 0.0638541728 * B!) ** 3;
+      const s = (L! - 0.0894841775 * A! - 1.291485548 * B!) ** 3;
+      return [4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s, -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s, -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s].map((c) => unlin(Math.min(1, Math.max(0, c))));
+    };
+    /** A colour as OKLab: hex through sRGB, oklch by its polar form. */
+    const lab = (c: string): number[] => {
+      const lch = /^oklch\(([\d.]+)% ([\d.]+) ([\d.]+)\)$/i.exec(c.trim());
+      if (!lch) return toLab(hex(c.trim()));
+      const [L, C, H] = [Number(lch[1]) / 100, Number(lch[2]), (Number(lch[3]) * Math.PI) / 180];
+      return [L, C * Math.cos(H), C * Math.sin(H)];
+    };
+    const COLOUR = '(#[0-9a-f]{6}|oklch\\([\\d.]+% [\\d.]+ [\\d.]+\\))';
+    const rgb = (v: string): number[] => {
+      const mix = new RegExp(`^color-mix\\(in oklab, ${COLOUR} ([\\d.]+)%, ${COLOUR}\\)$`, 'i').exec(v.trim());
+      if (!mix) return fromLab(lab(v));
+      const p = Number(mix[2]) / 100;
+      const [x, y] = [lab(mix[1]!), lab(mix[3]!)];
+      return fromLab(x.map((c, i) => c * p + y[i]! * (1 - p)));
+    };
+    const lum = (c: number[]): number => 0.2126 * lin(c[0]!) + 0.7152 * lin(c[1]!) + 0.0722 * lin(c[2]!);
+    const [la, lb] = [lum(rgb(a)), lum(rgb(b))].sort((x, y) => y - x) as [number, number];
+    return (la + 0.05) / (lb + 0.05);
+  };
+
+  it('names the tertiary roles with neutral defaults that hold AA in light and dark', () => {
+    // `:root.theme-dark` is the same element as `:root`, so the dark palette is laid over it.
+    for (const [theme, chain] of [['light', [root]], ['dark', [{ ...root, ...dark }]]] as const) {
+      const v = (n: string): string => at(`${ALIAS}${n}`, chain as unknown as Scope[]) ?? 'unresolved';
+      expect(contrast(v('on-tertiary'), v('tertiary')), `${theme} on-tertiary`).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(v('on-tertiary-container'), v('tertiary-container')), `${theme} on-tertiary-container`).toBeGreaterThanOrEqual(4.5);
+      // The role is a mark on paper too (WCAG 1.4.11 asks 3:1; it is text-safe here).
+      expect(contrast(v('tertiary'), at('--paper', chain as unknown as Scope[]) ?? ''), `${theme} tertiary on paper`).toBeGreaterThanOrEqual(4.5);
+    }
+    // Known positive: the measure fails a pair that is too close (two muted inks of the dark theme).
+    expect(contrast(at('--ink-3', [{ ...root, ...dark }]) ?? '', at('--ink-2', [{ ...root, ...dark }]) ?? '')).toBeLessThan(4.5);
+  });
+
+  it('names elevation levels 4 and 5 from the theme shadow, each above the last', () => {
+    const ambientBlur = (n: number): number => {
+      const v = root[`${ALIAS}elev-${n}`] ?? '';
+      expect(v, `elev-${n}`).toContain('var(--ink-shadow)');
+      const m = /, 0 (\d+)px (\d+)px/.exec(v);
+      return Number(m?.[2] ?? Number.NaN);
+    };
+    const blurs = [1, 2, 3, 4, 5].map(ambientBlur);
+    expect(blurs).toEqual([3, 6, 8, 10, 12]); // M3's ambient blurs, levels 1–5
+    expect(root[`${ALIAS}elev-6`]).toBeUndefined();
+  });
+
+  it('keeps tokens.json in step with tokens.css for every new name', () => {
+    const byCss = new Map(Object.values(graph.tokens).map((e) => [e.$extensions?.openwop?.cssName, e.$value]));
+    for (const n of NEW) {
+      expect(root[n], n).toBeDefined();
+      expect(byCss.get(n), n).toBe(root[n]);
+    }
+    // Known positive: the comparison sees a mismatch when one side differs.
+    expect(byCss.get(`${ALIAS}elev-3`)).toBe(root[`${ALIAS}elev-3`]);
+    expect(byCss.get(`${ALIAS}elev-3`)).not.toBe(root[`${ALIAS}elev-4`]);
+    const out = execFileSync(process.execPath, [resolve(here, '../../../scripts/check-dtcg-parity.mjs')], { encoding: 'utf8' });
+    expect(out).toContain('in lockstep');
+  });
+
+  it('second batch (COLOR-2): error container, inverse and dim/bright roles hold their pairs in light and dark', () => {
+    const SECOND = ['error-container', 'on-error-container', 'inverse-surface', 'inverse-on-surface', 'inverse-primary', 'surface-dim', 'surface-bright', 'disabled-opacity'];
+    const byCss = new Map(Object.values(graph.tokens).map((e) => [e.$extensions?.openwop?.cssName, e.$value]));
+    for (const n of SECOND) expect(byCss.get(`${ALIAS}${n}`), n).toBe(root[`${ALIAS}${n}`]);
+    const lum = (c: string): number => contrast(c, '#000000');
+    for (const [theme, chain] of [['light', [root]], ['dark', [{ ...root, ...dark }]]] as const) {
+      const v = (n: string): string => at(`${ALIAS}${n}`, chain as unknown as Scope[]) ?? 'unresolved';
+      expect(contrast(v('on-error-container'), v('error-container')), `${theme} on-error-container`).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(v('inverse-on-surface'), v('inverse-surface')), `${theme} inverse-on-surface`).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(v('inverse-primary'), v('inverse-surface')), `${theme} inverse-primary`).toBeGreaterThanOrEqual(4.5);
+      // Dim is the darker step in both themes; bright the lighter (the dark blocks flip the formulas).
+      expect(lum(v('surface-dim')), `${theme} dim < bright`).toBeLessThan(lum(v('surface-bright')));
+    }
+    // Known positive: without the dark override the light formula would put dim above bright in dark.
+    const flat = { ...root, ...dark, [`${ALIAS}surface-dim`]: root[`${ALIAS}surface-dim`] ?? '', [`${ALIAS}surface-bright`]: root[`${ALIAS}surface-bright`] ?? '' };
+    expect(lum(at(`${ALIAS}surface-dim`, [flat]) ?? '')).toBeGreaterThan(lum(at(`${ALIAS}surface-bright`, [flat]) ?? ''));
+    // The system-dark media block carries the same flip as the forced-dark class (DSYS-1).
+    const mediaDark = decls(block(tokensCss, '@media (prefers-color-scheme: dark) {').replace(/^[^{]*\{/, ''));
+    expect(mediaDark[`${ALIAS}surface-dim`]).toBe(dark[`${ALIAS}surface-dim`]);
+    expect(mediaDark[`${ALIAS}surface-bright`]).toBe(dark[`${ALIAS}surface-bright`]);
+  });
+
+  it('second batch (COLOR-2): snackbars and plain tooltips draw on the inverse roles, never raw ink on paper', () => {
+    const overlays = read('../primitives/material3-overlays.css').replace(/\/\*[\s\S]*?\*\//g, '');
+    const body = (sel: string): string => new RegExp(`${sel.replace(/[.()]/g, '\\$&')} \\{([^}]*)\\}`).exec(overlays)?.[1] ?? '';
+    for (const sel of ['.tooltip-bubble', '.toast.alert']) {
+      expect(body(sel), sel).toContain(['background: var(', `${ALIAS}inverse-surface)`].join(''));
+      expect(body(sel), sel).toContain(['color: var(', `${ALIAS}inverse-on-surface)`].join(''));
+    }
+    expect(body('.toast .toast-action'), 'action').toContain(['color: var(', `${ALIAS}inverse-primary)`].join(''));
+    const from = overlays.indexOf('.toast.alert');
+    const toastRules = overlays.slice(from, overlays.indexOf('@media (max-width: 599px)', from));
+    expect(toastRules.length).toBeGreaterThan(500);
+    expect(toastRules).not.toMatch(/var\(--(ink|paper)\)/);
+    // Known positive: the same scan sees raw ink elsewhere in the sheet (menus, dialogs).
+    expect(overlays).toMatch(/var\(--ink\)/);
+    // The stock values are what the rules drew before, so a stock install does not change.
+    expect(root[`${ALIAS}inverse-surface`]).toBe('var(--ink)');
+    expect(root[`${ALIAS}inverse-on-surface`]).toBe('var(--paper)');
+    expect(root[`${ALIAS}inverse-primary`]).toBe('color-mix(in oklab, var(--clay) 45%, var(--paper))');
+  });
+
+  it('sizes the checkbox label on the body-medium role, not a 13px utility', () => {
+    const rule = /\nlabel\.field-check-label \{([^}]*)\}/.exec(globalCss)?.[1] ?? '';
+    expect(rule).toContain(`font-size: var(${ALIAS}body-medium)`);
+    expect(rule).toContain(`line-height: var(${ALIAS}body-medium-line)`);
+    expect(read('../../ui/Field.tsx')).not.toMatch(/field-check-label[^"]*u-fs-13/);
+  });
+});
+
+// ── Material 3 small gaps (2026-12-23; ADR 1267 "Small gaps"): OVL-6, PROJ-6, STATE-2, MOTION-3, CHAT-8 ──
+/**
+ * Why this exists: CasaVoga's M3 grade left these host gaps after the nav, chat
+ * and role-name waves. Sabotage that turns it red: setting a snackbar control's
+ * ::after inset to 0 (OVL-6), putting the 68px literal back (OVL-6), moving the
+ * tab scroller query back to 759px (PROJ-6), deleting a selector from the
+ * disabled list or writing 0.5 in it (STATE-2), dropping an alias from the
+ * shell block (MOTION-3), or restoring `u-fs-11` in the composer (CHAT-8).
+ */
+describe('Material 3 small gaps (ADR 1267)', () => {
+  const strip = (css: string): string => css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const overlays = strip(read('../primitives/material3-overlays.css'));
+  const controls = strip(read('../primitives/material3-controls.css'));
+  const m3 = strip(read('../primitives/material3.css'));
+  const stock = strip(globalCss);
+
+  it('OVL-6: the snackbar action and close answer to a 48px target, and the phone offset is tokens', () => {
+    const after = /\.toast :where\(\.toast-action, \.toast-close\)::after \{([^}]*)\}/.exec(overlays)?.[1] ?? '';
+    expect(after).toContain('position: absolute');
+    // Half the shortfall to --hit-target on each side, never inward.
+    const inset = (axis: string): string | undefined => new RegExp(`inset-${axis}: ([^;]+);`).exec(after)?.[1];
+    expect(inset('block')).toBe('min(0px, calc((100% - var(--hit-target)) / 2))');
+    expect(inset('inline')).toBe(inset('block'));
+    expect(computed('var(--hit-target)', 'app')).toBe('48px');
+    expect(overlays).toMatch(/\.toast :where\(\.toast-action, \.toast-close\) \{ position: relative; \}/);
+    // Phone controls draw at the target itself.
+    expect(overlays).toMatch(/\.toast \.toast-close \{\s*min-block-size: var\(--hit-target\);\s*min-inline-size: var\(--hit-target\);/);
+    // The stock offset under the bar: the bar's height plus a 4px gap, the old 68px.
+    expect(stock).not.toMatch(/\.toast-stack \{ bottom: calc\(68px/);
+    const offset = /\.toast-stack \{ bottom: calc\(([^;]+)\); \}/.exec(stock)?.[1] ?? '';
+    expect(offset).toBe('var(--app-mobile-nav-block-size) + var(--space-1) + env(safe-area-inset-bottom)');
+    expect(Number.parseFloat(root['--app-mobile-nav-block-size'] ?? '') + Number.parseFloat(root['--space-1'] ?? '')).toBe(68);
+  });
+
+  it('PROJ-6: tabs scroll in one row below the expanded window class (840), not at 759px', () => {
+    const scroller = /@media \((max-width: \d+px)\) \{\s*:where\(body:has\(\.app-shell, \.app-gate\)\) \.tabs:where\(:not\(\.tabs--vertical\)\) \{\s*flex-wrap: nowrap;/.exec(controls);
+    expect(scroller?.[1]).toBe('max-width: 839px');
+    expect(controls).not.toMatch(/max-width: 759px/);
+  });
+
+  it('STATE-2: every faded control reads --app-disabled-opacity (0.38) in the app, at the stock rule\'s own weight', () => {
+    expect(root[`${ALIAS}disabled-opacity`]).toBe('0.38');
+    const from = controls.indexOf(':where(body:has(.app-shell, .app-gate)) button:disabled,');
+    expect(from).toBeGreaterThan(-1);
+    const rule = /([^{}]+)\{\s*opacity: var\(([\w-]+)\);\s*\}/.exec(controls.slice(from));
+    expect(rule?.[2]).toBe(`${ALIAS}disabled-opacity`);
+    const selectors = rule?.[1] ?? '';
+    // Each stock fade that is not 0.38 has an app-scoped twin in the list.
+    const FADED: Array<[string, string]> = [
+      ['button:disabled {', 'button:disabled'],
+      ['button.is-disabled {', 'button.is-disabled'],
+      ['.icon-button:disabled {', '.icon-button'],
+      ['.btn-accent:disabled {', '.btn-accent,'],
+      ['.btn-accent-solid:disabled {', '.btn-accent-solid'],
+      ['.chatinput-sigil-btn:disabled {', '.chatinput-sigil-btn'],
+      ['.tabdeck-tab__popout:disabled {', '.tabdeck-tab__popout'],
+      ['.notifprefs-day:disabled {', '.notifprefs-day'],
+      ['.nb-level__btn:disabled {', '.nb-level__btn'],
+      ['.notifprefs-urgent-row.is-disabled {', '.notifprefs-urgent-row.is-disabled'],
+    ];
+    for (const [head, sel] of FADED) {
+      expect(stock, head).toContain(`\n${head}`);
+      expect(selectors, sel).toContain(sel);
+    }
+    expect(selectors).toContain(':is(.btn-ghost, .ghost):is(.is-disabled, [aria-disabled="true"])');
+    // Every selector in the list starts at the app scope (no public-site change).
+    for (const s2 of selectors.split(/,\s*\n/)) expect(s2.trim(), s2).toMatch(/^:where\(body:has\(\.app-shell, \.app-gate\)\) /);
+    // The other app rules read the token too: menus, welcome cards, checkboxes, switches.
+    expect(overlays).toContain('.tb-menu-item:disabled { opacity: var(--app-disabled-opacity); }');
+    expect(strip(read('../primitives/material3-selection.css')).match(/opacity: 0\.38/g)).toBeNull();
+    // Fields stay out of it (FORM-7): their reset to opacity 1 is untouched.
+    expect(m3).toMatch(/:disabled \{\s*opacity: 1;/);
+    expect(selectors).not.toMatch(/\b(input|select|textarea)\b/);
+  });
+
+  it('MOTION-3: the older entrance and control tokens alias the M3 ones in the app scope only', () => {
+    const shell = decls(block(read('../primitives/material3.css'), 'body:has(.app-shell, .app-gate) {'));
+    expect(shell['--ease-standard']).toBe(['var(', `${ALIAS}ease)`].join(''));
+    expect(shell['--ease-enter']).toBe(['var(', `${ALIAS}ease-emphasized-decelerate)`].join(''));
+    expect(shell['--dur-enter']).toBe(['var(', `${ALIAS}dur-emphasized)`].join(''));
+    expect(shell['--dur-ui']).toBe(['var(', `${ALIAS}dur-short)`].join(''));
+    // The public site keeps the brand values on :root; the stamp press keeps its overshoot.
+    expect(root['--ease-enter']).toBe('cubic-bezier(0.22, 1, 0.36, 1)');
+    expect(root['--dur-ui']).toBe(root[`${ALIAS}dur-short`]);
+    expect(shell['--ease-stamp']).toBeUndefined();
+    expect(m3).not.toMatch(/\n:root[^{]*\{[^}]*--ease-enter/);
+  });
+
+  it('CHAT-8: the composer has no px font utilities left; its small print is M3 label-small', () => {
+    const input = read('../../chat/ChatInput.tsx');
+    expect(input).not.toMatch(/\bu-fs-\d+\b/);
+    expect(input).not.toMatch(/\bu-pad-\d+x\d+\b/);
+    expect(input.match(/chatinput-meta/g)?.length).toBe(4);
+    expect(/\n\.chatinput-meta \{ font-size: var\(([\w-]+)\); \}/.exec(stock)?.[1]).toBe(`${ALIAS}label-small`);
+    // Same 11px as the utility at the stock scale, and it now follows the font-scale pref.
+    const size = ['var(', `${ALIAS}label-small)`].join('');
+    expect(computed(size, 'app')).toBe('11px');
+    expect(computed(size, 'app', {}, { '--font-scale': '1.5' })).toBe('16.5px');
+  });
+});

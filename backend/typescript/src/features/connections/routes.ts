@@ -23,6 +23,7 @@ import { createLogger } from '../../observability/logger.js';
 import { resolveEffectiveAccess, getOrg, type Scope } from '../../host/accessControlService.js';
 import { isProviderAllowed } from '../../host/governanceService.js';
 import { requireSuperadmin } from '../../host/superadmin.js';
+import { refuseLastingAccess } from '../../host/recentAuth.js';
 import { publicBaseUrl, requireTenantWrite, callerSubjectSpellings } from '../featureRoute.js';
 import { isOwnPersonalWorkspace } from '../../host/requestSubject.js';
 import { credentialAuthority, keyDeclarationPermits, requireProtocolScope, tenantOwnerScopes } from '../../host/protocolAuthorization.js';
@@ -660,6 +661,7 @@ export function registerConnectionsRoutes(deps: RouteDeps): void {
     // ADR 0780 D1 — wiring a public ingest that starts workflows is a workspace
     // write; owning the connection is not enough for a Viewer.
     await requireTenantWrite(req);
+    refuseLastingAccess(req, 'create a trigger'); // ADR-1345: the public address stays
     if (!inboundConfigurable(existing.provider)) {
       throw new OpenwopError('validation_error', `Inbound webhooks are not supported for '${existing.provider}'.`, 400, { provider: existing.provider });
     }

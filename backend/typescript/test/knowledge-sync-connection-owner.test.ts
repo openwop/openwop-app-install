@@ -22,6 +22,9 @@
  * red), dropping the `createdBy` stamp, and each of the three runner predicates (drift
  * check off; matching creator refused; legacy row refused).
  */
+import { readdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { getSetCookies } from './headerCookies.js';
@@ -30,14 +33,16 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 vi.mock('../src/host/knowledgeSourceFetch.js', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
   listFolder: vi.fn(async () => ({ files: [], complete: true })),
+  fetchKnowledgeSource: vi.fn(),
 }));
 
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { upsertOAuthConnection } from '../src/features/connections/connectionsService.js';
-import { createCollection } from '../src/features/kb/kbService.js';
-import { createSyncSource } from '../src/features/knowledge-sync/knowledgeSyncService.js';
+import { createCollection, getDocument, setDocumentList, KB_MAINTENANCE_CALLER } from '../src/features/kb/kbService.js';
+import { fetchKnowledgeSource, listFolder } from '../src/host/knowledgeSourceFetch.js';
+import { createSyncSource, syncDocumentId } from '../src/features/knowledge-sync/knowledgeSyncService.js';
 import { createMember } from '../src/host/accessControlService.js';
 import { hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { runKnowledgeSyncOnce } from '../src/features/knowledge-sync/knowledgeSyncRunner.js';
@@ -236,6 +241,44 @@ describe('KSC-2 USE LANE — the runner refuses to act as a different user', () 
       collectionId: 'col', cadence: 'hourly', createdBy: 'user:same',
     }, NOW);
     await expect(runKnowledgeSyncOnce({ storage: hostExtStorage() }, source)).resolves.toMatchObject({ ingested: 0, pruned: 0, failed: 0, errors: [] });
+  });
+
+  it('ADR 1285: a changed file is still synced, and its document keeps who may read it', async () => {
+    const tenantId = `org:ks-restricted-${Date.now()}-${n++}`;
+    const conn = await upsertOAuthConnection({
+      tenantId, provider: 'google', orgId: 'org-u', userId: 'user:same',
+      tokens: { accessToken: 't', tokenType: 'Bearer', scopes: [] },
+    });
+    // The connection owner is an editor and may NOT read the document once it is restricted.
+    await createMember({ orgId: 'org-u', tenantId, displayName: 'Same', subject: 'user:same', roles: ['editor'] });
+    await createCollection(tenantId, 'org-u', 'test', { name: 'col' }, { collectionId: 'col' });
+    const source = await createSyncSource(tenantId, 'org-u', {
+      connectionId: conn.connectionId, provider: 'google', externalFolderId: FOLDER,
+      collectionId: 'col', cadence: 'hourly', createdBy: 'user:same',
+    }, NOW);
+    const pass = async (revision: string, text: string) => {
+      vi.mocked(listFolder).mockResolvedValueOnce({ files: [{ fileId: 'f1', name: 'Plan', mimeType: 'application/vnd.google-apps.document', revision }], complete: true });
+      vi.mocked(fetchKnowledgeSource).mockResolvedValueOnce({ title: 'Plan', text, sourceUrl: 'https://drive.example/f1' });
+      expect(await runKnowledgeSyncOnce({ storage: hostExtStorage() }, source)).toMatchObject({ ingested: 1, failed: 0, errors: [] });
+    };
+    await pass('r1', 'The first text.');
+    const documentId = syncDocumentId(source.id, 'f1');
+    await setDocumentList(tenantId, 'org-u', 'col', documentId, 'restrictedTo', [], 'user:owner', KB_MAINTENANCE_CALLER);
+    await pass('r2', 'The second text.');
+    expect(await getDocument(tenantId, 'org-u', 'col', documentId, KB_MAINTENANCE_CALLER)).toMatchObject({ text: 'The second text.', revision: 2, restrictedTo: [] });
+    expect(await getDocument(tenantId, 'org-u', 'col', documentId, { subject: 'user:same' })).toBeNull();
+    // The file leaves the folder: its document goes too, though the owner may not open it.
+    vi.mocked(listFolder).mockResolvedValueOnce({ files: [], complete: true });
+    expect(await runKnowledgeSyncOnce({ storage: hostExtStorage() }, source)).toMatchObject({ pruned: 1, failed: 0 });
+    expect(await getDocument(tenantId, 'org-u', 'col', documentId, KB_MAINTENANCE_CALLER)).toBeNull();
+  });
+
+  it('ADR 1285: only the sync runner acts as the sync job; no route or tool can', () => {
+    const src = join(dirname(fileURLToPath(import.meta.url)), '../src');
+    const files = readdirSync(src, { recursive: true, encoding: 'utf8' }).filter((f) => f.endsWith('.ts'));
+    const naming = (re: RegExp) => files.filter((f) => re.test(readFileSync(join(src, f), 'utf8'))).map((f) => f.split('/').pop()).sort();
+    expect(naming(/\bsyncJob\b/)).toEqual(['kbService.ts', 'knowledgeSyncRunner.ts', 'knowledgeSyncService.ts']);
+    expect(naming(/\bsyncJob: true\b/)).toEqual(['knowledgeSyncRunner.ts']);
   });
 
   it('a LEGACY source (no createdBy) keeps the previous behaviour rather than breaking', async () => {

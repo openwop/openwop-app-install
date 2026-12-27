@@ -8,6 +8,8 @@
  *    purpose: the tenant-wide scope UNION (`callerHoldsTenantScope`) would make an
  *    admin of client A an agency admin. This also answers ADR 0921 Q1: a root
  *    admin's org-scoped access to a client with no row is NOT relied on.
+ *  - ADDING a client also needs an OWNER in a shared tenant that has no
+ *    membership-rooted workspace ({@link requireClientCreator}).
  *  - everyone else is judged on the exact CLIENT org row (`requireOrgScope`).
  *  - a client org with no `ClientAccount`, and a client the caller cannot read,
  *    are the same 404.
@@ -16,8 +18,9 @@ import type { Request } from 'express';
 import { liveSessionSidOf } from '../../middleware/auth.js';
 import { requireSameSiteForSession } from '../../middleware/csrf.js';
 import { OpenwopError } from '../../types.js';
+import { requireOrgCreate } from '../../routes/accessControl.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
-import { assertOrgScope, resolveEffectiveAccess, type Scope } from '../../host/accessControlService.js';
+import { assertOrgScope, isMembershipRootedWorkspace, resolveEffectiveAccess, type Scope } from '../../host/accessControlService.js';
 import { isDurableCaller, isOwnPersonalWorkspace } from '../../host/requestSubject.js';
 import { publicBaseUrl, requireByokManage, requireFeatureEnabled, requireOrgScope, tenantOf } from '../featureRoute.js';
 import { clientIp } from '../../host/clientIp.js';
@@ -48,9 +51,17 @@ import { listRunReadReceipts } from '../../host/memoryReadReceipts.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
 import { runClientStamp } from '../../host/runClientOrg.js';
 import { listCollections } from '../kb/kbService.js';
+import { runClientSetup } from '../../host/clientSetup.js';
+import { getToggleDefault } from '../../host/featureToggles/registry.js';
 
 export const CAMPAIGN_OPS_TOGGLE = 'campaign-ops';
 const LABEL = 'Campaign operations';
+/** ADR 1278 — one live setup check per client per 30 s on this instance (it asks DNS
+ *  and the providers; a double click must not do it twice). */
+const SETUP_LIVE_COOLDOWN_MS = 30_000;
+const setupLiveCheckedAt = new Map<string, number>();
+export function __resetSetupCooldownForTest(): void { setupLiveCheckedAt.clear(); }
+
 const BASE = '/host/openwop-app/campaign-ops';
 const STATUSES: readonly ClientStatus[] = ['active', 'paused', 'archived'];
 const MODES: readonly ClientMode[] = ['preview', 'live'];
@@ -76,6 +87,18 @@ async function requireAgencyAdmin(req: Request): Promise<void> {
   if (!(await isAgencyAdmin(req))) {
     throw new OpenwopError('forbidden_scope', 'Only an agency admin can do this.', 403, { requiredScope: 'host:members:manage' });
   }
+}
+
+/**
+ * Who may ADD a client: an agency admin and, in a shared tenant without a rooted
+ * workspace (the SAML tenant), an owner. `createClient` makes the creator `owner`
+ * of the new org. In a `ws:` workspace that is authority in that org only; in such
+ * a tenant an owner row in ANY org counts tenant-wide, so an admin who added a
+ * client became an owner of everything. Same rule as `POST /orgs`, not a copy.
+ */
+async function requireClientCreator(req: Request): Promise<void> {
+  await requireAgencyAdmin(req);
+  if (!isMembershipRootedWorkspace(tenantOf(req))) await requireOrgCreate(req, 'add a client here');
 }
 
 /**
@@ -149,7 +172,7 @@ export function registerCampaignOpsRoutes(deps: RouteDeps): void {
   app.post(`${BASE}/clients`, async (req, res, next) => {
     try {
       await requireFeatureEnabled(req, CAMPAIGN_OPS_TOGGLE, LABEL);
-      await requireAgencyAdmin(req);
+      await requireClientCreator(req);
       const body = (req.body ?? {}) as { name?: unknown; orgId?: unknown };
       const client = await createClient({
         tenantId: tenantOf(req),
@@ -167,7 +190,7 @@ export function registerCampaignOpsRoutes(deps: RouteDeps): void {
   app.post(`${BASE}/house`, async (req, res, next) => {
     try {
       await requireFeatureEnabled(req, CAMPAIGN_OPS_TOGGLE, LABEL);
-      await requireAgencyAdmin(req);
+      await requireClientCreator(req);
       const body = (req.body ?? {}) as { name?: unknown; copyBrandKit?: unknown };
       if (body.copyBrandKit !== undefined && typeof body.copyBrandKit !== 'boolean') {
         throw new OpenwopError('validation_error', 'copyBrandKit MUST be a boolean.', 400, { field: 'copyBrandKit' });
@@ -188,6 +211,34 @@ export function registerCampaignOpsRoutes(deps: RouteDeps): void {
     try {
       const { client } = await authorizeClient(req, 'workspace:read');
       res.json({ client });
+    } catch (err) { next(err); }
+  });
+
+  // ADR 1278 (Campaign Studio PLT-01) — the client's guided setup: domain, brand,
+  // tracking, sender and integrations, each checked by the feature that owns it
+  // (host/clientSetup). The GET reads stored state only; the POST is "check now",
+  // which may ask DNS and the providers, so it is a write and is spaced per client.
+  const setupEnabled = (req: Request) => async (featureId: string): Promise<boolean> =>
+    // A feature with no toggle is always on (the preflight's rule).
+    getToggleDefault(featureId) ? requireFeatureEnabled(req, featureId, featureId).then(() => true, () => false) : true;
+  app.get(`${BASE}/clients/:orgId/setup`, async (req, res, next) => {
+    try {
+      const { tenantId } = await authorizeClient(req, 'workspace:read');
+      res.json({ setup: await runClientSetup({ tenantId, orgId: req.params.orgId!, live: false }, setupEnabled(req)) });
+    } catch (err) { next(err); }
+  });
+  app.post(`${BASE}/clients/:orgId/setup/check`, async (req, res, next) => {
+    try {
+      const { tenantId } = await authorizeClient(req, 'workspace:write');
+      const key = `${tenantId}\u0000${req.params.orgId!}`;
+      const last = setupLiveCheckedAt.get(key) ?? 0;
+      const wait = SETUP_LIVE_COOLDOWN_MS - (Date.now() - last);
+      if (wait > 0) {
+        res.setHeader('Retry-After', String(Math.ceil(wait / 1000)));
+        throw new OpenwopError('rate_limited', 'This client was just checked. Try again in a moment.', 429, { code: 'setup_check_cooldown', retryAfterSec: Math.ceil(wait / 1000) });
+      }
+      setupLiveCheckedAt.set(key, Date.now());
+      res.json({ setup: await runClientSetup({ tenantId, orgId: req.params.orgId!, live: true, request: req }, setupEnabled(req)) });
     } catch (err) { next(err); }
   });
 

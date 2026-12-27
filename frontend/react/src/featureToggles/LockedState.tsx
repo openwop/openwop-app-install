@@ -34,8 +34,8 @@ import { FRONTEND_FEATURES, type FeatureLockedUpsell, type LockedNavTargets, typ
 /** The composed feature that sells bundles, if any (registry order, first wins). */
 const upsellProvider = (): FeatureLockedUpsell | undefined => FRONTEND_FEATURES.find((f) => f.lockedUpsell)?.lockedUpsell;
 /** Strategy §8 — the paywall funnel beacon, one dynamic hop away (no entry bytes). */
-const notePaywall = (metric: 'impression' | 'click', featureId: string): void => {
-  void import('./paywallBeacon.js').then((m) => { m.notePaywall(metric, featureId, 'locked-page'); }, () => undefined);
+export const notePaywall = (metric: 'impression' | 'click', featureId: string, surface: 'locked-page' | 'page-card' = 'locked-page'): void => {
+  void import('./paywallBeacon.js').then((m) => { m.notePaywall(metric, featureId, surface); }, () => undefined);
 };
 
 /** No provider composed: no targets, so the nav keeps its `?feature=` link and label. */
@@ -43,6 +43,10 @@ const NO_TARGETS: LockedNavTargets = { href: () => undefined, label: () => undef
 
 /** The nav's lock targets (`featureToggles/lockedTargets`), one hop further. */
 export const lockedTargets = (): Promise<LockedNavTargets> => upsellProvider()?.targets() ?? Promise.resolve(NO_TARGETS);
+
+/** The upsell for `featureId`. A failed read is null: no CTA we cannot honour. */
+export const readUpsell = (featureId: string): Promise<LockedUpsellView | null> =>
+  (upsellProvider()?.resolve(featureId) ?? Promise.resolve(null)).catch(() => null);
 
 /**
  * The resolved prompt for `featureId`: `undefined` while unknown, `null` when no
@@ -60,10 +64,7 @@ function useUpsell(featureId: string): LockedUpsellView | null | undefined {
   const [state, setState] = useState<LockedUpsellView | null | undefined>(undefined);
   useEffect(() => {
     let cancelled = false;
-    const provider = upsellProvider();
-    void (provider ? provider.resolve(featureId) : Promise.resolve(null))
-      .then((upsell) => { if (!cancelled) setState(upsell); })
-      .catch(() => { if (!cancelled) setState(null); }); // fail honest: no CTA we cannot honour
+    void readUpsell(featureId).then((upsell) => { if (!cancelled) setState(upsell); });
     return () => { cancelled = true; };
   }, [featureId]);
   return state;

@@ -17,7 +17,7 @@ import { requireFeatureEnabled, requireString, toggleSubjectOf } from '../featur
 import { createBrief, getBrief, listBriefs } from '../campaign-brief/briefService.js';
 import { CAMPAIGN_CHANNELS, type CampaignBrief } from '../campaign-brief/types.js';
 import {
-  listCampaigns, getCampaign, ensureDraftCampaign, finalizeFromBrief, renameCampaign,
+  listCampaigns, getCampaign, assertCampaignRoom, assertStatusRoom, ensureDraftCampaign, finalizeFromBrief, renameCampaign,
   listCampaignVersions, setCampaignParent, setCampaignGoal, setCampaignOwner, setCampaignSchedule,
 } from './campaignService.js';
 import { deleteCampaignStoppingAds, setCampaignStatus } from './campaignPause.js';
@@ -26,11 +26,12 @@ import { getProduct, refuseUnlistedProduct } from '../commerce/commerceService.j
 import { listCampaignDispatchRecords } from '../../host/adsAdapter.js';
 import { listCampaignAdChanges } from './adChangeHistory.js';
 import { cleanString } from '../../host/boundedStrings.js';
+import { callerSubject } from '../../host/requestSubject.js';
 import type { CampaignGoal, CampaignProductRef, CampaignSchedule, CampaignStatus, MarketingCampaign } from './types.js';
 import { ensureCampaignProject, getCampaignProjectId } from './campaignProject.js';
 import { readableCampaign, readableCampaignAutonomy } from './autonomyAccess.js';
 import { requestCreativeReview } from './creativeReview.js';
-import { getAssetByIdForTenant } from '../media/mediaService.js';
+import { assetReadFilter, getAssetByIdForTenant } from '../media/mediaService.js';
 import { castVeto, getVeto, listOpenVetoes, type VetoRecord } from '../../host/autonomyPolicy/index.js';
 import { canonicalReviewerUserId, resolveEligibleApprovers } from '../../host/approverResolution.js';
 import { appendAudit } from '../../host/auditChainService.js';
@@ -42,12 +43,17 @@ import { resolveRunDefinition } from '../../host/resolveRunDefinition.js';
 import { runPreflight } from './preflight.js';
 import { foldProgress, readCampaignProgress, type ProgressInputs } from './progress.js';
 import { HOME_VIEWS, homeViewsOf, isHomeView, type HomeView } from './homeViews.js';
-import { CHANNEL_REFINE_OPS, campaignPersonas, retryChannel, startChannel } from './channelRetry.js';
+import { CHANNEL_REFINE_OPS, campaignLabelOptions, parseCampaignLabels, retryChannel, startChannel } from './channelRetry.js';
+import { listSearchArticles, SEARCH_ARTICLES_MAX, startSearchArticle, startSearchDraft } from './searchArticle.js';
 import { startFollowUp } from './followUp.js';
 import { personalTenantOf } from '../../host/requestSubject.js';
 import { planExemptStampOf } from '../../host/operatorPlanExemption.js';
 import { readChannelChecks, readChannelOutputs } from './channelChecks.js';
-import { UPLOAD_PLATFORMS, buildUploadFile, parseDailyBudget, parseFinalUrl } from './adUploadFiles.js';
+import { leaveOutRejected } from '../campaign-brief/draftVerdicts.js';
+import { KIND_OF, UPLOAD_PLATFORMS, buildUploadFile, parseDailyBudget, parseFinalUrl, type UploadFile, type UploadPlatform } from './adUploadFiles.js';
+import { campaignImages, parseImagePick, uploadGroupsFor, uploadZip } from './adUploadGroups.js';
+import { createLogger } from '../../observability/logger.js';
+import { importReportFor, recordImportReport } from './adUploadReports.js';
 import { readCampaignResults } from '../../host/campaignResults.js';
 import { getDeliveryRequests } from '../../host/adsDeliveryRequests.js';
 import { listReviews } from '../../host/reviewProjection.js';
@@ -60,6 +66,7 @@ const STATUSES: ReadonlyArray<CampaignStatus> = ['draft', 'active', 'paused', 'c
 
 const tenantOf = (req: Request): string => req.tenantId ?? 'default';
 const actingUserOf = (req: Request): string | undefined => req.userId ?? req.principal?.principalId;
+const log = createLogger('campaign-orchestration.routes');
 
 async function hasOrgScope(req: Request, orgId: string, scope: Scope): Promise<boolean> {
   const access = await resolveEffectiveAccess(tenantOf(req), { subject: actingUserOf(req), orgId });
@@ -245,6 +252,7 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
       const orgId = requireString(body.orgId, 'orgId');
       await requireOrgScopeFor(req, orgId, 'workspace:write');
       const actor = actingUserOf(req) ?? 'unknown';
+      await assertCampaignRoom(tenantOf(req), actor);
       const brief = await createBrief(tenantOf(req), orgId, actor, body);
       const { campaign } = await ensureDraftCampaign(tenantOf(req), brief, actor);
       res.status(201).json({ campaign, brief });
@@ -284,7 +292,7 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
       // orchestration chain path already gates this downstream; this tightens the
       // REST path so a draft brief can't produce an empty campaign.
       if (!brief.kernel) {
-        throw new OpenwopError('conflict', 'This brief has no messaging kernel yet — generate and approve the kernel before finalizing.', 409, { briefId });
+        throw new OpenwopError('conflict', 'This brief has no core message yet — generate and approve one before finalizing.', 409, { briefId });
       }
       const campaign = await finalizeFromBrief(tenantOf(req), brief, actingUserOf(req) ?? 'unknown');
       res.status(201).json({ campaign });
@@ -375,6 +383,7 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
         }
       }
 
+      if (body.status !== undefined) await assertStatusRoom(campaign, body.status as CampaignStatus); // before any write
       let updated: MarketingCampaign | null = campaign;
       if (body.parentCampaignId !== undefined) {
         updated = await setCampaignParent(tenantOf(req), campaign.id, parentId, actingUserOf(req) ?? 'unknown');
@@ -481,7 +490,7 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
       await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
       const campaign = await loadCampaignScoped(req, 'workspace:read');
       const isEnabled = (featureId: string): Promise<boolean> => requireFeatureEnabled(req, featureId, featureId).then(() => true, () => false);
-      res.json({ campaignId: campaign.id, links: await readCampaignLinks(campaign, isEnabled) });
+      res.json({ campaignId: campaign.id, links: await readCampaignLinks(campaign, isEnabled, callerSubject(req)) });
     } catch (err) { next(err); }
   });
 
@@ -535,15 +544,27 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
     } catch (err) { next(err); }
   });
 
-  // GEN-04 — the personas a channel draft of this campaign can be written for
-  // (the brief's own, this client's). Names only; what the retry will accept.
+  // GEN-04 / ADR 1347 D4 — what a channel draft of this campaign can be written for:
+  // the brief's personas (this client's) with their pains, the buyer stages and the
+  // tones. Exactly what the start and retry routes will accept.
   app.get(`${BASE}/campaigns/:campaignId/personas`, async (req, res, next) => {
     try {
       await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
       const campaign = await loadCampaignScoped(req, 'workspace:read');
-      res.json({ personas: await campaignPersonas(tenantOf(req), campaign) });
+      const options = await campaignLabelOptions(tenantOf(req), campaign);
+      res.json({ personas: options.personas, stages: options.stages, tones: options.tones });
     } catch (err) { next(err); }
   });
+
+  // ADR 1347 D4 — the labels' form, before the brief is asked whether they are its own: a
+  // malformed persona id or an empty or oversized value is a 400, never "no label".
+  const labelForm = (body: Record<string, unknown>): void => {
+    if (body.personaId !== undefined && (typeof body.personaId !== 'string' || !/^[A-Za-z0-9_.:-]{1,120}$/.test(body.personaId))) throw bad('personaId is not a persona id.', 'personaId');
+    for (const k of ['buyerStage', 'pain', 'tone'] as const) {
+      const v = body[k];
+      if (v !== undefined && (typeof v !== 'string' || !v.trim() || v.length > 200)) throw bad(`${k} must be a non-empty string of at most 200 characters.`, k);
+    }
+  };
 
   // AGT-03 (user decision 2026-12-18) — retry one ended channel. The caller must
   // be able to edit the client's work AND start runs there; the campaign's review
@@ -560,18 +581,24 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
       // GEN-06 — optionally, a named way the new draft should differ. A closed
       // list: free text never reaches the prompt from this route.
       const body = isObj(req.body) ? req.body : {};
-      closed(body, ['refineOp', 'personaId'], 'body');
-      const refineOp = body.refineOp === undefined ? undefined : CHANNEL_REFINE_OPS.find((o) => o === body.refineOp);
-      if (body.refineOp !== undefined && !refineOp) throw bad(`refineOp must be one of: ${CHANNEL_REFINE_OPS.join(', ')}.`, 'refineOp');
-      // GEN-04 — optionally, one of the brief's personas to write for (checked in `retryChannel`).
-      if (body.personaId !== undefined && (typeof body.personaId !== 'string' || !/^[A-Za-z0-9_.:-]{1,120}$/.test(body.personaId))) throw bad('personaId is not a persona id.', 'personaId');
-      const personaId = typeof body.personaId === 'string' ? body.personaId : undefined;
+      closed(body, ['refineOp', 'personaId', 'buyerStage', 'pain', 'tone', 'itemPath'], 'body');
+      // ADR 1347 D10 — "more like this" names ONE item of the ended draft by its path;
+      // the item itself is read from the ended run, never taken from this body.
+      const moreLikeThis = body.refineOp === 'more-like-this';
+      if (moreLikeThis && (typeof body.itemPath !== 'string' || !/^[a-zA-Z]{1,20}\[\d{1,4}\](\.variants\[\d{1,4}\])?$/.test(body.itemPath))) throw bad('itemPath must name one item of the draft.', 'itemPath');
+      if (!moreLikeThis && body.itemPath !== undefined) throw bad('itemPath is only for more-like-this.', 'itemPath');
+      const refineOp = body.refineOp === undefined || moreLikeThis ? undefined : CHANNEL_REFINE_OPS.find((o) => o === body.refineOp);
+      if (body.refineOp !== undefined && !moreLikeThis && !refineOp) throw bad(`refineOp must be one of: ${[...CHANNEL_REFINE_OPS, 'more-like-this'].join(', ')}.`, 'refineOp');
+      // GEN-04 / ADR 1347 D4 — optionally a persona, stage, pain and tone: the brief's own, or a typed 422.
+      labelForm(body);
+      const labels = await parseCampaignLabels(tenantOf(req), campaign, body);
       const personal = personalTenantOf(req);
       const exempt = planExemptStampOf(req);
       const out = await retryChannel({ storage: deps.storage, hostSuite: deps.hostSuite }, {
         tenantId: tenantOf(req), campaign, channel, actingUserId,
         ...(refineOp ? { refineOp } : {}),
-        ...(personaId ? { personaId } : {}),
+        ...(moreLikeThis ? { moreLikeThis: { itemPath: body.itemPath as string } } : {}),
+        labels,
         launchSubject: launchSubjectOf(req),
         ...(personal ? { personalTenant: personal } : {}),
         ...(exempt ? { planExempt: true as const } : {}),
@@ -593,16 +620,71 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
       await requireOrgScopeFor(req, campaign.orgId, 'runs:create');
       const channel = CAMPAIGN_CHANNELS.find((c) => c === req.params.channel);
       if (!channel) throw bad('Unknown channel.', 'channel');
-      closed(isObj(req.body) ? req.body : {}, [], 'body');
+      const startBody = isObj(req.body) ? req.body : {};
+      closed(startBody, ['personaId', 'buyerStage', 'pain', 'tone'], 'body');
+      labelForm(startBody);
+      const labels = await parseCampaignLabels(tenantOf(req), campaign, startBody);
       const personal = personalTenantOf(req);
       const exempt = planExemptStampOf(req);
       const out = await startChannel({ storage: deps.storage, hostSuite: deps.hostSuite }, {
-        tenantId: tenantOf(req), campaign, channel, actingUserId,
+        tenantId: tenantOf(req), campaign, channel, actingUserId, labels,
         launchSubject: launchSubjectOf(req),
         ...(personal ? { personalTenant: personal } : {}),
         ...(exempt ? { planExempt: true as const } : {}),
       });
       res.status(201).json(out);
+    } catch (err) { next(err); }
+  });
+
+  // ADR 1347 D9 (GEN-02, search half) — "Write a search article": the SEO chains,
+  // started from the brief as this campaign's runs. The same bar as Generate: edit
+  // the client's work AND start runs there. The draft step normally starts itself
+  // when the research brief completes (a run-end hook); the `/draft` route lets a
+  // person start it when that hook missed. Both are idempotent on the brief run.
+  app.get(`${BASE}/campaigns/:campaignId/search-articles`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const campaign = await loadCampaignScoped(req, 'workspace:read');
+      res.json({ articles: await listSearchArticles(deps.storage, campaign), max: SEARCH_ARTICLES_MAX });
+    } catch (err) { next(err); }
+  });
+  app.post(`${BASE}/campaigns/:campaignId/search-articles`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const actingUserId = actingUserOf(req);
+      if (!actingUserId) throw new OpenwopError('unauthenticated', 'Sign in to write a search article.', 401, {});
+      const campaign = await loadCampaignScoped(req, 'workspace:write');
+      await requireOrgScopeFor(req, campaign.orgId, 'runs:create');
+      const body = isObj(req.body) ? req.body : {};
+      closed(body, ['topic'], 'body');
+      if (body.topic !== undefined && typeof body.topic !== 'string') throw bad('topic must be a string.', 'topic');
+      const personal = personalTenantOf(req);
+      const exempt = planExemptStampOf(req);
+      const out = await startSearchArticle({ storage: deps.storage, hostSuite: deps.hostSuite }, {
+        campaign, actingUserId,
+        ...(typeof body.topic === 'string' ? { topic: body.topic } : {}),
+        ...(personal ? { personalTenant: personal } : {}),
+        ...(exempt ? { planExempt: true as const } : {}),
+      });
+      res.status(201).json(out);
+    } catch (err) { next(err); }
+  });
+  app.post(`${BASE}/campaigns/:campaignId/search-articles/:briefRunId/draft`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const actingUserId = actingUserOf(req);
+      if (!actingUserId) throw new OpenwopError('unauthenticated', 'Sign in to write the draft.', 401, {});
+      const campaign = await loadCampaignScoped(req, 'workspace:write');
+      await requireOrgScopeFor(req, campaign.orgId, 'runs:create');
+      closed(isObj(req.body) ? req.body : {}, [], 'body');
+      const personal = personalTenantOf(req);
+      const exempt = planExemptStampOf(req);
+      const out = await startSearchDraft({ storage: deps.storage, hostSuite: deps.hostSuite }, {
+        campaign, briefRunId: String(req.params.briefRunId), actingUserId,
+        ...(personal ? { personalTenant: personal } : {}),
+        ...(exempt ? { planExempt: true as const } : {}),
+      });
+      res.status(out.resumed ? 200 : 201).json(out);
     } catch (err) { next(err); }
   });
 
@@ -628,23 +710,77 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
 
   // GEN-05 — the checks the channel's newest draft went through, by name. A read
   // of what the run recorded: nothing is re-run and nothing is written.
-  // ADS-14 — a bulk-upload file for Google Ads Editor or Meta Ads Manager, built
-  // from the campaign's newest ad copy. Read-only; nothing is sent to a platform.
+  // ADS-14 — a bulk-upload file for Google Ads Editor or Meta Ads Manager, and (ADR
+  // 1310 D8) a sheet to paste into TikTok's or LinkedIn's own template, built from the
+  // campaign's newest approved ad copy, with the approved variant set's concepts as
+  // ad groups and its images named. Read-only; nothing is sent to a platform.
+  const platformOf = (raw: unknown): UploadPlatform => {
+    const platform = UPLOAD_PLATFORMS.find((p) => p === raw);
+    if (!platform) throw new OpenwopError('validation_error', `platform must be one of: ${UPLOAD_PLATFORMS.join(', ')}.`, 400, { field: 'platform' });
+    return platform;
+  };
+  async function uploadFileFor(req: Request): Promise<{ campaign: MarketingCampaign; file: UploadFile }> {
+    await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+    const campaign = await loadCampaignScoped(req, 'workspace:read');
+    const platform = platformOf(req.params.platform);
+    const finalUrl = parseFinalUrl(req.query.finalUrl);
+    const dailyBudget = parseDailyBudget(req.query.dailyBudget);
+    const picked = parseImagePick(req.query.images);
+    // Only copy a person has approved leaves the app this way (the same bar as a
+    // live dispatch): a draft still in review is not exported.
+    const state = campaign.channelState?.ad_variants?.state;
+    if (state !== 'approved' && state !== 'published') throw new OpenwopError('conflict', 'The ad copy is not approved yet. Approve it on this campaign, then download the file.', 409, { reason: 'ad_copy_not_approved' });
+    const read = await readChannelOutputs(deps.storage, campaign, 'ad_variants');
+    if (read.status === 'none') throw new OpenwopError('conflict', 'This campaign has no ad copy yet.', 409, { reason: `ad_copy_${read.reason}` });
+    const tenantId = tenantOf(req);
+    // ADR-1347 D2 — a rejected ad does not leave the app in a file either. Here, so the
+    // sheet and the zip that carries it both leave it out.
+    const { draft, leftOut, kept } = await leaveOutRejected(tenantId, [campaign.orgId], 'ad_variants', read.outputs.draft);
+    if (kept === 0 && leftOut.length > 0) throw new OpenwopError('conflict', 'Every ad in this draft was rejected.', 409, { reason: 'all_items_rejected' });
+    const g = await uploadGroupsFor(tenantId, campaign, platform, actingUserOf(req), picked);
+    const built = buildUploadFile(platform, { campaignName: campaign.name, draft, finalUrl, ...(dailyBudget ? { dailyBudget } : {}), ...(g.groups ? { groups: g.groups } : {}) });
+    const report = KIND_OF[platform] === 'import' ? await importReportFor(tenantId, platform) : null;
+    return { campaign, file: { ...built, warnings: [...built.warnings, ...g.warnings], ...(report ? { verified: true, verifiedAt: report.reportedAt } : {}) } };
+  }
   app.get(`${BASE}/campaigns/:campaignId/ad-upload/:platform`, async (req, res, next) => {
+    try { res.json({ file: (await uploadFileFor(req)).file }); } catch (err) { next(err); }
+  });
+  // ADR 1310 D8 — the images a person may pick for the upload files (or that the
+  // approved variant set decides them). Names and types only; never a serve token.
+  app.get(`${BASE}/campaigns/:campaignId/ad-upload-images`, async (req, res, next) => {
     try {
       await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
       const campaign = await loadCampaignScoped(req, 'workspace:read');
-      const platform = UPLOAD_PLATFORMS.find((p) => p === req.params.platform);
-      if (!platform) throw new OpenwopError('validation_error', `platform must be one of: ${UPLOAD_PLATFORMS.join(', ')}.`, 400, { field: 'platform' });
-      const finalUrl = parseFinalUrl(req.query.finalUrl);
-      const dailyBudget = parseDailyBudget(req.query.dailyBudget);
-      // Only copy a person has approved leaves the app this way (the same bar as a
-      // live dispatch): a draft still in review is not exported.
-      const state = campaign.channelState?.ad_variants?.state;
-      if (state !== 'approved' && state !== 'published') throw new OpenwopError('conflict', 'The ad copy is not approved yet. Approve it on this campaign, then download the file.', 409, { reason: 'ad_copy_not_approved' });
-      const read = await readChannelOutputs(deps.storage, campaign, 'ad_variants');
-      if (read.status === 'none') throw new OpenwopError('conflict', 'This campaign has no ad copy yet.', 409, { reason: `ad_copy_${read.reason}` });
-      res.json({ file: buildUploadFile(platform, { campaignName: campaign.name, draft: read.outputs.draft, finalUrl, ...(dailyBudget ? { dailyBudget } : {}) }) });
+      res.json(await campaignImages(tenantOf(req), campaign, actingUserOf(req)));
+    } catch (err) { next(err); }
+  });
+  // ADR 1310 D8 — the same file with the images it names, as one zip. The images are
+  // read as the zip is written; a missing image is refused before the first byte.
+  app.get(`${BASE}/campaigns/:campaignId/ad-upload/:platform/zip`, async (req, res, next) => {
+    try {
+      const { campaign, file } = await uploadFileFor(req);
+      const stream = await uploadZip(tenantOf(req), campaign.orgId, file, actingUserOf(req));
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', `attachment; filename="${file.filename.replace(/\.csv$/, '')}.zip"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'no-store');
+      stream.on('error', (err) => { log.warn('ad_upload_zip_failed', { error: err instanceof Error ? err.message : String(err) }); res.destroy(); });
+      stream.pipe(res);
+    } catch (err) { next(err); }
+  });
+  // ADR 1310 D8 — a person reports that this platform's import file imported cleanly.
+  // Recorded for the workspace (it is about the file format); only import files.
+  app.post(`${BASE}/campaigns/:campaignId/ad-upload/:platform/import-report`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const actingUserId = actingUserOf(req);
+      if (!actingUserId) throw new OpenwopError('unauthenticated', 'Sign in to report an import.', 401, {});
+      await loadCampaignScoped(req, 'workspace:write');
+      const platform = platformOf(req.params.platform);
+      closed(isObj(req.body) ? req.body : {}, [], 'body');
+      if (KIND_OF[platform] !== 'import') throw new OpenwopError('conflict', 'This platform\'s file is a sheet to paste from, not an import file.', 409, { reason: 'not_an_import_file' });
+      const r = await recordImportReport(tenantOf(req), platform, actingUserId);
+      res.status(201).json({ platform, verified: true, verifiedAt: r.reportedAt });
     } catch (err) { next(err); }
   });
 
@@ -654,7 +790,8 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
       const campaign = await loadCampaignScoped(req, 'workspace:read');
       const channel = CAMPAIGN_CHANNELS.find((c) => c === req.params.channel);
       if (!channel) throw bad('Unknown channel.', 'channel');
-      res.json({ checks: await readChannelChecks(deps.storage, campaign, channel) });
+      const subject = callerSubject(req);
+      res.json({ checks: await readChannelChecks(deps.storage, campaign, channel, subject ? { subject } : {}) });
     } catch (err) { next(err); }
   });
 
@@ -891,7 +1028,8 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
 
   // ── ADR 0945 × 0942 — ask a person to approve publishing ONE asset at ONE
   // fidelity verdict. The org comes from the asset, never the caller; a foreign,
-  // unknown or not-needs-review target is one not-found. Only an org writer asks.
+  // unknown or not-needs-review target is one not-found, and so is a private project's
+  // file the caller cannot open. Only an org writer asks.
   app.post(`${BASE}/creative-reviews`, async (req, res, next) => {
     try {
       await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
@@ -902,7 +1040,8 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
       const assetId = typeof body.assetId === 'string' ? body.assetId : '';
       const verdictId = typeof body.verdictId === 'string' ? body.verdictId : '';
       const asset = assetId ? await getAssetByIdForTenant(tenantId, assetId).catch(() => null) : null;
-      if (!subject || !asset?.orgId || !verdictId || !(await hasOrgScope(req, asset.orgId, 'workspace:write'))) {
+      if (!subject || !asset?.orgId || !verdictId || !(await hasOrgScope(req, asset.orgId, 'workspace:write'))
+        || !(await assetReadFilter(tenantId, callerSubject(req))(asset))) { // ADR 1211 D5.1
         throw new OpenwopError('not_found', 'Review not found.', 404, {});
       }
       const out = await requestCreativeReview({

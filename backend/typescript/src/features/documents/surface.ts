@@ -9,6 +9,7 @@
  */
 
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
+import { runFileReader } from '../../host/accessControlService.js';
 import { surfaceStr as str, surfaceOptStr as optStr, type FeatureSurface } from '../../host/featureSurfaces.js';
 import {
   listTemplates, getTemplate, assemble,
@@ -45,6 +46,7 @@ export function buildDocumentsSurface(scope: BundleScope): FeatureSurface {
   // as the HTTP doors; with none (a webhook or system job) the run stays
   // tenant-trusted, exactly as the org floor does.
   const person = scope.actingUserId ?? scope.orgScopeSubject;
+  const reader = runFileReader(scope); // ADR 1211 D5.1 — whose project images an export may copy: never a trigger's setter
   const readable = async (d: DocumentRecord): Promise<boolean> => (person ? canReadDocument(tenantId, d, person) : true);
   const runProvenance = (extra?: Partial<Provenance>): Provenance => ({
     producedBy: { kind: 'run', id: runId ?? 'run' },
@@ -127,7 +129,7 @@ export function buildDocumentsSurface(scope: BundleScope): FeatureSurface {
     render: async (args) => {
       const doc = await getDocument(tenantId, str(args.orgId), str(args.documentId));
       if (doc && !(await readable(doc))) throw new OpenwopError('not_found', 'Document not found.', 404, { documentId: str(args.documentId) });
-      return { ...(await renderDocument(tenantId, str(args.orgId), str(args.documentId), runId ?? 'run', (optStr(args.format) as RenderFormat | undefined) ?? 'pdf')) };
+      return { ...(await renderDocument(tenantId, str(args.orgId), str(args.documentId), runId ?? 'run', (optStr(args.format) as RenderFormat | undefined) ?? 'pdf', reader.subject)) };
     },
     // Validate an artifact payload against a registered host artifact type (ADR 0055),
     // so the generate node can emit a correctly-marked artifact.created.

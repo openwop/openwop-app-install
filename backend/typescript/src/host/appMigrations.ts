@@ -842,6 +842,14 @@ export const APP_MIGRATIONS: readonly AppMigration[] = [
       log.info('app_migration_roster_autonomy_stamped', { stamped: await stampLegacyAutonomyLevels() });
     },
   },
+  owned({
+    // ADR 1362 D5 — `custom-domains.designed-pages` moved `off` → `on` for new sites.
+    // A workspace that already has a domain, on an install with no saved row for this
+    // toggle, is recorded as off, so its live site keeps its look.
+    version: 28,
+    name: 'keep-existing-sites-undesigned',
+    owners: ['custom-domains'],
+  }),
 ];
 
 /**

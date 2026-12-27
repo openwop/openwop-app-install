@@ -20,6 +20,7 @@ import {
   CAMPAIGN_INTEL_BUDGET_OPTIMIZE_TOOL_ID,
   CAMPAIGN_INTEL_FORECAST_TOOL_ID,
   CAMPAIGN_INTEL_PLAN_BUDGET_TOOL_ID,
+  CAMPAIGN_INTEL_COMPARE_SPLITS_TOOL_ID,
   CAMPAIGN_INTEL_PACING_TOOL_ID,
   CAMPAIGN_INTEL_ATTRIBUTION_TOOL_ID,
   CAMPAIGN_INTEL_CAPS_TOOL_ID,
@@ -79,6 +80,8 @@ const ALL_IDS = [
   // ADR 0952 D8 — the Media Buyer widening (+2).
   CAMPAIGN_INTEL_CAPS_TOOL_ID,
   CAMPAIGN_INTEL_PROPOSE_REALLOCATION_TOOL_ID,
+  // ADR 1305 D8 — splits compared side by side.
+  CAMPAIGN_INTEL_COMPARE_SPLITS_TOOL_ID,
 ];
 
 describe('CFP-1 — registration + pack parity', () => {
@@ -201,6 +204,48 @@ describe('CFP-1 — plan-budget: deterministic goal planning + input validation'
     expect(alloc('google')).toBeGreaterThan(alloc('meta'));
   });
 
+  // ADR 1305 D1 — limits reach the planner; a set it cannot honour is a typed
+  // failure the model can read, never a plan that ignores them.
+  it('honours a platform maximum, and refuses limits it cannot honour as a typed error', async () => {
+    const run = (limits: unknown) => provider({ actingUserId: OWNER }).executeTool({
+      name: CAMPAIGN_INTEL_PLAN_BUDGET_TOOL_ID, input: { orgId: ORG_ID, totalBudgetMinor: 500000, targetConversions: 100, limits },
+    });
+    const ok = await run([{ platform: 'google', maxMinor: 100000 }]);
+    expect(ok.isError).toBeFalsy();
+    const plan = (JSON.parse(ok.content) as { plan: { unallocatedMinor: number; platforms: Array<{ platform: string; allocationMinor: number }> } }).plan;
+    expect(plan.platforms.find((p) => p.platform === 'google')!.allocationMinor).toBe(100000);
+    expect(plan.platforms.find((p) => p.platform === 'meta')!.allocationMinor).toBe(400000);
+    expect(plan.unallocatedMinor).toBe(0);
+    const bad = await run([{ platform: 'meta', minMinor: 600000 }]);
+    expect(bad.isError).toBe(true);
+    expect(JSON.parse(bad.content)).toMatchObject({ error: 'validation_error', reason: 'budget_limits_invalid', limitsReason: 'mins_above_total' });
+  });
+
+  // ADR 1305 D8 — two splits come back worked out on the planner's own model; a split
+  // naming a platform with no history is a typed error, never a quietly dropped row.
+  it('compare-splits works out each split on the plan\'s model, and refuses a split it cannot read', async () => {
+    const run = (splits: unknown) => provider({ actingUserId: OWNER }).executeTool({
+      name: CAMPAIGN_INTEL_COMPARE_SPLITS_TOOL_ID, input: { orgId: ORG_ID, totalBudgetMinor: 500000, targetConversions: 100, splits },
+    });
+    const ok = await run([[{ platform: 'google', allocationMinor: 500000 }], [{ platform: 'google', allocationMinor: 250000 }, { platform: 'meta', allocationMinor: 250000 }]]);
+    expect(ok.isError).toBeFalsy();
+    const body = JSON.parse(ok.content) as { plan: { expectedConversions: number }; comparison: Array<{ expectedConversions: number; delta: number; range?: unknown; limits: unknown[] }> };
+    // CPA google 2,564 and meta 11,111: 500,000 → 195; 250,000 each → 97 + 22.
+    expect(body.comparison.map((c) => [c.expectedConversions, c.delta, c.range, c.limits])).toEqual([
+      [195, 195 - body.plan.expectedConversions, undefined, []],
+      [119, 119 - body.plan.expectedConversions, undefined, []],
+    ]);
+    // Limits reach the plan the splits are compared on: a split past google's maximum says so.
+    const capped = await provider({ actingUserId: OWNER }).executeTool({
+      name: CAMPAIGN_INTEL_COMPARE_SPLITS_TOOL_ID,
+      input: { orgId: ORG_ID, totalBudgetMinor: 500000, targetConversions: 100, limits: [{ platform: 'google', maxMinor: 100000 }], splits: [[{ platform: 'google', allocationMinor: 500000 }]] },
+    });
+    expect((JSON.parse(capped.content) as { comparison: Array<{ limits: unknown[] }> }).comparison[0]!.limits).toEqual([{ platform: 'google', bound: 'max', limitMinor: 100000, allocationMinor: 500000 }]);
+    const bad = await run([[{ platform: 'tiktok', allocationMinor: 1 }]]);
+    expect(bad.isError).toBe(true);
+    expect(JSON.parse(bad.content)).toMatchObject({ error: 'validation_error', field: 'splits', reason: 'platform_without_history', platform: 'tiktok' });
+  });
+
   it('rejects a non-positive goal as a TYPED validation error (money math never sees it)', async () => {
     const out = await provider({ actingUserId: OWNER }).executeTool({
       name: CAMPAIGN_INTEL_PLAN_BUDGET_TOOL_ID,
@@ -219,6 +264,7 @@ const OTHER_TOOLS: Array<{ id: string; input: Record<string, unknown>; empty: Re
   { id: CAMPAIGN_INTEL_PACING_TOOL_ID, input: {}, empty: { rows: [], unplanned: 0, note: 'No acting user — nothing to read.' } },
   { id: CAMPAIGN_INTEL_ATTRIBUTION_TOOL_ID, input: {}, empty: { rows: [], email: [], unattributedConversions: 0, note: 'No acting user — nothing to read.' } },
   { id: CAMPAIGN_INTEL_PLAN_BUDGET_TOOL_ID, input: { totalBudgetMinor: 500000, targetConversions: 100 }, empty: { plan: null } },
+  { id: CAMPAIGN_INTEL_COMPARE_SPLITS_TOOL_ID, input: { totalBudgetMinor: 500000, targetConversions: 100, splits: [[{ platform: 'google', allocationMinor: 1 }]] }, empty: { plan: null, comparison: [] } },
   { id: CAMPAIGN_INTEL_CAPS_TOOL_ID, input: {}, empty: { caps: [] } },
   { id: CAMPAIGN_INTEL_PROPOSE_REALLOCATION_TOOL_ID, input: {}, empty: { outcome: 'no_change', dropped: [] } },
 ];

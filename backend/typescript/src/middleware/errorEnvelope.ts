@@ -20,6 +20,7 @@ import { createLogger } from '../observability/logger.js';
 import { HostExtValueTooLargeError } from '../host/hostExtPersistence.js';
 import { sanitizeForErrorMessage, sanitizeDetails } from './sanitize.js';
 import { applyErrorCacheControl } from './errorCacheControl.js';
+import { countAlertLogEvent } from '../observability/alertSignalWindow.js';
 import {
   hostI18nEnabled,
   hostSupportedLocales,
@@ -185,6 +186,7 @@ export function errorEnvelopeMiddleware(): ErrorRequestHandler {
     // generic 500 (the error-code set is wire surface); the log line carries the
     // code and the storage method, which is what an operator searches for.
     if (err instanceof TenantScopeMissingError || err instanceof TenantScopeMismatchError) {
+      countAlertLogEvent('tenant_scope_refused');
       log.error('tenant_scope_refused', { path: req.path, method: req.method, code: err.code, storageMethod: err.method, tables: [...err.tables] });
       emitEnvelope(req, res, 500, { error: 'internal_error', message: 'An unexpected error occurred.' });
       return;

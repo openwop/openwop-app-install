@@ -17,17 +17,18 @@ import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { resolveEffectiveAccess, type Scope } from '../../host/accessControlService.js';
 import { requireFeatureEnabled, requireString } from '../featureRoute.js';
+import { forwardedPlanExemption, planExemptScopeOfRequest } from '../../host/operatorPlanExemption.js';
 import {
   listPersonas, getPersona, createPersona, updatePersona, deletePersona,
 } from './personaService.js';
 import {
   listBriefs, getBrief, createBrief, updateBrief, deleteBrief, validateBrief, listBriefVersions, duplicateBrief,
-  saveBriefDraft, discardBriefDraft,
+  saveBriefDraft, discardBriefDraft, setKernel,
 } from './briefService.js';
-import { BUYER_STAGES, CAMPAIGN_CHANNELS, type CampaignBrief, type Persona } from './types.js';
-import { listVocEvidence, deleteVocEvidence, VOC_SENTIMENTS, type VocSentiment } from './vocService.js';
+import { BUYER_STAGES, CAMPAIGN_CHANNELS, type CampaignBrief, type MessagingKernel, type Persona } from './types.js';
+import { listVocEvidence, deleteVocEvidence, parseVocSubjectFilter, VOC_SENTIMENTS, type VocSentiment } from './vocService.js';
 import { listAngles, deleteAngle, anglesCiting } from './angleService.js';
-import { listHooks, getHook, promoteHook, HOOK_STATUSES, type HookStatus } from './hookBankService.js';
+import { listHooks, getHook, promoteHook, recordHookVerdict, HOOK_STATUSES, VERDICT_BATCH_MAX, type HookStatus, type HookVerdictResult } from './hookBankService.js';
 import { startCopyBankRun, lastCopyBankRun, copyBankLines, COPY_BANK_MAX_PER_FORMAT } from './copyBankStart.js';
 import { listTargetingPacks, deleteTargetingPack, targetingCiting, isTargetingPlatform } from './targetingService.js';
 
@@ -247,6 +248,37 @@ export function registerCampaignBriefRoutes(deps: RouteDeps): void {
     } catch (err) { next(err); }
   });
 
+  // CMP-06 (ADR 1274 D2) — a person writes the core message by hand. The write is the
+  // same closed-world `cleanKernel` as a generated one, and it holds only while the
+  // brief is still the version, and the core still the one, the person started from:
+  // two editors, or an editor and an approval, cannot overwrite each other. A person
+  // writing the core is its approval, so it is current again (not stale) afterwards.
+  app.put(`${BASE}/briefs/:briefId/kernel`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const brief = await loadBriefScoped(req, 'workspace:write');
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      if (typeof body.expectedVersion !== 'number' || !Number.isInteger(body.expectedVersion)) {
+        throw new OpenwopError('validation_error', '`expectedVersion` (the brief version you edited from) is required.', 400, { field: 'expectedVersion' });
+      }
+      if (body.expectedKernelAt !== null && typeof body.expectedKernelAt !== 'string') {
+        throw new OpenwopError('validation_error', '`expectedKernelAt` (the core message you edited, or null for none) is required.', 400, { field: 'expectedKernelAt' });
+      }
+      const actor = actingUserOf(req) ?? 'unknown';
+      const kernel = body.kernel && typeof body.kernel === 'object' && !Array.isArray(body.kernel) ? body.kernel as Record<string, unknown> : {};
+      const updated = await setKernel(tenantOf(req), brief.id, {
+        ...(kernel as unknown as MessagingKernel),
+        // Host-set: a hand edit keeps the grounding it was edited from, and its own time.
+        channelTones: brief.kernel?.channelTones ?? {},
+        sourceDocIds: brief.kernel?.sourceDocIds ?? [],
+        generatedAt: new Date().toISOString(),
+        editedBy: actor,
+      }, actor, { expectedVersion: body.expectedVersion, expectedPriorKernelAt: body.expectedKernelAt });
+      if (!updated) throw new OpenwopError('not_found', 'Brief not found.', 404, { briefId: brief.id });
+      res.json({ brief: updated });
+    } catch (err) { next(err); }
+  });
+
   // ADR 1246 D7 — the editor's autosave: a working copy beside the brief. Same
   // bar and refusals as the update; the brief itself is never changed here.
   app.put(`${BASE}/briefs/:briefId/draft`, async (req, res, next) => {
@@ -319,7 +351,8 @@ export function registerCampaignBriefRoutes(deps: RouteDeps): void {
       const sentiment = typeof req.query.sentiment === 'string' && (VOC_SENTIMENTS as readonly string[]).includes(req.query.sentiment)
         ? (req.query.sentiment as VocSentiment) : undefined;
       const theme = typeof req.query.theme === 'string' && req.query.theme ? req.query.theme : undefined;
-      res.json({ evidence: await listVocEvidence(tenantOf(req), brief.id, { ...(sentiment ? { sentiment } : {}), ...(theme ? { theme } : {}) }) });
+      const subject = parseVocSubjectFilter(req.query.subject); // absent = customer quotes (ADR-1306 D1)
+      res.json({ evidence: await listVocEvidence(tenantOf(req), brief.id, { ...(sentiment ? { sentiment } : {}), ...(theme ? { theme } : {}), subject }) });
     } catch (err) { next(err); }
   });
 
@@ -398,6 +431,29 @@ export function registerCampaignBriefRoutes(deps: RouteDeps): void {
     } catch (err) { next(err); }
   });
 
+  // ADR-1347 D2 — a person rejects lines with a reason, or reconsiders them. The hook
+  // routes' access check; like promotion, never a surface op a model could call. One
+  // result per item, so one bad item does not lose the others.
+  app.post(`${BASE}/orgs/:orgId/hooks/verdicts`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const orgId = requireString(req.params.orgId, 'orgId');
+      if (!(await hasOrgScope(req, orgId, 'workspace:read'))) throw new OpenwopError('not_found', 'Not found.', 404);
+      await requireOrgScopeFor(req, orgId, 'workspace:write');
+      const person = actingUserOf(req);
+      if (!person) throw new OpenwopError('unauthenticated', 'Sign in to review copy.', 401);
+      const items: unknown = (req.body as { items?: unknown } | undefined)?.items;
+      if (!Array.isArray(items) || items.length === 0 || items.length > VERDICT_BATCH_MAX) {
+        throw new OpenwopError('validation_error', `Send between 1 and ${VERDICT_BATCH_MAX} items.`, 422, { field: 'items' });
+      }
+      const results: HookVerdictResult[] = [];
+      for (const item of items as unknown[]) {
+        results.push(typeof item === 'object' && item !== null ? await recordHookVerdict(tenantOf(req), orgId, item, person) : { ok: false, reason: 'invalid' });
+      }
+      res.json({ results });
+    } catch (err) { next(err); }
+  });
+
   // ── ADR 1270 P2 — the brief's copy bank (its lines, the last run, a new run) ──
   // The read is `workspace:read` on the brief's client. The lines are the client's hook
   // bank narrowed to this brief, so promotion stays the existing `hooks/:id/promote`.
@@ -426,6 +482,7 @@ export function registerCampaignBriefRoutes(deps: RouteDeps): void {
       const started = await startCopyBankRun({ storage: deps.storage, hostSuite: deps.hostSuite }, {
         tenantId: tenantOf(req), briefId: brief.id, actingUserId,
         input: { headlines: body.headlines, subheads: body.subheads, ctas: body.ctas },
+        runExtras: forwardedPlanExemption(planExemptScopeOfRequest(req, tenantOf(req))), // ADR 1108
       });
       if (!started.ok) {
         if (started.code === 'start_failed') {
@@ -460,6 +517,7 @@ export function registerCampaignBriefRoutes(deps: RouteDeps): void {
       const started = await startBriefSeedsRun({ storage: deps.storage, hostSuite: deps.hostSuite }, {
         tenantId: tenantOf(req), briefId: brief.id, actingUserId,
         input: { url: body.url, contentBase64: body.contentBase64, contentType: body.contentType, title: body.title },
+        runExtras: forwardedPlanExemption(planExemptScopeOfRequest(req, tenantOf(req))), // ADR 1108
       });
       if (!started.ok) {
         if (started.code === 'ingest_failed' || started.code === 'start_failed') {

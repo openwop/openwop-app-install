@@ -9,7 +9,7 @@
  * The node type ids are re-declared here rather than imported from
  * `walkthroughNodes.ts` because that module pulls the node
  * registration machinery, which the seeder has no business importing. The
- * `walkthroughNodeIds.test.ts` pins the two copies together so they cannot
+ * `demo-walkthroughs-seed.test.ts` pins the two copies together so they cannot
  * drift.
  */
 

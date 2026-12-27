@@ -200,6 +200,10 @@ Enforcement by route:
 | POST in a shared tenant | `requireTenantWrite(req, tenantId)` before any validation. |
 | POST with `owner:'me'` (durable only; creates in the caller's personal tenant) | Allowed, but the api-key declaration check still applies (/architect H5). |
 
+> **Added (2026-12-23), POST over an existing id:** a replace keeps the project, agent or person the job belongs to when it names none, and is refused `409 owner_changed` if that owner changed after the gate read it. A person's own job is replaced by that person only (`403`), whichever tenant it is in. An erased person's job has no owner to keep. A kept roster member is never stored with another agent's id (`400`).
+
+> **Corrected (2026-12-23), PATCH of a person's own job:** the arms above let any workspace writer retarget it. Changing WHAT it runs is now refused `403` (`owned_by_someone_else`) for everyone but that person, because their schedule may write their private documents. The workflow is the only such field PATCH takes; inputs and agent are not patchable. Pause, resume, time, time zone, label and DELETE keep the arms above. One exception: the request that resumes a removed member's job makes the caller its owner, so it may change the workflow too. A retarget is refused `409 owner_changed` if the owner changed after the check. So is a take-over, with or without a workflow, when someone else has taken the job over first: otherwise the workflow one person chose would run as the other. The person is matched by account id; the older sign-in spelling counts only in their personal tenant.
+
 **PATCH metadata MERGES** (/architect M11):
 - The client body loses every reserved key. Those are the keys POST strips, now hoisted
   to one module constant `RESERVED_JOB_METADATA_KEYS`.
@@ -231,6 +235,25 @@ assistant loop's enable path, refuse a job whose `ownerUserId`, user-kind
 `ownerSubject` or `metadata.actingUserId` is the `ERASED` sentinel. The refusal is
 **409 `conflict`**, and the only way forward is re-creating the job. The refusal lives
 in `setJobEnabled` / `updateJob` (a `JobErasedError`), so every lane inherits it.
+
+> **UPDATED 2026-12-23 — a job in a person's own workspace records it.** The run a person
+> starts by hand carries `personalTenant` (ADR 0627 D3); the job they create did not, so a
+> person whose personal workspace has no member row yet held less in the scheduled run. The
+> scheduler door, a goal's continuation (ADR 0908 D2) and the owner's own channel
+> conversation (ADR 1042 D9) now stamp it, from the request or the stored pairing and only
+> for that person's own workspace. The scheduler door compares the JOB's workspace, not the
+> active one, because a personal schedule is edited from anywhere. A new actor replaces or
+> clears the stamp (`updateJob`), and a new workflow chosen without naming an actor (the
+> project door) clears it. The code that registers Gmail sync and the insights schedules is
+> unchanged: they run no agent, so they record no stamp. `fireJob` treats them like any
+> other job without one (next paragraph).
+>
+> A job saved before this has no stamp, so `fireJob` works it out (`jobPersonalTenant`):
+> the job lives in a `user:` workspace, and every person it names (actor and owner, in
+> either spelling) is that workspace's one canonical account, read by key. It stays empty
+> for a key (whose issuer is never read), a project-owned job, a job naming nobody or two
+> people, a workspace with no canonical account on record, and an account that is inactive
+> or cannot be read. Nothing is written back.
 
 ### D4 — One identity at the door, one alias in the erasure fan-out (`SCTWF-6`, `SCTWF-7`)
 

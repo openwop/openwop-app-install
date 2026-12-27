@@ -58,7 +58,7 @@ import { _resetOidcVerifier } from '../src/middleware/auth.js';
 import { signSession, type SessionPayload } from '../src/middleware/cookieSession.js';
 import { registerSessionAuthority } from '../src/host/sessionAuthority.js';
 import { usersSessionAuthority } from '../src/features/users/feature.js';
-import { createMember, ensurePersonalWorkspace } from '../src/host/accessControlService.js';
+import { createMember, ensureWorkspaceRootWithOwner } from '../src/host/accessControlService.js';
 import {
   bumpSessionEpoch,
   createUser,
@@ -322,7 +322,7 @@ describe('(viii) epoch — sign out everywhere', () => {
   beforeAll(async () => {
     // A deployment-named tenant (the SAML shape): authority is MEMBERSHIP, so the
     // admin holds an admin row and the target holds nothing.
-    await ensurePersonalWorkspace({ tenantId: TENANT, ownerSubject: 'oidc:epoch-founder', name: 'Epoch tenant' });
+    await ensureWorkspaceRootWithOwner({ tenantId: TENANT, ownerSubject: 'oidc:epoch-founder', name: 'Epoch tenant' });
     await createMember({ orgId: TENANT, tenantId: TENANT, displayName: 'Admin', subject: userIdFor(TENANT, ADMIN), roles: ['admin'] });
   });
 

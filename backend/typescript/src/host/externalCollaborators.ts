@@ -305,6 +305,17 @@ let defaultSurface: CollaborationSurface | null = null;
 export function registerDefaultCollaborationSurface(surface: CollaborationSurface): void {
   defaultSurface = surface;
 }
+/** Test-only (ADR 1237 P2): the grant kinds, audiences and default surface held now; the
+ *  returned function puts them back. A warm test worker calls it before each file. */
+export function __snapshotCollaborationRegistry(): () => void {
+  const savedKinds = [...kinds], savedAudiences = [...audiences].map(([k, m]) => [k, new Map(m)] as const), savedSurface = defaultSurface;
+  return () => {
+    kinds.clear(); audiences.clear();
+    for (const [name, def] of savedKinds) kinds.set(name, def);
+    for (const [name, labels] of savedAudiences) audiences.set(name, new Map(labels));
+    defaultSurface = savedSurface;
+  };
+}
 function surfaceOf(kind: GrantResourceKind): CollaborationSurface | null {
   return kind.surface ?? defaultSurface;
 }

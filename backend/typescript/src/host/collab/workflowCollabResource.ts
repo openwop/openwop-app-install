@@ -20,6 +20,7 @@ import type { Request } from 'express';
 import { registerCollabResourceDriver, hasLiveRoomGlobal, pruneCollabSnapshot, type RoomMeta } from './collabRoom.js';
 import { COLLAB_TOGGLE_ID, mintCollabTicket, claimCollabSeed, deleteCollabSeedClaim, deleteCollabSeedClaimsAnyTenant } from './collabServer.js';
 import { getOwned, recordOwnership, SHARED_WORKFLOW_ID } from '../workflowOwnership.js';
+import { isHostDriverWorkflowId } from '../workflowId.js';
 import { lifecycleOf } from '../workflowLifecycle.js';
 import { recordRevision } from '../workflowRevisions.js';
 import { requireWorkflowWrite } from '../workflowWriteAuthority.js';
@@ -59,6 +60,7 @@ export async function workflowRoomLive(workflowId: string): Promise<boolean> {
 /** Shared eligibility: which workflows may open rooms at all. */
 export async function workflowCollabEligible(tenantId: string, workflowId: string): Promise<boolean> {
   if (!workflowId || RESERVED_PUBLIC_ID.test(workflowId)) return false;
+  if (isHostDriverWorkflowId(workflowId)) return false; // the host is the author
   if (getChainBackedWorkflow(workflowId)) return false; // the chain is the author
   return (await getOwned(tenantId, workflowId)) !== null;
 }

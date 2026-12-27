@@ -83,7 +83,7 @@ const ASSIGNMENT_KINDS: readonly AssignmentKind[] = ['territory', 'role', 'rep']
 
 const plans = new DurableCollection<CommissionPlan>('commissions:commission-plan', (p) => p.planId, validateCommissionPlan, (p) => p.tenantId);
 declareCollection('commissions:commission-plan', { // ADR 1169 P2
-  owner: 'sales-commissions', description: 'A commission plan of one org: name, currency, who it pays (territory, role or one rep), rate rules with accelerators and caps, effective window, and the creating and last editing users', tenantKey: 'indexed', pii: ['assignment.ref', 'createdBy', 'updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a manager deletes it, which is refused while it has approved or paid statements; erasure clears a rep assignment and anonymizes the authors' },
+  owner: 'sales-commissions', description: 'A commission plan of one org: name, currency, who it pays (territory, role or one rep), rate rules with accelerators and caps, effective window, and the creating and last editing users', tenantKey: 'indexed', pii: ['assignment.ref', 'createdBy', 'updatedBy'], erasure: 'eraser', eraser: 'eraseSalesCommissionsSubject', retention: { kind: 'permanent', reason: 'kept until a manager deletes it, which is refused while it has approved or paid statements; erasure clears a rep assignment and anonymizes the authors' },
   references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }, { field: 'assignment.ref', target: 'crm:territory', onDelete: 'keep' }],
 });
 

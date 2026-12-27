@@ -168,11 +168,13 @@ export function StartTrialPage(): JSX.Element {
   if (load.kind === 'forbidden') {
     const ws = load.workspaces;
     const activeWs = ws?.workspaces.find((w) => w.active);
-    const canSwitch = ws !== null && ws.active !== ws.personal;
+    // Someone from a workspace's own sign-on has no personal workspace to switch to.
+    const personal = ws?.personal;
+    const canSwitch = ws !== null && personal !== undefined && ws.active !== personal;
     const switchToPersonal = async (): Promise<void> => {
-      if (!ws) return;
+      if (personal === undefined) return;
       setBusy(true);
-      try { await switchWorkspace(ws.personal); retry(); } catch (err: unknown) {
+      try { await switchWorkspace(personal); retry(); } catch (err: unknown) {
         // An uncertain switch blocks every later one in this page (ADR 1148), so a
         // retry here could never succeed. Reload: the next page reads the cookie's truth (D2a, #6156).
         if (err instanceof WorkspaceLifecycleError && err.code === 'workspace_transition_uncertain') { reloadIntoSession(); return; }
@@ -184,7 +186,7 @@ export function StartTrialPage(): JSX.Element {
         <StateCard
           icon={<LockIcon size={20} />}
           title={t('trialForbiddenTitle')}
-          body={t('trialForbiddenBody', { workspace: activeWs?.name ?? t('trialThisWorkspace') })}
+          body={t(canSwitch ? 'trialForbiddenBody' : 'trialForbiddenNoSwitchBody', { workspace: activeWs?.name ?? t('trialThisWorkspace') })}
           action={canSwitch
             ? <Button variant="primary" disabled={busy} onClick={() => { void switchToPersonal(); }}>{t('trialUsePersonal')}</Button>
             : elsewhere}

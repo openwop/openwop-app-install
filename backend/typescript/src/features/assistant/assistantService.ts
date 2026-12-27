@@ -184,19 +184,19 @@ export function isCommitmentRow(parsed: unknown): Commitment | null {
 // declarations MUST stay identical; `test/assistant-erasure.test.ts` asserts it.
 const commitments = new DurableCollection<Commitment>('assistant:commitment', (c) => c.commitmentId, isCommitmentRow, (c) => c.tenantId);
 declareCollection('assistant:commitment', { // ADR 1169 P2
-  owner: 'assistant', description: 'A commitment the executive assistant extracted or recorded: owner, description, due date, status, extraction confidence, the source it came from and the kanban card it projects to', tenantKey: 'indexed', pii: ['owner', 'description', 'source'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the commitment' },
+  owner: 'assistant', description: 'A commitment the executive assistant extracted or recorded: owner, description, due date, status, extraction confidence, the source it came from and the kanban card it projects to', tenantKey: 'indexed', pii: ['owner', 'description', 'source'], erasure: 'eraser', eraser: 'eraseAssistantSubject', retention: { kind: 'permanent', reason: 'kept until a user deletes the commitment' },
 });
 const decisions = new DurableCollection<Decision>('assistant:decision', (d) => d.decisionId, undefined, (d) => d.tenantId);
 declareCollection('assistant:decision', { // ADR 1169 P2
-  owner: 'assistant', description: 'A recorded decision: statement, who decided, rationale, the source it came from and the decision it supersedes', tenantKey: 'indexed', pii: ['decidedBy', 'statement', 'rationale', 'source'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the product has no delete path; removed by tenant teardown' },
+  owner: 'assistant', description: 'A recorded decision: statement, who decided, rationale, the source it came from and the decision it supersedes', tenantKey: 'indexed', pii: ['decidedBy', 'statement', 'rationale', 'source'], erasure: 'eraser', eraser: 'eraseAssistantSubject', retention: { kind: 'permanent', reason: 'the product has no delete path; removed by tenant teardown' },
 });
 const meetings = new DurableCollection<Meeting>('assistant:meeting', (m) => m.meetingId, undefined, (m) => m.tenantId);
 declareCollection('assistant:meeting', { // ADR 1169 P2
-  owner: 'assistant', description: 'A meeting the assistant tracks: calendar event id, title, times, attendees, prep brief and transcript links, and the decisions and commitments it produced', tenantKey: 'indexed', pii: ['attendees', 'title', 'transcriptKbDocId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the product has no delete path; removed by tenant teardown' },
+  owner: 'assistant', description: 'A meeting the assistant tracks: calendar event id, title, times, attendees, prep brief and transcript links, and the decisions and commitments it produced', tenantKey: 'indexed', pii: ['attendees', 'title', 'transcriptKbDocId'], erasure: 'eraser', eraser: 'eraseAssistantSubject', retention: { kind: 'permanent', reason: 'the product has no delete path; removed by tenant teardown' },
 });
 const stakeholders = new DurableCollection<StakeholderProfile>('assistant:stakeholder', (s) => s.stakeholderId, undefined, (s) => s.tenantId);
 declareCollection('assistant:stakeholder', { // ADR 1169 P2
-  owner: 'assistant', description: 'A stakeholder profile: the person, importance, intended contact cadence, last meaningful contact and notes', tenantKey: 'indexed', pii: ['person', 'notes'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the product has no delete path; removed by subject erasure or tenant teardown' },
+  owner: 'assistant', description: 'A stakeholder profile: the person, importance, intended contact cadence, last meaningful contact and notes', tenantKey: 'indexed', pii: ['person', 'notes'], erasure: 'eraser', eraser: 'eraseAssistantSubject', retention: { kind: 'permanent', reason: 'the product has no delete path; removed by subject erasure or tenant teardown' },
 });
 
 // ─── commitment secondary indexes (ADR 0029, pulled forward with T2) ────────
@@ -476,6 +476,17 @@ export async function deleteCommitment(tenantId: string, commitmentId: string): 
   return deleted;
 }
 
+/**
+ * The card a commitment's `kanbanCardId` names, when it is on one of `tenantId`'s
+ * boards; otherwise null, the same as a card that no longer exists. A card row does
+ * not say who may use it, its board does, so every reader of the link asks here.
+ */
+export async function getTenantBoardCard(tenantId: string, cardId: string): Promise<KanbanCard | null> {
+  const card = await getCard(cardId);
+  const board = card ? await getBoard(card.boardId) : null;
+  return board?.tenantId === tenantId ? card : null;
+}
+
 /** The outcome of a board projection (ADR 0023 §11 Q4). `created` — a new card;
  *  `reused` — the existing card still matches its source; `drifted` — the card
  *  was kept (principal-owned) but no longer matches its source (flagged, not
@@ -506,7 +517,7 @@ export async function projectCommitmentToBoard(
   if (!commitment) return null;
 
   if (commitment.kanbanCardId) {
-    const existing = await getCard(commitment.kanbanCardId);
+    const existing = await getTenantBoardCard(tenantId, commitment.kanbanCardId);
     if (existing) {
       // The card is now principal-owned (manual edits win). Detect drift — the
       // kept card no longer matches what its source would produce — and FLAG it
@@ -579,7 +590,7 @@ export async function projectCommitmentToBoard(
     if (current.kanbanCardId && current.kanbanCardId !== card.id) {
       log.info('assistant_board_projection_lost_race', { tenantId, commitmentId, dropped: card.id, kept: current.kanbanCardId });
       await deleteCard(card.id);
-      const winner = await getCard(current.kanbanCardId);
+      const winner = await getTenantBoardCard(tenantId, current.kanbanCardId);
       return { card: winner, created: false, commitment: current, status: winner ? 'reused' : 'dismissed' };
     }
     const next: Commitment = { ...current, kanbanCardId: card.id, updatedAt: now() };

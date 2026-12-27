@@ -10,10 +10,15 @@
  * translation without `origin: 'ai'` reds case 3; keeping the stamp on a human
  * write reds case 4.
  */
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { render, screen, cleanup, fireEvent, waitFor } from '@testing-library/react';
 import { SectionsEditor } from '../SectionsEditor.js';
+import { AgentEditsNote } from '../AgentEditsNote.js';
+import type * as Client from '../cmsClient.js';
 import type { Section } from '../cmsClient.js';
+
+const { getAgentRunChanges } = vi.hoisted(() => ({ getAgentRunChanges: vi.fn<typeof Client.getAgentRunChanges>() }));
+vi.mock('../cmsClient.js', async (orig) => ({ ...(await orig<typeof Client>()), getAgentRunChanges }));
 
 afterEach(cleanup);
 
@@ -100,5 +105,40 @@ describe('AI-draft provenance in the sections editor', () => {
     const next = changes[0]?.[0];
     expect(next?.localizations?.es?.heading).toBe('Hola revisada');
     expect(next?.aiDrafted).toBeUndefined();
+  });
+});
+
+describe('ADR 1368 D4/D5: a section an agent changed', () => {
+  const marked = (): Section => ({
+    sectionId: 'sec:1', type: 'hero', data: { heading: 'Agent', subheading: 'Agent sub' },
+    agentEdits: [{ at: '2026-12-01T10:00:00.000Z', source: 'run', runId: 'run-1', paths: ['heading', 'subheading'] }],
+  });
+  const note = (onUndo: (s: Section[]) => void) => render(<AgentEditsNote orgId="o1" pageId="p1" section={marked()} sections={[marked()]} onUndo={onUndo} />);
+
+  it('puts back what the run changed, and leaves a field edited since alone unless it is ticked', async () => {
+    getAgentRunChanges.mockResolvedValue({ at: '2026-12-01T10:00:00.000Z', agentName: 'Robin', changes: [
+      { sectionId: 'sec:1', field: 'heading', before: 'Mine', editedSince: true },
+      { sectionId: 'sec:1', field: 'subheading', editedSince: false },
+    ] });
+    const onUndo = vi.fn<(s: Section[]) => void>();
+    note(onUndo);
+    fireEvent.click(screen.getByRole('button', { name: /undo this agent/i }));
+    await screen.findByRole('dialog');
+    expect(screen.getByText(/^Robin made these changes/)).toBeTruthy();
+    expect(screen.getAllByRole<HTMLInputElement>('checkbox').map((c) => c.checked)).toEqual([false, true]);
+    fireEvent.click(screen.getByRole('button', { name: 'Put back 1 change' }));
+    // The subheading did not exist before the run, so it goes; its mark goes with it.
+    expect(onUndo.mock.calls[0]?.[0]).toEqual([{ ...marked(), data: { heading: 'Agent' }, agentEdits: [{ ...marked().agentEdits?.[0], paths: ['heading'] }] }]);
+  });
+
+  it('says so when nothing was kept, and shows nothing for a section no agent touched', async () => {
+    getAgentRunChanges.mockResolvedValue(null);
+    note(() => undefined);
+    fireEvent.click(screen.getByRole('button', { name: /undo this agent/i }));
+    await screen.findByText(/there is nothing to put back/i);
+    cleanup();
+    const plain = baseSection();
+    const { container } = render(<AgentEditsNote orgId="o1" pageId="p1" section={plain} sections={[plain]} onUndo={() => undefined} />);
+    expect(container.textContent).toBe('');
   });
 });

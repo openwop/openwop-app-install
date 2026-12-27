@@ -32,7 +32,7 @@ export const metrics = new DurableCollection<MetricDef>(
   (m) => m.tenantId,
 );
 declareCollection('bi:metric', { // ADR 1169 P2
-  owner: 'bi', description: 'A stored BI metric definition of one org: entity type, aggregate, field, filters, group-by and time field, and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'org configuration, kept until a manager deletes the metric; erasure re-attributes the creator' },
+  owner: 'bi', description: 'A stored BI metric definition of one org: entity type, aggregate, field, filters, group-by and time field, and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseSubjectBiMetrics', retention: { kind: 'permanent', reason: 'org configuration, kept until a manager deletes the metric; erasure re-attributes the creator' },
   references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
 });
 

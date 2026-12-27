@@ -20,12 +20,13 @@
  * from `registerRoutes`. A `workflowId` with no handler behaves as before.
  */
 
+import type { DeciderIdentity } from './approvalIdentity.js';
 import type { InterruptRecord, RunRecord } from '../types.js';
 
 export interface HostRunInterruptHandler {
-  /** Throw to refuse this decision before anything is claimed. `decidedBy` is
-   *  the resolving user, absent on a lane with no identity (a bare token). */
-  authorize(input: { run: RunRecord; interrupt: InterruptRecord; resumeValue: unknown; decidedBy?: string }): Promise<void>;
+  /** Throw to refuse this decision before anything is claimed. `decider` is
+   *  the resolving person (ADR 1355), undefined on a lane with no identity (a bare token). */
+  authorize(input: { run: RunRecord; interrupt: InterruptRecord; resumeValue: unknown; decider: DeciderIdentity | undefined }): Promise<void>;
   /** The claim is won. `rejection` is set for a reject or a timeout. */
   onResolved(input: { run: RunRecord; interrupt: InterruptRecord; resumeValue: unknown; rejection?: { code: string; message: string } }): Promise<void>;
   /** The run was cancelled (its gates closed without a decision): release what it held. */

@@ -111,7 +111,7 @@ export const CheckboxField = forwardRef<HTMLInputElement, Omit<FieldShell, 'labe
     const describedBy = [helpId, errorId].filter(Boolean).join(' ') || undefined;
     return (
       <div {...(className ? { className } : {})} {...(containerStyle ? { style: containerStyle } : {})}>
-        <label className="field-check-label u-flex u-items-center u-gap-2 u-fs-13" htmlFor={id}>
+        <label className="field-check-label u-flex u-items-center u-gap-2" htmlFor={id}>
           <input
             type="checkbox"
             id={id}

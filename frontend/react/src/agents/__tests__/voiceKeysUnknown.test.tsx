@@ -117,4 +117,30 @@ describe('FRGATE-5 — "no keys" vs "keys unknown"', () => {
     // user made to provider/voiceId since load.
     expect(getAgentProfile.mock.calls.length).toBe(profileCalls);
   });
+
+  it('a failed profile read offers Retry, never Save, and a first save is create-only', async () => {
+    getAgentProfile.mockReset();
+    getAgentProfile.mockRejectedValueOnce(new Error('503')).mockResolvedValue(null);
+    listStoredRefs.mockResolvedValue([]);
+    putAgentProfile.mockResolvedValue(PROFILE);
+    await mount();
+    expect(screen.getByText('Couldn’t load the voice settings')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Save voice' })).toBeNull();
+
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save voice' })); });
+    expect(putAgentProfile.mock.lastCall![2]).toEqual({ createOnly: true });
+  });
+
+  it('the form is disabled until the profile read lands', async () => {
+    let release!: () => void;
+    getAgentProfile.mockReturnValue(new Promise((r) => { release = () => r(PROFILE); }));
+    listStoredRefs.mockResolvedValue([]);
+    await mount();
+    const provider = screen.getByLabelText('Provider') as HTMLSelectElement;
+    const save = screen.getByRole('button', { name: 'Save voice' }) as HTMLButtonElement;
+    expect([provider.disabled, save.disabled]).toEqual([true, true]);
+    await act(async () => { release(); });
+    expect([provider.disabled, save.disabled]).toEqual([false, false]);
+  });
 });

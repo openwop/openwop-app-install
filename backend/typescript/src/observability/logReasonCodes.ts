@@ -12,6 +12,9 @@
  * no tenant or user names, no interpolation.
  */
 export const LOG_REASON_CODES = [
+  // ADR 1360 D6 — why a cookieless OIDC bearer's stored active workspace was
+  // dropped (`middleware/auth.ts`), logged on `active_workspace_pref_dropped`.
+  'not_member',
   // ADR 1224 D3 — why the cached SPA shell changed bundle
   // (`host/siteShell.ts`), logged on `spa_shell_changed`.
   'shell_changed_bundle_gone',
@@ -52,6 +55,15 @@ export const LOG_REASON_CODES = [
   'rate_limit_attempts_exhausted',
   'rate_limit_wait_over_budget',
   'rate_limit_wait_past_deadline',
+  // RFC 0256 §D (ADR 1011 P2g) — why a lease-reclaim recovery decided what it did
+  // (`host/replayToolResults.ts`, `aiProviders/aiProvidersHost.ts`, `executor/executor.ts`),
+  // logged on `turn_recovery_decision` beside `decision` and `replayPolicy`.
+  'turn_recovery_recorded',
+  'turn_recovery_no_record',
+  'turn_recovery_unservable_record',
+  'turn_recovery_digest_only',
+  'turn_recovery_foreign_record',
+  'turn_recovery_new_attempt',
 ] as const;
 
 /**

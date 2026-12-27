@@ -60,6 +60,8 @@ import {
 import type { WorkflowDefinition } from '../src/executor/types.js';
 import type { Principal, RunRecord } from '../src/types.js';
 import { nodes as orchestrationNodes } from '../../../packs/feature.campaign-orchestration.nodes/index.mjs';
+import { mintDeciderIdentity, recordedIdentity } from '../src/host/approvalIdentity.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 const TENANT = 'default';
 const GATE = 'feature.campaign-orchestration.nodes.autonomy-gate';
@@ -159,12 +161,12 @@ describe('ADR 0942 D5 — the gate suspends as an approval decided by the policy
   it('the requester\'s own vote is refused, even as the only other admin would be them; another admin resumes it', async () => {
     const { run, interruptId } = await gateRun();
     if (!interruptId) throw new Error('expected an open gate');
-    await expect(resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { subjectRef: 'u-requester' }))
+    await expect(resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { decider: actor('u-requester') }))
       .rejects.toMatchObject({ httpStatus: 403, details: { reason: 'autonomy_self_approval_refused' } });
     expect((await storage.getInterrupt(interruptId))?.resolvedAt).toBeUndefined();
     // A non-approver role is not eligible either (the unchanged ADR 0075 eligibility).
-    await expect(resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { subjectRef: 'u-editor' })).rejects.toMatchObject({ httpStatus: 403 });
-    await resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { subjectRef: 'u-admin-2' });
+    await expect(resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { decider: actor('u-editor') })).rejects.toMatchObject({ httpStatus: 403 });
+    await resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { decider: actor('u-admin-2') });
     await __awaitRunResumeChainForTests(run.runId);
     expect(await statusOf(run.runId)).toBe('completed');
   });
@@ -172,7 +174,7 @@ describe('ADR 0942 D5 — the gate suspends as an approval decided by the policy
   it('the requester may still reject their own request', async () => {
     const { run, interruptId } = await gateRun();
     if (!interruptId) throw new Error('expected an open gate');
-    await resolveAndResume(storage, hostSuite, interruptId, { action: 'reject' }, { subjectRef: 'u-requester' });
+    await resolveAndResume(storage, hostSuite, interruptId, { action: 'reject' }, { decider: actor('u-requester') });
     await __awaitRunResumeChainForTests(run.runId);
     expect(await statusOf(run.runId)).toBe('failed');
   });
@@ -197,16 +199,16 @@ describe('ADR 0942 D5 — the gate suspends as an approval decided by the policy
     expect((await storage.getInterrupt(interruptId))?.data).toMatchObject({ requiredApprovals: 2 });
     for (const action of ['approve', 'accept']) {
       for (const decision of ['reject', 'rejected']) {
-        await expect(resolveAndResume(storage, hostSuite, interruptId, { action, decision }, { subjectRef: 'u-requester' }))
+        await expect(resolveAndResume(storage, hostSuite, interruptId, { action, decision }, { decider: actor('u-requester') }))
           .rejects.toMatchObject({ httpStatus: 403, details: { reason: 'autonomy_self_approval_refused' } });
         expect((await tallyDecisions(interruptId)).accepts).toEqual([]);
         expect((await storage.getInterrupt(interruptId))?.resolvedAt).toBeUndefined();
       }
     }
-    await resolveAndResume(storage, hostSuite, interruptId, { action: 'accept' }, { subjectRef: 'u-admin-2' });
+    await resolveAndResume(storage, hostSuite, interruptId, { action: 'accept' }, { decider: actor('u-admin-2') });
     expect((await tallyDecisions(interruptId)).accepts).toEqual(['u-admin-2']);
     expect(await statusOf(run.runId)).toBe('waiting-approval');
-    await resolveAndResume(storage, hostSuite, interruptId, { action: 'accept' }, { subjectRef: 'u-admin-3' });
+    await resolveAndResume(storage, hostSuite, interruptId, { action: 'accept' }, { decider: actor('u-admin-3') });
     await __awaitRunResumeChainForTests(run.runId);
     expect(await statusOf(run.runId)).toBe('completed');
   });
@@ -216,9 +218,16 @@ describe('ADR 0942 recovery — requester aliases deny without granting authorit
   it('uses actor before an unrelated cause and canonicalizes both sides of a delegated requester', async () => {
     const { key } = await issueApiKey({ scopes: ['*'], tenantId: TENANT, name: 'requester alias', createdBy: 'u-requester' });
     const run = { tenantId: TENANT, metadata: { actingUserId: `apikey:${key.keyId}`, orgScopeSubject: 'u-admin-2' } };
-    expect(await isAutonomyRequester(run, ['u-requester'])).toBe(true);
-    expect(await isAutonomyRequester(run, ['u-admin-2'])).toBe(false);
-    expect(await isAutonomyRequester({ tenantId: TENANT, metadata: { orgScopeSubject: 'u-requester' } }, [`apikey:${key.keyId}`])).toBe(true);
+    expect(await isAutonomyRequester(run, [actor('u-requester')])).toBe(true);
+    expect(await isAutonomyRequester(run, [actor('u-admin-2')])).toBe(false);
+    expect(await isAutonomyRequester({ tenantId: TENANT, metadata: { orgScopeSubject: 'u-requester' } }, [await recordedIdentity(TENANT, `apikey:${key.keyId}`)])).toBe(true);
+  });
+
+  it('ADR 1355: a run started under another id of the voter is their run', async () => {
+    const run = { tenantId: TENANT, metadata: { actingUserId: 'oidc:zed' } };
+    const zed = mintDeciderIdentity({ ref: 'user:zed', grantIds: ['user:zed'], alsoKnownAs: ['oidc:zed'] });
+    expect(await isAutonomyRequester(run, [zed])).toBe(true);
+    expect(await isAutonomyRequester(run, [actor('user:someone-else')])).toBe(false);
   });
 
   it('retains the raw API-key owner identity and refuses unresolved or cross-tenant delegation', async () => {
@@ -226,11 +235,11 @@ describe('ADR 0942 recovery — requester aliases deny without granting authorit
     const subject = `apikey:${key.keyId}`;
     const principal = opaquePrincipal(subject);
     const run = { tenantId: TENANT, metadata: { owner: { principal, subject: { issuer: 'urn:openwop-app:api-key', subjectId: principal, lane: 'api-key', kind: 'workload' } } } };
-    expect(await isAutonomyRequester(run, [subject])).toBe(true);
-    expect(await isAutonomyRequester({ tenantId: TENANT }, ['apikey:missing'])).toBe(true);
+    expect(await isAutonomyRequester(run, [await recordedIdentity(TENANT, subject)])).toBe(true);
+    expect(await isAutonomyRequester({ tenantId: TENANT }, [await recordedIdentity(TENANT, 'apikey:missing')])).toBe(true);
     const foreign = await issueApiKey({ scopes: ['*'], tenantId: 'foreign-autonomy', name: 'foreign', createdBy: 'u-requester' });
-    expect(await isAutonomyRequester({ tenantId: TENANT, metadata: { orgScopeSubject: `apikey:${foreign.key.keyId}` } }, ['u-admin-2'])).toBe(true);
-    expect(await isAutonomyRequester({ tenantId: TENANT }, [`apikey:${foreign.key.keyId}`])).toBe(true);
+    expect(await isAutonomyRequester({ tenantId: TENANT, metadata: { orgScopeSubject: `apikey:${foreign.key.keyId}` } }, [actor('u-admin-2')])).toBe(true);
+    expect(await isAutonomyRequester({ tenantId: TENANT }, [await recordedIdentity(TENANT, `apikey:${foreign.key.keyId}`)])).toBe(true);
   });
 
   it.each(['subworkflow', 'canvas'] as const)('%s retains frozen policy and refuses the causing admin and their key', async (method) => {
@@ -264,11 +273,11 @@ describe('ADR 0942 recovery — requester aliases deny without granting authorit
     if (!gate) throw new Error('expected inherited Guarded gate');
     const { key } = await issueApiKey({ scopes: ['*'], tenantId: TENANT, name: `${method} requester`, createdBy: 'u-requester' });
     for (const subjectRef of ['u-requester', `apikey:${key.keyId}`]) {
-      await expect(resolveAndResume(storage, hostSuite, gate.interruptId, { action: 'approve' }, { subjectRef }))
+      await expect(resolveAndResume(storage, hostSuite, gate.interruptId, { action: 'approve' }, { decider: await recordedIdentity(TENANT, subjectRef) }))
         .rejects.toMatchObject({ httpStatus: 403, details: { reason: 'autonomy_self_approval_refused' } });
       expect((await tallyDecisions(gate.interruptId)).accepts).toEqual([]);
     }
-    await resolveAndResume(storage, hostSuite, gate.interruptId, { action: 'approve' }, { subjectRef: 'u-admin-2' });
+    await resolveAndResume(storage, hostSuite, gate.interruptId, { action: 'approve' }, { decider: actor('u-admin-2') });
     await __awaitRunResumeChainForTests(child.runId);
     expect(await statusOf(child.runId)).toBe('completed');
     expect((await storage.getRun(child.runId))?.metadata?.actingUserId).toBeUndefined();
@@ -307,7 +316,7 @@ describe('ADR 0942 D5 — proceed, blocked and legacy', () => {
     expect(data.autonomy).toBeUndefined();
     expect(data.approverRoleRefs).toBeUndefined();
     // Open gate: the requester may approve, as before the policy existed.
-    await resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { subjectRef: 'u-requester' });
+    await resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { decider: actor('u-requester') });
     await __awaitRunResumeChainForTests(run.runId);
     expect(await statusOf(run.runId)).toBe('completed');
   });
@@ -363,12 +372,12 @@ describe('ADR 0962 D4 — an external agent cannot satisfy a campaign gate', () 
   it('D4.2: the person whose key the agent holds cannot approve what their agent requested; another admin can', async () => {
     const { run, interruptId } = await gateRun({ extra: MCP_RUN, campaign: guardedCampaign });
     if (!interruptId) throw new Error('expected an open gate');
-    await expect(resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { subjectRef: 'u-requester' }))
+    await expect(resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { decider: actor('u-requester') }))
       .rejects.toMatchObject({ httpStatus: 403, details: { reason: 'autonomy_self_approval_refused' } });
     // Nor through the agent's own MCP retry.
     expect(await resumeInterrupt(mcpDeps(), interruptId, { action: 'approve' })).toMatchObject({ kind: 'failed', text: MCP_REFUSAL });
     expect((await storage.getInterrupt(interruptId))?.resolvedAt).toBeUndefined();
-    await resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { subjectRef: 'u-admin-2' });
+    await resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { decider: actor('u-admin-2') });
     await __awaitRunResumeChainForTests(run.runId);
     expect(await statusOf(run.runId)).toBe('completed');
   });

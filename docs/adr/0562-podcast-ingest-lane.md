@@ -1,6 +1,12 @@
 # ADR 0562 — Podcast ingest lane: published transcripts, chapters, and AI audio ingest
 
-Status: Accepted (decided 2026-12-19); build all three lanes — P1–P3 in review (uploads-only P3; URL ingest not built)
+Status: implemented (P1–P3, uploads-only P3), 2026-12-20: #7107, #7112, #7132, #7133 (live). URL ingest is not built. `podcasts-ai-ingest` stays OFF by the user's decision.
+
+> **UPDATED 2026-12-20 (user):** P1–P3 merged and verified live at 06c5879ebe; the two
+> census reds they caused on main were fixed by #7161. The phase table's "in review"
+> entries are superseded by this line. Prior Status line, kept for the record: "Accepted
+> (decided 2026-12-19); build all three lanes — P1–P3 in review (uploads-only P3; URL ingest
+> not built)".
 
 > **DECIDED 2026-12-19 (user, release manager session 76):** accept all three and build: published feed transcripts, chapters, and the AI audio-ingest lane. The ingest lane is an agent pack plus a node pack driven through the one chat.
 >

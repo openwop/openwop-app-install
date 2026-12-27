@@ -344,6 +344,26 @@ would need its own durable public-grant provider, which D2 already allows.
 
   Sabotage-witnessed: removing the arm, or ignoring the previous key, fails a case.
 
+## Implementation record (updates at the same moment, 2026-12-23)
+`resyncPublicAssetGrantor` wrote its row without a compare-and-swap, and two calls for one
+grantor can overlap: two hooks, or a hook and the reconcile. Both row writes now compare and
+swap. After any write the provider is asked again, and the call ends only when its newest
+answer and the row agree, so the last state the surface shows is the one that stays. A change
+costs one more provider read; an unchanged resync costs what it did.
+A call that stops early (the surface cannot be read, a write throws, or eight passes were not
+enough) takes back every grant the row does not list. When the row does list one, it swaps the
+row for itself, so another call that is about to delete that row fails and looks again. It
+answers `unfinished`, and the reconcile report counts those apart from `changed`.
+- **Limit:** a process that dies between writing a grant and noticing that another call moved
+  the row can still leave that one picture public, and the reconcile does not find it. The
+  same holds when the store itself fails at that moment, so the grant cannot be taken back.
+- **Limit, the safe way round:** a call that revoked a picture and then cannot read the surface
+  again, while another call lists that picture, leaves it hidden until the surface changes.
+- **Follow-up, its own PR, needed before `OPENWOP_ASSET_ACCESS` is set to `enforce`:** a slow
+  sweep of the `asset:grant` rows that drops a grantor whose own row does not list the token.
+- **Tests:** `adr1122-p1a-asset-grants.test.ts`, "two updates of one surface at once" and "an
+  update that stops early".
+
 ## Open questions
 - [ ] Do co-tenant profile views (`TEAM_VIEW_FIELDS` exposes raw tokens) need more than
       the session arm? A teammate is present in the tenant, so they pass.

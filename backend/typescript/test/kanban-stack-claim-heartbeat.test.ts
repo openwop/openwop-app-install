@@ -49,7 +49,9 @@ import {
 import { runHeartbeatOnce, registerAgentTurnFallback } from '../src/host/heartbeatService.js';
 import { listApprovals, getApproval } from '../src/host/approvalService.js';
 import { claimApproval } from '../src/host/approvalDecision.js';
+import { createMember } from '../src/host/accessControlService.js';
 import { reconcileStrandedCards, recoverCardForTerminalRun, PICK_CLAIM_GRACE_MS } from '../src/host/cardRunRecovery.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 const WF = 'wf-stack';
 const TENANT = 't-stack';
@@ -295,6 +297,7 @@ describe('grade-code fixes inside the ADR 0774 cut', () => {
 });
 
 describe('ADR 0774 D2 + KSCD-5 — the approved-proposal dispatch on a default board', () => {
+  beforeEach(async () => { await createMember({ tenantId: TENANT, orgId: 'org-stack', subject: 'approver-1', displayName: 'approver', roles: ['editor'] }); });
   afterEach(() => registerAgentTurnFallback(null));
   const decisionDeps = async (): Promise<Parameters<typeof claimApproval>[0]> => {
     const { createHostAdapterSuite } = await import('../src/host/index.js');
@@ -308,7 +311,7 @@ describe('ADR 0774 D2 + KSCD-5 — the approved-proposal dispatch on a default b
     const proposed = await runHeartbeatOnce(deps, entry);
     expect(proposed.proposed).toBe(true);
 
-    await claimApproval(await decisionDeps(), { tenantId: TENANT, decidedBy: 'approver-1' }, proposed.approvalId!);
+    await claimApproval(await decisionDeps(), { tenantId: TENANT, decider: actor('approver-1') }, proposed.approvalId!);
     const runId = (await getApproval(proposed.approvalId!))!.runId!;
     const after = await getCard(card.id);
     expect(after).toMatchObject({ columnId: 'doing', lastRunId: runId, lastRunStatus: 'running' });
@@ -328,7 +331,7 @@ describe('ADR 0774 D2 + KSCD-5 — the approved-proposal dispatch on a default b
     const proposed = await runHeartbeatOnce(deps, entry);
     await moveCard(card.id, 'done');
 
-    await claimApproval(await decisionDeps(), { tenantId: TENANT, decidedBy: 'approver-1' }, proposed.approvalId!);
+    await claimApproval(await decisionDeps(), { tenantId: TENANT, decider: actor('approver-1') }, proposed.approvalId!);
     const after = await getCard(card.id);
     expect(after?.columnId).toBe('done');
     expect(after?.lastRunId).toBe((await getApproval(proposed.approvalId!))!.runId);

@@ -18,6 +18,8 @@
  * @see ../../../docs/adr/0387-environments-promotion-rollback.md
  */
 
+import { isSamePerson, type DeciderIdentity } from '../../host/approvalIdentity.js';
+import { selfApprovalRefusal, selfApprovalVerdict } from '../../host/approvalSelfCheck.js';
 import { OpenwopError } from '../../types.js';
 import {
   getApproval,
@@ -43,15 +45,16 @@ async function decideEnvironmentPromotion(
   tenantId: string,
   approvalId: string,
   outcome: 'approved' | 'rejected',
-  opts: { decidedByUserId?: string; note?: string },
+  opts: { decider: DeciderIdentity | undefined; note?: string },
 ): Promise<{ approval: PendingApproval; changed: boolean } | null> {
   const approval = await getApproval(approvalId);
   if (!approval || approval.tenantId !== tenantId || approval.kind !== 'environment-promotion' || !approval.envPromotion) {
     return null;
   }
 
-  const decidedBy = opts.decidedByUserId;
-  if (!decidedBy) {
+  const decider = opts.decider;
+  const decidedBy = decider?.ref;
+  if (!decider || !decidedBy) {
     throw new OpenwopError('forbidden_scope', 'A signed-in member is required to decide an approval.', 403, {});
   }
   const access = await resolveEffectiveAccess(tenantId, { subject: decidedBy });
@@ -81,17 +84,17 @@ async function decideEnvironmentPromotion(
     log.warn('environment_promotion_proposer_unknown', {
       tenantId, approvalId, reason: 'pre-ADR-0732 row — self-approval cannot be detected',
     });
-  } else if (requestedBy === decidedBy) {
-    if (await hasDistinctScopeHolder(tenantId, 'host:members:manage', requestedBy)) {
+  } else if (await isSamePerson(tenantId, decider, requestedBy)) {
+    // ADR 1355 — the shared comparison, so the proposer's own key is the proposer.
+    const verdict = await selfApprovalVerdict({
+      tenantId, approvalId, decider, submitters: [requestedBy], logTag: 'environment_promotion',
+      otherApproverExists: (self, exclude) => hasDistinctScopeHolder(tenantId, 'host:members:manage', self, { alsoExclude: exclude }),
+    });
+    if (verdict !== 'allowed') {
       log.warn('environment_promotion_self_approval_denied', {
         tenantId, approvalId, reason: 'separation-of-duties',
       });
-      throw new OpenwopError(
-        'forbidden',
-        'The member who proposed this promotion cannot approve it. Another member with host:members:manage must decide.',
-        403,
-        { reason: 'separation-of-duties', approvalId },
-      );
+      throw selfApprovalRefusal(verdict, 'The member who proposed this promotion cannot approve it. Another member with host:members:manage must decide.', { approvalId });
     }
     log.warn('environment_promotion_self_approved_sole_admin', {
       tenantId, approvalId, reason: 'no other member holds host:members:manage',
@@ -105,7 +108,7 @@ async function decideEnvironmentPromotion(
   // row never claims "approved" while the pointer stayed put.
   const lock = await resolveApproval(approvalId, {
     status: outcome,
-    ...(opts.decidedByUserId ? { decidedBy: opts.decidedByUserId } : {}),
+    decidedBy,
     ...(opts.note !== undefined ? { note: opts.note } : {}),
   });
   if (!lock) return null;

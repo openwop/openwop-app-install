@@ -269,6 +269,7 @@ export const messages = {
   confirmUnpublishShowBody: 'The feed stops serving. Podcast apps and directories that subscribe to it will report it as unavailable.',
   failure_podcast_run_not_claimed: "This run was not the episode's current generation (it was started outside the Studio, replaced by a newer retry, or forked from an old run), so it changed nothing.",
   failure_podcast_episode_published: "The episode is published, so a generation never replaces its public audio. Unpublish it, then regenerate.",
+  failure_podcast_audio_projects: "This episode's audio comes from two different private projects, or from one you cannot add files to, so it cannot be joined into one file. Use audio from one project.",
   refusal_notebook_unavailable: "This episode's notebook was deleted, so it cannot be generated again. You can still play, publish or delete it.",
   notebookGoneNoRegenerate: "Its notebook was deleted, so it cannot be generated again.",
   noSpeakerProfilesReadOnly: "No cast profiles yet.",

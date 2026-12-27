@@ -67,7 +67,7 @@ export interface Segment {
 // scan instead of `list()`'s full-collection scan + in-memory filter.
 const segments = new DurableCollection<Segment>('crm:segment', (s) => s.segmentId, undefined, (s) => s.tenantId);
 declareCollection('crm:segment', { // ADR 1169 P2
-  owner: 'crm', description: 'A saved contact segment: name, filters, watch flag and its creator', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'workspace configuration; kept until deleted' },
+  owner: 'crm', description: 'A saved contact segment: name, filters, watch flag and its creator', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseCrmTaskAssignees', retention: { kind: 'permanent', reason: 'workspace configuration; kept until deleted' },
 });
 
 function nowIso(): string {

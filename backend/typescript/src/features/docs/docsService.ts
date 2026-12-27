@@ -8,7 +8,7 @@
 import { OpenwopError } from '../../types.js';
 import { createLogger } from '../../observability/logger.js';
 import { publicDocsTenant } from '../../host/publicDocsLane.js';
-import { listPages, type Page } from '../cms/cmsService.js';
+import { listLivePages, type Page } from '../cms/cmsService.js';
 
 const log = createLogger('docs');
 
@@ -41,7 +41,7 @@ async function orderedPublishedDocs(orgId: string): Promise<{ tenantId: string; 
   // ADR 1057 D1 — the ONE public-lane gate, shared with the crawler doors and the sitemap.
   const tenantId = await publicDocsTenant(orgId);
   if (!tenantId) return null;
-  const all = (await listPages(tenantId, orgId, { collection: 'docs', status: 'published' }))
+  const all = (await listLivePages(tenantId, orgId, { collection: 'docs' }))
     .sort((a, b) => {
       const ao = orderKeyOf(a), bo = orderKeyOf(b);
       return ao === bo ? a.slug.localeCompare(b.slug) : ao.localeCompare(bo);

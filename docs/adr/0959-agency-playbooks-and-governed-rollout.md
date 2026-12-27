@@ -1,6 +1,6 @@
 # ADR 0959 — Agency playbooks and governed rollout
 
-Status: Accepted (P0–P5 implemented; owed: the ADR 0942 routing of `playbook-rollout`, the P3 eval gate, the P4 RFC 0098 kinds, and the Producer tools + chat deep link with ADR 0943 P1)
+Status: Accepted (P0–P5 implemented; owed: the ADR 0942 routing of `playbook-rollout`, the P3 eval gate, the P4 RFC 0098 kinds, and the Producer tools + chat deep link with ADR 0943 P1) · **Additions 2026-12-22: accepted, phases open** (playbook authoring on screen; playbook steps in builder; report content kind)
 
 Date: 2026-10-19. Program: Campaign Studio (ADRs 0941–0962), Tier 4 "agency
 scale". Source: the program brief (session 66) and David's ask: "think big, but
@@ -530,3 +530,208 @@ is still required before merge.
 The toggle remains OFF. The eval-health integration (`J959WF-8`), RFC 0098
 artifact kinds (`J959WF-9`), and Producer tools/chat deep link (`J959WF-10`) remain
 open as previously recorded. No production settings or public releases change.
+
+---
+
+## Addition, 2026-12-22 — write, save and use a playbook on screen (Campaign Studio CMP-12)
+
+Status of this addition: Accepted (2026-12-22, user direction: build all planned work).
+Requirement: CMP-12 (playbooks and templates with versions, R2).
+
+### Context (measured on `origin/main` @ `f3d6e28813`)
+
+P0 to P5 built versions, installs, rings, rollout and rollback. A person can publish a
+draft (`frontend/react/src/features/campaign-playbooks/DraftSection.tsx`) but cannot make
+one: `PUT …/playbooks/:playbookId/draft` and `POST …/clients/:orgId/installs`
+(`backend/typescript/src/features/campaign-playbooks/routes.ts:67`, `:222`) have no
+caller in the app, and `listPlaybooks` returns published playbooks only, so a draft made
+through the API is invisible unless its id is known.
+
+| Need | Existing owner, reused |
+|---|---|
+| Validate and save a draft | `parsePlaybookBody`, `saveDraft` (`playbookStore.ts`) |
+| Publish, install | `publishVersion`, `installPlaybook` |
+| Page, email and brand content | `registerPlaybookContentAdapter` (`host/playbookContentAdapters.ts:53`), three owners |
+| The launch workflow | the campaign launch chain, read from the pack registry at its exact version |
+| Start a campaign from an earlier one | `startFollowUp` (`features/campaign-orchestration/followUp.ts:44`), `duplicateBrief` |
+
+### D8 — "Save as a playbook" builds a draft from a campaign
+
+`POST /host/openwop-app/campaign-playbooks/playbooks/from-campaign` with
+`{ campaignId, title, include: { page?, emails?, brand? } }`. It writes a **draft** only.
+
+- **Chains:** the chain the campaign's launch run used, copied at its exact version. A
+  campaign with no launch run uses the current launch chain. A chain the loader cannot
+  resolve is a typed 409; nothing is guessed.
+- **Defaults:** channels, tone, approval preset and parameter values that the chain
+  declares. Values the chain does not declare are dropped by `parsePlaybookBody`.
+- **Content:** `PlaybookContentAdapter` gains one optional method, `capture(ctx,
+  resourceId)`, which returns an existing resource in the payload's shape. The cms, email
+  and brand adapters implement it from their own `read`. An adapter without it offers no
+  capture.
+- **What never goes in:** the client's name, goal numbers, budget, dates, audience,
+  contacts, connections, ad accounts, approvers, findings and lessons. Captured text is
+  scanned for the client's display name and domain; each hit is listed on the review
+  screen as "Check this before you publish". It is not silently rewritten.
+
+The caller needs agency admin (`requireAgencyAdmin`, as every authoring route) **and**
+`workspace:read` on the campaign's client.
+
+### D9 — A draft editor for people, not for JSON
+
+The playbook page gains "New playbook" and an editor over the one draft: title, what
+changed, which settings a client may change, the default values (fields from the chain's
+own parameter schema), and the content items (add from a client's page, template or
+brand; remove). The chain itself is shown by name and version with "Open in builder"; it
+is not edited here.
+
+`listPlaybooks` adds drafts, marked "Draft". `saveDraft` keeps its compare-and-swap; a
+stale save shows what the other person changed and keeps the person's text on screen.
+
+### D10 — "Use it"
+
+On a published version: choose a client, see what will be created (from the adapters'
+`parse`) and set the values the client may change. "Use it" calls the existing install
+route, then offers "Start a campaign", which opens New campaign with the playbook's
+defaults filled in. An install creates drafts and a workflow. It publishes, sends and
+spends nothing. The list shows "Used by N clients" from `listPlaybookInstallations`.
+
+**Brief templates** get no second version store. A playbook is the versioned template;
+"Duplicate brief" stays the informal one. The brief page's menu says so by offering
+"Save as a playbook" beside "Duplicate".
+
+### Matrix changes
+
+Rows not listed are unchanged. **1:** same package, one optional adapter method. **2:**
+existing toggle. **3, 4:** none new. **5, 6:** none; no agent authors playbooks. **8:**
+agency admin, plus client read for capture. **9:** authoring is outside runs; an
+installed run is stamped as before. **10:** four locales, existing `ui/` layer.
+**RFC verdict:** none; the chain format is used as it is.
+
+**Tenancy and erasure:** the draft and version stores, their eraser and exporter are
+unchanged. A captured payload is agency content after review, which is why the review
+step lists names. Deleting the source client does not change a playbook.
+
+### Alternatives weighed
+
+- Let a person paste chain JSON: rejected, that is the API today.
+- Capture everything, then ask to remove: rejected. The safe set is listed; the rest is
+  left out.
+
+### Phases
+
+| Phase | Scope and files | Acceptance | Tests and sabotage |
+|---|---|---|---|
+| **P6** | D8, drafts in the list: `routes.ts`, `playbookStore.ts`, `host/playbookContentAdapters.ts`, the three adapters | A campaign saves to a draft that publishes unchanged; budget, client name fields and approvers are absent; a member who cannot read the client gets a 404 | Extend `adr0959-p0-playbooks.test.ts`, `adr0959-p4-content.test.ts`. Sabotage: add the campaign goal to the defaults (red) |
+| **P7** | D9, D10 frontend | A new person can go from a campaign to an installed playbook with no API call by hand; a stale save loses no text | Extend `draftSection.test.tsx`, `playbooksPage.test.tsx`. Sabotage: ignore the 409 (red) |
+
+**Dependencies:** P7 adds a menu entry on the campaign overview, after #7284. The two
+owed items above (policy routing for `playbook-rollout`, the evaluation gate) are not
+part of this addition.
+
+**Open questions, with defaults:** 1. Who may author? **Default: agency admins, as now.**
+2. Share playbooks between agencies? **Default: no** (question 3 above still holds).
+
+---
+
+## Addition — draft a playbook in the workflow builder (2026-12-22, AGT-09)
+
+**Status:** accepted (user direction 2026-12-22: build all planned work). Not built.
+
+### What is true today
+
+Versions, client layers, installation, planned roll-out, rings and rollback are built. An
+admin can review and publish a draft on `/playbooks` (`DraftSection.tsx`). To **change** the
+steps they must send the chain JSON to `PUT …/playbooks/:playbookId/draft`. The builder
+edits only workflows the workspace owns, and an installed playbook's steps are locked by D3
+("overrides are data, never edits to the graph").
+
+the ADR 0959 addition (playbook authoring on screen) (P6, P7) makes drafts from a campaign and edits their
+settings and content. It leaves the steps alone and shows "Open in builder". This addition
+is what that link opens.
+
+### Decision
+
+1. **The builder edits a scratch workflow, not the playbook.** "Edit steps" on a draft or a
+   version calls the existing from-chain path to make one owned workflow for this admin,
+   marked `playbookDraftOf { playbookId, baseVersion }` in its ownership record. The builder
+   opens it as it opens any workflow. There is no second editor.
+2. **"Save to playbook draft"** turns that workflow back into the chain format and calls
+   `saveDraft` (`features/campaign-playbooks/playbookStore.ts:127`). Parameters the chain
+   had are restored from the recorded map of parameter to node field. A field the admin
+   replaced with fixed text is listed as "no longer set per client", and saving asks them to
+   confirm.
+3. **What cannot be turned back is refused by name** (`playbook_step_unsupported`, with the
+   node): an unpinned sub-chain, a node with no portable type, a stored credential. The
+   validator is `parsePlaybookBody` (`playbookStore.ts:64`), the one publishing uses.
+4. A scratch workflow cannot be run for a client, scheduled or shown in the `/` picker. It
+   is deleted on save, or after 30 days by the existing workflow age sweep.
+5. If the draft changed since the scratch copy was made, saving returns 409 with a diff.
+6. Publishing, client layers and roll-out do not change. A client gets the change only
+   through a new version and its approved roll-out.
+7. **Eval gate (`J959WF-8`):** a version that changes an agent slot needs evidence for that
+   agent before its roll-out is approved, using the helper in
+   ADR 1301 D4.
+
+Only agency admins, by the rule the draft route already has. The scratch row carries
+`createdBy`, which the ownership eraser covers. No run is started, so nothing to replay.
+**RFC verdict:** host only; the chain format (RFC 0013, RFC 0133) is unchanged.
+
+Alternatives: a playbook editor on `/playbooks` (a second builder); making installed copies
+editable (breaks D3 and every roll-out diff).
+
+### Phases (each one PR)
+
+| Phase | Files | Done when | Tests to extend, and the sabotage |
+|---|---|---|---|
+| P8 | `campaign-playbooks/authoring.ts`, `routes.ts`, ownership marker, `DraftSection.tsx`, builder header button | open, change a step, save, publish: the new version has the change and every untouched parameter; a round trip with no edit gives an equal hash | `adr0959-p0-playbooks.test.ts`, `playbooksPage.test.tsx`. Drop the parameter map: red |
+| P9 | the eval gate on roll-out approval (after the sibling ADR's P5) | a changed agent slot without evidence cannot be approved | `adr0959-p2-rollout.test.ts`. Skip the check: red |
+
+P8 follows P6 and P7 of the other addition. Overlap: the builder header is shared. P8 adds one button shown only for a scratch workflow.
+
+---
+
+## Addition 2026-12-22 — a playbook can carry a report definition (PLT-03)
+
+> Status: Accepted (2026-12-22, user direction: build all planned work).
+> Requirement: PLT-03 (R2). Publishing a version from the screen shipped (`DraftSection.tsx`). Pages, email
+> templates and brand presets ship as content kinds. Reports do not.
+
+### Context
+
+A content kind is one call to `registerPlaybookContentAdapter` (`backend/typescript/src/host/playbookContentAdapters.ts:53`)
+by the feature that owns the content. Three exist: `features/cms/playbookContent.ts`, `features/email/playbookContent.ts`,
+`features/brand/playbookContent.ts`. Report definitions belong to campaign-ops (`campaign-ops:report-def`), whose
+`createDefinition` and `updateDefinition` already validate and use an expected version.
+
+### Decision
+
+`features/campaign-ops/reports/playbookContent.ts` registers kind `client-report`.
+
+- **Payload:** title, sections, period kind and time zone, brand, narrative. **Refused in a payload:** `campaignIds`,
+  `audience` and `schedule`. Those name one client's campaigns, people and send times. A playbook that carried them
+  would show one client's data to another, or start sending.
+- **create** makes a definition with no campaigns, no audience and no schedule. The client's page says "Choose campaigns
+  to finish this report". It cannot compute or publish until someone does.
+- **update** changes the payload fields only, through `updateDefinition` with the version read, and leaves the client's
+  campaigns, audience and schedule alone. A moved version is reported as a conflict, as for a page.
+- **create is idempotent** on `ctx.key`, used as the definition id.
+- **Published reports never change.** They are frozen snapshots.
+
+The report service may need "no campaigns yet" as a valid saved state; computing keeps refusing it.
+
+**Matrix.** Package, toggle, routes, agent and node packs: unchanged. Access: the rollout's own agency-admin check and
+approval. Replay: no run. Erasure and export: the existing campaign-ops functions cover the row. **RFC verdict:** none.
+
+**Alternative.** Copy a definition between clients with a button. Rejected: no version, no approval, no rollback.
+
+### Phase (one PR)
+
+| Phase | Files | Accept when | Tests and sabotage |
+|---|---|---|---|
+| P10 | the adapter, `reportService.ts`, `campaign-ops/feature.ts`, `ClientReportsSection.tsx` | a rollout creates the definition in each client; a second apply writes nothing; a payload with an audience is refused | `adr0959-p4-content.test.ts`. Sabotage: accept `audience`; overwrite `campaignIds` on update |
+
+**Overlap.** the ADR 0959 addition (playbook authoring on screen) P6 changes the adapter interface (save a campaign as a draft); land it first and
+implement that part here too. `reportService.ts` with the ADR 0957 addition (one client home) P4c. Land this first; it is smaller.
+
+**Open question, default taken:** should a rollout also set the schedule? **No.** A person starts any sending.

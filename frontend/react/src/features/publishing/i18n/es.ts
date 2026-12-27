@@ -35,7 +35,8 @@ export const messages = {
   copyFeedUrl: 'Copiar URL de feed.rss',
 
   // SEO editor header
-  copyPublicUrl: 'Copiar URL pública',
+  copyPublicUrl: 'Copiar dirección de la página',
+  noPageAddress: 'Esta página aún no tiene dirección. Conecte un dominio para obtenerla.',
   publishToGoLive: 'Publique en el CMS para ponerla en marcha',
 
   // SEO editor field labels
@@ -61,6 +62,7 @@ export const messages = {
   copied: 'Copiado',
   seoSaved: 'SEO guardado',
   seoLiveTier: 'Esta página está publicada o programada, así que solo un administrador del espacio de trabajo puede cambiar su SEO.',
+  seoChanged: 'Alguien cambió la configuración de búsqueda de esta página después de que la abrieras. Recarga para ver su cambio y vuelve a hacer tu edición.',
 
   // Toasts / errors
   loadPagesFailed: 'No se han podido cargar las páginas.',

@@ -43,6 +43,7 @@ import { __awaitRunResumeChainForTests, resolveAndResume, validateResumeValue } 
 import type { WorkflowDefinition } from '../src/executor/types.js';
 import type { EventRecord, InterruptRecord, RunRecord } from '../src/types.js';
 import { installRejectedGateRouter } from './support/rejectedGateRouter.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 // ── the v2 schema validator, from the PACKAGE ─────────────────────────────────
 // RFC 0266 §D: the v1 leg (flat `suspend-request.schema.json`) is gone — the
@@ -174,7 +175,7 @@ describe('loop row 3, P2 — interrupt.md §Events — the full order on the rea
 
   it('approval, quorum reject', async () => {
     const { runId, interrupt } = await suspended('wf.p2.quorum');
-    await resolveAndResume(storage, hostSuite, interrupt.interruptId, { action: 'reject' }, { subjectRef: 'user:alice' });
+    await resolveAndResume(storage, hostSuite, interrupt.interruptId, { action: 'reject' }, { decider: actor('user:alice') });
     await __awaitRunResumeChainForTests(runId);
     expect(await sequence(runId)).toEqual(REJECTED);
     const [req] = await requests(runId);

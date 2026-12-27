@@ -133,6 +133,7 @@
     "conformance-subworkflow-parent",
     "conformance-subworkflow-skip-parent",
     "conformance-table-schema-probe",
+    "conformance-tool-turn",
     "conformance-version-fold",
     "conformance-workflow-variable-format-advisory",
     "openwop-smoke-byok-roundtrip",
@@ -604,6 +605,7 @@
       "attempts": true,
       "retryPolicy": true
     },
+    "toolAdmission": true,
     "reasoning": {
       "promptDirective": "advisory"
     },
@@ -709,6 +711,13 @@
       "maxFanOut": 16,
       "perItemInput": true
     }
+  },
+  "toolHooks": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "turnReplay": true
   },
   "httpClient": {
     "status": "experimental",

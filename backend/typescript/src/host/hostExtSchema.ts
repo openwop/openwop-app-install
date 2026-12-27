@@ -80,6 +80,46 @@ export function registerCollectionSchema(namespace: string, schema: CollectionSc
   SCHEMAS.set(namespace, { text, check });
 }
 
+/**
+ * ADR 1222 D7 (REF-9) — the write-time SHAPE check of a discriminated or composite
+ * reference, with no I/O: the discriminator is a string, and the value yields a
+ * non-empty id under `idBefore`. Existence stays with the owning service. Same mode
+ * triple and counts as the schema check (a failing write counts as an invalid write).
+ */
+export interface ReferenceShape { field: string; when?: string; whenIn?: readonly string[]; idBefore?: string; valuePrefix?: string }
+const REFERENCE_SHAPES = new Map<string, ReferenceShape[]>();
+
+export function registerReferenceShapes(namespace: string, shapes: readonly ReferenceShape[]): void {
+  if (shapes.length === 0) return;
+  const key = (s: ReferenceShape): string => JSON.stringify([s.field, s.when ?? null, [...(s.whenIn ?? [])].sort(), s.idBefore ?? null, s.valuePrefix ?? null]);
+  const all = new Map((REFERENCE_SHAPES.get(namespace) ?? []).map((s) => [key(s), s]));
+  for (const s of shapes) all.set(key(s), s);
+  REFERENCE_SHAPES.set(namespace, [...all.values()]);
+}
+
+const at = (node: unknown, path: string): unknown =>
+  path.split('.').reduce<unknown>((n, p) => (n !== null && typeof n === 'object' && !Array.isArray(n) ? (n as Record<string, unknown>)[p] : undefined), node);
+
+/** The first reference shape `row` breaks, as a schema-style error, or undefined. */
+export function referenceShapeError(row: unknown, shapes: readonly ReferenceShape[]): { instancePath: string; keyword: string } | undefined {
+  for (const s of shapes) {
+    let applies = true;
+    if (s.when !== undefined) {
+      const d = at(row, s.when);
+      if (d !== undefined && d !== null && typeof d !== 'string') return { instancePath: `/${s.when.split('.').join('/')}`, keyword: 'reference-when' };
+      applies = typeof d === 'string' && (s.whenIn ?? []).includes(d);
+    }
+    if (applies && s.idBefore !== undefined) {
+      const v = at(row, s.field);
+      if (typeof v === 'string') {
+        const rest = s.valuePrefix !== undefined && v.startsWith(s.valuePrefix) ? v.slice(s.valuePrefix.length) : v;
+        if ((rest.split(s.idBefore)[0] ?? '') === '') return { instancePath: `/${s.field.split('.').join('/')}`, keyword: 'reference-id' };
+      }
+    }
+  }
+  return undefined;
+}
+
 export function hasCollectionSchema(namespace: string): boolean {
   return SCHEMAS.has(namespace);
 }
@@ -128,13 +168,25 @@ function record(c: NamespaceCounts, err: ErrorObject | undefined): void {
  */
 export function checkValueSchema(namespace: string, serialized: string): void {
   const entry = SCHEMAS.get(namespace);
-  if (!entry) return;
+  const shapes = REFERENCE_SHAPES.get(namespace);
+  if (!entry && !shapes) return;
   const mode = hostExtSchemaMode();
   if (mode === 'off') return;
   const c = countsOf(namespace);
   c.writesChecked += 1;
   let parsed: unknown;
   try { parsed = JSON.parse(serialized); } catch { parsed = undefined; }
+  if (shapes && parsed !== undefined) {
+    const bad = referenceShapeError(parsed, shapes);
+    if (bad) {
+      c.writesInvalid += 1;
+      record(c, bad as ErrorObject);
+      if (mode === 'enforce') throw new HostExtValueSchemaError(namespace, bad.instancePath, bad.keyword);
+      logInvalid('hostext_value_schema_invalid', namespace, bad as ErrorObject, mode);
+      return;
+    }
+  }
+  if (!entry) return;
   if (parsed !== undefined && entry.check(parsed)) return;
   const err = entry.check.errors?.[0] ?? undefined;
   c.writesInvalid += 1;

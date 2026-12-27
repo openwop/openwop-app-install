@@ -59,15 +59,23 @@ export async function getInsightsSuite(): Promise<InsightsSuiteState | null> {
   return (await res.json()) as InsightsSuiteState;
 }
 
+async function saveError(res: Response): Promise<InsightsSuiteSaveError> {
+  const err = (await res.json().catch(() => ({}))) as { message?: string; details?: { field?: string; reason?: string } };
+  return new InsightsSuiteSaveError(err.message ?? '', res.status, err.details?.field, err.details?.reason);
+}
+
+/** Start a saved weekly schedule that was paused or deleted in Schedules. */
+export async function resumeInsightsSchedule(): Promise<void> {
+  const res = await fetch(`${config.baseUrl}/host/openwop-app/insights-suite/schedule/resume`, fetchOpts({ method: 'POST', headers: authedHeaders() }));
+  if (!res.ok) throw await saveError(res);
+}
+
 export async function saveInsightsSuite(body: InsightsSuiteSave): Promise<InsightsSuiteConfigView> {
   const res = await fetch(URL_(), fetchOpts({
     method: 'PUT',
     headers: authedHeaders({ 'content-type': 'application/json' }),
     body: JSON.stringify(body),
   }));
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { message?: string; details?: { field?: string; reason?: string } };
-    throw new InsightsSuiteSaveError(err.message ?? '', res.status, err.details?.field, err.details?.reason);
-  }
+  if (!res.ok) throw await saveError(res);
   return ((await res.json()) as { config: InsightsSuiteConfigView }).config;
 }

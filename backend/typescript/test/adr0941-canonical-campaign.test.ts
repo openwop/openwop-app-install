@@ -415,6 +415,26 @@ describe('ADR 0941 P0–P1 — campaign retirement isolates a successor from old
     expect((await listCampaigns(TENANT)).filter((c) => c.briefId === brief.id)).toEqual([]);
   });
 
+  it('the run tool tells the model the plan limit is why, and creates nothing (ADR-1346)', async () => {
+    const brief = await newBrief();
+    const hostSuite: StartRunDeps['hostSuite'] = {
+      workflowCatalog: { getWorkflow: async (id) => ({ workflowId: id, definition: { workflowId: id, nodes: [] } }) },
+      providerPolicyResolver: { resolveForRun: async () => [] },
+    };
+    const billing = (status: 'on' | 'off') => saveConfig({ id: 'billing', status, bucketUnit: 'tenant', salt: 'billing' }, 'test');
+    await billing('on');
+    process.env.OPENWOP_BILLING_PLAN_LIMITS = JSON.stringify({ free: { activeCampaigns: 0 } });
+    try {
+      const r = await runOrchestrationRunTool({ storage, hostSuite }, { briefId: brief.id }, { tenantId: TENANT, actingUserId: 'u-1' });
+      expect(r.isError).toBe(true);
+      expect(JSON.parse(r.content), r.content).toMatchObject({ error: 'forbidden', reason: 'plan_limit_reached', limitKey: 'activeCampaigns', limit: 0 });
+      expect(await getCampaignByBrief(TENANT, brief.id)).toBeNull();
+    } finally {
+      delete process.env.OPENWOP_BILLING_PLAN_LIMITS;
+      await billing('off');
+    }
+  });
+
   it.each([false, true])('replay cannot create a campaign or successor (previously deleted: %s)', async (deleted) => {
     const brief = await newBrief();
     if (deleted) await deleteCampaign(TENANT, (await ensureDraftCampaign(TENANT, brief, 'u-1')).campaign.id);

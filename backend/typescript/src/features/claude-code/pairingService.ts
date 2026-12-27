@@ -117,7 +117,7 @@ export interface DeviceView extends Omit<DeviceRecord, 'keyId'> {
 
 const pairings = new DurableCollection<PairingRecord>('claude-code:pairing', (p) => p.pairingId);
 declareCollection('claude-code:pairing', { // ADR 1169 P2
-  owner: 'claude-code', description: 'One pairing request of a Claude Code companion: user code, label, platform, the address it started from, status, and on approval the approving user, tenant, consent hash and resulting device; the device code is held only as a hash', tenantKey: 'field', pii: ['requestedFrom', 'approvedBy', 'ownerUserId', 'label'], erasure: 'eraser', retention: { kind: 'scratch', hours: 24 },
+  owner: 'claude-code', description: 'One pairing request of a Claude Code companion: user code, label, platform, the address it started from, status, and on approval the approving user, tenant, consent hash and resulting device; the device code is held only as a hash', tenantKey: 'field', pii: ['requestedFrom', 'approvedBy', 'ownerUserId', 'label'], erasure: 'eraser', eraser: 'eraseClaudeCodeSubjectKey', retention: { kind: 'scratch', hours: 24 },
 });
 const userCodes = new DurableCollection<{ userCode: string; pairingId: string; expiresAt: string }>(
   'claude-code:pairing-usercode',
@@ -128,7 +128,7 @@ declareCollection('claude-code:pairing-usercode', { // ADR 1169 P2
 });
 const devices = new DurableCollection<DeviceRecord>('claude-code:device', (d) => d.deviceId, undefined, (d) => d.tenantId);
 declareCollection('claude-code:device', { // ADR 1169 P2
-  owner: 'claude-code', description: 'A paired Claude Code device: the pairing user, its developer key id, label, platform, consent version and hash, capability, workflow-task opt-in and revocation time', tenantKey: 'indexed', pii: ['subject', 'ownerUserId', 'label', 'workflowTasks'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept after revoke, marked revoked; deleted by subject erasure or tenant teardown' },
+  owner: 'claude-code', description: 'A paired Claude Code device: the pairing user, its developer key id, label, platform, consent version and hash, capability, workflow-task opt-in and revocation time', tenantKey: 'indexed', pii: ['subject', 'ownerUserId', 'label', 'workflowTasks'], erasure: 'eraser', eraser: 'eraseClaudeCodeSubjectKey', retention: { kind: 'permanent', reason: 'kept after revoke, marked revoked; deleted by subject erasure or tenant teardown' },
 });
 
 // Pairing rows live ten minutes by contract; their durable residue is bounded

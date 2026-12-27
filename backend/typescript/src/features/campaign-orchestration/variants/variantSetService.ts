@@ -27,7 +27,7 @@ import { declareCollection } from '../../../host/dataCatalog.js';
 import { canonicalize } from '../../../host/auditChainService.js';
 import { cleanString } from '../../../host/boundedStrings.js';
 import { createLogger } from '../../../observability/logger.js';
-import { getAsset, type MediaAsset } from '../../media/mediaService.js';
+import { getAsset, readAssetAs, type MediaAsset } from '../../media/mediaService.js';
 import { resolveMediaAsset } from '../../../host/inMemorySurfaces.js';
 import { getVerdict } from '../../../host/creativeFidelity/index.js';
 import { featureAccessRefusal } from '../../../host/workflowFeatureGate.js';
@@ -63,7 +63,7 @@ const variantSets = new DurableCollection<VariantSetRow>(
   (r) => r.tenantId,
 );
 declareCollection('campaign-orchestration:variantset', { // ADR 1169 P2
-  owner: 'campaign-orchestration', description: 'One immutable version of a creative variant set of a campaign: hash, status, product refs, concepts, members, diversity, preflight and the creating user and run', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'at most 100 versions per set, refused beyond that; every version is deleted with the campaign' }, references: [{ field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'cascade' }],
+  owner: 'campaign-orchestration', description: 'One immutable version of a creative variant set of a campaign: hash, status, product refs, concepts, members, diversity, preflight and the creating user and run', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseCampaignVariantSetSubject', retention: { kind: 'permanent', reason: 'at most 100 versions per set, refused beyond that; every version is deleted with the campaign' }, references: [{ field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'cascade' }],
 });
 
 const sha256 = (s: string): string => createHash('sha256').update(s, 'utf8').digest('hex');
@@ -151,8 +151,12 @@ async function requireSourceFeature(feature: string, tenantId: string): Promise<
 /** Per-parse memo of CMS page versions by pageId. `listVersions` scans the CMS
  *  version collection (its ids are random, so there is no point read by
  *  page + number); one scan per distinct page, not one per landing member. */
-type PageVersionCache = Map<string, Promise<Array<{ pageId: string; version: number; snapshot: unknown }>>>;
+type PageVersionCache = Map<string, Promise<Array<{ pageId: string; version: number; snapshot: unknown; origin?: string }>>>;
+/** ADR 1211 D5.1 — who picks the media, and the files the set already holds: those are
+ *  kept when someone who cannot open them saves another field; a new pick is asked. */
+export interface MediaPicker { subject: string | undefined; kept?: ReadonlySet<string> }
 interface ParseCache {
+  picker: MediaPicker;
   pages: PageVersionCache;
   assetIds: ReadonlySet<string>;
   renders?: Promise<CreativeRender[]>;
@@ -161,7 +165,7 @@ interface ParseCache {
 /** Resolve a member's ref in the campaign's org and compute its content hash.
  *  A ref that does not resolve there is a 400 naming the member, never a
  *  silently dropped member. */
-async function resolveRef(tenantId: string, orgId: string, kind: VariantMemberKind, raw: unknown, where: string, pages: PageVersionCache): Promise<ResolvedRef> {
+async function resolveRef(tenantId: string, orgId: string, kind: VariantMemberKind, raw: unknown, where: string, { pages, picker }: ParseCache): Promise<ResolvedRef> {
   if (!isRecord(raw)) throw invalid(`${where}.ref must be an object.`, { field: `${where}.ref` });
   const keys = Object.keys(raw).sort().join(',');
   if (kind === 'copy') {
@@ -177,7 +181,9 @@ async function resolveRef(tenantId: string, orgId: string, kind: VariantMemberKi
   }
   if (kind === 'image' || kind === 'video') {
     if (keys !== 'mediaAssetId' || typeof raw.mediaAssetId !== 'string') throw invalid(`${where}: an ${kind} member's ref is { mediaAssetId }.`, { field: `${where}.ref` });
-    const asset = await getAsset(tenantId, orgId, raw.mediaAssetId);
+    const asset = picker.kept?.has(raw.mediaAssetId)
+      ? await getAsset(tenantId, orgId, raw.mediaAssetId)
+      : await readAssetAs(tenantId, orgId, raw.mediaAssetId, picker.subject);
     if (!asset) throw invalid(`${where}: media asset not found in this campaign's workspace.`, { field: `${where}.ref.mediaAssetId`, reason: 'variant_ref_not_found' });
     if (!asset.contentType.startsWith(`${kind}/`)) throw invalid(`${where}: the media asset is ${asset.contentType}, not ${kind}.`, { field: `${where}.ref.mediaAssetId` });
     let contentHash = asset.contentHash;
@@ -209,7 +215,8 @@ async function resolveRef(tenantId: string, orgId: string, kind: VariantMemberKi
     versions = listVersions(tenantId, orgId, raw.pageId);
     pages.set(raw.pageId, versions);
   }
-  const pv = (await versions).find((v) => v.version === raw.pageVersion);
+  // ADR 1290 — a one-change test version carries the number of the version it copied; it is not that version.
+  const pv = (await versions).find((v) => v.version === raw.pageVersion && v.origin !== 'variant');
   if (!pv) throw invalid(`${where}: page version not found in this campaign's workspace. Snapshot the draft first.`, { field: `${where}.ref`, reason: 'variant_ref_not_found' });
   return { ref: { pageId: pv.pageId, pageVersion: pv.version }, contentHash: sha256(canonicalize(pv.snapshot)) };
 }
@@ -225,7 +232,7 @@ async function parseMember(tenantId: string, orgId: string, raw: unknown, i: num
     throw invalid(`${where}.channel must be a channel id such as "meta.feed".`, { field: `${where}.channel` });
   }
   const kind = oneOf(raw.kind, MEMBER_KINDS, `${where}.kind`);
-  const { ref, contentHash, asset } = await resolveRef(tenantId, orgId, kind, raw.ref, where, cache.pages);
+  const { ref, contentHash, asset } = await resolveRef(tenantId, orgId, kind, raw.ref, where, cache);
   const member: VariantMember = { memberId: idOrMint(raw.memberId, `${where}.memberId`, 'mem'), conceptId: raw.conceptId, channel: raw.channel, kind, ref, contentHash };
   if (raw.productRef !== undefined) {
     if (!isRecord(raw.productRef)) throw invalid(`${where}.productRef must be an object.`, { field: `${where}.productRef` });
@@ -266,7 +273,7 @@ async function parseMember(tenantId: string, orgId: string, raw: unknown, i: num
 export interface VariantSetContent { concepts: Concept[]; members: VariantMember[] }
 
 /** Closed-world parse of `{ concepts, members }` against the campaign's org. */
-export async function parseVariantSetContent(tenantId: string, orgId: string, body: unknown): Promise<VariantSetContent> {
+export async function parseVariantSetContent(tenantId: string, orgId: string, body: unknown, picker: MediaPicker): Promise<VariantSetContent> {
   if (!isRecord(body)) throw invalid('Body must be an object with concepts and members.');
   const rawConcepts = body.concepts;
   const rawMembers = body.members ?? [];
@@ -288,7 +295,7 @@ export async function parseVariantSetContent(tenantId: string, orgId: string, bo
   for (const raw of rawMembers) {
     if (isRecord(raw) && isRecord(raw.ref) && typeof raw.ref.mediaAssetId === 'string') assetIds.add(raw.ref.mediaAssetId);
   }
-  const cache: ParseCache = { pages: new Map(), assetIds };
+  const cache: ParseCache = { pages: new Map(), assetIds, picker };
   for (let i = 0; i < rawMembers.length; i += 1) {
     const m = await parseMember(tenantId, orgId, rawMembers[i], i, conceptIds, cache);
     if (memberIds.has(m.memberId)) throw invalid(`Duplicate memberId "${m.memberId}".`, { field: 'members' });
@@ -413,6 +420,13 @@ export async function getVariantSet(tenantId: string, campaignId: string, setId:
 export async function listVariantSetVersions(tenantId: string, campaignId: string, setId: string): Promise<VariantSet[]> {
   const rows = await versionRows(tenantId, campaignId, setId);
   return rows.map((r) => toView(r, rows[0].version));
+}
+
+/** Test seam. No path sets a status yet (ADR 0947's `variant_set` review waits on
+ *  this ADR), so tests that need an approved set mark one here. */
+export async function __setVariantSetStatus(tenantId: string, campaignId: string, setId: string, version: number, status: VariantSetRow['status']): Promise<void> {
+  const row = (await variantSets.listByPrefix(campaignPrefix(tenantId, campaignId))).find((r) => r.setId === setId && r.version === version);
+  if (row) await variantSets.put({ ...row, status });
 }
 
 /** The head of every set in a campaign, newest first. */

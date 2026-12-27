@@ -796,6 +796,14 @@ export function ConsentPage(): JSX.Element {
                 {receipt.erasure.missing && receipt.erasure.missing.length > 0 ? (
                   <div className="u-mt-1">{t('receiptMissing', { features: receipt.erasure.missing.join(', ') })}</div>
                 ) : null}
+                {/* ADR-1328 D7 — what only the operator can finish, so it is never inside
+                    the collapsed list below. */}
+                {receipt.erasure.stores?.some((s) => s.keptOutside === 'stripe') ? (
+                  <div className="u-mt-1">{t('receiptKeptAtStripe')}</div>
+                ) : null}
+                {receipt.erasure.stores?.some((s) => s.needsOperator === 'stripe') ? (
+                  <div className="u-mt-1">{t('receiptAskOperatorStripe')}</div>
+                ) : null}
                 {/* PLT-12 — what happened in each system, one line per store. A
                     store that ran without reporting a count is "ran", never
                     "erased". */}

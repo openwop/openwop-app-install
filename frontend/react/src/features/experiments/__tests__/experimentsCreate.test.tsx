@@ -30,6 +30,10 @@ const cms = vi.hoisted(() => ({
   listOrgs: vi.fn(async () => [{ orgId: 'o1', name: 'Acme' }]),
   listPages: vi.fn(async () => [{ pageId: 'p1', title: 'Landing', slug: 'landing', status: 'published', sections: [], version: 1, updatedAt: '' }]),
   listVersions: vi.fn(async () => [{ versionId: 'v2', version: 2, snapshot: { title: 'Short hero', slug: 's', sections: [] }, publishedAt: '', publishedBy: '' }]),
+  // ADR 1290 — the one-change editor reads the live page and saves through the server.
+  getPage: vi.fn(async () => ({ pageId: 'p1', title: 'Landing', slug: 'landing', status: 'published', version: 3, updatedAt: '',
+    sections: [{ sectionId: 'sec:hero', type: 'hero', data: { heading: 'Old headline', columns: 2, dark: true } }, { sectionId: 'sec:shared', type: 'cta', data: {}, ref: { sharedSectionId: 'sh1' } }] })),
+  createOneChangeVersion: vi.fn(async () => ({ versionId: 'v9', version: 3, sectionId: 'sec:hero', fields: ['heading'] })),
 }));
 vi.mock('../../cms/cmsClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), ...cms }));
 const fn = vi.hoisted(() => ({ listFunnels: vi.fn(async (): Promise<unknown[]> => []) }));
@@ -68,7 +72,7 @@ describe('ADR 0949 P4b — create', () => {
     fireEvent.change(screen.getByLabelText(t('experiments:fieldPage')), { target: { value: 'p1' } });
     await waitFor(() => expect(screen.getByRole('option', { name: /Short hero/ })).toBeTruthy());
     // The variant label also holds its help line, so this one matches by substring.
-    fireEvent.change(screen.getByLabelText(t('experiments:fieldVariantVersion'), { exact: false }), { target: { value: 'v2' } });
+    fireEvent.change(screen.getByLabelText(t('experiments:fieldVariantVersion', { letter: 'B' }), { exact: false }), { target: { value: 'v2' } });
     fireEvent.click(screen.getByRole('button', { name: t('experiments:create') }));
     await waitFor(() => expect(api.createExperiment).toHaveBeenCalledWith('o1', {
       name: 'Hero',
@@ -94,8 +98,68 @@ describe('ADR 0949 P4b — create', () => {
     expect((screen.getByLabelText(t('experiments:fieldKind')) as HTMLSelectElement).value).toBe('funnel.step');
     expect(api.createExperiment).not.toHaveBeenCalled();
     fireEvent.change(screen.getByLabelText(t('experiments:fieldName')), { target: { value: 'Second headline' } });
-    fireEvent.change(screen.getByLabelText(t('experiments:fieldVariantPage'), { exact: false }), { target: { value: 'p1' } });
+    fireEvent.change(screen.getByLabelText(t('experiments:fieldVariantPage', { letter: 'B' }), { exact: false }), { target: { value: 'p1' } });
     fireEvent.click(screen.getByRole('button', { name: t('experiments:create') }));
     await waitFor(() => expect(api.createExperiment).toHaveBeenCalledWith('o1', expect.objectContaining({ surface: { kind: 'funnel.step', ref: 'f1:land' } })));
   });
 });
+
+describe('ADR 1290 (EXP-02) — A/B/n and one-change variants', () => {
+  const openPage = async (): Promise<void> => {
+    render(<MemoryRouter><ExperimentsPage /></MemoryRouter>);
+    fireEvent.change(await screen.findByLabelText(t('experiments:fieldName')), { target: { value: 'Three ways' } });
+    await waitFor(() => expect(screen.getByRole('option', { name: 'Landing' })).toBeTruthy());
+    fireEvent.change(screen.getByLabelText(t('experiments:fieldPage')), { target: { value: 'p1' } });
+    await waitFor(() => expect(screen.getByRole('option', { name: /Short hero/ })).toBeTruthy());
+  };
+
+  it('a version made here fills a variant, a second variant is added, and the split stays even', async () => {
+    await openPage();
+    fireEvent.click(screen.getByRole('button', { name: t('experiments:oneChangeOpen') }));
+    const section = await screen.findByLabelText(t('experiments:oneChangeSection'));
+    // A shared section is changed where it is shared, so it is not offered.
+    expect(screen.queryByRole('option', { name: /cta/ })).toBeNull();
+    fireEvent.change(section, { target: { value: 'sec:hero' } });
+    const save = screen.getByRole('button', { name: t('experiments:oneChangeCreate') }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true); // nothing changed yet
+    expect(screen.queryByLabelText('dark')).toBeNull(); // only text and numbers are retyped here
+    fireEvent.change(screen.getByLabelText('heading'), { target: { value: 'New headline' } });
+    fireEvent.click(save);
+    await waitFor(() => expect(cms.createOneChangeVersion).toHaveBeenCalledWith('o1', 'p1', { sectionId: 'sec:hero', fields: { heading: 'New headline' } }));
+    const b = screen.getByLabelText(t('experiments:fieldVariantVersion', { letter: 'B' })) as HTMLSelectElement;
+    await waitFor(() => expect(b.value).toBe('v9'));
+    expect(screen.getByRole('option', { name: t('experiments:oneChangeOption', { n: '3', fields: 'heading' }) })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: t('experiments:addVariant', { letter: 'C' }) }));
+    const c = screen.getByLabelText(t('experiments:fieldVariantVersion', { letter: 'C' })) as HTMLSelectElement;
+    // B's version is not offered again in C.
+    expect([...c.options].map((o) => o.value)).toEqual(['', 'v2']);
+    fireEvent.change(c, { target: { value: 'v2' } });
+    fireEvent.click(screen.getByRole('button', { name: t('experiments:create') }));
+    await waitFor(() => expect(api.createExperiment).toHaveBeenCalledWith('o1', expect.objectContaining({
+      arms: [{ key: 'control', ref: null, weight: 34 }, { key: 'b', ref: 'v9', weight: 33 }, { key: 'c', ref: 'v2', weight: 33 }],
+    })));
+  });
+
+  it('caps a page test at five variants besides A, and a removed variant leaves the split', async () => {
+    await openPage();
+    // One variant, still empty: nothing to create yet.
+    expect((screen.getByRole('button', { name: t('experiments:create') }) as HTMLButtonElement).disabled).toBe(true);
+    for (const letter of ['C', 'D', 'E', 'F']) fireEvent.click(screen.getByRole('button', { name: t('experiments:addVariant', { letter }) }));
+    expect(screen.queryByRole('button', { name: t('experiments:addVariant', { letter: 'G' }) })).toBeNull();
+    expect(screen.getByText(t('experiments:variantCap', { n: '5' }))).toBeTruthy();
+    // An empty variant keeps the draft from being created.
+    expect((screen.getByRole('button', { name: t('experiments:create') }) as HTMLButtonElement).disabled).toBe(true);
+    for (const letter of ['F', 'E', 'D', 'C']) fireEvent.click(screen.getByRole('button', { name: t('experiments:removeVariant', { letter }) }));
+    expect(screen.queryByRole('button', { name: t('experiments:removeVariant', { letter: 'B' }) })).toBeNull();
+  });
+
+  it('a page that is not live says so instead of offering sections', async () => {
+    cms.getPage.mockResolvedValueOnce({ pageId: 'p1', title: 'Landing', slug: 'landing', status: 'draft', version: 1, updatedAt: '', sections: [] } as never);
+    await openPage();
+    fireEvent.click(screen.getByRole('button', { name: t('experiments:oneChangeOpen') }));
+    expect(await screen.findByText(t('experiments:oneChangeNotPublished'))).toBeTruthy();
+    expect(screen.queryByLabelText(t('experiments:oneChangeSection'))).toBeNull();
+  });
+});
+

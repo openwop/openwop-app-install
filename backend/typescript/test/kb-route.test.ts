@@ -12,6 +12,12 @@
  * document rows, an unbounded listing scan, and an unvalidated mode each turn the
  * matching case red.
  *
+ * KNO-06 (ADR 1286): one passage of a document, as the chunker cuts it, with where it
+ * sits in the text and the same fingerprint the campaign pack records. A viewer reads
+ * it; a stranger, a bad index and one past the end are refused. Sabotages, each red:
+ * the passage found from the start each time (a repeated passage placed wrong); the
+ * fingerprint over other text; the caller not passed (a stranger reads).
+ *
  * KNO-08 (2026-12-18): the rag relevance-floor case. Sabotages, each red: the floor
  * read but not passed to the query; a malformed floor read as no floor; an
  * out-of-range floor accepted.
@@ -28,6 +34,7 @@ import type { AddressInfo } from 'node:net';
 import { getSetCookies } from './headerCookies.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
+import { passageFingerprint } from '../../../packs/feature.campaign-channels.nodes/platformLimits.mjs';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { __hostExtStorage } from '../src/host/hostExtPersistence.js';
@@ -175,6 +182,34 @@ describe('kb — collections + ingest + search', () => {
     const search = await owner.post<SearchRes>(u(orgId, `/collections/${cid}/search`), { query: 'anything' });
     expect(search.status).toBe(200);
     expect(search.body.results).toEqual([]);
+  });
+});
+
+describe('kb — KNO-06 a passage, where it sits', () => {
+  it('serves passage N with its place in the text and the pack\'s fingerprint; refuses a stranger, a bad index and one past the end', async () => {
+    const { owner, member, orgId } = await ownerWithMember('viewer');
+    const cid = (await owner.post<Col>(u(orgId, '/collections'), { name: 'Facts' })).body.collectionId;
+    // Two IDENTICAL sections (a heading line opens its passage, so the heading repeats
+    // too): the second passage must be placed at the second copy, not the first.
+    const text = '# Facts\n\nAcme serves 450 warehouses.\n\n# Facts\n\nAcme serves 450 warehouses.';
+    const doc = (await owner.post<Doc>(u(orgId, `/collections/${cid}/documents`), { title: 'Company facts', text })).body;
+    expect(doc.chunkCount).toBe(2);
+    type Passage = { documentId: string; title: string; chunkIndex: number; text: string; headingPath: string[]; fingerprint: string; start?: number; end?: number };
+    const path = (i: string): string => u(orgId, `/collections/${cid}/documents/${doc.documentId}/passages/${i}`);
+    const first = await member.get<Passage>(path('0'));
+    const second = await member.get<Passage>(path('1'));
+    expect(first.status, JSON.stringify(first.body)).toBe(200);
+    expect(first.body).toMatchObject({ documentId: doc.documentId, title: 'Company facts', chunkIndex: 0, headingPath: ['Facts'], fingerprint: passageFingerprint(first.body.text) });
+    expect(second.body.text).toBe(first.body.text); // the premise: the same words twice
+    expect(text.slice(first.body.start, first.body.end)).toBe(first.body.text);
+    expect(text.slice(second.body.start, second.body.end)).toBe(second.body.text);
+    expect(second.body.start!).toBeGreaterThan(first.body.start!);
+    expect((await member.get(path('2'))).status).toBe(404);
+    expect((await member.get(path('-1'))).status).toBe(400);
+    expect((await member.get(path('1.5'))).status).toBe(400);
+    const stranger = client();
+    await signup(stranger);
+    expect((await stranger.get(path('0'))).status).toBe(404);
   });
 });
 
@@ -332,5 +367,37 @@ describe('kb — DEBT-2 tenant-bounded listings', () => {
     // Tenant B cannot enumerate tenant A's collection's documents at all (fail-closed).
     const cross = await b.c.get(u(b.orgId, `/collections/${colA.body.collectionId}/documents`));
     expect(cross.status).toBe(404);
+  });
+});
+
+// ADR 1283 (KNO-03) — the structure read and the corrections write, over HTTP.
+describe('kb — KNO-03 structure and corrections', () => {
+  it('a viewer reads the structure but cannot correct; an editor corrects against the revision read; a stranger gets nothing', async () => {
+    const viewer = await ownerWithMember('viewer');
+    const col = await viewer.owner.post<Col>(u(viewer.orgId, '/collections'), { name: 'Specs' });
+    const doc = await viewer.owner.post<Doc>(u(viewer.orgId, `/collections/${col.body.collectionId}/documents`), { title: 'Price sheet', text: '# Prices\nThe starter plan costs $49 per month.' });
+    expect(doc.status, JSON.stringify(doc.body)).toBe(201);
+    const path = u(viewer.orgId, `/collections/${col.body.collectionId}/documents/${doc.body.documentId}`);
+    const read = await viewer.member.get<{ revision: number; headings: Array<{ text: string }>; facts: Array<{ text: string; kinds: string[] }> }>(`${path}/structure`);
+    expect(read.status).toBe(200);
+    expect([read.body.revision, read.body.headings.map((h) => h.text), read.body.facts.map((f) => [f.text, f.kinds])]).toEqual([1, ['Prices'], [['The starter plan costs $49 per month.', ['money']]]]);
+    expect((await viewer.member.post(`${path}/corrections`, { edits: [{ find: '$49', replace: '$59' }], expectedRevision: 1 })).status).toBe(403);
+
+    const editor = await ownerWithMember('editor');
+    const ecol = await editor.owner.post<Col>(u(editor.orgId, '/collections'), { name: 'Specs' });
+    const edoc = await editor.owner.post<Doc>(u(editor.orgId, `/collections/${ecol.body.collectionId}/documents`), { title: 'Price sheet', text: 'The starter plan costs $49 per month.' });
+    const epath = u(editor.orgId, `/collections/${ecol.body.collectionId}/documents/${edoc.body.documentId}`);
+    const fixed = await editor.member.post<{ applied: number; document: { revision: number; corrected: { count: number } } }>(`${epath}/corrections`, { edits: [{ find: '$49', replace: '$59' }], expectedRevision: 1 });
+    expect([fixed.status, fixed.body.applied, fixed.body.document.revision, fixed.body.document.corrected.count]).toEqual([200, 1, 2, 1]);
+    const stale = await editor.member.post<{ details?: { reason?: string; currentRevision?: number } }>(`${epath}/corrections`, { edits: [{ find: '$59', replace: '$69' }], expectedRevision: 1 });
+    expect([stale.status, stale.body.details?.reason, stale.body.details?.currentRevision]).toEqual([409, 'revision_conflict', 2]);
+    expect((await editor.member.get<{ text: string }>(epath)).body.text).toBe('The starter plan costs $59 per month.');
+
+    const stranger = await ownerWithMember('viewer');
+    const s1 = await stranger.owner.get<{ facts?: unknown }>(`${epath}/structure`);
+    expect([403, 404]).toContain(s1.status);
+    expect(s1.body?.facts).toBeUndefined();
+    expect([403, 404]).toContain((await stranger.owner.post(`${epath}/corrections`, { edits: [{ find: '$59', replace: '$1' }], expectedRevision: 2 })).status);
+    expect((await editor.member.get<{ text: string }>(epath)).body.text).toBe('The starter plan costs $59 per month.');
   });
 });

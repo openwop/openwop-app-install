@@ -41,6 +41,8 @@ export interface StartPromotionInput {
 export async function startPromotion(
   deps: { storage: Storage; hostSuite: HostAdapterSuite },
   tenantId: string, orgId: string, experimentId: string, actor: string, input: StartPromotionInput = {},
+  // ADR 1108 — `forwardedPlanExemption` of the authenticated request, never the body.
+  exemption: { planExempt?: true; personalTenant?: string } = {},
 ): Promise<{ runId: string; experimentId: string; winner: string }> {
   const exp = await getExperimentRow(tenantId, orgId, experimentId);
   if (!exp) throw new OpenwopError('not_found', 'Experiment not found.', 404, {});
@@ -68,6 +70,10 @@ export async function startPromotion(
       },
       metadata: { experimentPromotion: { experimentId, orgId, ...admission } },
       orgScopeSubject: actor,
+      // The run has no actor, so the person's tenant goes under the non-granting key
+      // the exemption's re-check reads, never `personalTenant`: that one would pass
+      // tenant gates as the personal workspace's owner (ADR 1108 D7).
+      ...(exemption.planExempt ? { planExempt: true as const, ...(exemption.personalTenant ? { planExemptPersonalTenant: exemption.personalTenant } : {}) } : {}),
     });
     returned = true;
   } finally {

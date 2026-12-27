@@ -9,6 +9,14 @@
  * Driven end to end over HTTP: the real guard, the real page render, the HTML a
  * browser would get, and a post built from the controls in THAT HTML (never a
  * hand-made field list), through to the stored submission and the CRM contact.
+ *
+ * ADR 0948 D13 (P6b, FUN-03) — the last describe: a funnel on the same domain, as
+ * plain pages at `/fn/:slug`. Red when: the rewrite reads an org from the path
+ * instead of the bound one, or the document door serves without a bound site of the
+ * funnel's org (another org's funnel, the platform origin); the step's canonical is
+ * not its own address; Continue or a clean form post does not move on by the
+ * funnel's rules with the tags and the submission; a money step is drawn here
+ * instead of handed to the platform; the lead loses its step context.
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -23,6 +31,7 @@ import { __resetCustomDomainRateLimitsForTests } from '../src/middleware/customD
 import { createForm, listSubmissions, redirectTarget, setFormStatus, updateForm, type FormDef } from '../src/features/forms/formsService.js';
 import { getContact } from '../src/features/crm/contactsService.js';
 import { hostExtStorage } from '../src/host/hostExtPersistence.js';
+import { registerSubmissionSink, type AdClick } from '../src/features/forms/submissionSinks.js';
 
 // #7111 review — `failDomainReads.on` makes `listDomains` throw, to show a failed
 // read after the lead is stored gives the link, not a 500. Off, it is the real one.
@@ -143,7 +152,7 @@ const FIELDS = [
 ];
 
 let seq = 0;
-interface Site { host: string; tenantId: string; orgId: string; form: FormDef }
+interface Site { host: string; tenantId: string; orgId: string; form: FormDef; user: ReturnType<typeof client>; pageId: string }
 async function site(opts: { fields?: unknown; section?: (form: FormDef) => unknown } = {}): Promise<Site> {
   __resetCustomDomainRateLimitsForTests();
   await __resetCustomDomains();
@@ -164,7 +173,7 @@ async function site(opts: { fields?: unknown; section?: (form: FormDef) => unkno
   const added = await addDomain({ tenantId, orgId, createdBy: 'u', hostname: host });
   await verifyDomain(tenantId, orgId, host, async () => [[added.verificationToken]]);
   invalidateHostCache();
-  return { host, tenantId, orgId, form };
+  return { host, tenantId, orgId, form, user, pageId: page.body.pageId };
 }
 const rows = (s: Site) => listSubmissions(s.tenantId, s.orgId, s.form.formId);
 const PAGE = '/p/contact';
@@ -218,6 +227,42 @@ describe('a published form on a custom domain', () => {
     expect((await getContact(row!.contactId!))?.email).toBe('ana@lead.test');
   });
 
+  // ADR 1289 D9 — the runtime posts the ad click as hidden fields; the server hands it
+  // to the sinks only with a consent token it verified, and never stores it.
+  it('the posted ad click reaches the sinks only with a verified consent token, and is not stored', async () => {
+    const seen: Array<AdClick | undefined> = [];
+    registerSubmissionSink({ id: 'test-ad-click-probe', async onSubmission(_f, _s, capture) { seen.push(capture?.adClick); return undefined; } });
+    const consent = getToggleDefault('consent')!;
+    await saveConfig({ ...consent, status: 'on' }, 'test');
+    try {
+      const s = await site();
+      const granted = await fetch(`${BASE}/host/openwop-app/public-consent/${encodeURIComponent(s.orgId)}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ categories: { analytics: true } }),
+      });
+      const token = ((await granted.json()) as { subjectToken?: string }).subjectToken ?? '';
+      expect(token).not.toBe('');
+      const fbclidAt = String(Date.now() - 1_000);
+      const click = { owp_gclid: 'Cj0KCQ-site_1', owp_fbclid: 'IwAR-site', owp_fbclid_at: fbclidAt, owp_gbraid: 'not valid!' };
+      const answers = (email: string) => ({ f_name: 'Ana', f_email: email, f_topic: 'Help', ...click });
+      const first = await post(s.host, PAGE, readForm((await raw('GET', PAGE, s.host)).body), { ...answers('a1@lead.test'), owp_consent: token });
+      expect(first.status).toBe(200);
+      const second = await post(s.host, PAGE, readForm((await raw('GET', PAGE, s.host)).body), answers('a2@lead.test'));
+      expect(second.status).toBe(200);
+      // ADR 1289 D10 — the thank-you names the lead (its server conversion id) only when
+      // the post carried a consent token.
+      const stored = await rows(s);
+      const a1 = stored.find((r) => r.values.email === 'a1@lead.test')!;
+      expect(first.body).toContain(`<span hidden data-owp-lead="form:${a1.submissionId}"></span>`);
+      expect(second.body).not.toContain('data-owp-lead');
+      expect((await post(s.host, PAGE, readForm((await raw('GET', PAGE, s.host)).body), { ...answers('a3@lead.test'), owp_consent: 'forged' })).status).toBe(200);
+      expect(seen).toEqual([{ gclid: 'Cj0KCQ-site_1', fbclid: 'IwAR-site', fbclidAt: Number(fbclidAt) }, undefined, undefined]);
+      expect(JSON.stringify(await rows(s)), 'the click is never stored on the lead').not.toContain('Cj0KCQ-site_1');
+    } finally {
+      await saveConfig(consent, 'test');
+      registerSubmissionSink({ id: 'test-ad-click-probe', async onSubmission() { return undefined; } });
+    }
+  });
+
   it('a double click or a refresh of the thank-you is one lead; a changed answer is another', async () => {
     const s = await site();
     const form = readForm((await raw('GET', PAGE, s.host)).body);
@@ -250,6 +295,64 @@ describe('a published form on a custom domain', () => {
     const stored = await rows(s);
     expect(stored).toHaveLength(1);
     expect(stored[0]!.values).toMatchObject({ phone: '+1 555 010 0199', visit: '2026-12-18' });
+  });
+
+  it('ADR 1323 D1: a box group, a radio group and link-filled hidden fields, with the author\'s error text', async () => {
+    const s = await site({ fields: [
+      { key: 'name', label: 'Name', type: 'text', required: true },
+      { key: 'topics', label: 'Topics', type: 'multiselect', required: true, options: ['Pricing', 'Support', 'Demo'], errorMessage: 'Choose at least one topic.' },
+      { key: 'size', label: 'Size', type: 'select', required: false, options: ['S', 'M'], display: 'radio' },
+      { key: 'campaign', label: 'Campaign', type: 'hidden', required: false, hidden: { param: 'utm_campaign', value: 'direct' } },
+      { key: 'source', label: 'Source', type: 'hidden', required: false, hidden: { value: 'fair' } },
+    ] });
+    const page = (await raw('GET', `${PAGE}?utm_campaign=launch%20%3Cb%3E`, s.host)).body;
+    expect(page).toMatch(/<fieldset id="[^"]+-topics"[^>]*aria-required="true">\n<legend>Topics/);
+    expect([...page.matchAll(/<input type="checkbox" [^>]*name="f_topics" value="([^"]+)"/g)].map((m) => m[1])).toEqual(['Pricing', 'Support', 'Demo']);
+    expect([...page.matchAll(/<input type="radio" [^>]*name="f_size" value="([^"]+)"/g)].map((m) => m[1])).toEqual(['S', 'M']);
+    expect(page).toContain('<input type="hidden" name="f_campaign" value="launch &lt;b&gt;">');
+    expect(page).not.toContain('name="f_source"'); // a fixed value is the server's to apply
+    expect(page).toContain('data-owp-multi');
+    const plumbing = [...readForm(page).controls].filter(([k]) => k !== 'f_size' && k !== 'f_topics' && k !== 'f_name');
+    const send = (extra: Array<[string, string]>) => {
+      const url = new URL(readForm(page).action, `https://${s.host}${PAGE}`);
+      return raw('POST', url.pathname + url.search, s.host, { origin: `https://${s.host}`, referer: `https://${s.host}${PAGE}` }, new URLSearchParams([...plumbing, ['f_name', 'Bo'], ...extra]).toString());
+    };
+    const missing = await send([]);
+    expect(missing.status).toBe(400);
+    expect(missing.body).toContain('Topics</a>: Choose at least one topic.');
+    expect(missing.body).toContain('name="f_campaign" value="launch &lt;b&gt;"'); // kept across the error
+    expect(await rows(s)).toHaveLength(0);
+    const good = await send([['f_topics', 'Demo'], ['f_topics', 'Pricing'], ['f_size', 'M'], ['f_source', 'forged']]);
+    expect(good.status, good.body.match(/Fix[\s\S]{0,600}/)?.[0] ?? good.body.slice(0, 400)).toBe(200);
+    const stored = await rows(s);
+    expect(stored.map((r) => r.values)).toEqual([{ name: 'Bo', topics: ['Pricing', 'Demo'], size: 'M', campaign: 'launch <b>', source: 'fair' }]);
+  });
+
+  it('ADR 1323 D2: shows the consent words under the box, and a tick on words that changed since is asked again', async () => {
+    const fields = [
+      { key: 'name', label: 'Name', type: 'text', required: true },
+      { key: 'news', label: 'Email me news', type: 'checkbox', required: false, consent: { text: 'We email about <events>.' } },
+    ];
+    const s = await site({ fields });
+    const page = (await raw('GET', PAGE, s.host)).body;
+    expect(page).toMatch(/<p id="([^"]+)-news-consent" data-owp-consent>We email about &lt;events&gt;\.<\/p>/);
+    expect(page).toMatch(/<input type="checkbox" [^>]*aria-describedby="[^"]*-news-consent/);
+    expect(page).toContain('<input type="hidden" name="owp_cv_news" value="1">');
+    const drawn = readForm(page);
+    // The author changes the words after this visitor opened the page.
+    await updateForm(s.tenantId, s.orgId, s.form.formId, { fields: fields.map((f) => (f.key === 'news' ? { ...f, consent: { text: 'We email and text you.' } } : f)) });
+    const stale = await post(s.host, PAGE, drawn, { f_name: 'Bo', f_news: 'true' });
+    expect(stale.status).toBe(409);
+    expect(stale.body).toContain('We email and text you.');
+    expect(stale.body).toContain('The wording of this consent has changed. Read it again, and tick the box if you agree.');
+    expect(stale.body).toMatch(/<input type="checkbox" [^>]*name="f_news"(?![^>]*checked)[^>]*>/);
+    expect(readForm(stale.body).controls.get('f_name')).toBe('Bo');
+    expect(readForm(stale.body).controls.get('owp_cv_news')).toBe('2');
+    expect(await rows(s)).toHaveLength(0);
+    const good = await post(s.host, PAGE, readForm(stale.body), { f_name: 'Bo', f_news: 'true' });
+    expect(good.status).toBe(200);
+    const [row] = await rows(s);
+    expect(row?.consents?.map((c) => [c.field, c.text, c.version, c.given])).toEqual([['news', 'We email and text you.', 2, true]]);
   });
 
   it('says everything that is wrong at once, keeps the answers, and stores nothing', async () => {
@@ -528,3 +631,120 @@ describe('FRM-03 redirectTarget — the serving predicate and a failed read', ()
     } finally { failDomainReads.on = false; }
   });
 });
+
+describe('ADR 0948 D13 — a funnel on the client\'s domain, with script off', () => {
+  beforeAll(async () => {
+    const d = getToggleDefault('funnels');
+    if (d) await saveConfig({ ...d, status: 'on' }, 'test');
+  });
+
+  /** Publish a plain page; returns its id. */
+  async function plainPage(st: Site, slug: string, text: string): Promise<string> {
+    const base = `/host/openwop-app/cms/orgs/${encodeURIComponent(st.orgId)}/pages`;
+    const page = await st.user.post(base, { title: text, slug, siteNav: { group: 'trust', primary: true } });
+    expect((await st.user.patch(`${base}/${page.body.pageId}`, { sections: [{ type: 'richText', data: { text } }] })).status).toBe(200);
+    expect((await st.user.post(`${base}/${page.body.pageId}/publish`)).status).toBe(200);
+    return page.body.pageId;
+  }
+  /** s1 opt-in (the form page; `utm_source=ads` goes to s3), s2 plain, s3 checkout, s4 thank-you. */
+  async function funnelSite(): Promise<Site & { slug: string; funnelId: string }> {
+    const st = await site();
+    const [p2, p3, p4] = [await plainPage(st, 'more', 'More about us'), await plainPage(st, 'pay', 'Pay here'), await plainPage(st, 'thanks', 'All set')];
+    const slug = `launch-${seq}`;
+    const created = await st.user.post(`/host/openwop-app/funnels/orgs/${encodeURIComponent(st.orgId)}/funnels`, {
+      name: 'Launch', slug,
+      steps: [
+        { stepId: 's1', kind: 'optin', pageId: st.pageId, routing: [{ when: { utm: { key: 'source', value: 'ads' } }, goto: 's3' }] },
+        { stepId: 's2', kind: 'landing', pageId: p2 },
+        { stepId: 's3', kind: 'checkout', pageId: p3 },
+        { stepId: 's4', kind: 'thankyou', pageId: p4 },
+      ],
+    }) as unknown as { status: number; body: { funnel: { funnelId: string } } };
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const funnelId = created.body.funnel.funnelId;
+    expect((await st.user.post(`/host/openwop-app/funnels/orgs/${encodeURIComponent(st.orgId)}/funnels/${funnelId}/publish`)).status).toBe(200);
+    return { ...st, slug, funnelId };
+  }
+  const canonicalOf = (html: string): string | undefined => /<link rel="canonical" href="([^"]+)">/.exec(html)?.[1];
+  const ogUrlOf = (html: string): string | undefined => /<meta property="og:url" content="([^"]+)">/.exec(html)?.[1];
+  const hrefOf = (html: string, marker: string): string | undefined => {
+    const tag = new RegExp(`<a [^>]*${marker}[^>]*>`).exec(html)?.[0];
+    return tag ? attrOf(tag, 'href') : undefined;
+  };
+
+  it('serves each step as its page at its own address, and moves on by the funnel\'s rules through plain links', async () => {
+    const st = await funnelSite();
+    const entry = await raw('GET', `/fn/${st.slug}`, st.host);
+    expect(entry.status, entry.body.slice(0, 300)).toBe(200);
+    expect(entry.headers['cache-control']).toBe('private, no-cache');
+    expect(entry.body).toContain('A person reads this.'); // the step's page, with its form
+    readForm(entry.body);
+    expect(canonicalOf(entry.body)).toBe(`https://${st.host}/fn/${st.slug}`);
+    expect(ogUrlOf(entry.body)).toBe(`https://${st.host}/fn/${st.slug}`);
+    expect(hrefOf(entry.body, 'data-owp-funnel-back')).toBeUndefined();
+    // ADR 1362: a page of the site carries the site's menu; a funnel step keeps only its own links.
+    expect((await raw('GET', '/p/more', st.host)).body).toContain('data-owp-frame=');
+    expect(entry.body).not.toContain('data-owp-frame');
+    expect(hrefOf(entry.body, 'data-owp-funnel-continue')).toBe(`/fn/${st.slug}/next?from=s1`);
+
+    // Continue: a 303 to the step the rules pick, named in the address.
+    const on = await raw('GET', `/fn/${st.slug}/next?from=s1`, st.host);
+    expect(on.status).toBe(303);
+    expect(on.headers.location).toBe(`/fn/${st.slug}/1`);
+    const second = await raw('GET', `/fn/${st.slug}/1`, st.host);
+    expect(second.status).toBe(200);
+    expect(second.body).toContain('More about us');
+    expect(canonicalOf(second.body)).toBe(`https://${st.host}/fn/${st.slug}/1`);
+    expect(hrefOf(second.body, 'data-owp-funnel-back')).toBe(`/fn/${st.slug}`);
+
+    // The thank-you, and finishing: the finished notice, no Continue.
+    const last = await raw('GET', `/fn/${st.slug}/3`, st.host);
+    expect(last.body).toContain('All set');
+    const done = await raw('GET', `/fn/${st.slug}/next?from=s4`, st.host);
+    expect(done.status).toBe(200);
+    expect(done.body).toContain('All set');
+    expect(done.body).toContain('Thanks — you’ve reached the end of this funnel.');
+    expect(hrefOf(done.body, 'data-owp-funnel-continue')).toBeUndefined();
+    expect(canonicalOf(done.body)).toBe(`https://${st.host}/fn/${st.slug}`);
+  });
+
+  it('a form post on a step moves on with its submission and the link tags; the lead keeps the step; checkout goes to the platform', async () => {
+    const st = await funnelSite();
+    const page = await raw('GET', `/fn/${st.slug}?utm_source=ads`, st.host);
+    expect(hrefOf(page.body, 'data-owp-funnel-continue')).toBe(`/fn/${st.slug}/next?from=s1&utm_source=ads`);
+    const sent = await post(st.host, `/fn/${st.slug}`, readForm(page.body), { f_name: 'Ana', f_email: 'ana@funnel.test' });
+    expect(sent.status, sent.body.slice(0, 300)).toBe(303);
+    const [row, ...rest] = await rows(st);
+    expect(rest).toEqual([]);
+    expect(row!.meta?.context).toEqual({ funnelId: st.funnelId, stepId: 's1' });
+    expect(sent.headers.location).toBe(`/fn/${st.slug}/next?from=s1&submission=${encodeURIComponent(row!.submissionId)}&utm_source=ads`);
+
+    // The tag rule sends this visitor to the checkout, which needs the application.
+    const routed = await raw('GET', sent.headers.location!, st.host);
+    expect(routed.status).toBe(303);
+    expect(routed.headers.location).toBe(`/fn/${st.slug}/2?utm_source=ads`);
+    const pay = await raw('GET', routed.headers.location!, st.host);
+    expect(pay.status).toBe(303);
+    expect(pay.headers.location).toBe(`https://app.acme.test/fn/${encodeURIComponent(st.orgId)}/${st.slug}?step=2&utm_source=ads`);
+    expect(pay.body).not.toContain('Pay here');
+  });
+
+  it('another org\'s funnel is not found on this domain, and the door is shut off a bound domain', async () => {
+    // `site()` resets the bound domains, so the other org comes first and only
+    // this one's host is bound while we ask it.
+    const other = await funnelSite();
+    const st = await funnelSite();
+    // Premise: this host serves its own funnel, so the 404s below are not an unbound host.
+    expect((await raw('GET', `/fn/${st.slug}`, st.host)).status).toBe(200);
+    expect((await raw('GET', `/fn/${other.slug}`, st.host)).status).toBe(404);
+    expect((await raw('GET', `/fn/${other.slug}/next?from=s1`, st.host)).status).toBe(404);
+    // The org-pinned paths themselves: another org's is refused by the guard.
+    const pub = (org: string, slug: string): string => `/host/openwop-app/public/${encodeURIComponent(org)}/funnels/${slug}/prerender`;
+    expect((await raw('GET', pub(other.orgId, other.slug), st.host)).status).toBe(404);
+    // Off a bound domain (the platform origin) the document door does not answer.
+    expect((await raw('GET', pub(st.orgId, st.slug), `127.0.0.1:${PORT}`)).status).toBe(404);
+    // A step index that is not a number is not a funnel path.
+    expect((await raw('GET', `/fn/${st.slug}/two`, st.host)).status).toBe(404);
+  });
+});
+

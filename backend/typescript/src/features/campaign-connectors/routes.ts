@@ -21,7 +21,8 @@ const log = createLogger('campaign-connectors.routes');
 import { publicBaseUrl } from '../featureRoute.js';
 import { ownerPublicRuntimeLapsed } from '../../host/publicLapse.js';
 import { getOrg } from '../../host/accessControlService.js';
-import { upsertPixel, listPixels, removePixel, publicPixelsForOrg, relayConversion, listConversions, marketingAllowedOrUnreadable } from './pixelService.js';
+import { upsertPixel, listPixels, removePixel, publicPixelsForOrg, relayConversion, listConversions } from './pixelService.js';
+import { advertisingAllowedFor, advertisingDecisionFor } from './adTags.js';
 import { deliverQueuedConversions, enabledConversionPlatforms, conversionHealth } from './conversionDelivery.js';
 import { clientIp } from '../../host/clientIp.js';
 import { importCsv, listRecords, kpiSummary } from './performanceService.js';
@@ -179,11 +180,12 @@ export function registerCampaignConnectorsRoutes(deps: RouteDeps): void {
   app.put(`${BASE}/orgs/:orgId/pixels`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await authorizeOrgScope(req, { toggleId: TOGGLE_ID, label: LABEL }, 'workspace:write');
-      const b = (req.body ?? {}) as { platform?: unknown; pixelId?: unknown; active?: unknown; googleCustomerId?: unknown; conversionActions?: unknown };
+      const b = (req.body ?? {}) as { platform?: unknown; pixelId?: unknown; active?: unknown; googleCustomerId?: unknown; conversionActions?: unknown; leadConversionLabel?: unknown };
       res.json({ pixel: await upsertPixel(tenantId, orgId, {
         platform: b.platform, pixelId: b.pixelId, ...(b.active !== undefined ? { active: b.active } : {}),
         ...(b.googleCustomerId !== undefined ? { googleCustomerId: b.googleCustomerId } : {}),
         ...(b.conversionActions !== undefined ? { conversionActions: b.conversionActions } : {}),
+        ...(b.leadConversionLabel !== undefined ? { leadConversionLabel: b.leadConversionLabel } : {}),
       }) });
     } catch (err) { next(err); }
   });
@@ -321,18 +323,20 @@ export function registerCampaignConnectorsRoutes(deps: RouteDeps): void {
     } catch (err) { next(err); }
   });
 
-  // PUBLIC: which pixels a consented visitor loads. Marketing consent — an
-  // unconsented visitor gets an EMPTY list (the page renders, no pixels), and
-  // the response never distinguishes "none configured" from "not consented".
+  // PUBLIC: which pixels a consented visitor loads. ADR 1289 D3 — the consent
+  // TOKEN's subject must have said yes to the strict `advertising` category (the
+  // `vk` parameter judged a subject the banner never records). Anyone else gets an
+  // EMPTY list (the page renders, no pixels), and the response never
+  // distinguishes "none configured" from "not consented".
   app.get('/host/openwop-app/public/:orgId/pixels', async (req, res, next) => {
     try {
       const org = await getOrg(req.params.orgId);
       if (!org) throw new OpenwopError('not_found', 'Site not found.', 404, {});
       // ADR 0819 §1 opt-out — a PUBLIC lane (tenant from the resource): ADR 0419 never paywalls a shopper/visitor on the operator's plan.
       const assignment = await resolveToggle(TOGGLE_ID, { tenantId: org.tenantId });
-      const vk = typeof req.query.vk === 'string' && req.query.vk.length <= 128 ? req.query.vk : '';
+      res.setHeader('Cache-Control', 'private, no-store'); // per-visitor answer
       // ADR 0820 §7 — the owner-lapse policy (off unless the grace knob is set) answers like the toggle: no pixels.
-      if (!assignment?.enabled || (await ownerPublicRuntimeLapsed(TOGGLE_ID, org.tenantId)) || !vk || (await marketingAllowedOrUnreadable(org.tenantId, vk, 'pixels')) !== true) {
+      if (!assignment?.enabled || (await ownerPublicRuntimeLapsed(TOGGLE_ID, org.tenantId)) || !(await advertisingAllowedFor(req, org.tenantId, req.query.ct))) {
         res.json({ pixels: [] });
         return;
       }
@@ -340,8 +344,8 @@ export function registerCampaignConnectorsRoutes(deps: RouteDeps): void {
     } catch (err) { next(err); }
   });
 
-  // PUBLIC: the conversions relay intake. Consent-gated like the analytics
-  // beacon (202 recorded:false — never an error a probe can mine); the email
+  // PUBLIC: the conversions relay intake. Consent-gated on the visitor's
+  // advertising choice (202 recorded:false — never an error a probe can mine); the email
   // identifier is hashed server-side before anything persists.
   app.post('/host/openwop-app/public/:orgId/conversions', async (req, res, next) => {
     try {
@@ -352,18 +356,18 @@ export function registerCampaignConnectorsRoutes(deps: RouteDeps): void {
       // ADR 0820 §7 — a lapsed owner past the grace window answers like the toggle being off.
       if (!assignment?.enabled || (await ownerPublicRuntimeLapsed(TOGGLE_ID, org.tenantId))) { res.status(202).json({ recorded: false, reason: 'not_enabled' }); return; }
       const b = (req.body ?? {}) as Record<string, unknown>;
-      const vk = typeof b.vk === 'string' && b.vk.length <= 128 ? b.vk : '';
-      if (!vk) { res.status(202).json({ recorded: false, reason: 'consent' }); return; }
-      const allowed = await marketingAllowedOrUnreadable(org.tenantId, vk, 'conversions');
-      if (allowed !== true) {
-        res.status(202).json({ recorded: false, reason: allowed === 'unreadable' ? 'consent_unreadable' : 'consent' });
+      // ADR 1289 D7 — the visitor's consent TOKEN, judged for strict `advertising`;
+      // the row keeps the token's subject, which is what erasure looks up.
+      const decision = await advertisingDecisionFor(req, org.tenantId, b.ct, 'conversions');
+      if (!decision || decision.allowed !== true) {
+        res.status(202).json({ recorded: false, reason: decision?.allowed === 'unreadable' ? 'consent_unreadable' : 'consent' });
         return;
       }
       // ADR 0907 D6 — match-quality signals: click ids and hashed phone from the
       // site's beacon; the client IP (trusted-proxy walk, ADR 0851) and user
       // agent from the REQUEST, never from the body a page could forge.
       const { event, deduped } = await relayConversion(org.tenantId, req.params.orgId, {
-        eventId: b.eventId, eventName: b.eventName, email: b.email, value: b.value, currency: b.currency, visitor: vk,
+        eventId: b.eventId, eventName: b.eventName, email: b.email, value: b.value, currency: b.currency, visitor: decision.subject,
         phone: b.phone, fbc: b.fbc, fbclid: b.fbclid, fbclidAt: b.fbclidAt, fbp: b.fbp,
         ttclid: b.ttclid, gclid: b.gclid, gbraid: b.gbraid, wbraid: b.wbraid, pageUrl: b.pageUrl,
         ip: clientIp(req), userAgent: req.header('user-agent') ?? undefined,

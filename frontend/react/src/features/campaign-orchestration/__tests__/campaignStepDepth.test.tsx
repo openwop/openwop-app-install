@@ -12,6 +12,8 @@
  *     draws the same checklist) is not on the page, and not beside it.
  *   - Brief links each missing item to its section of the brief page.
  *   - Measure passes the campaign to the reallocation plans panel.
+ *   - ADR 1305 D8: Plan passes the campaign to its saved budget plan panel, only
+ *     while campaign-intel is on.
  *   - With the guided flow off, none of these panels is drawn.
  *   - ADR 1154 P6: Review lists the campaign's client requests that wait on the
  *     agency (from the progress read), each opening the request in Operations;
@@ -35,7 +37,10 @@ vi.mock('../../campaign-autopilot/GoLiveSection.js', () => ({ GoLiveSection: () 
 vi.mock('../../campaign-intel/ReallocationPlansPanel.js', () => ({
   ReallocationPlansPanel: (p: { orgId: string; campaignId?: string }) => <div>plans:{p.orgId}:{p.campaignId}</div>,
 }));
-import { render, screen, cleanup, fireEvent, waitFor } from '@testing-library/react';
+vi.mock('../../campaign-intel/SavedPredictionsPanel.js', () => ({
+  CampaignBudgetPlanPanel: (p: { orgId: string; campaignId: string }) => <div>budget-plan:{p.orgId}:{p.campaignId}</div>,
+}));
+import { act, render, screen, cleanup, fireEvent, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import type { CampaignLinks, MarketingCampaign } from '../campaignStudioClient.js';
 import type { CampaignProgress, StepProgress } from '../progressClient.js';
@@ -52,7 +57,7 @@ vi.mock('../campaignStudioClient.js', async (orig) => ({
   listDispatches: vi.fn(async () => []),
 }));
 // GEN-04 — the page also reads the brief's personas for the retry dialog; none here.
-vi.mock('../progressClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), getCampaignProgress: h.getCampaignProgress, listCampaignPersonas: async () => [] }));
+vi.mock('../progressClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), getCampaignProgress: h.getCampaignProgress, listCampaignLabelOptions: async () => ({ personas: [], stages: [], tones: [] }) }));
 // ADR 1246 P1b — the results panel has its own test (campaignResultsPanel.test.tsx).
 vi.mock('../CampaignResultsPanel.js', () => ({ CampaignResultsPanel: (p: { campaign: { id: string }; intelVisible: boolean }) => <div>results:{p.campaign.id}:{String(p.intelVisible)}</div> }));
 vi.mock('../../../featureToggles/FeatureAccessContext.js', async (orig) => ({
@@ -100,7 +105,7 @@ function open(step: string): void {
     </MemoryRouter>,
   );
 }
-const guided = (): void => { h.visible.add('campaigns'); h.visible.add('campaigns.guided'); };
+const guided = (): void => { h.visible.add('campaigns'); };
 const hrefOf = (name: string | RegExp): string | null => screen.getByRole('link', { name }).getAttribute('href');
 
 beforeEach(() => {
@@ -301,6 +306,20 @@ describe('ADR 1154 P5 — Launch, Brief and Measure', () => {
     expect(screen.getByTestId('preflight-row-brief').querySelector('a'), 'nothing to fix on a row that is in place').toBeNull();
   });
 
+  it('Launch names the channel-features row and each channel it is missing, never its ids (prod walk, 2026-12-25)', async () => {
+    guided();
+    const channels = { status: 'ok' as const, value: { ...preflight.value, items: [
+      { id: 'channel-features', status: 'missing' as const, blocking: true, missing: ['social_posts:cms'], source: 'create' as const },
+    ] } };
+    h.getCampaignProgress.mockResolvedValue(progress({}, { preflight: channels }));
+    open('launch');
+    const row = await screen.findByTestId('preflight-row-channel-features');
+    expect(row.textContent).toContain("Each channel's features are turned on");
+    expect(row.textContent).toContain('Social posts needs the cms feature turned on');
+    expect(row.textContent).not.toContain('channel-features');
+    expect(row.textContent).not.toContain('social_posts');
+  });
+
   it('Launch: a checklist the server could not read is a failure, never an empty checklist', async () => {
     guided();
     open('launch');
@@ -374,17 +393,27 @@ describe('ADR 1154 P5 — Launch, Brief and Measure', () => {
     expect(screen.getByText('results:cmp_a:true')).toBeTruthy();
   });
 
-  it('with the guided flow off, none of the step panels is drawn and no review is read', async () => {
-    // Off is the console off (P6 step 3: `campaigns.guided` decides nothing).
-    h.visible.add('campaigns.guided'); h.visible.add('campaign-intel');
+  it('ADR 1305 D8: Plan passes the campaign to its saved budget plan panel, only with campaign-intel on', async () => {
+    guided();
+    open('plan');
+    expect(await screen.findByRole('heading', { name: 'Campaign goal' })).toBeTruthy();
+    // Let a lazy panel that WOULD mount resolve first, so its absence means something.
+    await act(async () => { await import('../../campaign-intel/SavedPredictionsPanel.js'); await new Promise((r) => setTimeout(r, 0)); });
+    expect(screen.queryByText(/^budget-plan:/)).toBeNull();
+    cleanup();
+    h.visible.add('campaign-intel');
+    open('plan');
+    expect(await screen.findByText('budget-plan:org-a:cmp_a')).toBeTruthy();
+  });
+
+  it('with the `campaigns` menu layout off the page is still guided: the Review step reads its reviews and draws only its own panels (ADR 1154 D9 correction)', async () => {
+    h.visible.add('campaign-intel');
     open('review');
-    expect(await screen.findByRole('heading', { name: 'Spring push' })).toBeTruthy();
-    expect(await screen.findByText('policy-section')).toBeTruthy();
-    expect(h.listReviews).not.toHaveBeenCalled();
+    expect(await screen.findByRole('link', { name: 'Spring push' })).toBeTruthy(); // the breadcrumb: a step page is titled by its step
+    await waitFor(() => expect(h.listReviews).toHaveBeenCalled());
     expect(screen.queryByRole('heading', { name: 'Channel drafts' })).toBeNull();
     expect(screen.queryByRole('heading', { name: 'Launch checklist' })).toBeNull();
     expect(screen.queryByText(/^plans:/)).toBeNull();
-    expect(screen.getByRole('heading', { name: 'Channels' })).toBeTruthy();
   });
 });
 

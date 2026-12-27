@@ -16,12 +16,13 @@
  */
 
 import { createHash } from 'node:crypto';
-import { renderTransactional } from '../../host/transactionalEmail.js';
+import { sendTransactional } from '../../host/transactionalEmail.js';
+import { isBareAddress } from '../../host/emailHeaderFields.js';
 import { BOOKING_CONFIRMED_KIND, BOOKING_CANCELLED_KIND, type BookingConfirmedData, type BookingCancelledData } from './bookingTemplates.js';
 import { OpenwopError } from '../../types.js';
 import { createLogger } from '../../observability/logger.js';
 import { getNotificationEmitter } from '../../notifications/emitter.js';
-import { activeProvider, emailTransportConfigured } from '../email/emailService.js';
+import { configuredPublicBaseUrl } from '../featureRoute.js';
 import { createActivity, makeLinkValidators } from './crmEntitiesService.js';
 import { ensureContactWithOutcome } from './contactsService.js';
 
@@ -42,10 +43,13 @@ import {
   withdrawClaim,
 } from './entities/bookings.js';
 import { bookingCalendarKey, deleteBookingLink as svcDeleteBookingLink, getBookingLink, linksOnSameCalendar } from './entities/bookingLinks.js';
+import { takeShared } from '../../host/sharedRateLimit.js';
+import { normalizeEmail } from './suppressionService.js';
+import { alreadySent } from '../../host/emailSentLedger.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
 import { withTenantOpLock } from '../../host/tenantOpLock.js';
 import { resolveEffectiveAccess } from '../../host/accessControlService.js';
-import { generateSlots, intervalsOverlap, reservedInterval, type ClaimedSlot } from './bookingTime.js';
+import { canonicalTimeZone, generateSlots, intervalsOverlap, reservedInterval, type ClaimedSlot } from './bookingTime.js';
 import { buildIcs } from './ics.js';
 import { cleanString, optionalCleanString } from '../../host/boundedStrings.js';
 
@@ -55,6 +59,18 @@ const log = createLogger('crm.booking');
 function dailyCap(): number {
   const raw = Number(process.env.OPENWOP_CRM_BOOKING_DAILY_CAP);
   return Number.isInteger(raw) && raw > 0 ? raw : 100;
+}
+
+const linkFull = (details: Record<string, unknown> = {}): OpenwopError =>
+  new OpenwopError('rate_limited', 'This booking link has reached its daily limit. Please try again tomorrow.', 429, details);
+
+/** Count one booking or move against its link's day, cancelled ones included: `dailyCap`
+ *  counts only bookings that still stand, so cancelling each one never reaches it. Taken
+ *  only once the time is known to be free, so invalid requests cannot close a page.
+ *  Cancelling is not counted, so a busy page never keeps a visitor from cancelling. */
+async function takeLinkRoom(link: BookingLink): Promise<void> {
+  const take = await takeShared({ scope: 'crm.booking.write.link', key: link.bookingLinkId, limit: dailyCap() * 3, windowS: 86_400, failure: 'closed' });
+  if (!take.allowed) throw linkFull({ retryAfterS: take.retryAfterS });
 }
 
 /** Whether the public booking surface is exposed (default on when crm is on). */
@@ -178,6 +194,8 @@ export interface ClaimInput {
   inviteeName: string;
   inviteeEmail: string;
   inviteeNote?: string;
+  /** The visitor's zone as their browser reported it; ignored when it is not one. */
+  inviteeTimezone?: string;
   idempotencyKey?: string;
   baseUrl: string;
   nowMs: number;
@@ -188,10 +206,10 @@ export interface ClaimOutput {
   icsContent: string;
   manageUrl?: string;
   replayed: boolean;
-  /** Was the confirmation actually EMAILED? False while no real transport is
-   *  configured (the console stub's `send()` is a no-op). Transient — never
-   *  persisted — and present so a caller can say "confirmed, but we could not
-   *  email you the invite" instead of implying delivery. */
+  /** Did the email provider ACCEPT the confirmation (now, or on the first attempt of a
+   *  retried claim)? False when the workspace has no sender address or the host no email
+   *  connection, and when the send was refused, failed or timed out. Transient — never
+   *  persisted — so a caller can say "confirmed, but we could not email you the invite". */
   confirmationEmailed: boolean;
 }
 
@@ -354,11 +372,12 @@ async function claimOnCalendar(asRead: BookingLink, row: Booking, nowMs: number,
 
     // Per-link daily abuse cap (confirmed bookings created today, UTC).
     if (countBookingsCreatedOn(await listBookingsForLink(link), row.createdAt.slice(0, 10)) >= dailyCap()) {
-      throw new OpenwopError('rate_limited', 'This booking link has reached its daily limit. Please try again tomorrow.', 429, {});
+      throw linkFull();
     }
     // The slot must be a currently-offered slot (real local time, within the
     // window, clear of every booking on the calendar).
     if (!(await isOfferedSlot(link, row.slotStartUtcMs, row.durationMin, nowMs, replaces?.bookingId))) throw slotTaken();
+    await takeLinkRoom(link);
 
     const result = await claimBookingRow({ ...row, unchecked: true });
     if (result.outcome === 'slot_taken') throw slotTaken();
@@ -401,6 +420,8 @@ async function claim(link: BookingLink, input: ClaimInput, replaces?: Booking): 
   const bookingId = bookingIdFor(link.bookingLinkId, input.slotStartUtcMs);
   const cleanKey = input.idempotencyKey ? (cleanString(input.idempotencyKey, 128, '') || undefined) : undefined;
 
+  const inviteeTimezone = canonicalTimeZone(input.inviteeTimezone);
+
   const row: Booking = {
     bookingId,
     tenantId: link.tenantId,
@@ -413,6 +434,7 @@ async function claim(link: BookingLink, input: ClaimInput, replaces?: Booking): 
     inviteeName,
     inviteeEmail,
     ...(optionalCleanString(input.inviteeNote, 2000) ? { inviteeNote: optionalCleanString(input.inviteeNote, 2000) } : {}),
+    ...(inviteeTimezone ? { inviteeTimezone } : {}),
     ...(link.videoLink ? { videoLink: link.videoLink } : {}),
     createdAt: nowIso,
     updatedAt: nowIso,
@@ -423,15 +445,18 @@ async function claim(link: BookingLink, input: ClaimInput, replaces?: Booking): 
     // Idempotent retry — return the existing booking + a fresh manage token/ICS.
     const existing = result.booking;
     const token = await mintManageToken(existing.tenantId, existing.orgId, existing.bookingId);
+    const icsContent = icsFor(link, existing, 'REQUEST', 0, input.nowMs);
+    // The send ledger answers for an email that already went out, so this mails only
+    // when the first attempt did not get that far. A since-cancelled booking gets none.
+    const confirmationEmailed = existing.status === 'confirmed' && await sendConfirmationEmail(link, existing, icsContent, token);
     return {
       released: result.released,
       out: {
         booking: existing,
-        icsContent: icsFor(link, existing, 'REQUEST', 0, input.nowMs),
+        icsContent,
         ...(token ? { manageUrl: `${input.baseUrl}/book/manage/${token}` } : {}),
         replayed: true,
-        // A replay re-emails nobody, so it must not claim it did.
-        confirmationEmailed: false,
+        confirmationEmailed,
       },
     };
   }
@@ -491,37 +516,67 @@ async function claim(link: BookingLink, input: ClaimInput, replaces?: Booking): 
 
   const icsContent = icsFor(link, finalized, 'REQUEST', 0, input.nowMs);
   const manageUrl = token ? `${input.baseUrl}/book/manage/${token}` : undefined;
-  void sendConfirmationEmail(link, finalized, icsContent, manageUrl);
-
-  // Honest about DELIVERY, not just about the booking. `sendConfirmationEmail`
-  // is best-effort by design, but with the console stub as the transport its
-  // `send()` is a no-op, the catch only warns, and the call is dispatched with
-  // `void` — so an invitee who was told "confirmed" received nothing and the
-  // only trace was a server log. The caller can now say "confirmed — we could
-  // not email you the invite" and hand over the ICS it already has.
-  const confirmationEmailed = emailTransportConfigured();
+  // Awaited: the visitor is told whether the email went out, so the answer must exist.
+  // The slot is already theirs and the calendar lock is released.
+  const confirmationEmailed = await sendConfirmationEmail(link, finalized, icsContent, token);
   return { released: result.released, out: { booking: finalized, icsContent, ...(manageUrl ? { manageUrl } : {}), replayed: false, confirmationEmailed } };
 }
 
-/** Best-effort confirmation email (the console provider no-ops; a brokered
- *  provider carries the ICS + manage link). Never blocks the claim. */
-async function sendConfirmationEmail(link: BookingLink, booking: Booking, ics: string, manageUrl?: string): Promise<void> {
+/** Booking emails one address may get from one workspace in a day: a booking, three moves
+ *  (two emails each) and a cancellation. */
+const RECIPIENT_MAILS_PER_DAY = 8;
+
+/** Whether this address may be mailed again today. Anyone can book with anyone's address,
+ *  and book, cancel, book again would mail it without end. A `+tag` reaches the same
+ *  inbox, so it is not a new recipient. The limiter stores only a hash of the key. */
+async function recipientHasRoom(booking: Booking): Promise<boolean> {
+  const inbox = normalizeEmail(booking.inviteeEmail).replace(/\+[^@]*(?=@)/, '');
+  const take = await takeShared({ scope: 'crm.booking.mail.recipient', key: `${booking.tenantId}:${inbox}`, limit: RECIPIENT_MAILS_PER_DAY, windowS: 86_400, failure: 'closed' });
+  return take.allowed;
+}
+
+/** Send one booking email from the org's sender address over the host's email connection,
+ *  with its calendar file. True only when the provider accepted it. Never throws: the
+ *  booking stands whatever happens to its email. */
+async function sendBookingEmail<D>(kind: string, data: D, link: BookingLink, booking: Booking, ics: string): Promise<boolean> {
+  // The address was typed on a public page, and one the egress guard cannot read as a
+  // single address cannot be checked against the erasure and suppression registers.
+  if (!isBareAddress(booking.inviteeEmail)) return false;
+  // The row id is the SLOT, which a later visitor can book again once it is freed, so the
+  // ledger key names this visitor's claim (the `isSameClaim` fields). A digest: the ledger
+  // outlives an erasure, so no address goes into it.
+  const claimId = createHash('sha256').update(JSON.stringify([booking.bookingId, booking.createdAt, booking.idempotencyKey ?? '', booking.inviteeEmail])).digest('hex');
+  const idempotencyKey = `crm-booking:${claimId}:${kind}`;
   try {
-    // ADR 0905 D6 — the copy is the registered `crm.booking-confirmed` kind (4 locales).
-    const m = renderTransactional<BookingConfirmedData>(BOOKING_CONFIRMED_KIND, {
-      title: link.title, whenUtc: new Date(booking.slotStartUtcMs).toISOString(),
-      ...(booking.videoLink ? { videoLink: booking.videoLink } : link.location ? { location: link.location } : {}),
-      ...(manageUrl ? { manageUrl } : {}),
-    });
-    await activeProvider().send({
+    // Asked before the limit: a retry of an email that went out uses none of it, and is told so.
+    if (await alreadySent(booking.tenantId, idempotencyKey)) return true;
+    if (!(await recipientHasRoom(booking))) {
+      log.warn('booking email not sent', { bookingId: booking.bookingId, kind, reason: 'recipient_limit' });
+      return false;
+    }
+    const out = await sendTransactional<D>(kind, {
       to: booking.inviteeEmail,
-      subject: m.subject,
-      body: m.text,
+      data,
+      context: { tenantId: booking.tenantId, orgId: booking.orgId, actingUserId: link.ownerUserId, idempotencyKey },
       attachments: [{ filename: 'invite.ics', content: ics, contentType: 'text/calendar' }],
     });
+    if (!out.sent) log.warn('booking email not sent', { bookingId: booking.bookingId, kind, ...(out.reason ? { reason: out.reason } : {}) });
+    return out.sent;
   } catch (err) {
-    log.warn('booking confirmation email failed', { bookingId: booking.bookingId, error: err instanceof Error ? err.message : String(err) });
+    log.warn('booking email failed', { bookingId: booking.bookingId, kind, error: err instanceof Error ? err.message : String(err) });
+    return false;
   }
+}
+
+function sendConfirmationEmail(link: BookingLink, booking: Booking, ics: string, manageToken: string | null): Promise<boolean> {
+  // Anyone can claim with someone else's address, and without a configured origin the
+  // link's host would be whatever the request's headers say. Then the email has no link.
+  const base = configuredPublicBaseUrl();
+  return sendBookingEmail<BookingConfirmedData>(BOOKING_CONFIRMED_KIND, {
+    title: link.title, startUtcMs: booking.slotStartUtcMs, timeZone: booking.inviteeTimezone ?? link.timezone,
+    ...(booking.videoLink ? { videoLink: booking.videoLink } : link.location ? { location: link.location } : {}),
+    ...(manageToken && base ? { manageUrl: `${base}/book/manage/${manageToken}` } : {}),
+  }, link, booking, ics);
 }
 
 /**
@@ -655,27 +710,13 @@ async function afterCancel(link: BookingLink, booking: Booking, nowMs: number, o
       log.warn('booking cancel note-activity failed', { bookingId, error: err instanceof Error ? err.message : String(err) });
     }
   }
-  // Re-send a CANCEL ICS so the invitee's calendar drops the event; best-effort.
-  void sendConfirmationCancel(link, booking, nowMs, opts?.rescheduledToMs);
-}
-
-async function sendConfirmationCancel(link: BookingLink, booking: Booking, nowMs: number, rescheduledToMs?: number): Promise<void> {
-  try {
-    // R2 CRMPUB2-8 — an invitee who RESCHEDULED used to receive "Cancelled:
-    // {title}" beside the new confirmation, with nothing saying "rescheduled".
-    // The CANCEL ics still rides (the old calendar entry must drop — the new
-    // confirmation carries a NEW UID); only the human-readable copy changes.
-    const rescheduled = rescheduledToMs !== undefined;
-    const m = renderTransactional<BookingCancelledData>(BOOKING_CANCELLED_KIND, { title: link.title, rescheduled, previousUtc: new Date(booking.slotStartUtcMs).toISOString() });
-    await activeProvider().send({
-      to: booking.inviteeEmail,
-      subject: m.subject,
-      body: m.text,
-      attachments: [{ filename: 'invite.ics', content: icsFor(link, booking, 'CANCEL', 1, nowMs), contentType: 'text/calendar' }],
-    });
-  } catch (err) {
-    log.warn('booking cancel email failed', { bookingId: booking.bookingId, error: err instanceof Error ? err.message : String(err) });
-  }
+  // A CANCEL ics so the invitee's calendar drops the event; best-effort, awaited so the
+  // send is not left to an instance that may stop after the response.
+  // R2 CRMPUB2-8 — a reschedule says "rescheduled", not "cancelled". The CANCEL ics still
+  // rides: the new confirmation carries a new UID, so the old entry must drop.
+  await sendBookingEmail<BookingCancelledData>(BOOKING_CANCELLED_KIND, {
+    title: link.title, rescheduled: opts?.rescheduledToMs !== undefined, previousStartUtcMs: booking.slotStartUtcMs, timeZone: booking.inviteeTimezone ?? link.timezone,
+  }, link, booking, icsFor(link, booking, 'CANCEL', 1, nowMs));
 }
 
 /**
@@ -702,6 +743,7 @@ export async function rescheduleBooking(bookingId: string, newSlotStartUtcMs: nu
     inviteeName: booking.inviteeName,
     inviteeEmail: booking.inviteeEmail,
     ...(booking.inviteeNote ? { inviteeNote: booking.inviteeNote } : {}),
+    ...(booking.inviteeTimezone ? { inviteeTimezone: booking.inviteeTimezone } : {}),
     idempotencyKey: `reschedule:${moveKey}`,
     baseUrl,
     nowMs,

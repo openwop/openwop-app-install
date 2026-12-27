@@ -155,8 +155,8 @@ export async function composeProductShot(ctx) {
   if (typeof editor !== 'function') {
     throw Object.assign(new Error('host does not expose ctx.callImageEditor — aiProviders.imageEdit must be wired'), { code: 'host_capability_missing', capability: 'aiProviders.imageEdit' });
   }
-  // 1. The product's own photo (bytes stay in this node).
-  const src = await cb.productShotSource({ orgId: i.orgId, productId: i.productId, ...(i.sourceAssetId ? { sourceAssetId: i.sourceAssetId } : {}) });
+  // 1. The product's own photo (bytes stay in this node); the host also checks the background, before step 2 is paid for.
+  const src = await cb.productShotSource({ orgId: i.orgId, productId: i.productId, ...(i.sourceAssetId ? { sourceAssetId: i.sourceAssetId } : {}), ...(i.backgroundAssetId ? { backgroundAssetId: i.backgroundAssetId } : {}) });
   // 2. Cut it out (recorded; the host stamps the input hash on the result).
   const cut = await editor.call(ctx, {
     imageBase64: src.contentBase64, mimeType: src.mimeType, op: 'background-remove',
@@ -166,7 +166,7 @@ export async function composeProductShot(ctx) {
   });
   const cutImg = cut && Array.isArray(cut.images) ? cut.images[0] : null;
   if (!cutImg || typeof cutImg.url !== 'string') return { status: 'failed', error: { code: 'host_capability_missing', message: 'Background removal returned no image.' } };
-  const cutout = await media.createAssetFromServeUrl({ orgId: i.orgId, url: cutImg.url, name: `Product cut-out — ${i.productId}`, tags: ['product', 'cut-out'], productId: i.productId });
+  const cutout = await media.createAssetFromServeUrl({ orgId: i.orgId, url: cutImg.url, name: `Product cut-out — ${i.productId}`, tags: ['product', 'cut-out'], productId: i.productId, ownerSubject: src.ownerSubject });
   // 3. The scene (product-less).
   let backgroundAssetId = i.backgroundAssetId;
   if (!backgroundAssetId) {
@@ -247,14 +247,14 @@ export async function editProductScene(ctx) {
   const cut = await editor.call(ctx, { imageBase64: src.contentBase64, mimeType: src.mimeType, op: 'background-remove', provider: cutoutProvider, ...(i.model && cutoutProvider === provider ? { model: i.model } : {}), ...(cutoutCred ? { credentialRef: cutoutCred } : {}) });
   const cutImg = cut && Array.isArray(cut.images) ? cut.images[0] : null;
   if (!cutImg || typeof cutImg.url !== 'string') return { status: 'failed', error: { code: 'host_capability_missing', message: 'Background removal returned no image.' } };
-  const cutout = await media.createAssetFromServeUrl({ orgId: i.orgId, url: cutImg.url, name: `Product cut-out — ${i.productId}`, tags: ['product', 'cut-out'], productId: i.productId });
+  const cutout = await media.createAssetFromServeUrl({ orgId: i.orgId, url: cutImg.url, name: `Product cut-out — ${i.productId}`, tags: ['product', 'cut-out'], productId: i.productId, ownerSubject: src.ownerSubject });
   const { maskBase64 } = await cb.protectionMask({ orgId: i.orgId, productId: i.productId, cutoutAssetId: cutout.assetId, provider });
   // 2. Edit, judge, and repair once.
   const attempt = async (prompt) => {
     const out = await editor.call(ctx, { imageBase64: src.contentBase64, mimeType: src.mimeType, op: 'inpaint', maskBase64, prompt, provider, ...common });
     const img = out && Array.isArray(out.images) ? out.images[0] : null;
     if (!img || typeof img.url !== 'string') return null;
-    const asset = await media.createAssetFromServeUrl({ orgId: i.orgId, url: img.url, name: `Product scene — ${i.productId}`, tags: ['product', 'scene'], productId: i.productId });
+    const asset = await media.createAssetFromServeUrl({ orgId: i.orgId, url: img.url, name: `Product scene — ${i.productId}`, tags: ['product', 'scene'], productId: i.productId, ownerSubject: src.ownerSubject });
     const { verdict } = await cb.checkFidelity({ orgId: i.orgId, assetId: asset.assetId, maskAssetId: cutout.assetId });
     return { asset, verdict };
   };

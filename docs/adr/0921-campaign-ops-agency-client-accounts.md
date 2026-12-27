@@ -123,6 +123,13 @@ Recommended membership shape (documented in the onboarding flow, ADR 0926):
   P0** (open question Q1); if it does not, the cross-client view uses an explicit
   root-admin check instead.
 
+> **CORRECTED 2026-12-22 — adding a client in a shared tenant that is not a workspace takes an owner.**
+> D1 says "created by an agency admin". The creator becomes the new org's `owner`. In a `ws:` workspace
+> that is authority over that org only. In a shared tenant without a rooted workspace (the SAML tenant), an
+> owner row in any org counts tenant-wide, so an admin became an owner of everything by adding a client.
+> There, `POST /campaign-ops/clients` and `/house` now ask `requireOrgCreate`, the rule `POST /orgs` uses
+> (ADR 0815 D1a). `ws:` workspaces and personal workspaces are unchanged.
+
 ### D3 — Every campaign-ops row and job is client-bound
 
 - Every campaign-ops entity (asset, request, change set, job, step, observation)

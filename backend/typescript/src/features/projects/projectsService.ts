@@ -220,7 +220,7 @@ export function parseCharter(input: unknown): ProjectCharter {
 // FULL raw scan (a compliance miss is a permanent orphan; completeness wins).
 const store = new DurableCollection<Project>('projects:project', (p) => p.id, undefined, (p) => p.tenantId);
 declareCollection('projects:project', { // ADR 1169 P2
-  owner: 'projects', description: 'A project of an org: name, facet, notebook collection, workflows, charter with goal, brief and milestones, people and agent members, visibility, group chat moderator and turn policy, and the creating user', tenantKey: 'indexed', pii: ['members', 'createdBy', 'charter'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the project' }, references: [{ field: 'notebookCollectionId', target: 'kb:collection', onDelete: 'keep' }, { field: 'moderatorRosterId', target: 'roster', onDelete: 'keep' }, { field: 'members.ref', target: 'roster', onDelete: 'keep' }],
+  owner: 'projects', description: 'A project of an org: name, facet, notebook collection, workflows, charter with goal, brief and milestones, people and agent members, visibility, group chat moderator and turn policy, and the creating user', tenantKey: 'indexed', pii: ['members', 'createdBy', 'charter'], erasure: 'eraser', eraser: 'eraseSubjectProjects', retention: { kind: 'permanent', reason: 'kept until a user deletes the project' }, references: [{ field: 'notebookCollectionId', target: 'kb:collection', onDelete: 'keep' }, { field: 'moderatorRosterId', target: 'roster', onDelete: 'keep' }, { field: 'members.ref', target: 'roster', onDelete: 'keep' }],
 });
 const PROJECT_CAP = 200;
 

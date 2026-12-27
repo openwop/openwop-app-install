@@ -21,10 +21,14 @@ export async function deliverReservedWorkItem(
   /** ADR 0832 D3 — the person pressing Run (the manual route). The daemon passes
    *  none and the item's `requestedBy` is used. Narrows only. */
   causedBy?: string,
+  /** ADR 1256 D2 — `causedBy` owns the personal workspace the card is in. Recorded on the
+   *  run for `actingPersonBehind`; it is not the `personalTenant` stamp and passes no gate. */
+  startedByOwner = false,
 ): Promise<string | null> {
   const orgScopeSubject = causedBy ?? reservation.item.requestedBy;
   const runId = await startWorkflowRun(deps, {
     ...(orgScopeSubject ? { orgScopeSubject } : {}),
+    ...(causedBy ? { orgScopeSubjectStartedRun: true as const } : {}), // the clicker, never the item's requester (ADR 1211 D5.1)
     tenantId: reservation.item.tenantId,
     workflowId: reservation.item.workflowId!,
     runId: reservation.runId,
@@ -37,6 +41,7 @@ export async function deliverReservedWorkItem(
         scopeKind: reservation.item.scope.kind,
         sourceKind: reservation.item.source.kind,
         sourceId: reservation.item.source.id,
+        ...(causedBy && startedByOwner ? { startedByOwner: true } : {}),
       },
     },
   });

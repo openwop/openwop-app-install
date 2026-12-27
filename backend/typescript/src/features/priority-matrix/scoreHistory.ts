@@ -40,7 +40,7 @@ const changes = new DurableCollection<IdeaScoreChange>(
   (c) => c.tenantId,
 );
 declareCollection('priority:score-change', { // ADR 1169 P2
-  owner: 'priority-matrix', description: 'One scoring event on an idea: prior and new priority, the submitted criterion scores, the voter, the acting user and its actor class', tenantKey: 'indexed', pii: ['actor', 'voterId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'capped at the newest 100 per idea and deleted with its idea or list; no age-out' }, references: [{ field: 'listId', target: 'priority-matrix:list', onDelete: 'cascade' }, { field: 'cardId', target: 'kanban:card', onDelete: 'cascade' }],
+  owner: 'priority-matrix', description: 'One scoring event on an idea: prior and new priority, the submitted criterion scores, the voter, the acting user and its actor class', tenantKey: 'indexed', pii: ['actor', 'voterId'], erasure: 'eraser', eraser: 'eraseSubjectPriorityMatrix', retention: { kind: 'permanent', reason: 'capped at the newest 100 per idea and deleted with its idea or list; no age-out' }, references: [{ field: 'listId', target: 'priority-matrix:list', onDelete: 'cascade' }, { field: 'cardId', target: 'kanban:card', onDelete: 'cascade' }],
 });
 // Census wave E (ADR 0464 §9): eraseSubjectPriorityMatrix re-attributes both; the ballot scores stay, pseudonymous (stated limit).
 declarePiiFields('priority:score-change', ['actor', 'voterId'], { maskGloballyByFieldName: false });

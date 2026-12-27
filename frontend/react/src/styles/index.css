@@ -21,6 +21,8 @@
  * P2 addendum is against exactly this position. */
 @import './features.generated.css';
 @import './features/visitor-consent.css';
+@import './features/form-displays.css';
+@import './features/component-parts.css';
 @import './chrome/admin.css';
 @import './primitives/adr0510.css';
 @import './primitives/material3.css';
@@ -30,5 +32,6 @@
 @import './primitives/material3-overlays.css';
 @import './primitives/material3-controls.css';
 @import './primitives/material3-nav.css';
+@import './primitives/material3-chat-header.css';
 @import './features/showcase.css';
 @import './features/claude-code.css';

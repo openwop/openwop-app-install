@@ -28,6 +28,9 @@ interface Props {
   onSelectTab: (tab: WorkbenchTab) => void;
   onClose: () => void;
   isMobile: boolean;
+  /** 840–1199px (ADR 1267 CHAT-7 amendment): the Workbench overlays the thread
+   *  instead of docking beside it. Ignored under 840 (the bottom sheet). */
+  overlay?: boolean;
   runProps: Omit<ComponentProps<typeof WorkflowProgressPanel>, 'onClose' | 'hideHeader'>;
   artifact: WorkbenchArtifact | null;
   onCloseArtifact: () => void;
@@ -36,7 +39,7 @@ interface Props {
   sources?: ConversationSources;
 }
 
-export function Workbench({ tab, onSelectTab, onClose, isMobile, runProps, artifact, onCloseArtifact, sources = EMPTY_SOURCES }: Props): JSX.Element | null {
+export function Workbench({ tab, onSelectTab, onClose, isMobile, overlay = false, runProps, artifact, onCloseArtifact, sources = EMPTY_SOURCES }: Props): JSX.Element | null {
   const { t } = useTranslation('chat');
   if (tab === null) return null;
 
@@ -61,7 +64,7 @@ export function Workbench({ tab, onSelectTab, onClose, isMobile, runProps, artif
   };
 
   return (
-    <aside aria-label={t('workbenchAria')} className={`workbench-aside${isMobile ? ' workbench-aside--mobile' : ''}`}>
+    <aside aria-label={t('workbenchAria')} className={`workbench-aside${isMobile ? ' workbench-aside--mobile' : overlay ? ' workbench-aside--overlay' : ''}`}>
       <div className="workbench-head">
         <span className="workbench-eyebrow" aria-hidden="true">{t('workbenchEyebrow')}</span>
         <div role="tablist" aria-label={t('workbenchAria')} className="workbench-tabs" onKeyDown={onKeyDown}>

@@ -58,6 +58,7 @@ vi.mock('../cmsClient.js', () => {
     assetUrl: (token: string) => `/asset/${token}`,
     listOrgs: vi.fn(async () => [{ orgId: 'o1', name: 'Org One' }]),
     listPages: vi.fn(async () => [page]),
+    getDesignPolicy: async () => ({ designersOnly: false, lockStructure: false, mayDesign: true, mayManage: true }),
     getLanguageSettings: vi.fn(async () => ({ baseLocale: 'en', supportedLocales: ['es', 'fr'], autoTranslateOnPublish: false })),
     putLanguageSettings: vi.fn(),
     // ADR 0593 D4 (CMSAU-5) — the editor now reads the page's latest review
@@ -159,6 +160,8 @@ describe('translator surface — granted (narrowed editor)', () => {
 
     // The "your translation access" line names the granted locales.
     expect(screen.getByText(/you can translate/i)).toBeTruthy();
+    // ADR-1317 D6 — comments are on here, but a locale grant is not comment access.
+    expect(screen.queryByRole('button', { name: /^Comments/ })).toBeNull();
 
     // NO workflow transition buttons (submit/publish are editor/admin verbs).
     expect(screen.queryByRole('button', { name: /^submit$/i })).toBeNull();

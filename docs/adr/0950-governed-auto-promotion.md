@@ -1,6 +1,6 @@
 # ADR 0950 — Governed auto-promotion: gated, staged, reversible, replayable
 
-Status: Accepted (P0, P1 and P2 implemented 2026-10-20; P3 and P4 open)
+Status: Accepted (P0, P1 and P2 implemented 2026-10-20; P3 and P4 open) · **Addition 2026-12-22: accepted, phases open** (promotion screens)
 
 Date: 2026-10-19
 
@@ -476,3 +476,96 @@ timer/executor witness are integrated rather than publishing a second body for
 the same 1.1.4 version. The unknown-route page is loaded on demand under the
 existing router Suspense boundary (ADR 0874); its entry size still needs the canonical build gate.
 Canonical validation and signed registry publication remain required.
+
+---
+
+## Addition 2026-12-22 — promotion screens
+
+> Append the text below to `docs/adr/0950-governed-auto-promotion.md`, after its last section.
+> The promotion engine is built (P0 to P2). No screen can start, follow or undo it.
+
+### Addition 2026-12-22 — phase P5 (Campaign Studio EXP-19)
+
+Status of this addition: Accepted (2026-12-22, user direction: build all planned work).
+Requirement: EXP-19 (R2).
+
+#### What exists, checked on `f3d6e28813`
+
+| Seam | Where |
+|---|---|
+| Start a promotion | `POST …/experiments/:id/promote`, BE `features/experiments/routes.ts:177`; `promotionService.ts:41` |
+| Gate checklist read, and its component | `routes.ts:166`; FE `features/experiments/GateChecklist.tsx` |
+| Ramp, finalize, roll back | BE `host/experiments/promote.ts:146`, `:193`, `:245` |
+| Stages and kept share | `promote.ts:35` `stagePct` |
+| Sub-toggle `experiments.auto-promote`, OFF | `features/experiments/feature.ts` |
+| Decision log in the audit chain | `promote.ts:122` |
+
+Missing: `experimentsClient.ts` never calls `promote`, no screen shows a ramp, and rollback is only
+reachable inside the promotion run.
+
+#### D7 — One panel on the result page
+
+- **Before.** "Roll out B" with the kept share (1% to 5%, default 5%), the stages in words, the
+  checklist, and who will be asked to approve. A failed gate disables the button and names it. With the
+  sub-toggle off, the panel says who can turn it on.
+- **During.** Current stage, the share seeing B, when the next check is due, guardrails with their
+  ranges, and the waiting approval with a link to the inbox. It reads the experiment row and the
+  promotion run, polling every 30 seconds. No new state.
+- **After.** "Everyone sees B, except 5% who keep the original", with the running comparison between
+  them, or "Rolled back" with the recorded reason.
+
+#### D8 — "Go back to the original" is one press, at any stage
+
+`POST …/experiments/:id/rollback` `{ reason }` for a person. It needs `host:members:manage`, the tier
+that publishes a page, and it is not behind the sub-toggle: turning promotion off must not remove the
+way back.
+
+- It calls the existing `rollback` with the promotion run's id after cancelling that run. If the cancel
+  fails, the rollback still happens. The run's next node must find `rolled_back` and stop, never ramp
+  again. A test skips the cancel to prove it.
+- Traffic returns first, then content. After finalize, `restoreBaseline` writes the recorded version. If
+  the client's approval gate queues that write, the panel says "Traffic is back. The page change is
+  waiting for approval."
+- `reconcilePagePromotion` does the restore; extend its checks, do not copy them. If the page was
+  edited after the roll-out, restoring would discard that edit. The answer is 409
+  `edited_since`, with the choice to restore anyway.
+- Pressing twice returns the first result. The reason goes to the decision log, not to run output.
+
+#### D9 — Harm stops a ramp for pages too
+
+The ramp's re-checks already roll back on a guardrail breach. Pages had no guardrails, so it could not
+happen. the ADR 0949 addition (factorial tests and result honesty) D11 adds them. The default roll-out needs at least
+one guardrail; without one the panel warns "Nothing would stop this automatically" and asks for a tick.
+
+#### Matrix changes
+
+Rows 1 to 7 are unchanged. Row 8: the rollback route above; uniform 404. Row 9: the route is a person's
+act outside any run, idempotent on the experiment's status; a fork never calls it. Row 10: the panel.
+
+**RFC verdict:** none. No new store, consent purpose or personal data; the audit chain keeps the actor.
+
+#### Alternatives weighed
+
+- **Let the button skip the chain and publish.** It would lose the ramp, approval and kept group.
+- **Put rollback in the run screen.** A person in a hurry is on the result page.
+
+#### Phase P5, one PR
+
+Files: BE `features/experiments/routes.ts`, `promotionService.ts`; FE `ExperimentDetailPage.tsx`,
+`experimentsClient.ts`, new `PromotionPanel.tsx`, messages in four languages.
+
+Accept when: a seeded winner is rolled out from the screen through an approval; the panel follows 50%,
+90% and the final stage; one press restores the original at each stage and after finalize; a person
+without the publish right sees no button and gets a 403; a later edit is not lost silently.
+
+Extend: `adr0950-p1-ramp-rollback`, `adr0950-p2-promote-chain`, `adr1185-iso10-cross-tenant-routes`, FE
+`experimentDetail`. Breaks they must catch: skip the traffic step of a rollback; drop the
+`edited_since` check; put the route behind the sub-toggle.
+
+**Overlaps.** adr-pages (page restore). Depends on the ADR 0949 addition (factorial tests and result honesty) P7 for
+page guardrails; the panel can land first. Phases P3 and P4 of this ADR are not changed here.
+
+#### Open questions, with the default taken
+
+1. Kept share. Default 5% for pages, the design's number.
+2. Who approves a roll-out? Default: the client's page approvers, as the chain does now.

@@ -14,9 +14,12 @@
  * Sabotage-witnessed: w55g1-ss-* (round 1), w55g1-ss-*-r2 (round 2).
  */
 import { afterEach, describe, expect, it } from 'vitest';
-import { cleanup, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { useState } from 'react';
 import { MemoryRouter } from 'react-router-dom';
-import { RenderSection } from '../SectionRenderer.js';
+import { RenderSection, RenderSections } from '../SectionRenderer.js';
+import { DeviceSettingsField, PreviewDeviceContext } from '../DeviceSettingsField.js';
+import type { Device } from '../sectionDevices.js';
 import type { Section } from '../cmsClient.js';
 
 afterEach(cleanup);
@@ -148,5 +151,83 @@ describe('ADR 0920 — richText chat picture', () => {
     expect(within(fig).queryAllByRole('button')).toHaveLength(0);
     expect(within(fig).queryAllByRole('link')).toHaveLength(0);
     expect(screen.getByText('Copy.')).toBeTruthy();
+  });
+});
+
+// Campaign Studio PAG-04 (ADR 1287) — settings per kind of screen.
+// Red when: the anchor stops stamping the device attributes (on a plain root or a
+// root drawn by its own component); the sections lose their reorderable container,
+// or gain it with nothing placed; the field writes to another device than the one
+// chosen, or starts on another device than the preview's; clearing the last setting
+// leaves an empty `responsive` behind; the hidden-everywhere warning goes missing.
+describe('PAG-04 — per-device settings', () => {
+  const cta = (sectionId: string, responsive?: unknown): Section => ({ sectionId, type: 'cta', data: { heading: `H ${sectionId}`, label: 'Go', url: '/go', ...(responsive ? { responsive } : {}) } });
+  it('a mobile-only setting reaches the section root as mobile attributes only', () => {
+    const { container } = render(<MemoryRouter><RenderSection section={cta('sec:a', { mobile: { hidden: true, spacing: 'compact' } })} mode="public" /></MemoryRouter>);
+    const root = container.firstElementChild as HTMLElement;
+    expect(root.getAttribute('data-owp-hide')).toBe('mobile');
+    expect(root.getAttribute('data-owp-pad-m')).toBe('compact');
+    expect([...root.attributes].map((a) => a.name).filter((n) => /^data-owp-.*-[dt]$/.test(n))).toEqual([]);
+  });
+  it('a fields section keeps its own "responsive" key as content, not settings', () => {
+    const { container } = render(<MemoryRouter><RenderSections sections={[{ sectionId: 'sec:f', type: 'fields', data: { responsive: { mobile: { hidden: true, order: 1 } } } }]} mode="public" /></MemoryRouter>);
+    expect(container.querySelector('[data-owp-hide]')).toBeNull();
+    expect(container.querySelector('[data-owp-ordered]')).toBeNull();
+  });
+  it('a section drawn by its own component carries them too', () => {
+    // statusTable's root is drawn by `StatusTable`, which spreads `useSectionAnchor()`.
+    const { container } = render(<MemoryRouter><RenderSection section={{ sectionId: 'sec:g', type: 'statusTable', data: { heading: 'G', columns: ['A'], rows: [{ cells: ['x'] }], responsive: { tablet: { oneColumn: true } } } }} mode="public" /></MemoryRouter>);
+    const root = container.querySelector('[data-owp-cols-t="one"]');
+    expect(root).not.toBeNull();
+    expect(root?.getAttribute('data-owx-section')).toBeTruthy();
+  });
+  it('sections are reorderable only when one is placed on a screen', () => {
+    const plain = render(<MemoryRouter><RenderSections sections={[cta('sec:a'), cta('sec:b')]} mode="public" /></MemoryRouter>);
+    expect(plain.container.querySelector('[data-owp-ordered]')).toBeNull();
+    cleanup();
+    const placed = render(<MemoryRouter><RenderSections sections={[cta('sec:a'), cta('sec:b', { mobile: { order: 1 } })]} mode="public" /></MemoryRouter>);
+    const box = placed.container.querySelector('[data-owp-ordered]');
+    expect(box).not.toBeNull();
+    expect(box?.querySelector('[data-owp-order-m="1"]')?.textContent).toContain('H sec:b');
+  });
+
+  function Harness({ initial, device = 'desktop' }: { initial: Record<string, unknown>; device?: Device }): JSX.Element {
+    const [d, setD] = useState(initial);
+    return (
+      <PreviewDeviceContext.Provider value={device}>
+        <DeviceSettingsField d={d} onChange={setD} />
+        <output data-testid="data">{JSON.stringify(d)}</output>
+      </PreviewDeviceContext.Provider>
+    );
+  }
+  const stored = (): Record<string, unknown> => JSON.parse(screen.getByTestId('data').textContent ?? '{}') as Record<string, unknown>;
+
+  it('starts on the previewed screen and changes only that screen', () => {
+    render(<Harness initial={{ heading: 'H', responsive: { desktop: { align: 'end' } } }} device="mobile" />);
+    expect((screen.getByRole('radio', { name: /Mobile/ }) as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Hide on Mobile' }));
+    fireEvent.change(screen.getByRole('combobox', { name: 'Space around' }), { target: { value: 'compact' } });
+    expect(stored()).toEqual({ heading: 'H', responsive: { desktop: { align: 'end' }, mobile: { hidden: true, spacing: 'compact' } } });
+    expect(screen.getByTestId('device-settings-summary').textContent).toBe('Different on: Desktop, Mobile.');
+  });
+  it('follows the preview when it switches screen, after the author picked another', () => {
+    const { rerender } = render(<Harness initial={{ heading: 'H' }} device="desktop" />);
+    fireEvent.click(screen.getByRole('radio', { name: /Tablet/ }));
+    expect((screen.getByRole('radio', { name: /Tablet/ }) as HTMLInputElement).checked).toBe(true);
+    rerender(<Harness initial={{ heading: 'H' }} device="mobile" />);
+    expect((screen.getByRole('radio', { name: /Mobile/ }) as HTMLInputElement).checked).toBe(true);
+  });
+  it('clearing the last setting removes the key, so the section stores nothing', () => {
+    render(<Harness initial={{ heading: 'H', responsive: { tablet: { size: 'larger' } } }} />);
+    fireEvent.click(screen.getByRole('radio', { name: /Tablet/ }));
+    fireEvent.change(screen.getByRole('combobox', { name: 'Size' }), { target: { value: '' } });
+    expect(stored()).toEqual({ heading: 'H' });
+    expect(screen.getByTestId('device-settings-summary').textContent).toBe('This section looks the same on every screen size.');
+  });
+  it('warns when a section is hidden on every screen', () => {
+    render(<Harness initial={{ heading: 'H', responsive: { desktop: { hidden: true }, tablet: { hidden: true } } }} device="mobile" />);
+    expect(screen.queryByText(/no visitor will see it/)).toBeNull();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Hide on Mobile' }));
+    expect(screen.getAllByText(/no visitor will see it/).length).toBeGreaterThan(0);
   });
 });

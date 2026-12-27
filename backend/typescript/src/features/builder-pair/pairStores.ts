@@ -15,9 +15,12 @@
  *    Room-shared suggestions are additionally indexed per workflow
  *    (`${tenant}:wf:${workflowId}`) so peers read them by key.
  *
- * Both carry a 24 h lifetime: `registerKvAgeOut` (day granularity) reclaims the
- * rows, and every read also refuses a row older than {@link PAIR_ROW_TTL_MS},
- * so the age-out tick's cadence never extends what a reader sees.
+ * Both carry a 24 h lifetime, and every read also refuses a row older than
+ * {@link PAIR_ROW_TTL_MS}, so the sweep's cadence never extends what a reader
+ * sees. Suggestions and the room index age out in the retention class sweep
+ * (ADR 1221 P7b: every writer stamps `updatedAt` with the write time). Contexts
+ * stay on `registerKvAgeOut`: binding a run id rewrites a context without
+ * touching its `updatedAt`, so the row's write time is not its age.
  *
  * Erasure: rows are tenant-indexed (teardown reaches them via `tenantOf`) and a
  * subject erasure removes a user's contexts and suggestions through
@@ -27,6 +30,7 @@
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { registerKvAgeOut } from '../../host/kvAgeOut.js';
+import { foldAgeOutIntoClassSweep } from '../../host/retentionClassSweep.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
@@ -115,25 +119,25 @@ const roomIndex = new DurableCollection<RoomIndexRow>(
   (r) => r.tenantId,
 );
 declareCollection('builder-pair:context', { // ADR 1169 P2
-  owner: 'builder-pair', description: 'What the builder shows one user in one pairing conversation: the workflow, selected node and edge ids, dropped ids, last run and bound run', tenantKey: 'indexed', pii: ['userId'], erasure: 'eraser', retention: { kind: 'scratch', hours: 24 },
+  owner: 'builder-pair', description: 'What the builder shows one user in one pairing conversation: the workflow, selected node and edge ids, dropped ids, last run and bound run', tenantKey: 'indexed', pii: ['userId'], erasure: 'eraser', eraser: 'eraseBuilderPairSubject', retention: { kind: 'scratch', hours: 24 },
   references: [{ field: 'workflowId', target: 'wfreg', onDelete: 'keep' }, { field: 'conversationId', target: 'chat:conversation', onDelete: 'keep' }, { field: 'lastRunId', target: 'run', onDelete: 'keep' }, { field: 'boundRunId', target: 'run', onDelete: 'keep' }],
 });
 declareCollection('builder-pair:suggestion', { // ADR 1169 P2
-  owner: 'builder-pair', description: 'The one active Workflow Architect edit suggestion of a user and conversation: base revision, summary, ops with their states, visibility, follow-ups and the requesting user', tenantKey: 'indexed', pii: ['requestedBy'], erasure: 'eraser', retention: { kind: 'scratch', hours: 24 },
+  owner: 'builder-pair', description: 'The one active Workflow Architect edit suggestion of a user and conversation: base revision, summary, ops with their states, visibility, follow-ups and the requesting user', tenantKey: 'indexed', pii: ['requestedBy'], erasure: 'eraser', eraser: 'eraseBuilderPairSubject', retention: { kind: 'scratch', hours: 24 },
   references: [{ field: 'workflowId', target: 'wfreg', onDelete: 'keep' }, { field: 'conversationId', target: 'chat:conversation', onDelete: 'keep' }],
 });
 declareCollection('builder-pair:room', { // ADR 1169 P2
-  owner: 'builder-pair', description: 'The room index of one workflow: the keys of the suggestions shared with its pairing room, each embedding the requester\'s user id', tenantKey: 'indexed', pii: ['keys'], erasure: 'eraser', retention: { kind: 'scratch', hours: 24 },
+  owner: 'builder-pair', description: 'The room index of one workflow: the keys of the suggestions shared with its pairing room, each embedding the requester\'s user id', tenantKey: 'indexed', pii: ['keys'], erasure: 'eraser', eraser: 'eraseBuilderPairSubject', retention: { kind: 'scratch', hours: 24 },
   references: [{ field: 'keys', target: 'builder-pair:suggestion', onDelete: 'unlink' }, { field: 'workflowId', target: 'wfreg', onDelete: 'keep' }],
 });
 
 // Tenant-indexed on purpose (teardown reaches the rows); the sweep deletes via
 // the collection, so markers do not strand (WF-ORGINV-1).
 registerKvAgeOut({ id: 'builder-pair:context', prefix: 'hostext:builder-pair:context:', ttlDays: 1, timestampField: 'updatedAt', acceptIndexed: true });
-registerKvAgeOut({ id: 'builder-pair:suggestion', prefix: 'hostext:builder-pair:suggestion:', ttlDays: 1, timestampField: 'updatedAt', acceptIndexed: true });
+foldAgeOutIntoClassSweep('builder-pair:suggestion', { hours: 24 }); // ADR 1221 P7b, was kvAgeOut ttlDays 1
 // CHAN-F19 #11 — the room's suggestion keys embed the requester's user id.
 declarePiiFields('builder-pair:room', ['keys'], { maskGloballyByFieldName: false });
-registerKvAgeOut({ id: 'builder-pair:room', prefix: 'hostext:builder-pair:room:', ttlDays: 1, timestampField: 'updatedAt', acceptIndexed: true });
+foldAgeOutIntoClassSweep('builder-pair:room', { hours: 24 }); // ADR 1221 P7b, was kvAgeOut ttlDays 1
 
 const fresh = <T extends { updatedAt: string }>(row: T | null, now = Date.now()): T | null =>
   row && now - Date.parse(row.updatedAt) <= PAIR_ROW_TTL_MS ? row : null;

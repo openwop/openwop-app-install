@@ -37,7 +37,8 @@ import type { Storage } from '../src/storage/storage.js';
 import type { RunRecord } from '../src/types.js';
 import type { WorkflowDefinition, NodeContext } from '../src/executor/types.js';
 import { CLAUDE_CODE_OPERATOR_ENV, consentHash } from '../src/features/claude-code/constants.js';
-import { TASK_NODE_TYPE, sweepExpiredTasks, taskIdFor, __getTaskForTest } from '../src/features/claude-code/tasks.js';
+import { __resetHostExtPersistence, initHostExtPersistence } from '../src/host/hostExtPersistence.js';
+import { TASK_NODE_TYPE, runTaskSweepTick, sweepExpiredTasks, taskIdFor, __getTaskForTest } from '../src/features/claude-code/tasks.js';
 import { __resetPairingRateLimitForTest } from '../src/features/claude-code/routes.js';
 
 const CC = '/host/openwop-app/claude-code';
@@ -224,6 +225,16 @@ describe('ADR 0785 P5 — app-dispatched tasks', () => {
     expect(JSON.stringify(await storage.listEvents(run.runId))).toContain('maybe_executed');
     expect(dev.frames.filter((f) => f.type === 'task')).toHaveLength(1);
     dev.ws.close();
+  });
+
+  // Live 2026-12-09 and 12-15: a database restart failed this read, the timer's promise
+  // rejected with no handler, and `index.ts` shut the server down.
+  it('a tick whose storage read fails is contained: it does not reject', async () => {
+    __resetHostExtPersistence();
+    try {
+      await expect(sweepExpiredTasks(), 'control: the read itself fails').rejects.toThrow(/not initialized/);
+      await expect(runTaskSweepTick()).resolves.toBeUndefined();
+    } finally { initHostExtPersistence(storage); }
   });
 
   it('AT-MOST-ONCE: a re-executed node finds its claim and does not send a second frame', async () => {

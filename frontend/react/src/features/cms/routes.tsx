@@ -6,6 +6,8 @@ import { FileTextIcon } from '../../ui/icons/index.js';
 import type { FeatureRoute } from '../../chrome/featureTypes.js';
 import type { FrontendFeature } from '../registry.js';
 
+const ReleasesPage = lazy(() => import('./ReleasesPage.js').then((m) => ({ default: m.ReleasesPage })));
+const ComponentsPage = lazy(() => import('./ComponentsPage.js').then((m) => ({ default: m.ComponentsPage })));
 const CmsPage = lazy(() => import('./CmsPage.js').then((m) => ({ default: m.CmsPage })));
 
 // ADR 0027: CMS is always-on (no `featureId`) and lives in the admin-tier
@@ -18,6 +20,14 @@ const routes: FeatureRoute[] = [
     element: <CmsPage />,
     tier: 'admin', archetype: 'admin',
   },
+  // ADR 1366 — site releases. Reached from the CMS page's own header.
+  { path: '/cms/releases', element: <ReleasesPage />, tier: 'admin', archetype: 'admin' },
+  { path: '/cms/releases/:routeOrgId', element: <ReleasesPage />, tier: 'admin', archetype: 'admin' },
+  { path: '/cms/releases/:routeOrgId/:releaseId', element: <ReleasesPage />, tier: 'admin', archetype: 'admin' },
+  // ADR 1365 — components arranged on screen. Reached from the same header.
+  { path: '/cms/components', element: <ComponentsPage />, tier: 'admin', archetype: 'admin' },
+  { path: '/cms/components/:routeOrgId', element: <ComponentsPage />, tier: 'admin', archetype: 'admin' },
+  { path: '/cms/components/:routeOrgId/:componentId', element: <ComponentsPage />, tier: 'admin', archetype: 'admin' },
   // ADR 0592 §2 (CMSLU-1) — the TRANSLATOR surface. ADR 0205 D1 grants a
   // plain member locale-scoped overlay rights, but /cms is admin-tier behind
   // AdminLayout, so the grantee could never reach the editor that honors

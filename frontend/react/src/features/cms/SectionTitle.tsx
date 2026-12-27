@@ -4,10 +4,11 @@
  * class carries the look, so the size does not change with the level.
  */
 import { createContext, useContext, type ReactNode } from 'react';
+import type { FieldMark } from './fieldMarks.js';
 
 export const PageTitleContext = createContext(false);
 
-export function SectionTitle({ id, className, children }: { id?: string | undefined; className: string; children: ReactNode }): JSX.Element {
+export function SectionTitle({ id, className, mark, children }: { id?: string | undefined; className: string; mark?: FieldMark; children: ReactNode }): JSX.Element {
   const Tag = useContext(PageTitleContext) ? 'h1' : 'h2';
-  return <Tag id={id} className={className}>{children}</Tag>;
+  return <Tag id={id} className={className} {...mark}>{children}</Tag>;
 }

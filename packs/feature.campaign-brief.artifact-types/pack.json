@@ -1,6 +1,6 @@
 {
   "name": "feature.campaign-brief.artifact-types",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "kind": "artifact-type",
   "description": "Market-intel artifact types for the Campaign Brief pipeline (ADR 0403): citation-carrying VOC evidence, proof-grounded ad angles, org hook-bank entries, and platform targeting packs. Each schema is pinned to its TypeScript SSoT by a parity test.",
   "author": "OpenWOP App",
@@ -14,9 +14,11 @@
       "schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
-        "required": ["quote", "sourceRef", "theme", "sentiment"],
+        "required": ["quote", "sourceRef", "theme"],
+        "if": { "required": ["subject"] },
+        "else": { "required": ["sentiment"] },
         "properties": {
-          "quote": { "type": "string", "minLength": 1, "maxLength": 2000, "description": "Verbatim customer language, original language — never paraphrased or translated." },
+          "quote": { "type": "string", "minLength": 1, "maxLength": 2000, "description": "Verbatim source language, never paraphrased or translated: the customer's words, or the page's words when `subject` is set." },
           "sourceRef": {
             "type": "object",
             "required": ["documentId", "sourceKind", "locator", "contentHash"],
@@ -30,7 +32,19 @@
           },
           "theme": { "type": "string", "minLength": 1, "maxLength": 200 },
           "sentiment": { "enum": ["pain", "desire", "objection", "praise"] },
-          "personaHint": { "type": "string", "maxLength": 120 }
+          "personaHint": { "type": "string", "maxLength": 120 },
+          "subject": {
+            "description": "What a finding is about. Absent = the customer's own words.",
+            "oneOf": [
+              { "type": "object", "required": ["kind", "name"], "properties": { "kind": { "const": "competitor" }, "name": { "type": "string", "minLength": 1, "maxLength": 80 } }, "additionalProperties": false },
+              { "type": "object", "required": ["kind"], "properties": { "kind": { "const": "market" } }, "additionalProperties": false }
+            ]
+          },
+          "topic": { "enum": ["price", "offer", "claim", "positioning", "channel", "audience", "trend"] },
+          "summary": { "type": "string", "maxLength": 300 },
+          "observedAt": { "type": "string", "description": "ISO date-time the source was read. Required for a web source." },
+          "expiresAt": { "type": "string", "description": "ISO date-time after which the finding should be read again." },
+          "publishedAt": { "type": "string", "description": "The page's own date, when it states one." }
         },
         "additionalProperties": true
       },

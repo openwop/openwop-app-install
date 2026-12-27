@@ -241,6 +241,14 @@ function isConnectorWrite(node: { typeId: string; config?: Record<string, unknow
   return typeof op === 'string' && WRITE_VERB.test(op);
 }
 
+/** Chains that post one text the SERVER composes, with no model output and no visitor
+ *  data, to a channel a person chose when they switched the notice on. That choice is the
+ *  approval; one per response would make the notice useless. A new entry needs an ADR line. */
+const FIXED_NOTICE: Record<string, { text: [port: string, composer: string] }> = {
+  // ADR 0330 A3: the form's title and a link to it (`features/forms/surface.ts` responseNotice).
+  'forms-intake.notify-chat': { text: ['notice.text', 'feature.forms.nodes.response-notice'] },
+};
+
 describe('vendored packs — repo-wide conventions', () => {
   it('loads a non-trivial vendored catalog', () => {
     // Floor = the MEASURED in-tree count (grade-tests wave 64, 19d13e682: 244 chains
@@ -256,6 +264,18 @@ describe('vendored packs — repo-wide conventions', () => {
     for (const { chain } of listChains()) {
       const sendsExternally = chain.dag.nodes.some((n) => GATED_SINKS.has(n.typeId) || isConnectorWrite(n));
       if (!sendsExternally) continue;
+      if (FIXED_NOTICE[chain.chainId]) { // still pinned: only the server's own notice may be posted
+        const { text } = FIXED_NOTICE[chain.chainId]!;
+        const sinks = chain.dag.nodes.filter((n) => GATED_SINKS.has(n.typeId) || isConnectorWrite(n));
+        expect(sinks.map((n) => n.typeId), chain.chainId).toEqual(['core.openwop.integration.slack-message']);
+        const [port, composer] = text;
+        const [sink] = sinks;
+        expect(chain.dag.nodes.find((n) => n.id === port.split('.')[0])?.typeId, chain.chainId).toBe(composer);
+        expect((chain.dag.edges ?? []).filter((e) => e.to.split('.')[0] === sink!.id).map((e) => [e.from, e.to]), `${chain.chainId} posts something other than the fixed notice`).toEqual([[port, `${sink!.id}.text`]]);
+        expect([sink!.config, sink!.inputs], chain.chainId).toEqual([{ channel: '{{params.channel}}' }, {}]);
+        expect(chain.capabilities ?? [], chain.chainId).toContain('side-effectful');
+        continue;
+      }
       const req = chainRequirements(chain, new Set(chain.dag.nodes.map((n) => n.typeId)), () => true);
       expect(req.approvalGateCount, `${chain.chainId} sends/writes externally without a gate`).toBeGreaterThanOrEqual(1);
       expect(chain.capabilities ?? [], `${chain.chainId} sends/writes externally but is not side-effectful`).toContain('side-effectful');

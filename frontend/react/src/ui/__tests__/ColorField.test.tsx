@@ -25,6 +25,13 @@ describe('ColorField', () => {
     rerender(<ColorField id="f" value="#123456" onChange={() => undefined} hexAriaLabel="Fill color" />);
     expect(screen.getByRole('button', { name: 'None' }).getAttribute('aria-pressed')).toBe('false');
   });
+  it('offers the colours it is given in place of the app\'s own', () => {
+    const onChange = vi.fn();
+    render(<ColorField id="f" value="#aa3300" onChange={onChange} hexAriaLabel="Fill color" offered={[{ value: '#aa3300', label: 'Bakery' }, { value: '#0033aa', label: 'Studio' }]} />);
+    expect(screen.getByRole('button', { name: 'Bakery' }).getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(screen.getByRole('button', { name: 'Studio' }));
+    expect(onChange).toHaveBeenCalledWith('#0033aa');
+  });
   it('omits the none swatch when allowNone is false', () => {
     render(<ColorField id="f" value="" onChange={() => undefined} hexAriaLabel="Fill color" allowNone={false} />);
     expect(screen.queryByRole('button', { name: 'None' })).toBeNull();

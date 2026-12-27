@@ -13,6 +13,9 @@
  *  - the pointer claim is dropped, so two parallel first clicks make two orgs
  *    (concurrency case: org count and house count both pinned to one);
  *  - `requireAgencyAdmin` is skipped on POST /house (operator case);
+ *  - `requireOrgCreate` is dropped from `requireClientCreator`, or either route goes back to
+ *    `requireAgencyAdmin` (shared-tenant case); or it is asked in a `ws:` workspace too
+ *    (every case where an admin adds a client);
  *  - the root guard in `createClient` is dropped, or its message reverts;
  *  - a personal-workspace owner is refused (solo-firm case);
  *  - the brand kit is copied without being asked for, copied twice, linked
@@ -26,7 +29,7 @@ import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { signSession, COOKIE_TTL_SECONDS } from '../src/middleware/cookieSession.js';
-import { createMember, createWorkspace, listOrgs } from '../src/host/accessControlService.js';
+import { createMember, createOrg, createWorkspace, holdsOwnerRoleInTenant, listOrgs } from '../src/host/accessControlService.js';
 import { upsertFromPrincipal } from '../src/features/users/usersService.js';
 import { createBrand, listBrands } from '../src/features/brand/brandService.js';
 import { createClient } from '../src/features/campaign-ops/clientService.js';
@@ -36,7 +39,7 @@ let BASE: string;
 let server: http.Server;
 let seq = 0;
 
-interface ErrorBody { error?: string; message?: string; details?: { reason?: string } }
+interface ErrorBody { error?: string; message?: string; details?: { reason?: string; code?: string } }
 interface HouseBody { client: ClientAccount; created: boolean; brandKit?: { copied: boolean; brandId?: string; reason?: string } }
 interface Res<T> { status: number; body: T; raw: string }
 
@@ -154,6 +157,40 @@ describe('the house client — "Set up your own business"', () => {
     const ad = await call<HouseBody>(a.admin, 'POST', '/house', {});
     expect(ad.status, ad.raw).toBe(201);
     expect(ad.body.created).toBe(true);
+  });
+
+  it('in a shared tenant that is not a `ws:` workspace, adding a client takes an owner: an admin cannot become one that way', async () => {
+    const n = ++seq;
+    const T = `acme-house-${n}`; // the SAML tenant's shape: an owner row in any org counts tenant-wide
+    const person = async (role: string): Promise<{ userId: string; c: string }> => {
+      const u = await upsertFromPrincipal({ tenantId: T, principalId: `saml:house-${role}-${n}`, source: 'saml' });
+      return { userId: u.userId, c: cookie(T, u.userId, T) };
+    };
+    const [owner, admin, viewer] = [await person('owner'), await person('admin'), await person('viewer')];
+    await createOrg({ tenantId: T, orgId: T, createdBy: 'seed', name: 'Acme', ownerSubject: owner.userId });
+    await createMember({ tenantId: T, orgId: T, subject: admin.userId, displayName: 'Admin', roles: ['admin'] });
+    await createMember({ tenantId: T, orgId: T, subject: viewer.userId, displayName: 'Viewer', roles: ['viewer'] });
+    const existing = (await createOrg({ tenantId: T, createdBy: 'seed', name: 'Existing' })).orgId;
+    const orgsBefore = (await listOrgs(T)).length;
+
+    const list = await call<{ agencyAdmin: boolean }>(admin.c, 'GET', '/clients');
+    expect(list.body.agencyAdmin, 'non-vacuity: they are an agency admin').toBe(true);
+    for (const [path, body] of [['/clients', { name: 'Mine' }], ['/clients', { name: 'Adopted', orgId: existing }], ['/house', {}]] as const) {
+      const r = await call(admin.c, 'POST', path, body);
+      expect([r.status, r.body.details?.code, r.body.message], `${path} ${r.raw}`).toEqual([403, 'owner_required', 'Only an owner can add a client here.']);
+    }
+    expect((await call(viewer.c, 'POST', '/clients', { name: 'Mine' })).body.error, 'below admin nothing changed').toBe('forbidden_scope');
+    expect((await listOrgs(T)).length, 'a refused call creates no org').toBe(orgsBefore);
+    expect(await holdsOwnerRoleInTenant(T, admin.userId)).toBe(false);
+
+    expect((await call(owner.c, 'POST', '/clients', { name: 'Adopted', orgId: existing })).status).toBe(201);
+    expect((await call(owner.c, 'POST', '/clients', { name: 'New' })).status).toBe(201);
+    expect((await call(owner.c, 'POST', '/house', {})).status).toBe(201);
+
+    const listed = process.env.OPENWOP_SUPERADMIN_TENANTS;
+    process.env.OPENWOP_SUPERADMIN_TENANTS = T;
+    try { expect((await call(admin.c, 'POST', '/clients', { name: 'Break-glass' })).status, 'a superadmin still can').toBe(201); }
+    finally { if (listed === undefined) delete process.env.OPENWOP_SUPERADMIN_TENANTS; else process.env.OPENWOP_SUPERADMIN_TENANTS = listed; }
   });
 
   it('the workspace root is still refused as a client, with the new copy', async () => {

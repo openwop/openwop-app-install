@@ -43,10 +43,11 @@ import { upsertFromPrincipal } from '../src/features/users/usersService.js';
 import { hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { tombstoneId } from '../src/features/consent/consentService.js';
 import { eraseSubject } from '../src/host/subjectErasure.js';
-import { createContact } from '../src/features/crm/contactsService.js';
+import { assignContacts, createContact, getContact, updateContact } from '../src/features/crm/contactsService.js';
+import { listActivities } from '../src/features/crm/crmEntitiesService.js';
 import { bindLead, getLeadProfile, getLeadBindingId, getPendingLeadRoute, reserveLeadRoute, stampPendingGrade } from '../src/features/crm/leadIntel/leadStore.js';
 import { saveRoutingPolicy } from '../src/features/crm/leadIntel/routingPolicy.js';
-import { getRoutingDecision, routeLead as runRouting } from '../src/features/crm/leadIntel/routing.js';
+import { getRoutingDecision, LEAD_ROUTING_ACTOR, routeLead as runRouting } from '../src/features/crm/leadIntel/routing.js';
 import { gradeLeadForRun } from '../src/features/crm/leadIntel/grading.js';
 import { contentHashOf, V0_CONTENT } from '../src/features/crm/leadIntel/model.js';
 import { LEAD_INTEL_TOGGLE } from '../src/features/crm/leadIntel/constants.js';
@@ -191,6 +192,74 @@ describe('ADR 0954 D5 — routing', () => {
     expect(again.decision).toEqual(first.decision);
     const next = await routeLead({ tenantId: TENANT, orgId: orgA, contactId: await newLead(orgA, 'Next'), routingEpoch: 1, runId: 'l2' });
     expect(next.decision.pointerBefore).toBe(first.decision.pointerBefore! + 1);
+  });
+
+  it('a routed lead gives its contact an owner only when there is none, with one history entry (P6)', async () => {
+    await setPolicy(orgA, [{ ruleId: 'to-o2', strategy: 'named', named: o2 }]);
+    const entries = async (contactId: string) => (await listActivities(TENANT, orgA, { contactId })).filter((a) => a.createdBy === LEAD_ROUTING_ACTOR);
+
+    const free = await newLead(orgA, 'OwnerFree');
+    const before = await getContact(free);
+    expect(before?.owner).toBeUndefined();
+    await routeLead({ tenantId: TENANT, orgId: orgA, contactId: free, routingEpoch: 1, runId: 'own-1' });
+    const after = await getContact(free);
+    expect(after?.owner).toBe(o2);
+    // A machine assignment is not engagement: the propensity signal reads `updatedAt`.
+    expect(after?.updatedAt).toBe(before?.updatedAt);
+    expect(await entries(free)).toHaveLength(1);
+    expect((await entries(free))[0]!.body).not.toContain(o2);
+
+    // Once per round: a person clears the owner, and a re-executed node respects it.
+    await updateContact(free, { owner: null });
+    await routeLead({ tenantId: TENANT, orgId: orgA, contactId: free, routingEpoch: 1, runId: 'own-1-again' });
+    expect((await getContact(free))?.owner).toBeUndefined();
+    expect(await entries(free)).toHaveLength(1);
+
+    // An owner a person chose is never replaced, and nothing is written about it.
+    const chosen = await newLead(orgA, 'OwnerChosen');
+    await updateContact(chosen, { owner: o3 });
+    const { decision } = await routeLead({ tenantId: TENANT, orgId: orgA, contactId: chosen, routingEpoch: 1, runId: 'own-2' });
+    expect(decision.chosen).toBe(o2);
+    expect((await getContact(chosen))?.owner).toBe(o3);
+    expect(await entries(chosen)).toHaveLength(0);
+  });
+
+  it('routing never gives an owner to a contact that was moved to another client', async () => {
+    await setPolicy(orgA, [{ ruleId: 'to-o2', strategy: 'named', named: o2 }]);
+    const moved = await newLead(orgA, 'OwnerMoved');
+    expect((await assignContacts(TENANT, [moved], orgB, admin))[0]?.outcome).toBe('assigned');
+    const { decision } = await routeLead({ tenantId: TENANT, orgId: orgA, contactId: moved, routingEpoch: 1, runId: 'own-moved' });
+    expect(decision.chosen).toBe(o2); // the lead is still client A's
+    expect((await getContact(moved))?.orgId).toBe(orgB);
+    expect((await getContact(moved))?.owner).toBeUndefined();
+    for (const org of [orgA, orgB]) expect((await listActivities(TENANT, org, { contactId: moved })).filter((a) => a.createdBy === LEAD_ROUTING_ACTOR)).toHaveLength(0);
+    // The same lead with its contact in client A does get the owner.
+    const own = await newLead(orgA, 'OwnerSameClient');
+    await assignContacts(TENANT, [own], orgA, admin);
+    await routeLead({ tenantId: TENANT, orgId: orgA, contactId: own, routingEpoch: 1, runId: 'own-same' });
+    expect((await getContact(own))?.owner).toBe(o2);
+  });
+
+  it('a round that stops between the owner and its history entry writes the entry later and never sets the owner twice', async () => {
+    await setPolicy(orgA, [{ ruleId: 'to-o2', strategy: 'named', named: o2 }]);
+    const contactId = await newLead(orgA, 'OwnerStopped');
+    const entries = async () => (await listActivities(TENANT, orgA, { contactId })).filter((a) => a.createdBy === LEAD_ROUTING_ACTOR);
+    const storage = hostExtStorage();
+    const kvSet = storage.kvSet.bind(storage);
+    let stopped = 0;
+    const spy = vi.spyOn(storage, 'kvSet').mockImplementation(async (key, value, meta) => {
+      if (key.startsWith('hostext:crm:activity:act:lead-owner:')) { stopped += 1; throw new Error('stopped before the entry'); }
+      return kvSet(key, value, meta);
+    });
+    try { await routeLead({ tenantId: TENANT, orgId: orgA, contactId, routingEpoch: 1, runId: 'own-stop' }); } finally { spy.mockRestore(); }
+    expect(stopped).toBe(1);
+    expect((await getContact(contactId))?.owner).toBe(o2);
+    expect(await entries()).toHaveLength(0);
+
+    await updateContact(contactId, { owner: null }); // a person clears it before the round is finished
+    await routeLead({ tenantId: TENANT, orgId: orgA, contactId, routingEpoch: 1, runId: 'own-stop-again' });
+    expect((await getContact(contactId))?.owner).toBeUndefined();
+    expect(await entries()).toHaveLength(1);
   });
 
   it('two concurrent leads cannot both consume one owner’s final capacity slot', async () => {

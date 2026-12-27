@@ -190,6 +190,9 @@ interface Measurement {
 async function measure(page: Page): Promise<Measurement> {
   return page.evaluate(() => {
     const root = document.documentElement;
+    // The whole number only: a bare `\b8px` also matches the end of `13.8px`, a
+    // computed length that no spacing token produces.
+    const TOKEN_PX = /(?<![\d.])(?:8|12|16)px\b/;
     const els = [...document.body.querySelectorAll('*')].filter((e) => e.getClientRects().length > 0);
     const snap = (): string[] => els.map((e) => {
       const s = getComputedStyle(e);
@@ -208,15 +211,15 @@ async function measure(page: Page): Promise<Measurement> {
     els.forEach((e, i) => {
       if (before[i] !== after[i]) { compacted += 1; return; }
       // A value the compact scale WOULD have moved, that did not move.
-      if (/\b(8|12|16)px\b/.test(before[i]!)) {
+      if (TOKEN_PX.test(before[i]!)) {
         stuck += 1;
         const cls = String((e as HTMLElement).className || e.tagName).trim().split(/\s+/)[0] ?? e.tagName;
         // WHICH property is stuck — "52 × .secondary" is not actionable,
         // "52 × .secondary(gap)" points straight at the declaration.
         const [pad, gap] = before[i]!.split('|');
         const props: string[] = [];
-        if (/\b(8|12|16)px\b/.test(pad ?? '')) props.push('padding');
-        if (/\b(8|12|16)px\b/.test(gap ?? '')) props.push('gap');
+        if (TOKEN_PX.test(pad ?? '')) props.push('padding');
+        if (TOKEN_PX.test(gap ?? '')) props.push('gap');
         const key = `${cls}(${props.join('+') || 'other'})`;
         kinds.set(key, (kinds.get(key) ?? 0) + 1);
       }

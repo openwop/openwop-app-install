@@ -9,7 +9,9 @@
  * and nothing is reported as started. GEN-06: the dialog can also ask for the
  * new draft to differ in one named way (simpler, shorter, more technical, more
  * urgent, with proof, another angle); the server holds the closed list. On success the page re-reads progress,
- * and the row then shows the new run.
+ * and the row then shows the new run. ADR 1347 D4: it can also name a buyer stage, a
+ * pain (one of the chosen persona's, or any persona's) and a tone, each from the
+ * server's own lists; the server checks them again.
  */
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -17,7 +19,8 @@ import { Button } from '../../ui/Button.js';
 import { ConfirmDialog } from '../../ui/ConfirmDialog.js';
 import { toast } from '../../ui/toast.js';
 import { SelectField } from '../../ui/Field.js';
-import { CHANNEL_REFINE_OPS, ChannelRetryError, retryCampaignChannel, type CampaignPersonaOption, type ChannelRefineOp } from './progressClient.js';
+import { CHANNEL_REFINE_OPS, ChannelRetryError, retryCampaignChannel, type CampaignLabelOptions, type ChannelRefineOp } from './progressClient.js';
+import { ChannelLabelFields, NO_LABELS, chosenLabels, type LabelChoice } from './ChannelLabelFields.js';
 
 /** The server's refusal codes this page has words for. Anything else gets the general line. */
 const REASON_KEY: Record<string, string> = {
@@ -27,13 +30,16 @@ const REASON_KEY: Record<string, string> = {
   brief_missing: 'retryBriefMissing',
   forbidden_scope: 'retryNotAllowed',
   persona_not_in_brief: 'retryPersonaGone',
+  stage_unknown: 'retryLabelGone',
+  pain_not_in_brief: 'retryLabelGone',
+  tone_unknown: 'retryLabelGone',
 };
 
-export function ChannelRetry({ campaignId, channel, channelLabel, how, onRetried, personas }: {
+export function ChannelRetry({ campaignId, channel, channelLabel, how, onRetried, options }: {
   campaignId: string; channel: string; channelLabel: string; how: 'rejected' | 'stopped'; onRetried: () => void;
-  /** GEN-04 — the brief's personas the new draft can be written for; `'failed'`
-   *  when they could not be read (said in the dialog); absent or empty: no choice. */
-  personas?: CampaignPersonaOption[] | 'failed';
+  /** GEN-04 / ADR 1347 D4 — what the new draft can be written for; `'failed'` when it
+   *  could not be read (said in the dialog); absent or empty: no choice. */
+  options?: CampaignLabelOptions | 'failed';
 }): JSX.Element {
   const { t } = useTranslation('campaign-orchestration');
   const [asking, setAsking] = useState(false);
@@ -41,14 +47,17 @@ export function ChannelRetry({ campaignId, channel, channelLabel, how, onRetried
   const [error, setError] = useState<string | null>(null);
   // GEN-06 — '' is a plain draft from the brief; a named option asks for a difference.
   const [refineOp, setRefineOp] = useState<ChannelRefineOp | ''>('');
-  // GEN-04 — '' writes for every persona of the brief; an id writes for that one.
-  const [personaId, setPersonaId] = useState('');
-  const offered = Array.isArray(personas) ? personas : [];
+  // GEN-04 / ADR 1347 D4 — '' leaves each to the brief.
+  const [labels, setLabels] = useState<LabelChoice>(NO_LABELS);
+  const opts = options && options !== 'failed' ? options : null;
 
   const confirm = async (): Promise<void> => {
     setBusy(true); setError(null);
     try {
-      await retryCampaignChannel(campaignId, channel, refineOp || undefined, offered.some((p) => p.id === personaId) ? personaId : undefined);
+      await retryCampaignChannel(campaignId, channel, {
+        ...(refineOp ? { refineOp } : {}),
+        labels: chosenLabels(opts, labels),
+      });
       setAsking(false);
       // The row re-reads and then shows the new run with its own link, so the
       // confirmation is a toast: an inline message would be replaced at once.
@@ -62,7 +71,7 @@ export function ChannelRetry({ campaignId, channel, channelLabel, how, onRetried
 
   return (
     <>
-      <Button size="sm" variant="secondary" onClick={() => { setError(null); setRefineOp(''); setPersonaId(''); setAsking(true); }}>{t('retryButton', { channel: channelLabel })}</Button>
+      <Button size="sm" variant="secondary" onClick={() => { setError(null); setRefineOp(''); setLabels(NO_LABELS); setAsking(true); }}>{t('retryButton', { channel: channelLabel })}</Button>
       {asking ? (
         <ConfirmDialog
           title={t('retryConfirmTitle', { channel: channelLabel })}
@@ -74,14 +83,7 @@ export function ChannelRetry({ campaignId, channel, channelLabel, how, onRetried
                 <option value="">{t('retryRefine_none')}</option>
                 {CHANNEL_REFINE_OPS.map((o) => <option key={o} value={o}>{t(`retryRefine_${o.replace(/-/g, '_')}`)}</option>)}
               </SelectField>
-              {offered.length > 0 ? (
-                <SelectField label={t('retryPersonaLabel')} help={t('retryPersonaHelp')} value={personaId} disabled={busy}
-                  onChange={(e) => setPersonaId(offered.some((p) => p.id === e.target.value) ? e.target.value : '')}>
-                  <option value="">{t('retryPersona_all')}</option>
-                  {offered.map((p) => <option key={p.id} value={p.id}>{p.role ? t('retryPersonaOption', { name: p.name, role: p.role }) : p.name}</option>)}
-                </SelectField>
-              ) : null}
-              {personas === 'failed' ? <p className="u-mb-0 u-fs-13 u-text-muted">{t('retryPersonasFailed')}</p> : null}
+              <ChannelLabelFields options={options} value={labels} onChange={setLabels} disabled={busy} />
             </>
           )}
           confirmLabel={t('retryConfirm')}

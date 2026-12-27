@@ -44,10 +44,22 @@
  * deterministic surface run id dropped (7, a second run starts); `resumed`
  * answered from the claim without the run (7b); a causing member allowed to
  * schedule (8).
+ *
+ * ADR 1347 D9 (GEN-02, search half) — "Write a search article" (`searchArticle.ts`,
+ * cases S1..S4): refused, and nothing started, for a reader, a writer without
+ * runs:create, another client, unknown or ill-typed body fields and a closed
+ * campaign; the research brief runs `seo.keyword-brief` as the campaign's run with
+ * the brief's topic (or the person's); the draft runs `seo.draft-for-review` from a
+ * FINISHED brief's text, once, under an id derived from the brief run, whether the
+ * run-end hook or a person starts it; a fork, another campaign's brief and an empty
+ * brief start nothing. Sabotages, each red: runs:create not required (S1); the tag
+ * left off (S2); the derived draft id replaced by a random one (S3, a second draft);
+ * the finished check dropped (S3); the hook following a fork (S4); the campaign
+ * check on the brief run dropped (S3, another campaign's brief drafts).
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 const failStart = vi.hoisted(() => ({ mode: 'off' as 'off' | 'throw' | 'refuse' }));
@@ -79,6 +91,7 @@ import { AUTONOMY_STAMP_KEY } from '../src/host/autonomyPolicy/index.js';
 import { insertRunWithStartContext } from '../src/host/runInsert.js';
 import type { RunRecord } from '../src/types.js';
 import { buildCampaignStudioSurface } from '../src/features/campaign-orchestration/surface.js';
+import { onSearchBriefTerminal, searchDraftRunId, SEARCH_BRIEF_WORKFLOW_ID, SEARCH_DRAFT_WORKFLOW_ID } from '../src/features/campaign-orchestration/searchArticle.js';
 import { buildCampaignAutopilotSurface } from '../src/features/campaign-autopilot/surface.js';
 import { readScheduledLaunch } from '../src/features/campaign-autopilot/scheduledLaunch.js';
 import { nodes as orchestrationNodes } from '../../../packs/feature.campaign-orchestration.nodes/index.mjs';
@@ -491,5 +504,97 @@ describe('ADR 1246 D8 / P7 — the workflow surface', () => {
     await node(ctx({}, { name: 'From inputs' }));
     await node(ctx({}, {}));
     expect(seen).toEqual([{ name: 'From config' }, { name: 'From inputs' }, { name: '' }]);
+  });
+});
+
+describe('ADR 1347 D9 — Write a search article', () => {
+  const articlesPath = (id: string): string => `${ORCH}/campaigns/${encodeURIComponent(id)}/search-articles`;
+  const draftPath = (id: string, runId: string): string => `${articlesPath(id)}/${encodeURIComponent(runId)}/draft`;
+  /** A FINISHED research brief of the campaign, whose `brief` step wrote `text`. */
+  async function finishedBrief(c: MarketingCampaign, text: string, extra: Partial<RunRecord> = {}): Promise<string> {
+    const now = new Date().toISOString();
+    const run: RunRecord = {
+      runId: `r-sa-${n++}`, workflowId: SEARCH_BRIEF_WORKFLOW_ID, tenantId: TENANT, status: 'completed', inputs: {},
+      metadata: { campaignOrchestration: stampCampaignRun(c, { role: 'stage' }), actingUserId: editor },
+      configurable: {}, createdAt: now, updatedAt: now, ...extra,
+    };
+    await insertRunWithStartContext(storage, run, { admission: { plan: 'exempt:test-fixture' } });
+    await storage.appendEvent({ eventId: randomUUID(), runId: run.runId, type: 'node.completed', nodeId: 'brief', payload: { outputs: { content: text } }, timestamp: now });
+    return run.runId;
+  }
+
+  it('S1. refuses, and starts nothing, for every caller and request that must not start it', async () => {
+    const c = await campaignIn(orgA);
+    const runsBefore = await runCount();
+    expect((await call(viewerCookie, 'POST', articlesPath(c.id))).status).toBe(403);
+    const nr = await call<Refusal>(noRunsCookie, 'POST', articlesPath(c.id));
+    expect([nr.status, nr.body.details?.requiredScope]).toEqual([403, 'runs:create']);
+    expect((await call(editorCookie, 'POST', articlesPath(c.id), { voice: 'loud' })).status).toBe(400);
+    expect((await call(editorCookie, 'POST', articlesPath(c.id), { topic: 7 })).status).toBe(400);
+    const other = await campaignIn(orgB);
+    expect((await call(editorCookie, 'POST', articlesPath(other.id))).status).toBe(404);
+    const closed = await campaignIn(orgA);
+    await updateCampaignStatus(TENANT, closed.id, 'archived');
+    const cl = await call<Refusal>(editorCookie, 'POST', articlesPath(closed.id));
+    expect([cl.status, cl.body.details?.reason]).toEqual([422, 'campaign_closed']);
+    expect(await runCount()).toBe(runsBefore);
+  });
+
+  it('S2. the research brief is the campaign\'s run, about the brief\'s topic or the person\'s', async () => {
+    const c = await campaignIn(orgA);
+    const own = await call<{ briefRunId: string; topic: string }>(editorCookie, 'POST', articlesPath(c.id));
+    expect(own.status).toBe(201);
+    expect(own.body.topic).toBe('Widget');
+    const run = await storage.getRun(own.body.briefRunId);
+    expect(run?.workflowId).toBe(SEARCH_BRIEF_WORKFLOW_ID);
+    expect(run?.inputs).toMatchObject({ topic: 'Widget', orgId: orgA });
+    expect(readCampaignRunTag(run?.metadata)?.campaignId).toBe(c.id);
+    const asked = await call<{ briefRunId: string; topic: string }>(editorCookie, 'POST', articlesPath(c.id), { topic: '  Widget   care tips ' });
+    expect(asked.body.topic).toBe('Widget care tips');
+    const listed = await call<{ articles: Array<{ briefRunId: string }> }>(viewerCookie, 'GET', articlesPath(c.id));
+    expect(listed.status).toBe(200);
+    expect(listed.body.articles.map((a) => a.briefRunId).sort()).toEqual([own.body.briefRunId, asked.body.briefRunId].sort());
+  });
+
+  it('S3. the draft starts once, from a FINISHED brief of this campaign, as the brief\'s text', async () => {
+    const c = await campaignIn(orgA);
+    const running = await finishedBrief(c, 'outline', { status: 'running' });
+    const early = await call<Refusal>(editorCookie, 'POST', draftPath(c.id, running));
+    expect([early.status, early.body.details?.reason]).toEqual([409, 'brief_not_finished']);
+    const elsewhere = await finishedBrief(await campaignIn(orgA), 'not yours');
+    expect((await call(editorCookie, 'POST', draftPath(c.id, elsewhere))).status).toBe(404);
+    const empty = await finishedBrief(c, '   ');
+    const e = await call<Refusal>(editorCookie, 'POST', draftPath(c.id, empty));
+    expect([e.status, e.body.details?.reason]).toEqual([422, 'brief_empty']);
+    expect((await call(viewerCookie, 'POST', draftPath(c.id, running))).status).toBe(403);
+
+    const brief = await finishedBrief(c, 'Angle: care. Outline: 1. Clean 2. Store.');
+    const first = await call<{ draftRunId: string; resumed?: boolean }>(editorCookie, 'POST', draftPath(c.id, brief));
+    expect(first.status).toBe(201);
+    expect(first.body.draftRunId).toBe(searchDraftRunId(brief));
+    const draft = await storage.getRun(first.body.draftRunId);
+    expect(draft?.workflowId).toBe(SEARCH_DRAFT_WORKFLOW_ID);
+    expect(draft?.inputs).toMatchObject({ content: 'Angle: care. Outline: 1. Clean 2. Store.' });
+    expect(readCampaignRunTag(draft?.metadata)?.campaignId).toBe(c.id);
+    const before = await runCount();
+    const again = await call<{ draftRunId: string; resumed?: boolean }>(editorCookie, 'POST', draftPath(c.id, brief));
+    expect([again.status, again.body.draftRunId, again.body.resumed]).toEqual([200, first.body.draftRunId, true]);
+    expect(await runCount()).toBe(before);
+  });
+
+  it('S4. a finished brief starts its own draft through the run-end hook, once; a fork does not', async () => {
+    const c = await campaignIn(orgA);
+    const brief = await finishedBrief(c, 'Brief text.');
+    await onSearchBriefTerminal(brief, 'completed');
+    await onSearchBriefTerminal(brief, 'completed');
+    expect((await storage.getRun(searchDraftRunId(brief)))?.workflowId).toBe(SEARCH_DRAFT_WORKFLOW_ID);
+    const failed = await finishedBrief(c, 'x');
+    await onSearchBriefTerminal(failed, 'failed');
+    expect(await storage.getRun(searchDraftRunId(failed))).toBeNull();
+    const fork = await finishedBrief(c, 'Brief text.', { parentRunId: brief });
+    await onSearchBriefTerminal(fork, 'completed');
+    expect(await storage.getRun(searchDraftRunId(fork))).toBeNull();
+    const listed = await call<{ articles: Array<{ briefRunId: string; draftRunId?: string }> }>(editorCookie, 'GET', articlesPath(c.id));
+    expect(listed.body.articles.find((a) => a.briefRunId === brief)?.draftRunId).toBe(searchDraftRunId(brief));
   });
 });

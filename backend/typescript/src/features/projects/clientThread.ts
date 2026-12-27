@@ -62,7 +62,7 @@ export interface ClientThreadEntry {
 
 const entries = new DurableCollection<ClientThreadEntry>('projects:client-thread', (e) => e.entryId, undefined, (e) => e.tenantId);
 declareCollection('projects:client-thread', { // ADR 1169 P2
-  owner: 'projects', description: 'One message in a project thread with an outside collaborator: the collaborator, the author (the collaborator with a label, or a member user id), the text and the approval it joined through', tenantKey: 'indexed', pii: ['collaboratorId', 'author', 'text'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until its project or collaborator is deleted or erased' }, references: [{ field: 'projectId', target: 'projects:project', onDelete: 'cascade' }, { field: 'collaboratorId', target: 'extcollab:c', onDelete: 'cascade' }, { field: 'approvalId', target: 'approval', onDelete: 'keep' }],
+  owner: 'projects', description: 'One message in a project thread with an outside collaborator: the collaborator, the author (the collaborator with a label, or a member user id), the text and the approval it joined through', tenantKey: 'indexed', pii: ['collaboratorId', 'author', 'text'], erasure: 'eraser', eraser: 'eraseClientThreadSubject', retention: { kind: 'permanent', reason: 'kept until its project or collaborator is deleted or erased' }, references: [{ field: 'projectId', target: 'projects:project', onDelete: 'cascade' }, { field: 'collaboratorId', target: 'extcollab:c', onDelete: 'cascade' }, { field: 'approvalId', target: 'approval', onDelete: 'keep' }],
 });
 
 /** A project's threads (one collaborator's when `collaboratorId` is given), oldest

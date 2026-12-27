@@ -118,7 +118,7 @@ export interface Account {
 // old bare list() scanned every tenant's rows and filtered in memory.
 const store = new DurableCollection<Account>('csm:account', (a) => a.accountId, undefined, (a) => a.tenantId);
 declareCollection('csm:account', { // ADR 1169 P2
-  owner: 'csm', description: 'A customer success account: name, health score with its factors and method, CRM company link, renewal date, ARR and the CS owner as a typed name or a member', tenantKey: 'indexed', pii: ['owner', 'ownerUserId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'commercial history kept until a user deletes the account; the retention purger only redacts an aged typed owner' }, references: [{ field: 'crmRef.companyId', target: 'crm:company', onDelete: 'unlink' }],
+  owner: 'csm', description: 'A customer success account: name, health score with its factors and method, CRM company link, renewal date, ARR and the CS owner as a typed name or a member', tenantKey: 'indexed', pii: ['owner', 'ownerUserId'], erasure: 'eraser', eraser: 'eraseCsmSubject', retention: { kind: 'permanent', reason: 'commercial history kept until a user deletes the account; the retention purger only redacts an aged typed owner' }, references: [{ field: 'crmRef.companyId', target: 'crm:company', onDelete: 'unlink' }],
 });
 
 const MAX_FACTORS = 12;

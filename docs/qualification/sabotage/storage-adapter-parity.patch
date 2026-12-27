@@ -2,7 +2,7 @@
 +++ b/backend/typescript/src/storage/ports.ts
 @@ -31,7 +31,7 @@
      'insertRun', 'getRun', 'getRunsByIds', 'updateRun', 'mergeRunMetadata',
-     'listRuns', 'listRunSummaries', 'listRunsByParent', 'listTenantActivity',
+     'listRuns', 'listRunsCompletedBetween', 'listRunSummaries', 'listRunsByParent', 'listTenantActivity',
      'hasRunForWorkflow', 'countActiveRunsByNode', 'listRunsPastRemoval', 'listRunIdsWithLiveDependents',
 -    'clearRunRemoval', 'deleteRun', 'countAdmissionHolding',
 +    'clearRunRemoval', 'deleteRun', 'countAdmissionHolding', 'archiveRunUncovered',

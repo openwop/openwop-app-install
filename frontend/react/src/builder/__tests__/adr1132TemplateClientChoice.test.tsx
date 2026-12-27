@@ -15,8 +15,8 @@ const { TemplatePreflightModal } = await import('../TemplatePreflightModal.js');
 const chain: ChainTemplate = { chainId: 'c', packName: 'p', label: 'Digest', description: 'd', parameters: { type: 'object', properties: {} },
   requirements: { missingNodeTypeIds: [], connections: [], pinMismatches: [], connectionUsage: 'none' } };
 const org = (orgId: string, name: string) => ({ orgId, tenantId: 'ws-1', name, slug: orgId, createdBy: 'u', createdAt: 'x', updatedAt: 'x' });
-const open = (onConfirm = vi.fn()) => {
-  render(<MemoryRouter><TemplatePreflightModal chain={chain} busy={false} error={null} onConfirm={onConfirm} onClose={() => {}} /></MemoryRouter>);
+const open = (onConfirm = vi.fn(), c = chain, initialOrgId?: string) => {
+  render(<MemoryRouter><TemplatePreflightModal chain={c} {...(initialOrgId ? { initialOrgId } : {})} busy={false} error={null} onConfirm={onConfirm} onClose={() => {}} /></MemoryRouter>);
   return onConfirm;
 };
 beforeEach(() => { listOrgs.mockReset(); });
@@ -38,4 +38,29 @@ it('a failed org read says so and retries; it is not shown as "no clients"', asy
   fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
   expect(await screen.findByLabelText('For a client')).toBeTruthy();
   expect(listOrgs).toHaveBeenCalledTimes(2);
+});
+
+/** ADR 1369 D4. Breaks if: a template asks for an organisation's id as free text; the one the
+ *  person came from is not chosen; an unknown id in the address is; or a failed list leaves
+ *  no way to answer. */
+const asksOrg: ChainTemplate = { ...chain, parameters: { type: 'object', required: ['orgId', 'brief'], properties: { orgId: { type: 'string' }, brief: { type: 'string' } } } };
+it('asks for an organisation by name, starting with the one the person came from', async () => {
+  listOrgs.mockResolvedValue([org('ws-1', 'Agency'), org('org-b', 'Client B')]);
+  const onConfirm = open(vi.fn(), asksOrg, 'org-b');
+  const select = await screen.findByLabelText<HTMLSelectElement>('Organization');
+  expect(select.value).toBe('org-b');
+  expect(screen.queryByLabelText(/^Org id/i)).toBeNull();
+  fireEvent.change(select, { target: { value: 'ws-1' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Add to my workflows' }));
+  expect(onConfirm.mock.calls[0]![0]).toMatchObject({ orgId: 'ws-1' });
+});
+it('chooses nothing for an unknown organisation, and keeps the text field when the list fails', async () => {
+  listOrgs.mockResolvedValue([org('ws-1', 'Agency'), org('org-b', 'Client B')]);
+  open(vi.fn(), asksOrg, 'org-elsewhere');
+  expect((await screen.findByLabelText<HTMLSelectElement>('Organization')).value).toBe('');
+  cleanup();
+  listOrgs.mockRejectedValue(new Error('down'));
+  open(vi.fn(), asksOrg);
+  await screen.findByRole('button', { name: 'Retry' });
+  expect(screen.getByLabelText(/^Org id/i)).toBeTruthy();
 });

@@ -122,6 +122,17 @@ describe('ADR 0955 D2 — one eligibility check per channel', () => {
     expect(await checkChannelEligibility(TENANT, orgA, c.contactId, 'email')).toMatchObject({ eligible: true });
   });
 
+  // ADR 1256 P4 — a contact assigned to client B is a missing contact to client A and to
+  // the workspace's own lane, for every channel and purpose; client B still reaches it.
+  it("another client's contact is answered as not found, to every sender but its own client", async () => {
+    const c = await createContact({ tenantId: TENANT, orgId: orgB, name: 'B only', email: `b-only-${randomBytes(3).toString('hex')}@example.test` });
+    await recordConsent({ tenantId: TENANT, subjectKey: c.contactId, categories: { 'marketing.email': true }, source: 'test' });
+    expect(await checkChannelEligibility(TENANT, orgA, c.contactId, 'email')).toEqual({ eligible: false, channel: 'email', reason: 'contact_not_found' });
+    expect(await checkChannelEligibility(TENANT, orgA, c.contactId, 'email', { purpose: 'transactional' })).toEqual({ eligible: false, channel: 'email', reason: 'contact_not_found' });
+    expect(await checkChannelEligibility(TENANT, '', c.contactId, 'email', { purpose: 'transactional' })).toEqual({ eligible: false, channel: 'email', reason: 'contact_not_found' });
+    expect(await checkChannelEligibility(TENANT, orgB, c.contactId, 'email', { purpose: 'transactional' })).toMatchObject({ eligible: true });
+  });
+
   it('transactional mail needs no marketing consent and ignores an unsubscribe, never a bounce', async () => {
     const email = `tx-${randomBytes(3).toString('hex')}@example.test`;
     const c = await createContact({ tenantId: TENANT, name: 'Tx', email });

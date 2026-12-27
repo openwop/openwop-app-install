@@ -1,7 +1,7 @@
 /**
  * Campaign Studio: Channel Generation (ADR 0157). A toggle-gated feature-package —
  * the third layer of the Campaign Studio cluster (docs/campaign-studio-prd.md).
- * Ships the channel generator + content-quality nodes, the five channel child
+ * Ships the channel generator + content-quality nodes, the channel child
  * workflows (Phase 2 `builtinWorkflows`), and the channel artifact types.
  *
  * Composes, never forks: generation rides ctx.callAI, grounding rides kb.rag,

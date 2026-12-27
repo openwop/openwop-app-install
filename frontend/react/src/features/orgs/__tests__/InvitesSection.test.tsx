@@ -50,6 +50,9 @@ vi.mock('../../../ui/toast.js', () => ({ toast: { success: toastSuccess, error: 
 const { confirmMock } = vi.hoisted(() => ({ confirmMock: vi.fn<typeof Confirm.confirm>() }));
 vi.mock('../../../ui/confirm.js', () => ({ confirm: confirmMock }));
 
+const session = vi.hoisted(() => ({ workspaceOnly: false }));
+vi.mock('../../../client/useWorkspaceOnlySession.js', () => ({ useWorkspaceOnlySession: () => session.workspaceOnly }));
+
 import { InvitesSection } from '../InvitesSection.js';
 import { GlobalLiveRegion } from '../../../ui/announce.js';
 import { formatDateTime } from '../../../i18n/format.js';
@@ -86,6 +89,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(NOW);
   vi.resetAllMocks();
+  session.workspaceOnly = false;
   listInvites.mockResolvedValue([INVITE]);
   confirmMock.mockResolvedValue(true);
 });
@@ -109,6 +113,19 @@ describe('R2 IN-SP-7 — the inviter list tells the truth', () => {
     await screen.findByText('bob@acme.test');
     expect(screen.getByText(/expired/i)).toBeTruthy();
     expect(screen.queryByText(/expires/i)).toBeNull();
+  });
+});
+
+describe('ADR-1345 — a session from the workspace\'s own sign-on', () => {
+  it('is told why it cannot invite, before any form; it still reads and revokes', async () => {
+    session.workspaceOnly = true;
+    listInvites.mockResolvedValue([{ ...INVITE, expiresAt: LAPSED }]);
+    await mount();
+    await screen.findByText('bob@acme.test');
+    expect(screen.getByText(/signed in through this workspace.s own sign-on.*Ask an owner or admin who signs in directly/)).toBeTruthy();
+    expect(screen.queryByLabelText(/email/i)).toBeNull();
+    expect(screen.queryByRole('button', { name: /resend/i })).toBeNull();
+    expect(screen.getByRole('button', { name: /revoke/i })).toBeTruthy();
   });
 });
 

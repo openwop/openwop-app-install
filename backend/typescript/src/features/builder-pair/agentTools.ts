@@ -81,7 +81,7 @@ export const SUGGEST_EDITS_OPS_SCHEMA = {
 export function registerBuilderPairAgentTools(storage: Storage): void {
   registerFeatureAgentTool({
     // UNTRUSTED: returns stored, user- and pack-authored definition text.
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read', // ADR 0784: the one-time pairing bind is bookkeeping, not a change
     // The definition is the ground truth the next write is validated against;
     // an elided node list would make the model suggest against a fiction.
@@ -105,7 +105,7 @@ export function registerBuilderPairAgentTools(storage: Storage): void {
     // UNTRUSTED: the op summaries echo node names read from the stored,
     // user-authored definition (RFC 0137 §F1 — joining the trusted set would
     // leave that text unfenced on the chat path).
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: BUILDER_PAIR_SUGGEST_EDITS_TOOL_ID,

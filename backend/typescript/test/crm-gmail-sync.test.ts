@@ -14,6 +14,7 @@
  * case below. Stated double guard: the cross-tenant 404 is held both by the
  * tenant-prefixed storage KEY and by `getGmailSync`'s tenant check, so
  * breaking either alone stays green.
+ * The definition check on a fire and on "sync now" reds a case too.
  */
 
 import http from 'node:http';
@@ -24,8 +25,9 @@ import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { upsertOAuthConnection, createSecretConnection } from '../src/features/connections/connectionsService.js';
+import { gmailSyncFireRefusal } from '../src/features/crm/gmailSyncService.js';
 import { getJob, scheduleSubject } from '../src/host/schedulingService.js';
-import { listOwned, purgeTenantOwnedWorkflowDefs, removeOwnership } from '../src/host/workflowOwnership.js';
+import { listOwned, purgeTenantOwnedWorkflowDefs, recordOwnership, removeOwnership } from '../src/host/workflowOwnership.js';
 import { latestRevision, deleteWorkflowRevisions } from '../src/host/workflowRevisions.js';
 import { lifecycleOf } from '../src/host/workflowLifecycle.js';
 import { getRegisteredWorkflowAsync, registerWorkflowDurable, __resetWorkflowRegistryForTests } from '../src/host/workflowsRegistry.js';
@@ -55,7 +57,7 @@ afterAll(async () => {
 
 interface SyncRow { syncId: string; jobId: string; orgId: string; connectionId: string; cadence: string; status: string }
 interface Body {
-  error: string; orgId: string; runId: string; user: { userId: string };
+  error: string; orgId: string; runId: string; skipped?: string; user: { userId: string };
   sync: SyncRow; syncs: SyncRow[];
 }
 interface Res<T = Body> { status: number; body: T }
@@ -384,6 +386,62 @@ describe('crm gmail-sync — the per-sync workflow is owned, pinned, and reclaim
     // 4. The sync row + its job are still gone — the opt-out itself still works.
     const list = await owner.get(`${GS}?orgId=${encodeURIComponent(orgId)}`);
     expect(list.body.syncs!.some((s) => s.syncId === syncId)).toBe(false);
+  });
+
+  it('an id another workspace also holds: "sync now" is refused, and neither it nor the opt-out writes the definition', async () => {
+    const { owner, tenantId, syncId, workflowId } = await optIn();
+    await removeOwnership(tenantId, workflowId);
+    await recordOwnership('org:gmail-other', workflowId, { name: 'other', nodeCount: 1 });
+
+    const refused = await owner.post(`${GS}/${syncId}/sync-now`);
+    expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+    expect(refused.body).toMatchObject({ error: 'conflict', message: 'This Gmail sync cannot run on this host. Remove it and add it again.' });
+    expect((await listOwned(tenantId)).map((rec) => rec.workflowId), 'no second ownership row').not.toContain(workflowId);
+
+    expect((await owner.del(`${GS}/${syncId}`)).status).toBe(204);
+    expect(lifecycleOf((await getRegisteredWorkflowAsync(workflowId))!).archivedAt).toBeUndefined();
+    expect((await listOwned(tenantId)).map((rec) => rec.workflowId)).not.toContain(workflowId);
+  });
+
+  it('a fire and "sync now" both run only the definition this feature registered', async () => {
+    const { owner, tenantId, syncId, workflowId } = await optIn();
+    const jobId = `gmailsync:${syncId}`;
+    const job = (await getJob(jobId))!;
+    const def = (await getRegisteredWorkflowAsync(workflowId))!;
+    const node = def.nodes[0]!;
+    const fire = (): Promise<Res> => owner.post(`/host/openwop-app/scheduler/jobs/${encodeURIComponent(jobId)}/trigger`);
+    const syncNow = (): Promise<Res> => owner.post(`${GS}/${syncId}/sync-now`);
+    const runs = async (): Promise<number> => (await storage.listRuns({ tenantId, limit: 50 })).length;
+
+    // An older pack version of the same single node still runs: shape, not hash.
+    await registerWorkflowDurable({ ...def, nodes: [{ ...node, typeId: 'feature.crm.nodes.gmail-sync@1.0.0' }] });
+    expect(await gmailSyncFireRefusal(job), 'an older pack version was refused').toBeNull();
+    await registerWorkflowDurable(def);
+    const fired = await fire();
+    expect(typeof fired.body.runId, JSON.stringify(fired.body)).toBe('string');
+    expect((await syncNow()).status).toBe(202);
+
+    const before = await runs();
+    const other = { ...node, nodeId: 'extra' };
+    const changed: Array<[string, typeof def]> = [
+      ['a second node', { ...def, nodes: [node, other] }],
+      ['another node type', { ...def, nodes: [{ ...node, typeId: 'core.noop' }] }],
+      ['another sync', { ...def, nodes: [{ ...node, config: { gmailSyncId: 'gmailsync:other' } }] }],
+      ['an edge', { ...def, edges: [{ edgeId: 'e1', sourceNodeId: node.nodeId, targetNodeId: node.nodeId }] }],
+    ];
+    for (const [why, stored] of changed) {
+      await registerWorkflowDurable(stored);
+      expect(await gmailSyncFireRefusal(job), why).toBe('target-refused');
+      expect((await fire()).body.skipped, why).toBe('target-refused');
+      const refused = await syncNow();
+      expect(refused.status, why).toBe(409);
+      expect(refused.body, why).toMatchObject({ error: 'conflict', message: 'This Gmail sync cannot run on this host. Remove it and add it again.' });
+    }
+    expect(await runs(), 'no run was started').toBe(before);
+
+    await registerWorkflowDurable(def);
+    expect(await gmailSyncFireRefusal({ ...job, workflowId: 'some-other-workflow' }), 'another target').toBe('target-refused');
+    expect(await gmailSyncFireRefusal(job), 'restored: fires again').toBeNull();
   });
 
   it('a PRE-EXISTING registered definition is backfilled with ownership + a revision (M3)', async () => {

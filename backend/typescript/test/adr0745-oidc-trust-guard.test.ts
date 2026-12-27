@@ -82,6 +82,33 @@ describe('oidcTrustRootStartupError', () => {
     expect(oidcTrustRootStartupError({ ...local, OPENWOP_STORAGE_DSN: 'memory://', NODE_ENV: 'production', OPENWOP_OIDC_ISSUER: 'http://host.docker.internal:18102', OPENWOP_CONFORMANCE_HARNESS_HOST: 'host.docker.internal' })).toBeNull();
   });
 
+  // ADR 1360 P2 — the companion's oidc lane lists the harness issuer (the lane's
+  // `issuers[]` is `[OPENWOP_OIDC_ISSUER]`), and the bound-person driver mints on
+  // that same URL. Production must never list it, so pin the guard against the
+  // EXACT boot the companion uses, read from the script that boots it, plus the
+  // driver's harness env: on any deployment marker it must refuse. Red if the
+  // script's trusted issuer and the driver's default drift apart (then the lane
+  // would not list the URL the suite mints on), or if the guard stops refusing it.
+  it('the companion\'s own boot, as release-conformance.sh writes it, is refused on every deployment marker', () => {
+    const root = resolve(import.meta.dirname, '..', '..', '..');
+    const rc = readFileSync(resolve(root, 'scripts', 'release-conformance.sh'), 'utf8');
+    const harnessHost = /HARNESS_HOST="\$\{OPENWOP_CONFORMANCE_HARNESS_HOST:-([^}]+)\}"/.exec(rc)?.[1];
+    const oidcPort = /OIDC_PORT="\$\{OPENWOP_RC_OIDC_PORT:-(\d+)\}"/.exec(rc)?.[1];
+    const issuerLine = /-e OPENWOP_OIDC_ISSUER="([^"]+)"/.exec(rc)?.[1];
+    const audience = /-e OPENWOP_OIDC_AUDIENCE=(\S+)/.exec(rc)?.[1];
+    expect([harnessHost, oidcPort, issuerLine, audience]).not.toContain(undefined);
+    const issuer = issuerLine!.replace('${HARNESS_HOST}', harnessHost!).replace('${OIDC_PORT}', oidcPort!);
+    expect(issuer).toBe('http://host.docker.internal:18102');
+    const driver = readFileSync(resolve(root, 'scripts', 'companion-bound-person.mjs'), 'utf8');
+    expect(driver, 'the driver mints on the issuer the companion trusts').toContain(`process.env.OPENWOP_TEST_OIDC_ISSUER_URL ?? '${issuer}'`);
+    const companion = { OPENWOP_OIDC_ISSUER: issuer, OPENWOP_OIDC_AUDIENCE: audience!, OPENWOP_TEST_OIDC_ISSUER_URL: issuer, OPENWOP_TEST_OIDC_AUDIENCE: audience! };
+    // CONTROL: the companion itself (memory://, no marker) boots.
+    expect(oidcTrustRootStartupError({ ...companion, OPENWOP_STORAGE_DSN: 'memory://', NODE_ENV: 'production' })).toBeNull();
+    for (const marker of [{ K_SERVICE: 'openwop-app-backend' }, { KUBERNETES_SERVICE_HOST: '10.0.0.1' }, { OPENWOP_STORAGE_DSN: 'postgres://u:p@db/openwop' }]) {
+      expect(oidcTrustRootStartupError({ ...companion, ...marker }), JSON.stringify(marker)).toMatch(/ADR 0745 D4/);
+    }
+  });
+
   it('does not mistake a public hostname that merely starts with "fc"/"fd" for a private IPv6', () => {
     expect(oidcTrustRootStartupError({ ...PROD, OPENWOP_OIDC_ISSUER: 'https://fdauth.example.com' })).toBeNull();
   });

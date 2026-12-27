@@ -13,13 +13,19 @@ import { type Scope } from '../../host/accessControlService.js';
 import { requireFeatureEnabled, requireString } from '../featureRoute.js';
 import { listRecords } from '../campaign-connectors/performanceService.js';
 import type { AdPlatform } from '../../host/adsAdapter.js';
-import { planBudget, scenarioShift, detectAnomalies, funnelByPlatform, topBottomPerformers } from './budgetPlanner.js';
-import { optimizeBudget, forecastCampaigns } from './intelligence.js';
-import { buildAttribution, buildModelReport } from './attribution.js';
+import { planBudget, parseBudgetLimits, scenarioShift, parseSplits, compareSplits, detectAnomalies, funnelByPlatform, topBottomPerformers, type BudgetLimit } from './budgetPlanner.js';
+import { saveBudgetPlan, saveForecast, listPredictions } from './predictions.js';
+
+/** ADR 1305 D1 — the parsed limits as a goal fragment (absent when none were sent). */
+const limitsOf = (v: unknown): { limits?: BudgetLimit[] } => { const limits = parseBudgetLimits(v); return limits ? { limits } : {}; };
+import { optimizeBudget, forecastCampaigns, recommendCampaigns } from './intelligence.js';
+import { buildAttribution, buildModelReport, landingByCampaign, loadAttributionContext } from './attribution.js';
 import { getAttributionSettings, parseAttributionSettings, setAttributionSettings, resolveReadModel, MULTI_TOUCH_TOGGLE } from './attributionSettings.js';
 import { isAttributionModel, ATTRIBUTION_MODELS, type AttributionModel } from './attributionModels.js';
 import { buildReconciliation } from './reconciliation.js';
 import { buildAdMap } from './adMap.js';
+import { readCustomerCohorts, COHORT_BASES, isValidTimeZone, type CohortBasis } from './customerCohorts.js';
+import { resolveOne } from '../../host/featureToggles/service.js';
 import { buildPacing } from './pacing.js';
 import { listCaps, getCap, createCap, setCapLimit, deleteCap, getCapState, pauseMarketingCampaign } from './spendCaps.js';
 import { deleteAlias, getUtmPolicy, lintUrls, listAliases, parseUtmPolicy, setAlias, setUtmPolicy } from './utmGovernance.js';
@@ -56,6 +62,28 @@ async function requireOrgScopeFor(req: Request, orgId: string, scope: Scope): Pr
 const campaignIdQuery = (req: Request): string | undefined =>
   (typeof req.query.campaignId === 'string' && req.query.campaignId.length > 0 ? req.query.campaignId : undefined);
 
+/** ADR 1305 D5 — the advice read, shared by the route and the chat tool. A target cost
+ *  per conversion, when given, must be a positive number of minor units. */
+export async function adviceFor(tenantId: string, orgId: string, targetCpaMinor: unknown): Promise<ReturnType<typeof recommendCampaigns>> {
+  let target: number | undefined;
+  if (targetCpaMinor !== undefined && targetCpaMinor !== '') {
+    const x = Number(targetCpaMinor);
+    if (!Number.isFinite(x) || x <= 0) throw new OpenwopError('validation_error', '`targetCpaMinor` MUST be a positive number.', 400, { field: 'targetCpaMinor' });
+    target = Math.round(x);
+  }
+  const [records, caps, ctx] = await Promise.all([listRecords(tenantId, orgId), listCaps(tenantId, orgId), loadAttributionContext(tenantId, orgId)]);
+  const states = await Promise.all(caps.map(async (c) => ({ cap: c, state: await getCapState(c) })));
+  const near = states.filter(({ state }) => state?.status === 'near' || state?.status === 'breached');
+  return recommendCampaigns(records, {
+    ...(target !== undefined ? { targetCpaMinor: target } : {}),
+    capNear: {
+      client: near.some(({ cap }) => cap.scope.kind === 'client'),
+      campaignIds: new Set(near.flatMap(({ cap }) => (cap.scope.kind === 'campaign' ? [cap.scope.campaignId] : []))),
+    },
+    landing: landingByCampaign(ctx),
+  });
+}
+
 export function registerCampaignIntelRoutes(deps: RouteDeps): void {
   const { app } = deps;
   const BASE = '/host/openwop-app/campaign-intel';
@@ -77,7 +105,7 @@ export function registerCampaignIntelRoutes(deps: RouteDeps): void {
   app.post(`${BASE}/plan-budget`, async (req, res, next) => {
     try {
       await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
-      const body = (req.body ?? {}) as { orgId?: unknown; totalBudgetMinor?: unknown; targetConversions?: unknown; horizonDays?: unknown; platforms?: unknown; scenario?: unknown };
+      const body = (req.body ?? {}) as { orgId?: unknown; totalBudgetMinor?: unknown; targetConversions?: unknown; horizonDays?: unknown; platforms?: unknown; limits?: unknown; scenario?: unknown; splits?: unknown };
       const orgId = requireString(body.orgId, 'orgId');
       await requireOrgScopeFor(req, orgId, 'workspace:read');
       const n = (v: unknown, field: string): number => {
@@ -86,16 +114,75 @@ export function registerCampaignIntelRoutes(deps: RouteDeps): void {
         return Math.floor(x);
       };
       const records = await listRecords(tenantOf(req), orgId);
+      const horizonDays = n(body.horizonDays, 'horizonDays');
       const plan = planBudget(records, {
         totalBudgetMinor: n(body.totalBudgetMinor, 'totalBudgetMinor'),
         targetConversions: n(body.targetConversions, 'targetConversions'),
-        horizonDays: n(body.horizonDays, 'horizonDays'),
+        horizonDays,
         ...(Array.isArray(body.platforms) ? { platforms: body.platforms.filter((x): x is string => typeof x === 'string') } : {}),
+        ...limitsOf(body.limits),
       });
       const sc = body.scenario as { from?: unknown; to?: unknown; pct?: unknown } | undefined;
       const scenario = sc && typeof sc.from === 'string' && typeof sc.to === 'string' && typeof sc.pct === 'number'
-        ? scenarioShift(plan, sc.from, sc.to, sc.pct) : undefined;
-      res.json({ plan, ...(scenario ? { scenario } : {}) });
+        ? scenarioShift(plan, sc.from, sc.to, sc.pct, horizonDays) : undefined;
+      // ADR 1305 P3 — splits the caller names, worked out side by side on the same model.
+      const comparison = body.splits !== undefined ? compareSplits(plan, horizonDays, parseSplits(body.splits, plan)) : undefined;
+      res.json({ plan, ...(scenario ? { scenario } : {}), ...(comparison ? { comparison } : {}) });
+    } catch (err) { next(err); }
+  });
+
+  // ADR 1305 D3/D4 — save the plan or forecast the server computes NOW from the
+  // client's records (a caller never sends a result), and list them with how each
+  // finished forecast did. Saving needs write on the client; reading, read.
+  app.post(`${BASE}/predictions`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const body = (req.body ?? {}) as { orgId?: unknown; kind?: unknown; campaignId?: unknown; goal?: unknown; horizonDays?: unknown };
+      const orgId = requireString(body.orgId, 'orgId');
+      await requireOrgScopeFor(req, orgId, 'workspace:write');
+      const campaignId = typeof body.campaignId === 'string' && body.campaignId.length > 0 ? body.campaignId : undefined;
+      const days = (v: unknown, field: string): number => {
+        const x = Number(v);
+        if (!Number.isInteger(x) || x < 1 || x > 366) throw new OpenwopError('validation_error', `\`${field}\` MUST be a whole number of days from 1 to 366.`, 400, { field });
+        return x;
+      };
+      const opts = { ...(campaignId ? { campaignId } : {}), now: new Date() };
+      const actor = actingUserOf(req);
+      // The scope check above already refused a request with no person; this narrows it.
+      if (!actor) throw new OpenwopError('forbidden_scope', 'Missing required scope: workspace:write', 403, { requiredScope: 'workspace:write', orgId });
+      if (body.kind === 'budget-plan') {
+        const g = (body.goal ?? {}) as { totalBudgetMinor?: unknown; targetConversions?: unknown; horizonDays?: unknown; limits?: unknown };
+        const pos = (v: unknown, field: string): number => {
+          const x = Number(v);
+          if (!Number.isSafeInteger(x) || x <= 0) throw new OpenwopError('validation_error', `\`goal.${field}\` MUST be a positive whole number.`, 400, { field: `goal.${field}` });
+          return x;
+        };
+        const prediction = await saveBudgetPlan(tenantOf(req), orgId, actor, {
+          totalBudgetMinor: pos(g.totalBudgetMinor, 'totalBudgetMinor'),
+          targetConversions: pos(g.targetConversions, 'targetConversions'),
+          horizonDays: days(g.horizonDays, 'goal.horizonDays'),
+          ...limitsOf(g.limits),
+        }, opts);
+        res.status(201).json({ prediction });
+        return;
+      }
+      if (body.kind === 'forecast') {
+        const prediction = await saveForecast(tenantOf(req), orgId, actor, days(body.horizonDays ?? 30, 'horizonDays'), opts);
+        res.status(201).json({ prediction });
+        return;
+      }
+      throw new OpenwopError('validation_error', '`kind` MUST be "budget-plan" or "forecast".', 400, { field: 'kind' });
+    } catch (err) { next(err); }
+  });
+
+  app.get(`${BASE}/predictions`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const orgId = requireString(req.query.orgId, 'orgId');
+      await requireOrgScopeFor(req, orgId, 'workspace:read');
+      const kind = req.query.kind === 'budget-plan' || req.query.kind === 'forecast' ? req.query.kind : undefined;
+      const campaignId = campaignIdQuery(req);
+      res.json(await listPredictions(tenantOf(req), orgId, { ...(campaignId ? { campaignId } : {}), ...(kind ? { kind } : {}), now: new Date() }));
     } catch (err) { next(err); }
   });
 
@@ -181,7 +268,12 @@ export function registerCampaignIntelRoutes(deps: RouteDeps): void {
       await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
       const orgId = requireString(req.query.orgId, 'orgId');
       await requireOrgScopeFor(req, orgId, 'workspace:read');
-      res.json(await buildPacing(tenantOf(req), orgId));
+      const report = await buildPacing(tenantOf(req), orgId);
+      // ADR 1154 D7 (follow-up 2026-12-23) — `?campaignId=` narrows the
+      // per-campaign ROWS only, after the client-wide read, as on /attribution;
+      // `unplanned` stays the client's count.
+      const campaignId = campaignIdQuery(req);
+      res.json(campaignId ? { ...report, rows: report.rows.filter((r) => r.campaignId === campaignId) } : report);
     } catch (err) { next(err); }
   });
 
@@ -313,6 +405,17 @@ export function registerCampaignIntelRoutes(deps: RouteDeps): void {
     } catch (err) { next(err); }
   });
 
+  // ADR 1305 D5 — advice per campaign, by rule, with the evidence each rule read.
+  // Read access on the client; the figures and the choice are the rule's.
+  app.get(`${BASE}/advice`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const orgId = requireString(req.query.orgId, 'orgId');
+      await requireOrgScopeFor(req, orgId, 'workspace:read');
+      res.json(await adviceFor(tenantOf(req), orgId, req.query.targetCpaMinor));
+    } catch (err) { next(err); }
+  });
+
   app.get(`${BASE}/forecast`, async (req, res, next) => {
     try {
       await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
@@ -435,6 +538,31 @@ export function registerCampaignIntelRoutes(deps: RouteDeps): void {
       await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
       await requireOrgScopeFor(req, req.params.orgId, 'workspace:read');
       res.json(await buildAdMap(tenantOf(req), req.params.orgId, await modelFor(req)));
+    } catch (err) { next(err); }
+  });
+
+  // ── ADR 1343 D3/D4 (ANL-12) — customer cohorts and observed lifetime value. ──
+  // Read at request time from orders; commerce off answers `unavailable`, never
+  // an empty table that would read as "no customers".
+  app.get(`${ORG}/cohorts`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      await requireOrgScopeFor(req, req.params.orgId, 'workspace:read');
+      const basis = req.query.basis ?? 'purchase';
+      if (typeof basis !== 'string' || !(COHORT_BASES as readonly string[]).includes(basis)) {
+        throw new OpenwopError('validation_error', `basis must be one of: ${COHORT_BASES.join(', ')}.`, 400, { field: 'basis' });
+      }
+      const tz = req.query.tz ?? 'UTC';
+      if (typeof tz !== 'string' || tz.length > 64 || !isValidTimeZone(tz)) {
+        throw new OpenwopError('validation_error', 'tz must be an IANA time zone.', 400, { field: 'tz' });
+      }
+      const source = req.query.source;
+      if (source !== undefined && (typeof source !== 'string' || source.length > 64)) {
+        throw new OpenwopError('validation_error', 'source must be a channel name of at most 64 characters.', 400, { field: 'source' });
+      }
+      const commerce = await resolveOne('commerce', { tenantId: tenantOf(req) });
+      if (!commerce?.enabled) { res.json({ status: 'unavailable', reason: 'commerce_off' }); return; }
+      res.json({ status: 'ok', ...(await readCustomerCohorts(tenantOf(req), req.params.orgId, { basis: basis as CohortBasis, timeZone: tz, ...(source ? { source } : {}) })) });
     } catch (err) { next(err); }
   });
 

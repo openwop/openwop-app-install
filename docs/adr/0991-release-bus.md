@@ -165,6 +165,41 @@ Releases to different servers run at the same time; gates never wait.
   - A 412 storm (other writers) keeps the release queued rather than reading as
     "unavailable, proceed". Each bus call keeps its own 10 s deadline; the wait
     does not.
+
+  > **CORRECTED 2026-12-22 (user decision): unattended deploys fail closed.**
+  > The user answered "Yes, fail closed" in session 76. The bullets above still
+  > hold for a deploy someone starts by hand. They no longer hold for an
+  > unattended one.
+  >
+  > - **What changed.** `deploy-queued.sh` (the heartbeat/drain path) exports
+  >   `OPENWOP_DEPLOY_UNATTENDED=1`, and the `deploy.sh` it starts inherits it.
+  >   With it set, `acquire` exits **75** in two cases: the bus cannot be read
+  >   (on any poll, mid-wait included), or the wait reaches
+  >   `OPENWOP_DEPLOY_QUEUE_MAX_MIN` while a live lease holds the same target.
+  >   It writes no running lease and takes its waiting entry off. `deploy.sh`
+  >   stops before preflight and publishes a `refused` event, not a failed one.
+  >   `deploy-queued.sh` reads 75 as "gave up waiting", so the next heartbeat
+  >   re-queues the deploy. An unattended `update-env.sh` refuses the same way,
+  >   before it reads or changes the service. `publish-evidence.sh` is exempt:
+  >   its acquire is always attended, because its unattended caller is a
+  >   `deploy.sh` that already passed this check and is its exempt parent.
+  > - **What did not change.** A deploy, env change or cut started by hand still
+  >   fails open. It also retries its claim once on a fresh deadline, so the
+  >   other machine can see it. A deploy to a DIFFERENT target never waits. The
+  >   wait stays bounded, and nothing holds `main`, a merge or a gate.
+  > - **Why.** On 2026-12-21/22, the Air's hand deploys and MacBook-Pro-48's
+  >   drain deployed the same openwop-app target at once five times, and both
+  >   sides rolled back each time. The three causes, each read from logs:
+  >   - a bus timeout let a deploy proceed with **no lease written**, so it was
+  >     invisible to the other machine;
+  >   - a `release` that timed out left a **stale LIVE lease**, so the next
+  >     deploy queued and then timed out into the first cause (`release` now
+  >     retries once);
+  >   - three hand deploys ran with `OPENWOP_DEPLOY_QUEUE=off`. That still
+  >     claims, but it now names the live lease it claims over.
+  >
+  >   The generation-matched write (D2) was not at fault.
+  > - **Where.** PR #7274.
 - **Where the deploy waits.** `deploy.sh` acquires BEFORE `preflight-deploy.sh`.
   A deploy that waited must check that the live commit is an ancestor of its
   own AFTER the wait, when the deploy it queued behind has just shipped. Its

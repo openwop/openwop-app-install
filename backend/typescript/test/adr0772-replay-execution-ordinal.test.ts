@@ -23,7 +23,7 @@
  * served outcome is keyed on the per-body attempt instead of the execution ordinal
  * (the `second-completed` fork); `snapshotFromEventPrefix` stops reopening a node
  * started in the prefix (the IN FLIGHT fold, and the `second-completed` fork); the
- * H1 replay re-open (`sourceOrdinals.highest(id) > consumed`) is dropped (the
+ * H1 replay re-open (`sourceRetries` has the failed execution) is dropped (the
  * `second-start` fork, whose prefix ends at `failed(1)`).
  *
  * Not a witness, recorded: `ExecutionOrdinals.start`'s early `return open` is

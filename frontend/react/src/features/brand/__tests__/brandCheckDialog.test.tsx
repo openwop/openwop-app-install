@@ -14,6 +14,18 @@
  *   7. a brand that is gone and any other failure each show their own message;
  *   8. the Brand page opens the dialog from a row.
  *
+ * Campaign Studio BRD-02 (ADR 1291) — the import dialog, in the same file because the
+ * test-file count is capped (BrandImportDialog.tsx):
+ *   9. it lists the rules waiting for review with their passage and source, imports
+ *      from a website, and an accept or reject takes the rule off the list and passes
+ *      the saved brand up;
+ *  10. a file is sent as base64 with its type; an oversized file cannot be sent;
+ *  11. "Accept all" stops at the first refusal and shows it, leaving the rest;
+ *  12. a rule decided elsewhere leaves the list; no AI is its own message;
+ *  13. the Brand page opens it from a row and shows the accepted rule's brand.
+ * Sabotage: no stop in "Accept all" reds 11; the saved brand not passed up reds 13;
+ * the size check removed reds 10; the decided-elsewhere branch removed reds 12.
+ *
  * Sabotage (BrandCheckDialog.tsx), one at a time: marks from `description` matching
  * instead of offsets reds 1; a warning outranking an error reds 1; no bounds check
  * reds 1; the channel left out of the request reds 2; the pass chip for a failing
@@ -26,12 +38,18 @@ import type { Brand, BrandCheck, BrandCheckIssue } from '../brandClient.js';
 
 const listBrands = vi.fn();
 const checkBrandText = vi.fn();
+const importBrandRules = vi.fn();
+const listBrandRuleProposals = vi.fn();
+const decideBrandRuleProposal = vi.fn();
 vi.mock('../brandClient.js', async (orig) => {
   const actual = await orig<Record<string, unknown>>();
   return {
     ...actual,
     listBrands: () => listBrands(),
     checkBrandText: (id: string, input: unknown) => checkBrandText(id, input),
+    importBrandRules: (id: string, input: unknown) => importBrandRules(id, input),
+    listBrandRuleProposals: (id: string, status?: string) => listBrandRuleProposals(id, status),
+    decideBrandRuleProposal: (id: string, pid: string, d: string) => decideBrandRuleProposal(id, pid, d),
     listOrgs: vi.fn(async () => [{ orgId: 'org-1', name: 'Acme' }]),
     listBrandFonts: vi.fn(async () => []),
   };
@@ -40,6 +58,8 @@ vi.mock('../../../orgs/orgMembers.js', () => ({ loadOrgMembers: vi.fn(async () =
 
 import { BrandPage } from '../BrandPage.js';
 import { BrandCheckDialog, markSegments, CHECK_MAX_CHARS } from '../BrandCheckDialog.js';
+import { BrandImportDialog } from '../BrandImportDialog.js';
+import type { BrandRuleProposal } from '../brandClient.js';
 
 function brand(): Brand {
   return {
@@ -219,3 +239,103 @@ describe('BRD-05 — check a draft against a brand', () => {
     expect(checkBrandText.mock.calls[0]![0]).toBe('brand-1');
   });
 });
+
+describe('BRD-02 — import rules from a guide or website, for review', () => {
+  const prop = (id: string, over: Partial<BrandRuleProposal> = {}): BrandRuleProposal => ({
+    id, brandId: 'brand-1', importId: 'i1', field: 'keyPhrases.bannedPhrases', value: 'cheap', quote: 'We never say cheap about our products.',
+    source: { kind: 'url', url: 'https://acme.test/about', title: 'About Acme' }, status: 'pending', createdAt: '2026-12-22T00:00:00.000Z', ...over,
+  });
+  const saved = (banned: string[]): Brand => ({ ...brand(), keyPhrases: { ...brand().keyPhrases, bannedPhrases: banned } });
+  const rows = (): HTMLElement[] => screen.queryAllByTestId('brand-import-proposal');
+
+  it('9. lists waiting rules with their passage and source; imports from a website; accept and reject take a rule off the list', async () => {
+    listBrandRuleProposals.mockResolvedValue([prop('p1')]);
+    importBrandRules.mockResolvedValue({ importId: 'i2', truncated: false, dropped: { invalid: 1, unquoted: 1, duplicate: 0, overLimit: 0 },
+      proposals: [prop('p2', { field: 'positioning.tagline', value: 'Built to last', quote: 'Built to last, priced to sell.' })] });
+    const changed = vi.fn();
+    render(<BrandImportDialog brand={brand()} onClose={onClose} onBrandChanged={changed} />);
+    await waitFor(() => expect(rows()).toHaveLength(1));
+    expect(listBrandRuleProposals).toHaveBeenCalledWith('brand-1', 'pending');
+    const first = within(rows()[0]!);
+    expect(first.getByText('Banned phrase')).toBeTruthy();
+    expect(first.getByText('“We never say cheap about our products.”')).toBeTruthy();
+    expect(first.getByText('From About Acme (https://acme.test/about)')).toBeTruthy();
+
+    const find = screen.getByRole('button', { name: 'Find rules' }) as HTMLButtonElement;
+    expect(find.disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText('Website address'), { target: { value: 'https://acme.test/about' } });
+    fireEvent.click(find);
+    await waitFor(() => expect(rows()).toHaveLength(2));
+    expect(importBrandRules).toHaveBeenCalledWith('brand-1', { url: 'https://acme.test/about' });
+    expect(screen.getByTestId('brand-import-summary').textContent).toContain('Found 1 rule to review. 2 proposals were left out');
+
+    decideBrandRuleProposal.mockResolvedValueOnce({ proposal: { ...prop('p2'), status: 'rejected' } });
+    fireEvent.click(within(rows()[0]!).getByRole('button', { name: 'Reject' }));
+    await waitFor(() => expect(rows()).toHaveLength(1));
+    expect(decideBrandRuleProposal).toHaveBeenLastCalledWith('brand-1', 'p2', 'reject');
+    decideBrandRuleProposal.mockResolvedValueOnce({ proposal: { ...prop('p1'), status: 'accepted' }, brand: saved(['cheap']) });
+    fireEvent.click(within(rows()[0]!).getByRole('button', { name: 'Accept' }));
+    await waitFor(() => expect(rows()).toHaveLength(0));
+    expect(changed).toHaveBeenCalledWith(saved(['cheap']));
+    expect(screen.getByTestId('brand-import-decided').textContent).toBe('Accepted 1, rejected 1.');
+    expect(screen.getByText('No rules are waiting for review.')).toBeTruthy();
+  });
+
+  it('10. a file goes as base64 with its type; a file over 10 MB cannot be sent', async () => {
+    listBrandRuleProposals.mockResolvedValue([]);
+    importBrandRules.mockResolvedValue({ importId: 'i', truncated: true, dropped: { invalid: 0, unquoted: 0, duplicate: 0, overLimit: 0 }, proposals: [] });
+    render(<BrandImportDialog brand={brand()} onClose={onClose} />);
+    fireEvent.click(screen.getByLabelText('A guide file'));
+    const input = screen.getByTestId('brand-import-file');
+    const big = new File(['x'], 'big.pdf', { type: 'application/pdf' });
+    Object.defineProperty(big, 'size', { value: 10 * 1024 * 1024 + 1 });
+    fireEvent.change(input, { target: { files: [big] } });
+    expect(screen.getByText('This file is larger than 10 MB.')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Find rules' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(input, { target: { files: [new File(['Our voice is warm.'], 'guide.txt', { type: 'text/plain' })] } });
+    fireEvent.click(screen.getByRole('button', { name: 'Find rules' }));
+    await waitFor(() => expect(importBrandRules).toHaveBeenCalled());
+    expect(importBrandRules).toHaveBeenCalledWith('brand-1', { fileName: 'guide.txt', contentType: 'text/plain', contentBase64: btoa('Our voice is warm.') });
+    expect((await screen.findByTestId('brand-import-summary')).textContent).toContain('only its first part was read');
+  });
+
+  it('11. "Accept all" accepts in order and stops at the first refusal, showing it', async () => {
+    listBrandRuleProposals.mockResolvedValue([prop('a'), prop('b', { value: 'free' }), prop('c', { value: 'deal' })]);
+    decideBrandRuleProposal
+      .mockResolvedValueOnce({ proposal: prop('a'), brand: saved(['cheap']) })
+      .mockRejectedValueOnce(failure(403, 'This brand is locked — only an org admin may edit it.'));
+    render(<BrandImportDialog brand={brand()} onClose={onClose} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept all 3' }));
+    expect(await screen.findByText('This brand is locked — only an org admin may edit it.')).toBeTruthy();
+    expect(decideBrandRuleProposal.mock.calls.map((c) => c[1])).toEqual(['a', 'b']);
+    expect(rows()).toHaveLength(2);
+  });
+
+  it('12. a rule decided elsewhere leaves the list; no AI has its own message', async () => {
+    listBrandRuleProposals.mockResolvedValue([prop('a'), prop('b', { value: 'free' })]);
+    decideBrandRuleProposal.mockRejectedValueOnce(failure(409, 'This proposal was already decided.'));
+    importBrandRules.mockRejectedValueOnce(failure(503, 'No AI is available.'));
+    render(<BrandImportDialog brand={brand()} onClose={onClose} />);
+    await waitFor(() => expect(rows()).toHaveLength(2));
+    fireEvent.click(within(rows()[0]!).getByRole('button', { name: 'Accept' }));
+    await waitFor(() => expect(rows()).toHaveLength(1));
+    fireEvent.change(screen.getByLabelText('Website address'), { target: { value: 'https://acme.test/' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Find rules' }));
+    expect(await screen.findByText('No AI is available to read the source right now. Add the rules by hand, or try again later.')).toBeTruthy();
+  });
+
+  it('13. the Brand page opens it from a row, and an accepted rule shows on that brand', async () => {
+    listBrands.mockResolvedValue([brand()]);
+    listBrandRuleProposals.mockResolvedValue([prop('p1')]);
+    decideBrandRuleProposal.mockResolvedValue({ proposal: prop('p1'), brand: saved(['cheap']) });
+    render(<BrandPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Import rules' }));
+    expect(await screen.findByRole('heading', { name: 'Import rules into Acme Brand' })).toBeTruthy();
+    expect(screen.queryByText('1 banned phrase')).toBeNull();
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept' }));
+    await waitFor(() => expect(rows()).toHaveLength(0));
+    fireEvent.click(screen.getAllByRole('button', { name: 'Close' })[0]!);
+    expect(await screen.findByText('1 banned phrase')).toBeTruthy();
+  });
+});
+

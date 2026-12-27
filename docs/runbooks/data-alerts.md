@@ -175,6 +175,26 @@ person can delete the account again.
 **Not an incident** when only anonymous tenants are listed and the next
 retention sweep retries them (that reads `retrying`, which does not fire).
 
+## data vector degraded
+
+**What fired.** The `vector-search` check reads `extension-missing` (pgvector is
+selected but the `vector` extension is absent, and the server started with
+keyword search only), `scan-large` (a full-scan backend has a collection past
+`OPENWOP_VECTOR_SCAN_WARN_ROWS`) or `process-local` (vectors live in each
+instance's memory on a host that runs several instances).
+
+**Check, in order.** 1. Data Health → Vector search: the code and its numbers.
+2. For `extension-missing`: run `CREATE EXTENSION vector;` once as a superuser,
+or move to a Postgres image that ships pgvector, then restart. 3. For
+`scan-large` and `process-local`: set `OPENWOP_SURFACE_VECTOR=pgvector`. 4. The
+server log for `vector_scan_large`.
+
+**Do not** raise `OPENWOP_VECTOR_SCAN_MAX_ROWS` to silence it: every search on a
+full-scan backend reads the whole collection, and the limit is measured.
+
+**Not an incident** on an evaluation install that knowingly runs the in-memory
+backend on one instance.
+
 ## data analytics behind
 
 **What fired.** The `analytics-export` check reads `behind`, `dead-lettered`,
@@ -320,6 +340,21 @@ value).
 **Not an incident** in `warn` mode, where the writes were stored (that reads
 `info` and does not fire).
 
+## data values too-large
+
+**What fired.** On this instance, writes over the value-size cap were refused
+(`value-cap` `refused` under `OPENWOP_HOSTEXT_VALUE_CAP_MODE=enforce`). That data
+was not saved. Counts are this process's since it started.
+
+**Check, in order.** 1. Data Health → Value size cap: the collections. 2. The
+`hostext_value_over_cap` errors (collection and size, never the value).
+
+**Do not** raise `OPENWOP_HOSTEXT_VALUE_CAP_BYTES` to silence it: a value over
+the cap belongs in the blob store (ADR 1219) or a split row.
+
+**Not an incident** in `warn` mode, where the writes were stored (that reads
+`info` and does not fire).
+
 ## data tenant context-latched
 
 **What fired.** At boot, the database refused `set_config('app.tenant_id', …)`,
@@ -453,6 +488,26 @@ is true the check reports `over-budget` as info.
    (reclassify it), the budget is too low (raise it in the ADR 1221 table), or
    the namespace really grows too fast (open an issue for its owner).
 
+## data run-cost mismatch
+
+**Signal:** `data.cost.run-mismatch` (ticket on small-team and production).
+**Source:** the `run-cost` check (ADR 1226 D6), from the daily reconcile's stored
+summary: yesterday's sampled version-2 cost stamps against a fresh fold of their
+own `provider.usage` events.
+
+1. Open Data Health and read the `run-cost` card: the day, how many stamps
+   differ, and the largest difference.
+2. Read the `integrity_gauge` line with `gauge: run-cost` for the same day. It
+   carries the same counts, never a run or tenant id.
+3. Nothing was changed. A stamp is never rewritten (the never-overwrite rule), so
+   decide from the size: a difference in the last decimals across many runs
+   points at the fold (open an issue against `foldRunUsageEvents`); a few large
+   differences point at events written after the stamp (a late usage event,
+   or a retried dispatch).
+
+**Not an incident:** cancelled runs and older fork runs are not compared, so they
+never raise this.
+
 ## slo http availability
 
 **What fired.** The platform's 5xx share for the service is above the A1
@@ -464,3 +519,31 @@ requests. The platform evaluates this one; the app only declares it.
 **Do not** read one instance's SLO panel as the fleet.
 
 **Not an incident** during a certify or load run on the reference install.
+
+## data subject-rights uncovered
+
+**Signal:** `data.privacy.uncovered-erasers` (ticket on small-team and production).
+**Source:** the `subject-rights` check (ADR 1227 D7): a registered subject eraser
+that no exporter mirrors and no exemption names.
+
+1. Open Data Health and read the `subject-rights` card: how many erasers are uncovered.
+2. On this repository the count is held at 0 by `adr1170-subject-export.test.ts`, so
+   the eraser is usually an operator's own feature. Find it with
+   `subjectExportCoverage().uncovered`.
+3. Register an exporter that returns the same person's rows (`registerSubjectExporter`,
+   `mirrors` naming the eraser), or name an exemption with its reason when the store
+   holds no per-person data to show.
+4. Nothing is deleted or blocked meanwhile. An erasure request still runs; the person
+   could not see that store's data first.
+
+## data subject-rights requests-due
+
+**Signal:** `data.privacy.requests-due` (ticket on small-team and production).
+**Source:** the `subject-rights` check (ADR 1227 D7), from the data subject request
+log: open requests past day 20 of their 30, or past their due date.
+
+1. Open Data Health and read the `subject-rights` card: overdue and past-day-20 counts.
+2. Read the `dsar_request_due` log lines (hourly) for which workspaces, and each
+   workspace's privacy requests page to answer them.
+3. Complete each request (export or erasure) and close it. The counts drop at the
+   next page load.

@@ -156,6 +156,32 @@ export interface RunEffectContext {
    * Absent outside a replay fork.
    */
   readonly replaySourceRunId?: string;
+  /**
+   * RFC 0256 §D (ADR 1011 P2g) — set only when this node execution re-enters a
+   * node whose earlier execution, at the same attempt, was cut off by a lease
+   * reclaim: its `node.started` is in the log with no terminal event and no open
+   * interrupt. While `active`, the model rounds (`viaReplayLane`) and tool calls
+   * (`createReplayToolGuard`) of this execution are served from THIS run's own
+   * records. The first thing with no record ends it: a model round then runs
+   * live, and a tool call is the one call in doubt. Mutable by design: one
+   * object per node execution, shared by both lanes. Absent on every other entry
+   * (a HITL, pause or approval resume, a retry, a loop revisit, a replay fork).
+   */
+  readonly recovery?: TurnRecoveryState;
+  /** The sequence of this execution's `node.started`. A child run this step starts is
+   *  stamped with it (`executor/childInDoubt.ts`). */
+  readonly startedSeq?: number;
+  /**
+   * ADR 1011 — set only on the first execution of a step after a lease reclaim, when its
+   * last execution had started this child run and the child failed in doubt. The step must
+   * report that child instead of starting another one.
+   */
+  readonly childInDoubt?: string;
+}
+
+/** RFC 0256 §D — the state of one same-attempt recovery (see `RunEffectContext.recovery`). */
+export interface TurnRecoveryState {
+  active: boolean;
 }
 
 const storage = new AsyncLocalStorage<RunEffectContext>();
@@ -404,6 +430,44 @@ export function markDispatchLeaseLost(runId: string): void {
 /** Has this process lost `runId`? Synchronous by construction — the guard is. */
 export function hasLostDispatchLease(runId: string): boolean {
   return lostLeaseRuns.has(runId);
+}
+
+/**
+ * Work on each run in flight in this process: each `executeRun` (in to out)
+ * and each node task it launched, which can outlive an abandoned execution.
+ */
+const localExecutions = new Map<string, number>();
+
+/** Count one execution of `runId` in flight here; call the returned function when it returns. */
+export function beginLocalExecution(runId: string): () => void {
+  localExecutions.set(runId, (localExecutions.get(runId) ?? 0) + 1);
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    const n = (localExecutions.get(runId) ?? 1) - 1;
+    if (n <= 0) localExecutions.delete(runId); else localExecutions.set(runId, n);
+  };
+}
+
+/** Is an execution of `runId` still in flight in this process? */
+function isRunExecutingLocally(runId: string): boolean {
+  return (localExecutions.get(runId) ?? 0) > 0;
+}
+
+/**
+ * RFC 0256 §D (ADR 1011 P2g) — the orphan lane is about to re-claim `runId` in
+ * this process. A loss this process recorded earlier would make the new
+ * execution abandon at once, so it is cleared (`'cleared'`), but only when no
+ * former work on the run (an execution, or a node task outliving one) is still
+ * in flight here: that work's only fence is the mark. Otherwise `'deferred'`,
+ * and the mark stays. `'none'` when nothing was recorded.
+ */
+export function releaseLostLeaseForReclaim(runId: string): 'none' | 'cleared' | 'deferred' {
+  if (!lostLeaseRuns.has(runId)) return 'none';
+  if (isRunExecutingLocally(runId)) return 'deferred';
+  lostLeaseRuns.delete(runId);
+  return 'cleared';
 }
 
 /** Test seam only: forget every recorded loss. */

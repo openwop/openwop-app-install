@@ -1,10 +1,10 @@
-> **Published white-label install bundle.** Auto-synced from `openwop/openwop-app` (source `37950676f9`). Clone or download the release zip, then follow **[WHITE-LABEL.md](./frontend/react/WHITE-LABEL.md)** to deploy your own. Generated — PRs here are not merged; development happens upstream.
+> **Published white-label install bundle.** Auto-synced from `openwop/openwop-app` (source `a1dc09a725`). Clone or download the release zip, then follow **[WHITE-LABEL.md](./frontend/react/WHITE-LABEL.md)** to deploy your own. Generated — PRs here are not merged; development happens upstream.
 
 # openwop-app — OpenWOP Application
 
 > **The live reference deployment of an OpenWOP host** — and a white-label starting point you can fork and rebrand. Consumes the protocol via the published [`@openwop/openwop`](https://www.npmjs.com/package/@openwop/openwop) SDK; the protocol spec itself lives in [`openwop/openwop`](https://github.com/openwop/openwop). Carved from that monorepo (`apps/workflow-engine`) with full history.
 >
-> **Status:** Runs in production at [app.openwop.dev](https://app.openwop.dev/). Adopt it as a white-label template (see [`frontend/react/WHITE-LABEL.md`](./frontend/react/WHITE-LABEL.md)); harden against your own security review before your own production use. Productionization state is tracked in the steward assessments (`docs/steward/CODEBASE-ASSESSMENT.md`, `docs/steward/UX-ASSESSMENT.md`, `docs/steward/DATA-ASSESSMENT.md`).
+> **Status:** Runs in production at [app.openwop.dev](https://app.openwop.dev/). Adopt it as a white-label template (see [`frontend/react/WHITE-LABEL.md`](./frontend/react/WHITE-LABEL.md)); harden against your own security review before your own production use. Productionization state is tracked upstream in the steward assessments (upstream only: `docs/steward/CODEBASE-ASSESSMENT.md`, `docs/steward/UX-ASSESSMENT.md`, `docs/steward/DATA-ASSESSMENT.md`).
 > **SDK:** consumes `@openwop/openwop` `2.0.0` (major 2) only — discovery is read at major 2 through `client/capabilitiesV2Adapter.ts` and the debug bundle through its host-extension twin (ADR 0730) — and `@openwop/openwop-conformance` for the black-box suite.
 > **License:** [Apache-2.0](./LICENSE).
 >
@@ -311,16 +311,93 @@ auto-mapped to host roles.
 
 **Deployment impact:** a SAML-only deployment with no member rows now answers
 `403 forbidden_scope` on every admin route (`/users/users/*`, members, roles,
-governance) until the **first admin is seated**. Seat them once, with the
-wildcard operator key — `OPENWOP_API_KEYS=<key>:*` (the `:*` suffix must be
-written explicitly; a bare key is scoped to `default`) — against
-`POST /host/openwop-app/orgs/:orgId/members` with `roles: ["admin"]` (or
-`owner`) and `subject` = the SAML user's `user:<userId>`. (The wildcard key is
-exempt from ADR 1123's refusal of a typed `user:` subject; nobody else is.) That admin then seats
+governance) until the **first owner is seated**. The person signs in through SAML once; then
+the operator seats them with the wildcard operator key — `OPENWOP_API_KEYS=<key>:*`
+(the `:*` suffix must be written explicitly; a bare key is scoped to `default`) —
+or as a superadmin whose own tenant is in `OPENWOP_SUPERADMIN_TENANTS`:
+
+```bash
+curl -X POST https://<your-host>/api/host/openwop-app/sso-tenant/owners \
+  -H 'Authorization: Bearer <operator key>' -H 'content-type: application/json' \
+  -d '{"nameId":"<the NameID your provider sends>"}'
+```
+
+This also works when the organization already exists and nobody owns it.
+
+A visitor can never become the first owner: opening the app writes no role, and
+creating the first organization in this tenant is refused.
+
+**If `OPENWOP_SAML_TENANT` is not set, or is blank, SAML users share `default`.** Up to version 0.26.1 each of
+them had owner rights on workspace-wide features there (entities, environments, and any API key they
+made) without holding a role. They now have only the roles they are given. The server logs
+`saml_tenant_has_no_owner` at start until an owner is seated. A `user:` or `anon:` value
+for `OPENWOP_SAML_TENANT` stops the server from starting, because everyone in it would be its owner.
+
+**Review existing owners after upgrading.** Up to version 0.26.1 the workspace list wrote
+an `owner` membership in this tenant for **every SAML user who opened the app**. Those
+rows are kept, because a real owner looks the same. List them with
+`GET /host/openwop-app/sso-tenant/owners` (read-only; `looksAutomatic: true`
+marks a row that matches the automatic shape, which is a hint, not proof), then
+remove or change the ones you did not intend in **Access → Members**.
+
+**Remove every row of that person, not only the first.** An owner role in any
+organization of this tenant is an owner role in all of it, and someone who was made an
+owner could also create an organization, which gave them another row. The list has one
+entry per role: `orgId` says which organization it is in (`orgId` equal to `tenantId`
+is the tenant itself), and `viaGroupId` means it comes from a group, so take them out of
+that group.
+
+**In an organization they created, seat an owner first.** They are its only owner, so
+nobody else can manage it and their row cannot be removed (`409 last_owner`). Send the
+same `POST` with the organization's `orgId` from the list:
+
+```bash
+curl -X POST https://<your-host>/api/host/openwop-app/sso-tenant/owners \
+  -H 'Authorization: Bearer <operator key>' -H 'content-type: application/json' \
+  -d '{"nameId":"<the NameID of the owner you chose>","orgId":"<orgId>"}'
+```
+
+This makes them an owner of the tenant itself too, not only of that organization, so choose
+someone who may manage all of it. That person can then remove the row in that organization. The same holds for the tenant
+itself: seat an owner there before you remove the last one. They have lost owner rights when the list no longer shows their `subject`.
+(If `OPENWOP_SAML_TENANT` is a `ws:` workspace, an owner of one organization owns only
+that organization.)
+
+The owner then seats
 everyone else from **Access → Members**, or through an ADR 0006 host group.
+Webhooks, trigger subscriptions and A2A push addresses in the SAML tenant also need
+an admin (ADR 0755, changed 2026-12): with nobody seated they are refused to every
+SAML user, and the refusal points here. An operator key keeps working.
 `requireMfa` on the SAML tenant is now enforced on SAML sessions too (the
 `/users/me/security` enrollment read and the workspace switch stay exempt so
 a refused session can still enroll).
+
+### A workspace's own sign-on (ADR-1345)
+
+A shared workspace can add its own SAML provider beside the host-wide one above. It
+is off until you turn on the `workspace-sso` switch, it needs
+`OPENWOP_PUBLIC_BASE_URL`, and it has no screen yet: an owner sets it up through
+`/host/openwop-app/workspace-sso` (see the "Workspace sign-on" row in
+[`FEATURES.md`](FEATURES.md)).
+
+**To end it,** an owner or admin who signs in directly:
+
+1. Turns it off with `POST …/workspace-sso/status` and `{"status":"off"}`, or deletes it
+   with `DELETE …/workspace-sso`. Everyone who came through it is signed out on their
+   next request.
+2. Reviews what those people leave behind. They could never create API keys, webhooks,
+   triggers or shop agent clients, approve or link outside message senders, add relay
+   routing rules, or invite anyone, but some narrower things keep working.
+   The answer to step 1 has a `review` list with links:
+   - **Members** (`/orgs`): remove people who should no longer be listed, and check roles
+     and pending invitations.
+   - **Webhooks** (`/operations/webhooks`).
+   - **Shared links** (`/sharing`): revoke the ones you do not want to keep.
+   - **Message senders** (`/access/channels`, when Channels into chat is on): the people
+     approved to write in. Senders approved for a whole relay channel have no screen; list
+     and remove them with `GET` and `DELETE /host/openwop-app/messaging/allowlist`.
+   - If you use them: outside collaborators (`/collab`), dealer portal links (`/dealers`),
+     chat widgets (`/widgets`) and app connections (`/connections`).
 
 ### SCIM 2.0 provisioning (joiner / mover / leaver)
 
@@ -386,7 +463,7 @@ Outlook drafts, OneDrive — is the separate Connections flow below.)
    > add that **exact** origin (`https://<project>.firebaseapp.com`) to
    > `frame-src`, never a wildcard. If it is your own custom domain served by
    > the same Hosting site (recommended, see DEPLOY.md), `'self'` already covers
-   > it. `npm run build` runs `scripts/check-auth-frame-src.mjs`, which fails on
+   > it. `npm run build` runs `frontend/react/scripts/check-auth-frame-src.mjs`, which fails on
    > a missing exact origin or on a Firebase wildcard.
 2. **Entra admin center** ([entra.microsoft.com](https://entra.microsoft.com) →
    *App registrations → New registration*): name it, pick the supported account

@@ -8,7 +8,8 @@
  *   - each step's state is in the link's name as words, never colour alone.
  *
  * Sabotage: rendering the rail as `role="tablist"` reds the first case; marking
- * every link current reds the third; dropping the state label reds the fourth.
+ * every link current reds the third; dropping the state label reds the fourth;
+ * giving two states the same glyph reds the fifth.
  */
 import { describe, it, expect, afterEach } from 'vitest';
 import { render, screen, cleanup, within } from '@testing-library/react';
@@ -54,5 +55,15 @@ describe('StepRail', () => {
     expect(screen.getByRole('link', { name: /Brief.*Done/ })).toBeTruthy();
     expect(screen.getByRole('link', { name: /Plan.*Needs you/ })).toBeTruthy();
     expect(screen.getByRole('link', { name: /Create.*Unknown/ })).toBeTruthy();
+  });
+
+  it('gives each of the five states its own glyph, and says its words even on the current step', () => {
+    const states = ['not-started', 'in-progress', 'needs-you', 'done', 'unknown'] as const;
+    render(<MemoryRouter><StepRail label="Campaign steps" currentId="needs-you"
+      items={states.map((s) => ({ id: s, label: s, to: `/c/${s}`, state: s, stateLabel: `words ${s}` }))} /></MemoryRouter>);
+    const links = screen.getAllByRole('link');
+    expect(links.map((a) => a.getAttribute('data-state'))).toEqual([...states]);
+    expect(new Set(links.map((a) => a.querySelector('.step-rail__state svg')?.innerHTML)).size).toBe(5);
+    expect(links.map((a) => a.querySelector('.step-rail__state')?.textContent)).toEqual(states.map((s) => `words ${s}`));
   });
 });

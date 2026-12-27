@@ -78,7 +78,7 @@ function fromServiceError(e: unknown): { content: string; isError: true } {
 
 export function registerPromotionsAgentTools(): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: PROMOTIONS_LIST_TOOL_ID,
@@ -104,7 +104,7 @@ export function registerPromotionsAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: PROMOTIONS_APPLY_PREVIEW_TOOL_ID,
@@ -153,7 +153,7 @@ export function registerPromotionsAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: PROMOTIONS_DRAFT_TOOL_ID,

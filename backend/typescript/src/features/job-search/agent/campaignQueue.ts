@@ -62,7 +62,7 @@ export const campaignQueue = new DurableCollection<CampaignQueueRow>(
   (r) => r.tenantId,
 );
 declareCollection('job-search:campaign-queue', { // ADR 1169 P2
-  owner: 'job-search', description: 'Which person queued a kanban card for an auto-apply campaign run', tenantKey: 'indexed', pii: ['subjectId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it' },
+  owner: 'job-search', description: 'Which person queued a kanban card for an auto-apply campaign run', tenantKey: 'indexed', pii: ['subjectId'], erasure: 'eraser', eraser: 'eraseSubjectCampaignQueue', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it' },
 });
 
 /** Record who queued a card. Insert-if-absent: a row is never rewritten, so a

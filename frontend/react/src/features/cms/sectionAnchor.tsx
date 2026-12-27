@@ -10,19 +10,22 @@
  */
 import { cloneElement, createContext, useContext } from 'react';
 import { sectionAnchorId } from '../../lib/sectionAnchorId.js';
+import { deviceAttrs } from './sectionDevices.js';
 
-type AnchorAttrs = { 'data-owx-section'?: string };
-const attrsFor = (anchor: string | null): AnchorAttrs => (anchor ? { 'data-owx-section': anchor } : {});
+/** The section's id, plus (PAG-04, ADR 1287) its settings per kind of screen as
+ *  `data-owp-*` attributes, which the shared device CSS applies. */
+type AnchorAttrs = { 'data-owx-section'?: string } & Record<string, string>;
+const attrsFor = (anchor: string | null, devices: Record<string, string>): AnchorAttrs => ({ ...(anchor ? { 'data-owx-section': anchor } : {}), ...devices });
 
-const SectionAnchorContext = createContext<string | null>(null);
+const SectionAnchorContext = createContext<AnchorAttrs>({});
 
-/** The attribute for the root of a section drawn by its own component. */
+/** The attributes for the root of a section drawn by its own component. */
 export function useSectionAnchor(): AnchorAttrs {
-  return attrsFor(useContext(SectionAnchorContext));
+  return useContext(SectionAnchorContext);
 }
 
-export function SectionAnchor({ sectionId, root }: { sectionId: string; root: JSX.Element }): JSX.Element {
-  const anchor = sectionAnchorId(sectionId);
-  if (typeof root.type === 'string') return cloneElement(root, attrsFor(anchor));
-  return <SectionAnchorContext.Provider value={anchor}>{root}</SectionAnchorContext.Provider>;
+export function SectionAnchor({ sectionId, root, responsive }: { sectionId: string; root: JSX.Element; responsive?: unknown }): JSX.Element {
+  const attrs = attrsFor(sectionAnchorId(sectionId), deviceAttrs(responsive));
+  if (typeof root.type === 'string') return cloneElement(root, attrs);
+  return <SectionAnchorContext.Provider value={attrs}>{root}</SectionAnchorContext.Provider>;
 }

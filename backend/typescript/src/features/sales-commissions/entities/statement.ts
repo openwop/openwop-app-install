@@ -91,7 +91,7 @@ export interface CommissionStatement {
 const PERIOD_RE = /^\d{4}-(Q[1-4]|(0[1-9]|1[0-2]))$/;
 const statements = new DurableCollection<CommissionStatement>('commissions:commission-statement', (s) => s.statementId, validateCommissionStatement, (s) => s.tenantId);
 declareCollection('commissions:commission-statement', { // ADR 1169 P2
-  owner: 'sales-commissions', description: 'One rep\'s commission statement for a plan and period: per-deal lines, totals, excluded deals, attainment, status, and who submitted, approved and paid it; the id embeds the rep', tenantKey: 'indexed', pii: ['statementId', 'subjectId', 'approvedBy', 'paidBy', 'submittedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'approved and paid statements are payout records kept for audit; drafts are deleted with their plan; erasure anonymizes and re-keys in place' },
+  owner: 'sales-commissions', description: 'One rep\'s commission statement for a plan and period: per-deal lines, totals, excluded deals, attainment, status, and who submitted, approved and paid it; the id embeds the rep', tenantKey: 'indexed', pii: ['statementId', 'subjectId', 'approvedBy', 'paidBy', 'submittedBy'], erasure: 'eraser', eraser: 'eraseSalesCommissionsSubject', retention: { kind: 'permanent', reason: 'approved and paid statements are payout records kept for audit; drafts are deleted with their plan; erasure anonymizes and re-keys in place' },
   references: [{ field: 'planId', target: 'commissions:commission-plan', onDelete: 'cascade' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }, { field: 'lines', target: 'crm:deal', onDelete: 'keep' }],
 });
 
@@ -132,7 +132,7 @@ export function effectiveRate(rule: CommissionRule, attainmentPct: number | unde
   return qualifying.length > 0 ? qualifying[0].rate : rule.rate;
 }
 
-export { sameSubject } from './subject.js';
+export { isPayee, sameSubject } from './subject.js';
 export { releaseStatementClaims } from './dealClaims.js';
 
 /** ADR 1169 RI-12 — a claim younger than this is never treated as orphaned: its statement

@@ -57,7 +57,7 @@ export function registerCommissionAgentTools(): void {
   const orgProp = { orgId: { type: 'string', description: 'Organization id — only needed when the workspace has more than one organization.' } };
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: COMMISSIONS_LIST_PLANS_TOOL_ID,
@@ -73,7 +73,7 @@ export function registerCommissionAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: COMMISSIONS_LIST_STATEMENTS_TOOL_ID,

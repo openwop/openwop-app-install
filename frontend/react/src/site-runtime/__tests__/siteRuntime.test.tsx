@@ -43,7 +43,10 @@ import { __resetVisitorConsentForTests, recordChoice } from '../../features/site
 import { __resetVisitorSignalForTests } from '../../features/site/visitorSignal.js';
 import { setVisitorApiBase } from '../../features/site/visitorApi.js';
 import { pageSlugOf, readTarget, startSiteRuntime } from '../main.js';
+import { __resetPageTestForTests } from '../pageTest.js';
 import { catalogLocale, mountBanner, shadowCss } from '../mountBanner.js';
+import { interactionMeter } from '../../platform/measureWebVitals.js';
+import { isSweptOnSignOut } from '../../platform/storage.js';
 
 // The build inlines runtime.css's `@import`s; vitest returns '' for a CSS
 // `?inline` import, so hand mountBanner the same inlined text.
@@ -173,6 +176,28 @@ describe('ADR 1015 — measuring', () => {
     }
   });
 
+  // ADR 1351 (PAG-10) — the server rendered each token's default in a span; the
+  // runtime fills it from this visit's link, as text, before any consent decision.
+  it('fills dynamic-text spans from the link, as text, and leaves unsafe values at the default', async () => {
+    stubFetch(site('opt-in'));
+    document.body.innerHTML = '<h1><span data-owp-dt="utm_term">Running shoes</span> sale</h1><p><span data-owp-dt="utm_source">our store</span></p><p><span data-owp-dt="utm_content">Shop</span></p><div data-owp-dt="utm_term">not a span</div>';
+    window.history.replaceState(null, '', `/?utm_term=Trail+%26+road&utm_source=evil.example&utm_content=${encodeURIComponent('<b>x</b>')}`);
+    const stop = await startSiteRuntime({ orgId: ORG, privacyHref: null }, { mountBanner: noBanner });
+    try {
+      // The fill module loads lazily (site runtime eager budget), so wait for it.
+      await waitFor(() => expect(document.querySelector('h1')!.innerHTML).toBe('<span data-owp-dt="utm_term">Trail &amp; road</span> sale'));
+      expect(document.querySelector('[data-owp-dt="utm_source"]')!.textContent).toBe('our store');
+      expect(document.querySelector('[data-owp-dt="utm_content"]')!.textContent).toBe('Shop');
+      expect(document.querySelector('b')).toBeNull();
+      expect(document.querySelector('div[data-owp-dt]')!.textContent).toBe('not a span'); // only the spans the server rendered
+      expect(analyticsCalls()).toEqual([]); // opt-in, no choice: filling sent nothing
+    } finally {
+      stop();
+      document.body.innerHTML = '';
+      window.history.replaceState(null, '', '/');
+    }
+  });
+
   it('opt-in with no choice: nothing is measured until Accept, then it starts at once', async () => {
     stubFetch(site('opt-in'));
     const stop = await startSiteRuntime({ orgId: ORG, privacyHref: null }, { mountBanner: noBanner });
@@ -185,6 +210,53 @@ describe('ADR 1015 — measuring', () => {
     } finally { stop(); }
   });
 
+  // ADR 1362 D6 — the cookie is written only after a yes and only while a test runs.
+  it('page test: keeps the key in a cookie after a yes, reports the arm, and a refusal removes the cookie', async () => {
+    const written: string[] = [];
+    let jar = '';
+    vi.spyOn(document, 'cookie', 'get').mockImplementation(() => jar);
+    vi.spyOn(document, 'cookie', 'set').mockImplementation((v: string) => { written.push(v); jar = /Max-Age=0/.test(v) ? '' : v.split(';')[0]!; });
+    __resetPageTestForTests();
+    document.body.innerHTML = '<section data-owp-section="hero"><p><a href="#x" id="go">Go</a></p></section>';
+    stubFetch(site('opt-in'));
+    const stop = await startSiteRuntime({ orgId: ORG, privacyHref: null, ab: '{"experimentId":"pexp:1","variant":"b"}' }, { mountBanner: noBanner });
+    try {
+      await drain();
+      expect(jar).toBe('');
+      await act(async () => { await recordChoice(ORG, true); });
+      const key = localStorage.getItem(`owp:vk:${ORG}`)!;
+      await waitFor(() => expect(jar).toBe(`owp_vk=${encodeURIComponent(`${key}|tok-1`)}`));
+      expect(written.at(-1)).toMatch(/; Secure; SameSite=Lax$/);
+      fireEvent.click(document.getElementById('go')!);
+      fireEvent.click(document.getElementById('go')!);
+      const sent = analyticsCalls().filter((c) => c.url.endsWith('/collect')).map((c) => JSON.parse(String(c.init?.body)) as { type: string; experiment?: unknown });
+      expect(sent.map((b) => b.type)).toEqual(['pageview', 'event']);
+      for (const b of sent) expect(b.experiment).toEqual({ id: 'pexp:1', variant: 'b' });
+      await act(async () => { await recordChoice(ORG, false); });
+      await waitFor(() => expect(jar).toBe(''));
+    } finally { stop(); vi.restoreAllMocks(); }
+  });
+
+  // ADR 1289 D9 — the click code stays out of the eager entry; it still keeps a click
+  // under an advertising yes and deletes it at once on a withdrawal.
+  it('keeps the ad click only under an advertising yes, and a withdrawal deletes it', async () => {
+    expect([...eagerGraph(resolve(SRC, 'site-runtime/main.ts')).files].some((f) => f.endsWith('/adClick.ts')), 'adClick is a lazy chunk').toBe(false);
+    // A site visitor's click, not the signed-in person's: registered, and kept on sign-out on purpose.
+    expect(isSweptOnSignOut(`owp:adclick:${ORG}`, 'local')).toBe(false);
+    stubFetch((url, init) => (url.endsWith('/posture') ? { status: 200, body: { regime: 'opt-in', choices: ['advertising'] } } : site('opt-in')(url, init)));
+    window.history.replaceState(null, '', '/?gclid=Cj0-rt');
+    const stop = await startSiteRuntime({ orgId: ORG, privacyHref: null }, { mountBanner: noBanner });
+    try {
+      await drain();
+      expect(localStorage.getItem(`owp:adclick:${ORG}`), 'nothing before a yes').toBeNull();
+      await act(async () => { await recordChoice(ORG, false, { advertising: true }); });
+      await waitFor(() => expect(JSON.parse(localStorage.getItem(`owp:adclick:${ORG}`) ?? '{}')).toMatchObject({ gclid: 'Cj0-rt' }));
+      window.history.replaceState(null, '', '/');
+      await act(async () => { await recordChoice(ORG, false, { advertising: false }); });
+      await waitFor(() => expect(localStorage.getItem(`owp:adclick:${ORG}`)).toBeNull());
+    } finally { stop(); window.history.replaceState(null, '', '/'); }
+  });
+
   it('a stored refusal sends no analytics call at all', async () => {
     stubFetch(site('opt-out'));
     localStorage.setItem('owp:consent', JSON.stringify({ [ORG]: { analytics: false, at: '2026-10-31T00:00:00.000Z' } }));
@@ -194,16 +266,86 @@ describe('ADR 1015 — measuring', () => {
     } finally { stop(); }
   });
 
+  // ADR 1279 (BEH-09) — the server names the page version it rendered in the head; the
+  // runtime's heat batches carry it, so the map is drawn on that layout.
+  it('heat batches carry the page version the prerendered head names', async () => {
+    stubFetch((url, init) => (url.endsWith('/capture-config') ? { status: 200, body: { heatmaps: true } } : site('opt-out')(url, init)));
+    window.history.replaceState(null, '', '/pricing');
+    const meta = document.createElement('meta');
+    meta.setAttribute('name', 'owp-layout-version');
+    meta.setAttribute('content', '5');
+    document.head.appendChild(meta);
+    document.body.innerHTML = '<main><section data-owx-section="sec:hero1"><button id="cta-buy" type="button">Buy</button></section></main>';
+    try {
+      const stop = await startSiteRuntime({ orgId: ORG, privacyHref: null }, { mountBanner: noBanner });
+      await drain(); await drain();
+      document.getElementById('cta-buy')!.click();
+      stop();
+      await drain();
+      const heat = analyticsCalls().filter((c) => c.url.endsWith('/heat'));
+      expect(heat.length).toBeGreaterThanOrEqual(1);
+      for (const h of heat) expect(JSON.parse(String(h.init!.body))).toMatchObject({ page: 'pricing', version: 5 });
+    } finally {
+      meta.remove();
+      window.history.replaceState(null, '', '/');
+    }
+  });
+
+  // ADR 1349 — on the pages host the page lives under `/<orgId>`: the pageview
+  // reports the site's own path and heat maps still name the page.
+  it('on the pages host, strips the workspace prefix before naming the page', async () => {
+    stubFetch((url, init) => (url.endsWith('/capture-config') ? { status: 200, body: { heatmaps: true } } : site('opt-out')(url, init)));
+    window.history.replaceState(null, '', '/org:x/p/offer');
+    document.body.innerHTML = '<main><section data-owx-section="sec:hero1"><button id="cta-buy" type="button">Buy</button></section></main>';
+    try {
+      const stop = await startSiteRuntime({ orgId: ORG, privacyHref: null, pathBase: '/org:x' }, { mountBanner: noBanner });
+      await drain(); await drain();
+      document.getElementById('cta-buy')!.click();
+      stop();
+      await drain();
+      const pv = analyticsCalls().filter((c) => c.url.endsWith('/collect'));
+      expect(JSON.parse(String(pv[0]!.init!.body))).toMatchObject({ type: 'pageview', path: '/p/offer' });
+      const heat = analyticsCalls().filter((c) => c.url.endsWith('/heat'));
+      expect(heat.length).toBeGreaterThanOrEqual(1);
+      for (const h of heat) expect(JSON.parse(String(h.init!.body))).toMatchObject({ page: 'offer' });
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
+    document.body.innerHTML = '<script type="module" data-owp-org="org-x" data-owp-base="/org:x"></script>';
+    expect(readTarget()).toEqual({ orgId: 'org-x', privacyHref: null, pathBase: '/org:x' });
+    document.body.innerHTML = '<script type="module" data-owp-org="org-x" data-owp-base="//evil.test"></script>';
+    expect(readTarget()).toEqual({ orgId: 'org-x', privacyHref: null });
+  });
+
   it('maps custom-domain paths to page slugs and reads its own tag', () => {
     expect(pageSlugOf('/')).toBe('home');
     expect(pageSlugOf('/p/about%20us')).toBe('about us');
     expect(pageSlugOf('/blog/launch')).toBe('launch');
     expect(pageSlugOf('/pricing')).toBe('pricing');
+    // BEH-01 (ADR 1288) — the blog index lands on the key the app's own blog uses.
+    expect(pageSlugOf('/blog')).toBe('/blog');
+    expect(pageSlugOf('/blog/')).toBe('/blog');
     expect(pageSlugOf('/pod/show')).toBeNull();
     document.body.innerHTML = '<script type="module" data-owp-org="org-x" data-owp-privacy="/p/privacy"></script>';
     expect(readTarget()).toEqual({ orgId: 'org-x', privacyHref: '/p/privacy' });
     document.body.innerHTML = '<script type="module" data-owp-org="org-x" data-owp-privacy="//evil.test/x"></script>';
     expect(readTarget()).toEqual({ orgId: 'org-x', privacyHref: null });
+  });
+});
+
+describe('ADR 1370 D4 — INP', () => {
+  it('is the slowest interaction, counts one interaction once, and leaves out one in fifty', () => {
+    const quiet = interactionMeter();
+    quiet.add([{ duration: 900 }, { interactionId: 0, duration: 900 }]);
+    expect(quiet.inp(), 'no interaction, no INP').toBeNull();
+    const meter = interactionMeter();
+    meter.add([{ interactionId: 1, duration: 48 }, { interactionId: 1, duration: 320 }, { interactionId: 2, duration: 104 }]);
+    expect(meter.inp()).toBe(320);
+    expect(meter.inp(49)).toBe(320);
+    expect(meter.inp(50)).toBe(104);
+    const busy = interactionMeter();
+    busy.add(Array.from({ length: 100 }, (_, i) => ({ interactionId: i + 1, duration: (i + 1) * 10 })));
+    expect(busy.inp()).toBe(980);
   });
 });
 

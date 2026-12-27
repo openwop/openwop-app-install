@@ -8,7 +8,7 @@ import { authedHeaders, config, fetchOpts } from '../../client/config.js';
 
 export const BUYER_STAGES = ['unaware', 'problem_aware', 'solution_aware', 'product_aware'] as const;
 export type BuyerStage = (typeof BUYER_STAGES)[number];
-export const CAMPAIGN_CHANNELS = ['landing_page', 'ad_variants', 'email_sequence', 'creative_briefs', 'social_posts'] as const;
+export const CAMPAIGN_CHANNELS = ['landing_page', 'ad_variants', 'email_sequence', 'creative_briefs', 'social_posts', 'sms'] as const;
 export type CampaignChannel = (typeof CAMPAIGN_CHANNELS)[number];
 
 export interface Persona {
@@ -30,7 +30,13 @@ export interface BriefUtm { source?: string; medium?: string; campaign?: string;
 export interface MessagingKernel {
   headline: string; supportingStatement: string; proofPoints: string[]; primaryCta: string; secondaryCta: string;
   tone: string; channelTones: Record<string, string>; sourceDocIds: string[]; generatedAt: string;
+  /** CMP-06 (ADR 1274) — the objections every channel answers the same way. */
+  objections?: Array<{ objection: string; response: string }>;
+  /** CMP-06 — who last wrote the core by hand; absent for generated output. */
+  editedBy?: string;
 }
+/** CMP-06 — what a person writes when editing the core (the host sets the rest). */
+export type KernelEdit = Pick<MessagingKernel, 'headline' | 'supportingStatement' | 'proofPoints' | 'primaryCta' | 'secondaryCta' | 'tone' | 'objections'>;
 export type GroundingPolicy = 'off' | 'best-effort' | 'strict';
 
 /** CMP-05 (ADR 1273) — what the campaign offers. Money is minor units of `price.currency`. */
@@ -148,6 +154,15 @@ export async function createBrief(input: BriefInput): Promise<CampaignBrief> {
 export async function updateBrief(id: string, patch: BriefInput): Promise<CampaignBrief> {
   return (await asJson<{ brief: CampaignBrief }>(await fetch(`${base}/briefs/${encodeURIComponent(id)}`, fetchOpts({ method: 'PATCH', headers: jsonHeaders(), body: JSON.stringify(patch) })), 'updateBrief')).brief;
 }
+/** CMP-06 — the brief or its core changed since the edit began (a 409). */
+export class KernelConflictError extends Error {}
+/** CMP-06 (ADR 1274 D2) — write the core message by hand. Holds only while the brief is
+ *  still `expectedVersion` and its core still the one edited (`expectedKernelAt`). */
+export async function putKernel(id: string, body: { kernel: KernelEdit; expectedVersion: number; expectedKernelAt: string | null }): Promise<CampaignBrief> {
+  const res = await fetch(`${base}/briefs/${encodeURIComponent(id)}/kernel`, fetchOpts({ method: 'PUT', headers: jsonHeaders(), body: JSON.stringify(body) }));
+  if (res.status === 409) throw new KernelConflictError('conflict');
+  return (await asJson<{ brief: CampaignBrief }>(res, 'putKernel')).brief;
+}
 /** ADR 1246 D7 — autosave: write the editor's working copy beside the brief.
  *  The brief itself (content, status, version, kernel) is never changed by this. */
 export async function saveBriefDraft(id: string, fields: BriefInput): Promise<CampaignBrief> {
@@ -188,11 +203,13 @@ export async function listBrands(orgId?: string): Promise<BrandRef[]> {
  *  handoff chip need: which campaign (if any) was finalized from a brief. The
  *  per-feature-read precedent (listOrgs/listBrands above), never an import from
  *  the orchestration feature. */
-export async function findCampaignForBrief(orgId: string, briefId: string): Promise<{ id: string; name: string } | null> {
-  const res = await asJson<{ campaigns: Array<{ id: string; name: string; briefId: string }> }>(
+/** The campaign a brief is linked to. Since ADR 0941 every brief gets a DRAFT
+ *  campaign at ignition, so `finalized` is what says whether it was finalized. */
+export async function findCampaignForBrief(orgId: string, briefId: string): Promise<{ id: string; name: string; finalized: boolean } | null> {
+  const res = await asJson<{ campaigns: Array<{ id: string; name: string; briefId: string; finalizedAt?: string }> }>(
     await fetch(`${config.baseUrl}/host/openwop-app/campaign-orchestration/campaigns?orgId=${encodeURIComponent(orgId)}`, fetchOpts({ headers: authedHeaders() })), 'findCampaignForBrief');
   const hit = res.campaigns.find((c) => c.briefId === briefId);
-  return hit ? { id: hit.id, name: hit.name } : null;
+  return hit ? { id: hit.id, name: hit.name, finalized: typeof hit.finalizedAt === 'string' && hit.finalizedAt.length > 0 } : null;
 }
 
 /** The Brief Strategist agent id the chat deep-link scopes to (ADR 0058). */
@@ -218,7 +235,7 @@ export interface AdAngle {
   createdBy: string; createdAt: string;
 }
 
-export const HOOK_STATUSES = ['candidate', 'tested', 'retired'] as const;
+export const HOOK_STATUSES = ['candidate', 'tested', 'rejected', 'retired'] as const;
 export type HookStatus = (typeof HOOK_STATUSES)[number];
 
 export interface Hook {
@@ -226,6 +243,8 @@ export interface Hook {
   /** ADR 1270 — the brief whose copy bank wrote this line (a copy-bank line has no angle). */
   briefId?: string;
   status: HookStatus; metricRef?: string; createdBy: string; createdAt: string; updatedAt: string;
+  /** ADR-1347 — set while the line is `rejected`: why, and the reviewer's note. */
+  verdict?: { reasonCode: string; note?: string; decidedAt: string };
 }
 
 export const TARGETING_PLATFORMS = ['meta', 'google', 'linkedin', 'tiktok'] as const;
@@ -299,7 +318,7 @@ export async function startCopyBank(briefId: string, counts: CopyBankCounts): Pr
 // ── ADR 1272 — start a brief from a web page or a document ─────────────────
 export interface SeedPersonaProposal { name: string; role: string; buyerStage: string; painPoints: string[]; objections: string[]; sourceDocIds: string[] }
 export interface BriefSeedsProposals { personas: SeedPersonaProposal[]; productSummary: string; competitors: string[]; sources: Array<{ documentId: string; title: string }> }
-export interface BriefSeedsLastRun { runId: string; status: string; createdAt: string; proposals?: BriefSeedsProposals; error?: { code: string; message: string } }
+export interface BriefSeedsLastRun { runId: string; status: string; createdAt: string; proposals?: BriefSeedsProposals; error?: { code: string; message: string; provider?: string } }
 export interface BriefSeedsState { lastRun: BriefSeedsLastRun | null; version: number }
 export type BriefSeedsSource = { url: string; title?: string } | { contentBase64: string; contentType: string; title: string };
 export interface BriefSeedsChoice { runId: string; version: number; personas: number[]; productSummary: boolean; competitors: number[] }

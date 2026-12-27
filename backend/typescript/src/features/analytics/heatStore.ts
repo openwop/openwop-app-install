@@ -20,6 +20,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { HEAT_SOURCES, type HeatSource } from './heatSource.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { registerKvAgeOut } from '../../host/kvAgeOut.js';
@@ -48,6 +49,14 @@ export interface HeatRow {
   pageKey: string;
   /** Server-derived experiment arm (`experimentId/variant`), or `''` for none. */
   arm: string;
+  /** BEH-01 (ADR 1288) — where the visits came from, one word of `HEAT_SOURCES`,
+   *  classified on the server, or `''` for a batch that said nothing. Absent on rows
+   *  written before 2026-12-21. Both count in "every source" only. */
+  source?: HeatSource | '';
+  /** ADR 1279 (BEH-09) — the page version whose layout these visits saw, kept only
+   *  when the page had stored it. Absent: no version reported, an unknown one, or a
+   *  row written before 2026-12-21. */
+  version?: number;
   device: DeviceClass;
   /** UTC day `YYYY-MM-DD`. */
   day: string;
@@ -71,7 +80,7 @@ export interface HeatRow {
   updatedAt: string;
 }
 export const HEAT_ROW_FIELDS: readonly (keyof HeatRow)[] = [
-  'tenantId', 'orgId', 'pageKey', 'arm', 'device', 'day', 'dayStart', 'views', 'clicks', 'named', 'scroll', 'fold', 'attention', 'bots', 'updatedAt',
+  'tenantId', 'orgId', 'pageKey', 'arm', 'version', 'source', 'device', 'day', 'dayStart', 'views', 'clicks', 'named', 'scroll', 'fold', 'attention', 'bots', 'updatedAt',
 ];
 
 /** The org's page index, for the page picker and the page cap. */
@@ -88,8 +97,12 @@ const livePages = (items: readonly HeatPage[], nowIso: string): HeatPage[] => {
 const pageHash = (pageKey: string): string => createHash('sha256').update(pageKey).digest('hex').slice(0, 24);
 // Keyed tenant → org → page first, so a page's whole history is one prefix read
 // (no tenant secondary index needed; the prefix IS the tenant slice).
-const rowId = (r: Pick<HeatRow, 'tenantId' | 'orgId' | 'pageKey' | 'day' | 'device' | 'arm'>): string =>
-  `${r.tenantId}:${r.orgId}:${pageHash(r.pageKey)}:${r.day}:${r.device}:${r.arm ? createHash('sha256').update(r.arm).digest('hex').slice(0, 16) : '-'}`;
+// ADR 1279 — a version is one more key segment, added only when present, so every
+// row written before it keeps its id (and stays under the same page prefix).
+// BEH-01 (ADR 1288) — a source is appended after it, only when there is one, so a row
+// written before sources keeps its id and later batches without one still land on it.
+const rowId = (r: Pick<HeatRow, 'tenantId' | 'orgId' | 'pageKey' | 'day' | 'device' | 'arm' | 'version' | 'source'>): string =>
+  `${r.tenantId}:${r.orgId}:${pageHash(r.pageKey)}:${r.day}:${r.device}:${r.arm ? createHash('sha256').update(r.arm).digest('hex').slice(0, 16) : '-'}${r.version !== undefined ? `:v${r.version}` : ''}${r.source ? `:${r.source}` : ''}`;
 const pageId = (p: Pick<HeatPage, 'tenantId' | 'orgId' | 'pageKey'>): string => `${p.tenantId}:${p.orgId}:${pageHash(p.pageKey)}`;
 
 // `tenantOf` makes both stores reachable by ADR 0284 tenant teardown (the census in
@@ -183,6 +196,9 @@ function apply(row: HeatRow, events: readonly HeatEvent[]): HeatRow {
 
 export interface HeatRecordInput {
   tenantId: string; orgId: string; pageKey: string; arm: string; device: DeviceClass; now: Date;
+  source?: HeatSource | undefined;
+  /** ADR 1279 — only a version the page has stored (the route checks). */
+  version?: number;
 }
 
 const dayOf = (d: Date): string => d.toISOString().slice(0, 10);
@@ -233,7 +249,7 @@ async function admitPage(tenantId: string, orgId: string, pageKey: string, nowIs
 function emptyRow(input: HeatRecordInput): HeatRow {
   const day = dayOf(input.now);
   return {
-    tenantId: input.tenantId, orgId: input.orgId, pageKey: input.pageKey, arm: input.arm, device: input.device,
+    tenantId: input.tenantId, orgId: input.orgId, pageKey: input.pageKey, arm: input.arm, ...(input.version !== undefined ? { version: input.version } : {}), source: input.source ?? '', device: input.device,
     day, dayStart: `${day}T00:00:00.000Z`, views: 0, clicks: {}, named: {}, scroll: new Array<number>(SCROLL_BUCKETS).fill(0), fold: { sum: 0, views: 0, past: 0 }, attention: {}, bots: 0,
     updatedAt: input.now.toISOString(),
   };
@@ -319,6 +335,15 @@ export interface HeatmapView {
   foldByDevice?: Array<FoldView & { device: DeviceClass }>;
   attention: Array<{ section: string; avgMs: number; views: number }>;
   arms: Array<{ arm: string; views: number; suppressed: boolean }>;
+  /** BEH-01 — the sources seen in the window (with the arm, device and version
+   *  filters applied), each with its views; a source under MIN_ARM_VIEWS is suppressed
+   *  like an arm. Page views recorded before sources existed are in no source. */
+  sources: Array<{ source: HeatSource; views: number; suppressed: boolean }>;
+  /** ADR 1279 — page views per page version in the window (device, arm and source
+   *  applied, version not), newest first. Views with no known version are not listed. */
+  versions: Array<{ version: number; views: number }>;
+  /** The version asked for, when one was. */
+  version?: number;
 }
 export interface FoldView { avg: number; views: number; past: number }
 
@@ -329,7 +354,7 @@ const foldView = (f: FoldTotals): FoldView => ({ avg: f.sum / f.views, views: f.
  *  An arm under MIN_ARM_VIEWS is reported as suppressed and its cells are NOT
  *  returned on their own (they stay inside the page-wide totals). */
 export async function readHeatmap(input: {
-  tenantId: string; orgId: string; pageKey: string; device: DeviceClass | 'all'; days: number; arm?: string; now?: Date;
+  tenantId: string; orgId: string; pageKey: string; device: DeviceClass | 'all'; days: number; arm?: string; source?: HeatSource; version?: number; now?: Date;
 }): Promise<HeatmapView> {
   const now = input.now ?? new Date();
   const since = new Date(now.getTime() - (input.days - 1) * 86_400_000).toISOString().slice(0, 10);
@@ -341,7 +366,22 @@ export async function readHeatmap(input: {
   const arms = [...armViews].map(([arm, views]) => ({ arm, views, suppressed: views < MIN_ARM_VIEWS })).sort((a, b) => a.arm.localeCompare(b.arm));
   const wantArm = input.arm || undefined; // '' is "no arm filter", the same as absent
   const armOk = wantArm === undefined || arms.some((a) => a.arm === wantArm && !a.suppressed);
-  const selected = wantArm === undefined ? all : (armOk ? all.filter((r) => r.arm === wantArm) : []);
+  const byArm = wantArm === undefined ? all : (armOk ? all.filter((r) => r.arm === wantArm) : []);
+  // Each facet list is counted with every OTHER filter applied, never its own, so the
+  // picker for one shows what choosing it would leave under the others.
+  // BEH-01 — the same rule for a source as for an arm: a source with too few views
+  // shows nothing on its own, so a filter can never single out a handful of visits.
+  const byVersion = input.version === undefined ? byArm : byArm.filter((r) => r.version === input.version);
+  const sourceViews = new Map<HeatSource, number>();
+  for (const r of byVersion) if (r.source) sourceViews.set(r.source, (sourceViews.get(r.source) ?? 0) + r.views);
+  const sources = HEAT_SOURCES.flatMap((source) => { const v = sourceViews.get(source); return v ? [{ source, views: v, suppressed: v < MIN_ARM_VIEWS }] : []; });
+  const sourceOk = input.source === undefined || sources.some((s) => s.source === input.source && !s.suppressed);
+  const bySource = input.source === undefined ? byArm : (sourceOk ? byArm.filter((r) => r.source === input.source) : []);
+  // ADR 1279 — the versions seen under the chosen arm and source; one asked for keeps only its rows.
+  const versionViews = new Map<number, number>();
+  for (const r of bySource) if (r.version !== undefined) versionViews.set(r.version, (versionViews.get(r.version) ?? 0) + r.views);
+  const versions = [...versionViews].map(([version, views]) => ({ version, views })).sort((a, b) => b.version - a.version);
+  const selected = input.version === undefined ? bySource : bySource.filter((r) => r.version === input.version);
   const clicks = new Map<string, number>();
   const named = new Map<string, number>();
   let totalClicks = 0;
@@ -388,6 +428,9 @@ export async function readHeatmap(input: {
       : {}),
     attention: [...attention].map(([section, a]) => ({ section, avgMs: a.views > 0 ? Math.round(a.ms / a.views) : 0, views: a.views })).sort((a, b) => b.avgMs - a.avgMs),
     arms,
+    sources,
+    versions,
+    ...(input.version !== undefined ? { version: input.version } : {}),
   };
 }
 

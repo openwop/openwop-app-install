@@ -38,7 +38,7 @@ export interface MemoryProposal {
 
 const store = new DurableCollection<MemoryProposal>('projects:memory-proposal', (r) => r.key, undefined, (r) => r.tenantId);
 declareCollection('projects:memory-proposal', { // ADR 1169 P2
-  owner: 'projects', description: 'A proposed project memory fact: text, the person whose turn proposed it, the proposing agent or run, status and the deciding user', tenantKey: 'indexed', pii: ['text', 'createdBy', 'decidedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest 50 decided proposals per project are kept, pending ones until decided; deleted with the project' }, references: [{ field: 'projectId', target: 'projects:project', onDelete: 'cascade' }],
+  owner: 'projects', description: 'A proposed project memory fact: text, the person whose turn proposed it, the proposing agent or run, status and the deciding user', tenantKey: 'indexed', pii: ['text', 'createdBy', 'decidedBy'], erasure: 'eraser', eraser: 'eraseMemoryProposals', retention: { kind: 'permanent', reason: 'the newest 50 decided proposals per project are kept, pending ones until decided; deleted with the project' }, references: [{ field: 'projectId', target: 'projects:project', onDelete: 'cascade' }],
 });
 const prefixOf = (tenantId: string, projectId: string): string => createHash('sha256').update(`${tenantId}\n${projectId}`).digest('hex').slice(0, 24);
 const bad = (message: string, field: string): OpenwopError => new OpenwopError('validation_error', message, 400, { field });

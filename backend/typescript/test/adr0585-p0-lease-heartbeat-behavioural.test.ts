@@ -3,7 +3,9 @@
  *
  * Tracker TST-BG3-6. Red when: `heartbeatDue` leaves the wait branch's race, the
  * loop stops calling `renewDispatchLeaseIfDue()`, or a detached `setInterval`
- * renewal is added beside the loop-driven one (both cases). Ceiling: the wake
+ * renewal is added beside the loop-driven one (both cases). Also red (RFC 0256 §D,
+ * ADR 1011 P2g) when a node task stops counting as local execution, so a node
+ * outliving its abandoned execution could have its lost-lease mark cleared. Ceiling: the wake
  * MECHANISM is not pinned (see below).
  *
  * COMPANION TO `adr0585-p0-lease-heartbeat.test.ts`, NOT A REPLACEMENT, and
@@ -106,6 +108,7 @@ import { setEventLogBackend } from '../src/executor/eventLog.js';
 import { setSuspendBackend } from '../src/executor/suspendManager.js';
 import { initInMemorySurfaces } from '../src/host/inMemorySurfaces.js';
 import type { Storage } from '../src/storage/storage.js';
+import { assertEffectAllowed, hasLostDispatchLease, releaseLostLeaseForReclaim, LeaseLostError } from '../src/host/runEffectContext.js';
 import type { RunRecord } from '../src/types.js';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -117,6 +120,8 @@ setSuspendBackend(storage);
 initInMemorySurfaces({ dataDir: mkdtempSync(join(tmpdir(), 'openwop-hb-b-')) });
 
 let releaseBlockingNode: () => void = () => {};
+let releaseFencedNode: () => void = () => {};
+let fencedNodeGate: unknown = 'not-reached';
 
 beforeAll(() => {
   const registry = getNodeRegistry();
@@ -125,6 +130,18 @@ beforeAll(() => {
     version: '1.0.0',
     async execute() {
       await new Promise<void>((resolve) => { releaseBlockingNode = resolve; });
+      return { status: 'success', outputs: { output: null } };
+    },
+  });
+  // RFC 0256 §D (ADR 1011 P2g) — a node still in flight when its execution is
+  // abandoned; once released it reaches an effect seam and records the gate's
+  // answer.
+  registry.register({
+    typeId: 'test.lease.fenced',
+    version: '1.0.0',
+    async execute() {
+      await new Promise<void>((resolve) => { releaseFencedNode = resolve; });
+      try { assertEffectAllowed('network-egress', 'late write'); fencedNodeGate = 'allowed'; } catch (err) { fencedNodeGate = err; }
       return { status: 'success', outputs: { output: null } };
     },
   });
@@ -250,5 +267,44 @@ describe('ADR 0585 P0 — renewal observed through the real executor', () => {
     const atSuspend = lease.count();
     await vi.advanceTimersByTimeAsync(RUN_LEASE_HEARTBEAT_MS * 5);
     expect(lease.count(), 'a suspended run must not keep renewing its lease').toBe(atSuspend);
+  });
+});
+
+describe('RFC 0256 §D (ADR 1011 P2g) — a node outliving its abandoned execution stays fenced', () => {
+  it('the run counts as executing here until the node settles, so the orphan lane cannot clear its lost-lease mark early', async () => {
+    // The abandon path returns without awaiting in-flight node tasks. The
+    // orphan lane clears this process's lost-lease mark (to re-claim the run)
+    // through `releaseLostLeaseForReclaim`, which must defer while any former
+    // work is in flight. If it counted only `executeRun`, a slow node would lose
+    // its only fence and write beside the recovering execution. Red when node
+    // tasks stop counting, or when the release stops deferring.
+    const run = await seedRun('wf.lease.fenced');
+    spyLease(run.runId);
+    vi.spyOn(storage, 'renewRunDispatchLeaseIfOwner').mockResolvedValue(false); // another instance took it
+    fencedNodeGate = 'not-reached';
+
+    vi.useFakeTimers();
+    const finished = executeRun(storage, run, {
+      workflowId: 'wf.lease.fenced',
+      nodes: [{ nodeId: 'a', typeId: 'test.lease.fenced' }],
+      edges: [],
+    });
+    await vi.advanceTimersByTimeAsync(RUN_LEASE_HEARTBEAT_MS * 2);
+    const result = await finished;
+    expect(result.abandonedLeaseLost, 'the failed renewal abandons the execution').toBe(true);
+    expect(hasLostDispatchLease(run.runId)).toBe(true);
+
+    // executeRun has returned, but node `a` is still in flight: the orphan
+    // lane's reclaim must defer and leave the mark in place.
+    expect(releaseLostLeaseForReclaim(run.runId), 'a node still in flight defers the reclaim').toBe('deferred');
+    expect(hasLostDispatchLease(run.runId), 'the mark stays while the node runs').toBe(true);
+
+    releaseFencedNode();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fencedNodeGate, 'the late node is still refused at its seam').toBeInstanceOf(LeaseLostError);
+    // Once it has settled, the reclaim may clear the mark.
+    expect(releaseLostLeaseForReclaim(run.runId)).toBe('cleared');
+    expect(hasLostDispatchLease(run.runId)).toBe(false);
+    expect(releaseLostLeaseForReclaim(run.runId)).toBe('none');
   });
 });

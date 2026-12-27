@@ -26,6 +26,7 @@
  * `openwop:accessibility.alt-text.generate` to UNTRUSTED (a vision model's reading
  * of an uploaded image); it is now pinned in the untrusted list, and the WHY
  * case's title said "16" against a 15-entry EXPECTED.
+ * 16 since ADR 1368 (`openwop:cms.list-section-fields`, 2026-12-24).
  * The static set is read at RUNTIME (BUILTINS is populated on bare import, see
  * case 2); feature registrations are read from source as before.
  */
@@ -176,6 +177,7 @@ describe('RFC 0137 §F1 — every builtin tool declares its trust', () => {
     'openwop:schema.lookup',
     'openwop:slides.catalog',        // slidesCatalogProjection() — closed block catalog
     'openwop:app-builder.catalog',   // projectComponentCatalog() — closed component catalog
+    'openwop:cms.list-section-fields', // ADR 1368 — CMS_SECTION_FIELDS, host constants
   ])('%s stays TRUSTED — host-authored closed catalog', (id) => {
     const t = trustOf(id);
     expect(t, `${id} not found in source — the assertion would be vacuous`).toBeDefined();
@@ -200,12 +202,13 @@ describe('RFC 0137 §F1 — every builtin tool declares its trust', () => {
     // one decision point, not two), a `trusted` tool is genuinely UNFENCED on the
     // chat path. The former blanket wrap was the backstop that made a
     // misclassification survivable; this list replaces it. A comment alone is too
-    // cheap a gate — a 16th trusted tool must fail here until someone amends this
+    // cheap a gate — a 17th trusted tool must fail here until someone amends this
     // list deliberately.
     const EXPECTED = [
       'openwop:accessibility.check',
       'openwop:app-builder.catalog',
       'openwop:ask-user',        // ADR 1001 D7: returns host-authored {ok, asked}; the questions are the model's own input
+      'openwop:cms.list-section-fields', // ADR 1368: host constants, no workspace text
       'openwop:feature.agent-author.nodes.draft',
       'openwop:feature.agent-author.nodes.persist',
       'openwop:feature.agent-author.nodes.validate',
@@ -229,7 +232,7 @@ describe('RFC 0137 §F1 — every builtin tool declares its trust', () => {
     expect(actual.sort(), 'the trusted set changed — every addition is unfenced on the chat path').toEqual(EXPECTED);
   });
 
-  it('every TRUSTED tool states WHY — the 15 are the entire security surface', () => {
+  it('every TRUSTED tool states WHY — the 16 are the entire security surface', () => {
     // The compiler forces a VALUE but cannot force a REASON, and an unexplained
     // `trusted` is the same fail-open shape one level up: nothing distinguishes
     // "audited, host-authored" from "nobody looked". An error among the untrusted

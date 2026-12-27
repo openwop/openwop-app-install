@@ -1,6 +1,6 @@
 /**
  * Admin shell governance (ADR 0510 Phase 4 — the admin governance/visual contract;
- * Phase 7 DSA-026 — the ≤860px rail is a compact DISCLOSURE, not a link cloud).
+ * Phase 7 DSA-026 — the under-840px (ADR 1350) rail is a compact DISCLOSURE, not a link cloud).
  *
  * What only a browser can show, one case each:
  *  1. Ten admin aliases / detail routes, loaded by URL and walked through browser
@@ -18,7 +18,7 @@
  * Incidents already paid for (see the inline notes): the one-shot count that raced
  * the rail (72d56d6eb), the 44px float compare (d05a421b8), the per-route budget
  * (ADR 0863). Breaks it (w53 probes, all witnessed): dropping the rail's
- * `aria-current`, a fixed-width admin grid at ≤860px, not closing the disclosure on
+ * `aria-current`, a fixed-width admin grid under 840px, not closing the disclosure on
  * navigation, a sub-44px toggle, or dropping the parent route context.
  */
 import { devices, expect, test, type APIRequestContext } from '@playwright/test';

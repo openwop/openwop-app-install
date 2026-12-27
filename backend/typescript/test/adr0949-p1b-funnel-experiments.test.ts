@@ -35,6 +35,14 @@ vi.mock('../src/features/cdp/collectService.js', async (orig) => {
   return { ...real, listCollectedEvents: async (tenantId: string, limit = 100) => synthetic.filter((e) => e.tenantId === tenantId).sort((a, b) => b.at.localeCompare(a.at)).slice(0, limit) };
 });
 
+// ADR 1290 (EXP-02) — paid orders placed from a step, read by the step test.
+type Ord = { tenantId: string; orgId: string; funnelRef?: { funnelId: string; stepId: string }; status: string; source?: { visitorKey: string }; paidAt?: string; createdAt: string; total: number; currency: string };
+const syntheticOrders: Ord[] = [];
+vi.mock('../src/features/commerce/commerceService.js', async (orig) => {
+  const real = await orig<typeof import('../src/features/commerce/commerceService.js')>();
+  return { ...real, listOrders: async (tenantId: string, orgId: string) => [...(await real.listOrders(tenantId, orgId)), ...syntheticOrders.filter((o) => o.tenantId === tenantId && o.orgId === orgId)] };
+});
+
 const { createApp } = await import('../src/index.js');
 const { assignWeightedVariant } = await import('../src/host/variantAssignment.js');
 const { getExperimentRow, putExperimentRow } = await import('../src/host/experiments/store.js');
@@ -44,6 +52,7 @@ const { purgeRetained } = await import('../src/host/retentionPurger.js');
 const svc = await import('../src/features/funnels/funnelsService.js');
 const { stepExperimentResults } = await import('../src/features/funnels/funnelStats.js');
 const { stepToEngine } = await import('../src/features/funnels/stepExperimentsEngine.js');
+const { experimentSurface } = await import('../src/host/experiments/adapters.js');
 const { DurableCollection } = await import('../src/host/hostExtPersistence.js');
 
 let n = 0;
@@ -155,3 +164,29 @@ describe('ADR 0949 P1b — 4/5. the rollup counts every retained event, and says
     expect((await svc.publicFunnelStep(tenantId, orgId, funnel, 0, 'vk-2'))?.experiment).toBeUndefined();
   });
 });
+
+describe('ADR 1290 (EXP-02) — an offer step converts by being paid for', () => {
+  it('a paid order from the step, by a visitor after their stamped view, counts for their arm', async () => {
+    const { tenantId, orgId, funnel, exp } = await funnelWithSplit();
+    const ref = { funnelId: funnel.funnelId, stepId: 's1' };
+    for (const arm of ['control', 'b'] as const) {
+      for (let i = 0; i < 4; i++) synthetic.push(view(tenantId, orgId, 's1', exp.experimentId, `o-${arm}-${i}`, arm, '2026-11-02T00:00:00.000Z'));
+    }
+    const order = (o: Partial<Ord>): void => { syntheticOrders.push({ tenantId, orgId, funnelRef: ref, status: 'paid', paidAt: '2026-11-02T01:00:00.000Z', createdAt: '2026-11-02T00:30:00.000Z', total: 10, currency: 'USD', ...o }); };
+    order({ source: { visitorKey: 'o-b-0' } }); // counts
+    order({ source: { visitorKey: 'o-b-1' }, status: 'fulfilled' }); // money received: counts
+    order({ source: { visitorKey: 'o-b-2' }, status: 'pending' }); // no money: not counted
+    order({ source: { visitorKey: 'o-b-3' }, paidAt: '2026-11-01T00:00:00.000Z' }); // before the view: not counted
+    order({ source: { visitorKey: 'o-control-0' }, funnelRef: { funnelId: funnel.funnelId, stepId: 'other' } }); // another step: not counted
+    order({}); // no visitor key (no consent): not counted
+    order({ source: { visitorKey: 'stranger' } }); // never saw the step: not counted
+    const r = await stepExperimentResults(tenantId, orgId, funnel.funnelId, 's1');
+    expect(r?.variants.map((v) => [v.key, v.sessions, v.conversions])).toEqual([['control', 4, 0], ['b', 4, 2]]);
+
+    // The engine path the Experiments page reads counts the same orders.
+    const engine = await getExperimentRow(tenantId, orgId, exp.experimentId);
+    const observed = await experimentSurface('funnel.step')!.observe!(engine!);
+    expect(observed.units.filter((u) => u.converted).map((u) => u.arm).sort()).toEqual(['b', 'b']);
+  });
+});
+

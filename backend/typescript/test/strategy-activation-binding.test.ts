@@ -44,6 +44,7 @@ import { canonicalDecider } from '../src/features/strategy/activationApproval.js
 import { createMember, createOrg, hasDistinctScopeHolder } from '../src/host/accessControlService.js';
 import { createStrategyActivationApproval, getApproval } from '../src/host/approvalService.js';
 import { nodes as strategyNodes } from '../../../packs/feature.strategy.nodes/index.mjs';
+import { stepInSubWorkflow } from './helpers/subWorkflowStep.js';
 import { bootPlanningApp, makeClient, enableToggle, uniqEmail, type Client } from './planningHarness.js';
 import type { Strategy } from '../src/features/strategy/types.js';
 import type { StrategyRevision } from '../src/features/strategy/revisions.js';
@@ -242,6 +243,36 @@ describe('STR3WF-1 — a human-started run is held to its starter\'s access', ()
     const denied = (await surface.checkIn({ strategyId: b.id, krId: b.objectives[0].keyResults[0].id, value: 3 })) as CheckInOut;
     expect(denied.checkIn, 'org-A-only run wrote a check-in into org B').toBeNull();
     expect(denied.reason).toBe('not_found');
+  });
+
+  /** A real sub-workflow of a run with `parent` stamps: what it lists, and whether it can check in. */
+  const child = async (tenantId: string, parent: Record<string, unknown>) => {
+    const listed = await stepInSubWorkflow(tenantId, parent, 'feature.strategy.nodes.list-strategies');
+    expect(listed.status, 'the list step ran').toBe('completed');
+    const checkIn = async (s: StrategyRes): Promise<string> =>
+      (await stepInSubWorkflow(tenantId, parent, 'feature.strategy.nodes.check-in', { strategyId: s.id, krId: s.objectives[0].keyResults[0].id, value: 3 })).status;
+    return { ids: (listed.outputs?.strategies as Ref[]).map((s) => s.id), checkIn };
+  };
+
+  it('a sub-workflow lists and checks in only where the person behind it can (ADR 0845 D1)', async () => {
+    const { tenantId, memberId, a, b } = await twoOrgs();
+    for (const [who, parent] of [
+      ['their own run', { actingUserId: memberId }],
+      ['their Run on a board card', { orgScopeSubject: memberId, orgScopeSubjectStartedRun: true, kanbanWorkItem: { workItemId: 'w1' } }],
+    ] as const) {
+      const c = await child(tenantId, parent);
+      expect(c.ids, who).toEqual([a.id]);
+      expect([await c.checkIn(a), await c.checkIn(b)], who).toEqual(['completed', 'failed']);
+    }
+  });
+
+  it('a sub-workflow of a run nobody is behind keeps the shared view', async () => {
+    const { tenantId, memberId, a, b } = await twoOrgs();
+    for (const parent of [{}, { orgScopeSubject: memberId }]) {
+      const c = await child(tenantId, parent);
+      expect([...c.ids].sort()).toEqual([a.id, b.id].sort());
+      expect(await c.checkIn(b)).toBe('completed');
+    }
   });
 
   it('MATCHED CONTROL — an actorless (scheduled) run keeps the tenant-trusted shared view', async () => {

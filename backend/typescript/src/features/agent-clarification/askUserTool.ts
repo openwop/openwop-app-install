@@ -18,7 +18,7 @@ export function registerAskUserTool(): void {
   registerFeatureAgentTool({
     // TRUSTED: the result is a host-authored acknowledgement; the questions it
     // carries are the model's OWN input, echoed nowhere else.
-    contentTrust: 'trusted',
+    contentTrust: 'trusted', contentOrigin: 'workspace',
     effect: 'read',
     def: { name: ASK_USER_TOOL, ...askUserContract() },
     async run(input, scope) {

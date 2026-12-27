@@ -19,18 +19,20 @@ import { urlencoded } from 'express';
 import type { ResolveInterruptRequest } from '@openwop/openwop';
 import type { Storage } from '../storage/storage.js';
 import { credentialStatusFor } from '../features/connections/connectionsService.js';
-import { OpenwopError, type InterruptRecord } from '../types.js';
+import { OpenwopError, type InterruptRecord, type RunRecord } from '../types.js';
+import { getInstanceId } from '../host/instanceId.js';
 import { assertResumeMatchesSchema } from '../host/resumeSchemaValidation.js';
 import { assertAnswersNameRaisedQuestions } from '../host/interruptFormRules.js';
 import { expiringPromptOf, registerExpiringPromptProfile, setExpiringPromptResumer } from '../host/interruptExpiry.js';
 import { AGENT_CLARIFICATION_PROFILE, isRestrictedAgentClarification } from '../host/clarificationLift.js';
 import { assertApprovalTokenLaneTrusted } from '../host/approvalTrust.js';
+import { UNTRUSTED_HOLD_PROFILE } from '../host/untrustedWriteHold.js';
 import { requestSubjectV2, type RunSubjectV2 } from '../host/runOwner.js';
 import { tenantOf } from '../host/requestSubject.js';
 import { getEventLog, RunLogClosedError } from '../executor/eventLog.js';
 import { emitTerminalFailure, executeRun, RUN_DISPATCH_LEASE_MS } from '../executor/executor.js';
 import { timeoutApprovalGateIfDue } from '../executor/approvalGateTimeout.js';
-import { normalizeApprovalAction, resumeActionSpelling } from '../executor/interruptActions.js';
+import { approvalReaderOf, listedApprovalActions, namesApprovalDecision, normalizeApprovalAction, resumeActionSpelling } from '../executor/interruptActions.js';
 import { createLogger } from '../observability/logger.js';
 import { resolveRunDefinition } from '../host/resolveRunDefinition.js';
 import { createHostAdapterSuite, type HostAdapterSuite } from '../host/index.js';
@@ -38,7 +40,7 @@ import { isDispatchWaitInterrupt } from '../host/dispatchWaitAll.js';
 import { handleConversationResolve } from '../host/conversationExchange.js';
 import { startWorkflowRun } from '../host/runStarter.js';
 import { AGENT_MENTION_WORKFLOW_ID, agentMentionConfigurable } from '../host/agentMentionWorkflows.js';
-import { appendDecision, tallyDecisions, clearDecisions, evaluateQuorumTally, readRejectionPolicy, type DecisionOutcome } from '../host/reviewDecisionLedger.js';
+import { recordPersonDecision, tallyDecisions, clearDecisions, evaluateQuorumTally, readRejectionPolicy, type DecisionOutcome } from '../host/reviewDecisionLedger.js';
 import { listTenantMembers, resolveEffectiveAccess } from '../host/accessControlService.js';
 import { isEligibleApprover, consumeVoteIdentity, gateAclOf, gateApproverRefs } from '../host/approverResolution.js';
 import { isAutonomyGateData, isAutonomyRequester, isHumanSignInSubject, soleAdminSelfApproval, type SoleAdminVerdict } from '../host/autonomyPolicy/selfApproval.js';
@@ -46,9 +48,14 @@ import { verifyVoterBinding } from '../host/interruptVoterBinding.js';
 import { tokenResolvedVia } from '../host/interruptResolvedVia.js';
 import { loadOwnedRun } from '../host/runAccess.js';
 import { holdsRunApprovalGrant } from '../host/runApprovalGrant.js';
-import { holdsProtocolScope, grantMayStandIn, withdrawScopeChallenge } from '../host/protocolAuthorization.js';
+import { holdsProtocolScope, grantMayStandIn, requireProtocolScope, withdrawScopeChallenge } from '../host/protocolAuthorization.js';
+import { keyDeclarationPermits } from '../host/delegatedSubject.js';
+import { assertRunClientReadable, runClientFloor } from '../host/runClientAccess.js';
+import { runClientStamp } from '../host/runClientOrg.js';
+import { isRunControlKind, runControlScope } from '../host/reviewProjection.js';
 import { resolveCallerUser } from '../features/users/usersGuards.js';
-import { callerHoldsTenantScope } from '../features/featureRoute.js';
+import { callerHoldsTenantScope, callerSubjectSpellings, deciderIdentityOf } from '../features/featureRoute.js';
+import { recordedIdentity, voteOwner, type DeciderIdentity, type VoteOwner } from '../host/approvalIdentity.js';
 import { emitReviewUpdatedSignal } from '../notifications/notify.js';
 import { recordInterruptResolved } from '../observability/metricSeams.js';
 import { VENDOR_ROOT } from '../middleware/protocolVersion.js';
@@ -224,7 +231,7 @@ export function registerInterruptRoutes(app: Express, deps: Deps): void {
       // tenant's suspended run). No streamToken bypass — resume is a mutation. Quorum
       // eligibility + capability-token checks still apply below.
       const { runId, nodeId } = req.params;
-      await loadOwnedRunForDecision(req, storage, runId);
+      await loadOwnedRunForDecision(req, storage, runId, nodeId);
       const interrupt = await storage.getInterruptByNode(runId, nodeId);
       if (!interrupt) {
         // RFC 0213 §C — `getInterruptByNode` returns OPEN interrupts only
@@ -429,7 +436,9 @@ ${bodyHtml}
           ? { title: 'Link not valid', body: 'This link isn\u2019t valid. If you copied it from an email, make sure the whole link was copied.' }
           : err.httpStatus === 403 && (err.details as { reason?: unknown } | undefined)?.reason === REQUIRES_SESSION_REASON
             ? { title: 'Sign in to decide', body: 'This request can only be decided in the app, by a signed-in person.' }
-            : null;
+            : err.httpStatus === 403 && (err.details as { reason?: unknown } | undefined)?.reason === 'autonomy_self_approval_refused'
+              ? { title: 'This link cannot approve it', body: err.message }
+              : null;
     if (!copy) return false;
     res.status(err.httpStatus).type('html').send(confirmShell(copy.title,
       `<h1 style="font-size:1.1rem">${esc(copy.title)}</h1><p>${esc(copy.body)}</p><p><a href="/inbox">Review in the app</a></p>`));
@@ -524,7 +533,7 @@ ${bodyHtml}
       // is projected only to a holder of `approvals:respond` — the scope the
       // run-scoped resolve route requires. Before this a `runs:read` key read the
       // token here and resolved through `POST /v1/interrupts/{token}`.
-      const mayHoldToken = decideTokenProjector(req, run.tenantId, await holdsProtocolScope(req, 'approvals:respond'));
+      const mayHoldToken = decideTokenProjector(req, run, await holdsProtocolScope(req, 'approvals:respond'));
       const open = await storage.listOpenInterrupts(run.runId);
       // RFC 0093 §D lazy enforcement on the read path: an overdue approval
       // gate auto-rejects here and drops out of the "open" listing.
@@ -782,7 +791,7 @@ export function resolvedActionFields(kind: string, resumeValue: unknown): Record
  *  fields in the resume payload (e.g., the test's
  *  `externalReference`) are ignored — only the correlation keys
  *  declared by the suspended node need to match. */
-function checkExternalEventCorrelation(
+export function checkExternalEventCorrelation(
   interruptData: unknown,
   resumeValue: unknown,
 ): string | null {
@@ -839,7 +848,7 @@ async function recordQuorumVote(
   interruptId: string,
   interruptData: unknown,
   resumeValue: unknown,
-  reviewerRef: string | undefined,
+  decider: DeciderIdentity | undefined,
   voteIdentity?: { countAs: string; actedBy?: string },
   tenantId?: string, // ADR 0464 — stamped on each ledger row for subject erasure.
 ): Promise<QuorumVoteResult | null> {
@@ -863,11 +872,13 @@ async function recordQuorumVote(
   // ADR 0778 D4(a) — never an invented identity. This used to fall back to
   // `anon-${n}`, so one caller repeating a voterless vote met any quorum.
   const namedVoter = typeof rv.voter === 'string' && rv.voter.trim() !== '' ? rv.voter : undefined;
-  const voter = voteIdentity?.countAs ?? reviewerRef ?? namedVoter;
+  const voter = voteIdentity?.countAs ?? decider?.ref ?? namedVoter;
   if (!voter) {
     throw new OpenwopError('validation_error', 'A quorum vote must identify its voter.', 400, { field: 'resumeValue.voter' });
   }
   const actedBy = voteIdentity?.actedBy;
+  // ADR 1355 D4 — one person, one vote, whichever id or lane each vote arrived on.
+  const who = await voteOwner(decider, voter);
 
   // Override path (RFC 0093 §D.2 + interrupt-profiles.md §"Approval gate").
   // A vote takes the override path when it says so (`action: 'override'` or
@@ -891,12 +902,12 @@ async function recordQuorumVote(
     if (data.overrideBypassesQuorum === true) {
       // Opt-in bypass: a single override accept resolves the gate. Record the
       // decision (audited as an override) before resolving.
-      await appendDecision({ gateId: interruptId, reviewerRef: voter, ...(tenantId ? { tenantId } : {}), outcome: 'override_approved', reason: rv.reason, decidedAt: new Date().toISOString() });
+      await recordPersonDecision({ gateId: interruptId, reviewerRef: voter, ...(tenantId ? { tenantId } : {}), outcome: 'override_approved', reason: rv.reason, decidedAt: new Date().toISOString() }, who);
       return { outcome: 'accept-override', override };
     }
     // Default (false/absent): the override grant counts as ONE quorum vote —
     // recorded as `override_approved` so it is auditable as an override.
-    const outcome = await tallyVote(interruptId, requiredApprovals, data.rejectionPolicy, 'override_approved', voter, rv.reason, actedBy, tenantId);
+    const outcome = await tallyVote(interruptId, requiredApprovals, data.rejectionPolicy, 'override_approved', voter, who, rv.reason, actedBy, tenantId);
     return { outcome, override };
   }
 
@@ -914,7 +925,7 @@ async function recordQuorumVote(
     );
   }
   const outcome: DecisionOutcome = voteAction === 'accept' ? 'approved' : 'rejected';
-  return { outcome: await tallyVote(interruptId, requiredApprovals, data.rejectionPolicy, outcome, voter, undefined, actedBy, tenantId) };
+  return { outcome: await tallyVote(interruptId, requiredApprovals, data.rejectionPolicy, outcome, voter, who, undefined, actedBy, tenantId) };
 }
 
 /** Append the reviewer's decision to the DURABLE ledger (overwrite-by-reviewer =
@@ -926,11 +937,12 @@ async function tallyVote(
   rejectionPolicy: string | undefined,
   outcome: DecisionOutcome,
   voter: string,
+  who: VoteOwner,
   reason?: string,
   actedBy?: string,
   tenantId?: string,
 ): Promise<'accept-quorum-met' | 'reject-quorum' | 'pending'> {
-  await appendDecision({ gateId: interruptId, reviewerRef: voter, outcome, ...(reason ? { reason } : {}), ...(actedBy ? { actedBy } : {}), ...(tenantId ? { tenantId } : {}), decidedAt: new Date().toISOString() });
+  await recordPersonDecision({ gateId: interruptId, reviewerRef: voter, outcome, ...(reason ? { reason } : {}), ...(actedBy ? { actedBy } : {}), ...(tenantId ? { tenantId } : {}), decidedAt: new Date().toISOString() }, who);
   const tally = await tallyDecisions(interruptId);
   // Single source of truth for the threshold + rejection math (ADR 0070).
   const verdict = evaluateQuorumTally(tally, {
@@ -1151,6 +1163,33 @@ async function assertTokenQuorumVote(
 }
 
 /**
+ * ADR 1355 D5 — a gate that takes ONE approval consumes no vote identity, so nothing
+ * above names whose authority the vote rests on: a delegate's principals, or the
+ * person an emailed link was signed for. REFUSE direction: `self` when a link's own
+ * voter asked for the run (whoever else they cover), `covered` when everyone the voter
+ * acts for did. Asked only after eligibility passed, which on the token lane is what
+ * proves `voter`.
+ */
+async function singleVoteConflict(run: RunRecord, data: unknown, reviewerRef: string | undefined, resumeValue: unknown): Promise<'self' | 'covered' | null> {
+  const required = (data as { requiredApprovals?: unknown } | null | undefined)?.requiredApprovals;
+  if (typeof required === 'number' && required > 1) return null; // a quorum vote names it already
+  if (!gateAclOf(data).declared) return null;
+  const rv = (resumeValue ?? {}) as { voter?: unknown; actedFor?: unknown };
+  const who = reviewerRef ?? (typeof rv.voter === 'string' ? rv.voter : undefined);
+  if (!who) return null;
+  // A session's own ids were checked as `decider`; a link's voter was not.
+  if (reviewerRef === undefined && await isAutonomyRequester(run, [await recordedIdentity(run.tenantId, who)])) return 'self';
+  const orgId = (run.metadata as Record<string, unknown> | undefined)?.approverOrgId;
+  const { viaPrincipals } = await isEligibleApprover(who, gateApproverRefs(data), { tenantId: run.tenantId, ...(typeof orgId === 'string' ? { orgId } : {}) });
+  if (!viaPrincipals) return null;
+  const principals = viaPrincipals.filter((p) => p === rv.actedFor);
+  for (const p of principals.length > 0 ? principals : viaPrincipals) {
+    if (!(await isAutonomyRequester(run, [await recordedIdentity(run.tenantId, p)]))) return null;
+  }
+  return 'covered';
+}
+
+/**
  * ADR 0778 D1 (grade-code `APCD-2`) — what a LOST claim tells its caller. A
  * branch that lost may only return quietly when the decision that WON is the
  * same verdict it was trying to record; otherwise its caller would be told a
@@ -1216,8 +1255,8 @@ export function isCancelCascade(interrupt: InterruptRecord): boolean {
  *  - anything else (an anon cookie, an `apikey:`): no identity, so a quorum or
  *    ACL gate fails closed — never the raw `session:<sid>` (C5).
  */
-const reviewerMemo = new WeakMap<Request, Promise<{ subjectRef: string; resolvedBy?: RunSubjectV2 } | { capabilityToken: boolean; sessionLane: boolean; resolvedBy?: RunSubjectV2 }>>();
-export function reviewerOf(req: Request): Promise<{ subjectRef: string; resolvedBy?: RunSubjectV2 } | { capabilityToken: boolean; sessionLane: boolean; resolvedBy?: RunSubjectV2 }> {
+const reviewerMemo = new WeakMap<Request, Promise<{ subjectRef: string; decider: DeciderIdentity; resolvedBy?: RunSubjectV2 } | { capabilityToken: boolean; sessionLane: boolean; resolvedBy?: RunSubjectV2 }>>();
+export function reviewerOf(req: Request): Promise<{ subjectRef: string; decider: DeciderIdentity; resolvedBy?: RunSubjectV2 } | { capabilityToken: boolean; sessionLane: boolean; resolvedBy?: RunSubjectV2 }> {
   // Once per request (grade-code `APCD-9`): `resolveCallerUser` can write (the
   // canonical-user fold), and the inbox read calls this for `canDecide`.
   let hit = reviewerMemo.get(req);
@@ -1228,18 +1267,22 @@ export function reviewerOf(req: Request): Promise<{ subjectRef: string; resolved
   return hit;
 }
 
-async function deriveReviewer(req: Request): Promise<{ subjectRef: string; resolvedBy?: RunSubjectV2 } | { capabilityToken: boolean; sessionLane: boolean; resolvedBy?: RunSubjectV2 }> {
+async function deriveReviewer(req: Request): Promise<{ subjectRef: string; decider: DeciderIdentity; resolvedBy?: RunSubjectV2 } | { capabilityToken: boolean; sessionLane: boolean; resolvedBy?: RunSubjectV2 }> {
   // ADR 0932 — the Subject that resolved, from the SAME mapping the run owner
   // stamp uses, so `resolvedBy` and `run.started.owner.subject` agree.
   const resolvedBy = requestSubjectV2(req, tenantOf(req));
   if (req.principal?.auth?.kind === 'subject') {
     try {
-      return { subjectRef: (await resolveCallerUser(req)).userId, ...(resolvedBy ? { resolvedBy } : {}) };
+      const decider = await deciderIdentityOf(req, { canonical: true });
+      if (decider) return { subjectRef: decider.ref, decider, ...(resolvedBy ? { resolvedBy } : {}) };
     } catch {
       /* unresolvable subject — fall through to the bound session, if any */
     }
   }
-  if (req.userId) return { subjectRef: req.userId, ...(resolvedBy ? { resolvedBy } : {}) };
+  if (req.userId) {
+    const decider = await deciderIdentityOf(req);
+    if (decider) return { subjectRef: decider.ref, decider, ...(resolvedBy ? { resolvedBy } : {}) };
+  }
   // ADR 1040 D6 row 1 — an env API key (the operator credential behind
   // `bearer:<8>`) IS an identity: record the workload Subject the run-owner
   // stamp already uses for this lane. The `capabilityToken` lane flag is
@@ -1279,11 +1322,55 @@ function isInteractiveSessionLane(req: Request): boolean {
  * else, so a Viewer's key cannot decide what the Viewer cannot. An undeclared
  * (`*`) key never takes this arm.
  */
-async function holdsDecideFloor(req: Request, tenantId: string): Promise<boolean> {
-  if (await callerHoldsTenantScope(req, tenantId, 'approvals:respond')) return true;
+async function holdsDecideFloor(req: Request, run: Pick<RunRecord, 'tenantId' | 'metadata'>): Promise<boolean> {
+  // ADR 1121 — `approvals:respond` in the workspace is not authority over a gate on
+  // a client's run: it must be held in that client too. The run-scoped resolve route already asked this
+  // (`loadOwnedRun` at that scope); `/reviews` and the token hand-out did not.
+  if (!(await runClientFloor(req, run.tenantId, 'approvals:respond')(run))) return false;
+  return holdsWorkspaceScope(req, run.tenantId, 'approvals:respond');
+}
+
+/** The workspace half of {@link holdsDecideFloor}, with ADR 0755 D3's memberless arm. */
+async function holdsWorkspaceScope(req: Request, tenantId: string, scope: 'approvals:respond' | 'runs:cancel' | 'runs:create'): Promise<boolean> {
+  if (await callerHoldsTenantScope(req, tenantId, scope)) return true;
   const auth = req.principal?.auth;
-  if (auth?.kind !== 'api-key' || !Array.isArray(auth.scopes) || !auth.scopes.includes('approvals:respond')) return false;
+  if (auth?.kind !== 'api-key' || !Array.isArray(auth.scopes) || !auth.scopes.includes(scope)) return false;
   return (await listTenantMembers(tenantId)).length === 0;
+}
+
+/**
+ * ADR 0778 D2 correction (2026-12-23) — may this caller answer a refinement or a
+ * cancellation on `run`? The answer steers the run, so it takes the scope
+ * `runControlScope` names for the kind: in the client the run is for
+ * (ADR 1121), or in the workspace when it is for no client. The person the run acts
+ * for may always answer it, whatever their role, and a feature's run-scoped grant
+ * (ADR 0975 D1) stands in as it does for an approval. The workspace read is made once
+ * per scope and request; the client reads are memoized.
+ */
+export function runControlAnswerer(req: Request, tenantId: string): (run: RunRecord, kind: string) => Promise<boolean> {
+  let mine: Promise<Set<string>> | undefined;
+  const auth = req.principal?.auth;
+  const holder = (scope: 'runs:cancel' | 'runs:create'): ((run: RunRecord) => Promise<boolean>) => {
+    let floor: Promise<boolean> | undefined;
+    const inClient = runClientFloor(req, tenantId, scope);
+    const keyExcludes = auth?.kind === 'api-key' && !keyDeclarationPermits(auth.scopes, scope);
+    return async (run) => {
+      if (!(await inClient(run))) return false;
+      const client = runClientStamp(run.metadata as Record<string, unknown> | undefined);
+      if (client && 'orgId' in client && !keyExcludes) return true;
+      floor ??= holdsWorkspaceScope(req, tenantId, scope);
+      return floor;
+    };
+  };
+  const holds = { 'runs:cancel': holder('runs:cancel'), 'runs:create': holder('runs:create') };
+  return async (run, kind) => {
+    if (run.tenantId !== tenantId) return false;
+    mine ??= callerSubjectSpellings(req).then((s) => new Set(s));
+    const actor = (run.metadata as Record<string, unknown> | undefined)?.actingUserId;
+    if (typeof actor === 'string' && actor !== '' && (await mine).has(actor)) return true;
+    if (await holds[runControlScope(kind)](run)) return true;
+    return holdsRunApprovalGrant(req, run);
+  };
 }
 
 /**
@@ -1293,10 +1380,13 @@ async function holdsDecideFloor(req: Request, tenantId: string): Promise<boolean
  * session lane read the token off the interrupt listing and approved through
  * `POST /v1/interrupts/{token}`. `base` is the existing key/enforcement check
  * (`holdsProtocolScope`); an APPROVAL row additionally needs the always-on floor.
- * Non-approval kinds (chat, clarification) keep `base` — a Viewer answers those.
+ * Non-approval kinds (chat, clarification) keep `base` — a Viewer answers those —
+ * except a refinement or a cancellation, whose token goes only to a caller who may
+ * answer it on `run` (`runControlAnswerer`).
  */
-export function decideTokenProjector(req: Request, tenantId: string, base: boolean): (interrupt: InterruptRecord) => Promise<boolean> {
+export function decideTokenProjector(req: Request, run: RunRecord, base: boolean): (interrupt: InterruptRecord) => Promise<boolean> {
   let floor: Promise<boolean> | undefined;
+  const answersRun = runControlAnswerer(req, run.tenantId);
   return async (interrupt) => {
     if (!base) return false;
     if (interrupt.kind !== 'approval') {
@@ -1306,17 +1396,17 @@ export function decideTokenProjector(req: Request, tenantId: string, base: boole
       // lane then trusted a body-supplied voter name (ISWF-23), so a workspace
       // Viewer could answer an author's questions by naming the author.
       const acl = gateAclOf(interrupt.data);
-      if (!acl.declared) return true;
+      if (!acl.declared) return isRunControlKind(interrupt.kind) ? answersRun(run, interrupt.kind) : true;
       const reviewer = await reviewerOf(req);
       if (!('subjectRef' in reviewer)) return false;
       const { eligible } = await isEligibleApprover(
         reviewer.subjectRef,
         { approverRefs: acl.subjects, approverGroupRefs: acl.groupRefs, approverRoleRefs: acl.roleRefs },
-        { tenantId },
+        { tenantId: run.tenantId },
       );
       return eligible;
     }
-    floor ??= holdsDecideFloor(req, tenantId);
+    floor ??= holdsDecideFloor(req, run);
     return floor;
   };
 }
@@ -1329,29 +1419,63 @@ export function decideTokenProjector(req: Request, tenantId: string, base: boole
  * spelling). `requireProtocolScope` only consulted membership when
  * `OPENWOP_AUTHORIZATION_ENFORCEMENT=true`, so a Viewer decided every open gate.
  *  - scoped to `kind === 'approval'` (C3): the node route also carries chat,
- *    clarification, walkthrough and credential interrupts a Viewer must answer;
+ *    clarification, walkthrough and credential interrupts a Viewer must answer.
+ *    CORRECTED 2026-12-23: a refinement and a cancellation are asked too, for what
+ *    `runControlAnswerer` says instead of `approvals:respond`;
  *  - a gate that DECLARES an ACL is governed by its ACL (eligibility runs in
  *    `resolveAndResume`), as on the approvals lane (`approvalDecision.ts`).
  * Only ever refuses; the token lane is not a session lane and is untouched.
  */
 export async function requireInterruptDecider(req: Request, storage: Storage, interrupt: InterruptRecord): Promise<void> {
-  if (interrupt.kind !== 'approval') return;
+  const runControl = isRunControlKind(interrupt.kind);
+  if (interrupt.kind !== 'approval' && !runControl) return;
   if (gateAclOf(interrupt.data).declared) return;
   const run = await storage.getRun(interrupt.runId);
   if (!run) return; // resolveAndResume answers the missing/terminal run
-  if (await holdsDecideFloor(req, run.tenantId)) return;
+  if (runControl) {
+    if (await runControlAnswerer(req, run.tenantId)(run, interrupt.kind)) return;
+    const requiredScope = runControlScope(interrupt.kind);
+    throw new OpenwopError('forbidden_scope', `Missing required scope: ${requiredScope}`, 403, { requiredScope });
+  }
+  if (await holdsDecideFloor(req, run)) return;
   // ADR 0975 D1 — a feature's run-scoped grant (e.g. a KickTodo operator on the
   // Factory runs they started) decides without the tenant-wide scope.
   if (await holdsRunApprovalGrant(req, run)) return;
   throw new OpenwopError('forbidden_scope', 'Missing required scope: approvals:respond', 403, { requiredScope: 'approvals:respond' });
 }
 
+/** ADR 0778 C3 — may `interrupt` be answered without `approvals:respond`? A chat turn
+ *  and a clarification are not decisions; who may take part in the conversation is
+ *  its own handler's question. A refinement or cancellation has its own rule. */
+async function answerableWithoutRespond(req: Request, run: RunRecord, interrupt: InterruptRecord): Promise<boolean> {
+  if (interrupt.kind === 'conversation' || interrupt.kind === 'clarification') return true;
+  return isRunControlKind(interrupt.kind) && !gateAclOf(interrupt.data).declared && runControlAnswerer(req, run.tenantId)(run, interrupt.kind);
+}
+
+/** The `/reviews` arm's entry ask for a run's open question: `approvals:respond`,
+ *  unless the kind is answerable without it, by a caller who may read the run
+ *  (ADR 1121, ADR 1133). */
+export async function requireInterruptAnswerScope(req: Request, storage: Storage, interrupt: InterruptRecord): Promise<void> {
+  try {
+    await requireProtocolScope(req, 'approvals:respond');
+  } catch (err) {
+    if (!grantMayStandIn(req, err, 'approvals:respond')) throw err;
+    const run = await storage.getRun(interrupt.runId);
+    if (!run || !(await answerableWithoutRespond(req, run, interrupt))) throw err;
+    const readable = await assertRunClientReadable(req, run, 'runs:read').then(() => true, () => false);
+    if (!readable) throw err;
+    withdrawScopeChallenge(req);
+  }
+}
+
 /**
  * The node route's entry gate: `approvals:respond` plus run-tenant ownership, as
  * before. ADR 0975 D1 — when ONLY the scope is missing, a run-scoped grant may
  * stand in for it; the tenant gate is still `loadOwnedRun`'s, read at `runs:read`.
+ * CORRECTED 2026-12-23 (ADR 0778 C3): so may the kind of the open interrupt, for a
+ * caller the run's client floor admits at `approvals:respond` as before.
  */
-export async function loadOwnedRunForDecision(req: Request, storage: Storage, runId: string): Promise<void> {
+export async function loadOwnedRunForDecision(req: Request, storage: Storage, runId: string, nodeId: string): Promise<void> {
   try {
     await loadOwnedRun(req, storage, runId, 'approvals:respond');
   } catch (err) {
@@ -1360,7 +1484,12 @@ export async function loadOwnedRunForDecision(req: Request, storage: Storage, ru
     // this grant was never asked once enforcement was on.
     if (!grantMayStandIn(req, err, 'approvals:respond')) throw err;
     const run = await loadOwnedRun(req, storage, runId, 'runs:read').catch(() => null);
-    if (!run || !(await holdsRunApprovalGrant(req, run))) throw err;
+    if (!run) throw err;
+    const interrupt = await storage.getInterruptByNode(runId, nodeId);
+    const answerable = interrupt !== null && interrupt !== undefined
+      && (await answerableWithoutRespond(req, run, interrupt))
+      && (await assertRunClientReadable(req, run, 'approvals:respond').then(() => true, () => false));
+    if (!answerable && !(await holdsRunApprovalGrant(req, run))) throw err;
     withdrawScopeChallenge(req);
   }
 }
@@ -1371,6 +1500,30 @@ function isRejectingResume(resumeValue: unknown): boolean {
   // The quorum ledger consumes action. A reject alias beside action:approve
   // must never authorize a requester's counting approval vote.
   return v?.action === 'reject';
+}
+
+/** ADR 0778 D11 — refuse a value that does not say what was decided, or that names
+ *  an action the gate does not offer. The node type is looked up only when the gate
+ *  lists no actions or the value has none; a node that cannot be found is read as a
+ *  host gate. */
+async function assertNamesDecision(storage: Storage, hostSuite: HostAdapterSuite, interrupt: InterruptRecord, resumeValue: unknown): Promise<void> {
+  const data = (interrupt.data ?? {}) as { actions?: unknown; requiredApprovals?: unknown };
+  // A quorum vote already refuses anything but accept or reject (`recordQuorumVote`).
+  if (typeof data.requiredApprovals === 'number' && data.requiredApprovals > 1) return;
+  const listed = listedApprovalActions(data.actions);
+  if (listed.length > 0 && namesApprovalDecision(resumeValue, { reader: 'gate', actions: listed })) return;
+  const run = await storage.getRun(interrupt.runId);
+  const resolved = run && !hostRunInterruptHandler(run.workflowId) ? await resolveRunDefinition(run, hostSuite.workflowCatalog) : null;
+  const typeId = resolved?.definition.nodes.find((n) => n.nodeId === interrupt.nodeId)?.typeId.replace(/@.*$/, '');
+  if (namesApprovalDecision(resumeValue, { reader: approvalReaderOf(typeId), actions: listed })) return;
+  throw new OpenwopError(
+    'validation_error',
+    listed.length > 0
+      ? `This approval needs a decision: resumeValue.action must be one of [${listed.join(', ')}].`
+      : 'This approval needs a decision: resumeValue.action must say what was decided.',
+    400,
+    { field: 'resumeValue.action', reason: 'approval_action_required', ...(listed.length > 0 ? { allowed: listed } : {}) },
+  );
 }
 
 /** ADR 0778 D5 — does this gate need a NAMED approver (a quorum, or a declared
@@ -1435,6 +1588,142 @@ function gateStillSuspended(serialized: string, nodeId: string): boolean {
     return state === undefined || state === 'suspended';
   } catch {
     return true;
+  }
+}
+
+/** Can this snapshot be resumed from, or would the resume go by list position? */
+function isReadableSnapshot(serialized: string | undefined): boolean {
+  if (typeof serialized !== 'string') return false;
+  try { JSON.parse(serialized); return true; } catch { return false; }
+}
+
+/** Was `a` asked after `b`? The order `getInterruptByNode` picks the newest by. */
+const askedAfter = (a: InterruptRecord, b: InterruptRecord): boolean =>
+  a.createdAt > b.createdAt || (a.createdAt === b.createdAt && a.interruptId > b.interruptId);
+
+/**
+ * Did this gate ask again after the question that was answered? After a restart an
+ * older copy can still be open. It does not count, and its own answer starts
+ * nothing. The newer question may be answered by now, so the log is asked too.
+ */
+async function gateAskedAgain(storage: Storage, answered: InterruptRecord, open: readonly InterruptRecord[]): Promise<boolean> {
+  if (open.some((i) => i.nodeId === answered.nodeId && askedAfter(i, answered))) return true;
+  const event = await storage.findFirstEventByPayload(answered.runId, 'node.suspended', 'kind', answered.kind, { nodeId: answered.nodeId, newestFirst: true });
+  const id = (event?.payload as { interruptId?: unknown } | undefined)?.interruptId;
+  if (typeof id !== 'string' || id === answered.interruptId) return false;
+  const last = await storage.getInterrupt(id);
+  // A fork's copied log can still name its source's question.
+  return last?.runId === answered.runId && last.nodeId === answered.nodeId && askedAfter(last, answered);
+}
+
+const RESUME_POLL_MAX_MS = 1_000;
+/** Failed looks in a row, when the store does not answer, before the resume gives up. */
+const RESUME_CLAIM_TRIES = 5;
+
+/**
+ * ADR 0740 — take the parked run this answer resumes, exactly as it was read.
+ * `null` when there is nothing left to resume.
+ *
+ * An answer can arrive while another branch still works. The row then has no
+ * scheduler snapshot yet, or an old one. A resume from that would treat every
+ * step listed before the gate as finished, open approvals included, and start the
+ * next one. So it waits until the execution has parked the run. The claim then
+ * names the status and snapshot it read: when another resume was faster, on this
+ * host or another, it reads again.
+ *
+ * It stands back when the executing host is gone (its lease ran out). The answer
+ * is stored, and the dispatch sweeper owns that run.
+ */
+async function claimParkedRun(storage: Storage, interrupt: InterruptRecord, resumeValue: unknown): Promise<{ run: RunRecord; claimed: boolean } | null> {
+  const fenced = typeof storage.claimRunExecution === 'function';
+  /** Claims the store never confirmed, by the lease each one wrote. */
+  const unconfirmed = new Map<number, RunRecord>();
+  /** The dispatch wait is claimed once per snapshot: a second claim would lose to the first. */
+  let joined: RunRecord | null = null;
+  let unownedSince: number | null = null;
+
+  /** One look at the run: what to resume, `null` for nothing, or wait and look again. */
+  const look = async (): Promise<{ run: RunRecord; claimed: boolean } | null | 'wait'> => {
+    let seen = await storage.getRun(interrupt.runId);
+    if (!seen) {
+      log.warn('resume skipped — run record vanished between resolve + execute', {
+        runId: interrupt.runId,
+      });
+      return null;
+    }
+    // A resume that queued behind one which already settled this gate — a
+    // losing concurrent accept behind a routed rejection, or two accepts — has
+    // nothing left to do. The accept path cannot CAS its own resolve (callers
+    // such as the MCP retry pre-claim the interrupt, so the resolve here is a
+    // deliberate no-op second write); this is where exactly-once is enforced
+    // for the EXECUTION instead. Without it a losing accept would hydrate the
+    // snapshot the rejection just persisted and mark the failed gate completed.
+    if (TERMINAL_RUN_STATUSES.has(seen.status)) return null;
+    const executing = (seen.status === 'running' || seen.status === 'pending') && (fenced || !!seen.dispatchOwner);
+    if (executing) {
+      const mine = seen.dispatchOwner === getInstanceId() ? unconfirmed.get(seen.dispatchLeaseExpiresAt ?? 0) : undefined;
+      if (mine) return { run: mine, claimed: true };
+      // Nobody is named while the sweeper puts a run back whose former work is
+      // still in flight. That ends when the work parks the run or the sweeper
+      // takes it. No execution outlives the lease, so neither does this wait.
+      if (!seen.dispatchOwner) unownedSince ??= Date.now();
+      const gone = seen.dispatchOwner
+        ? (seen.dispatchLeaseExpiresAt ?? 0) < Date.now()
+        : Date.now() - (unownedSince ?? Date.now()) > RUN_DISPATCH_LEASE_MS;
+      if (!gone) return 'wait';
+      log.error('resume_left_to_recovery', { runId: interrupt.runId, nodeId: interrupt.nodeId, detail: 'the host executing this run is gone; the answer is stored' });
+      return null;
+    }
+    if (isDispatchWaitInterrupt(interrupt)) {
+      if (!joined || joined.schedulerSnapshot !== seen.schedulerSnapshot) {
+        const { claimDispatchWaitResume } = await import('../host/dispatchWaitAll.js');
+        joined = await claimDispatchWaitResume(storage, interrupt, resumeValue, RUN_DISPATCH_LEASE_MS);
+        if (!joined) return null;
+        seen = joined;
+      }
+    }
+    if (typeof seen.schedulerSnapshot === 'string' && !gateStillSuspended(seen.schedulerSnapshot, interrupt.nodeId)) {
+      log.info('resume skipped — gate already settled by an earlier resume', { runId: interrupt.runId, nodeId: interrupt.nodeId });
+      return null;
+    }
+    const others = (await storage.listOpenInterrupts(seen.runId)).filter((i) => i.interruptId !== interrupt.interruptId);
+    // A dispatch wait was checked against the log when it was claimed above.
+    if (!isDispatchWaitInterrupt(interrupt) && await gateAskedAgain(storage, interrupt, others)) {
+      log.warn('resume skipped — the gate asked again after this answer', { runId: interrupt.runId, nodeId: interrupt.nodeId });
+      return null;
+    }
+    // Without a snapshot the resume goes by the position in the step list, which
+    // cannot tell that another question is still open.
+    if (others.some((i) => i.nodeId !== interrupt.nodeId) && !isReadableSnapshot(seen.schedulerSnapshot)) {
+      log.error('resume_refused_without_snapshot', { runId: interrupt.runId, nodeId: interrupt.nodeId, detail: 'the run has no readable snapshot and another question is open; the answer is stored' });
+      return null;
+    }
+    // A partial Storage without the fence: the executor decides, as before.
+    if (!fenced) return { run: seen, claimed: false };
+    const now = Date.now();
+    const lease = now + RUN_DISPATCH_LEASE_MS;
+    try {
+      const claim = await storage.claimRunExecution(seen.runId, getInstanceId(), now, lease, seen);
+      if (claim === 'claimed') return { run: seen, claimed: true };
+    } catch (err) {
+      // It may have been written all the same; the next look can tell.
+      unconfirmed.set(lease, seen);
+      throw err;
+    }
+    return 'wait';
+  };
+
+  let failed = 0;
+  for (let waitMs = 50; ; waitMs = Math.min(waitMs * 2, RESUME_POLL_MAX_MS)) {
+    try {
+      const found = await look();
+      if (found !== 'wait') return found;
+      failed = 0;
+    } catch (err) {
+      failed += 1;
+      if (failed >= RESUME_CLAIM_TRIES) throw err;
+    }
+    await new Promise<void>((resolve) => { setTimeout(resolve, waitMs).unref(); });
   }
 }
 
@@ -1519,34 +1808,13 @@ export async function dispatchGateResume(
   // background executor work serializes.
   const prevChain = runResumeChains.get(interrupt.runId) ?? Promise.resolve();
   const next: Promise<void> = prevChain.then(async () => {
-    // Re-read the run AFTER the previous resume's executor has
-    // fully settled and persisted its snapshot. This is what fixes
-    // the race — pre-chain, every concurrent resume read the same
-    // pre-any-resume snapshot.
-    let freshRun = await storage.getRun(interrupt.runId);
-    if (!freshRun) {
-      log.warn('resume skipped — run record vanished between resolve + execute', {
-        runId: interrupt.runId,
-      });
-      return;
-    }
-    // A resume that queued behind one which already settled this gate — a
-    // losing concurrent accept behind a routed rejection, or two accepts — has
-    // nothing left to do. The accept path cannot CAS its own resolve (callers
-    // such as the MCP retry pre-claim the interrupt, so the resolve here is a
-    // deliberate no-op second write); this is where exactly-once is enforced
-    // for the EXECUTION instead. Without it a losing accept would hydrate the
-    // snapshot the rejection just persisted and mark the failed gate completed.
-    if (TERMINAL_RUN_STATUSES.has(freshRun.status)) return;
-    if (isDispatchWaitInterrupt(interrupt)) {
-      const { claimDispatchWaitResume } = await import('../host/dispatchWaitAll.js');
-      freshRun = await claimDispatchWaitResume(storage, interrupt, resumeValue, RUN_DISPATCH_LEASE_MS);
-      if (!freshRun) return;
-    }
-    if (typeof freshRun.schedulerSnapshot === 'string' && !gateStillSuspended(freshRun.schedulerSnapshot, interrupt.nodeId)) {
-      log.info('resume skipped — gate already settled by an earlier resume', { runId: interrupt.runId, nodeId: interrupt.nodeId });
-      return;
-    }
+    // Read the run AFTER the previous resume's executor has fully settled
+    // and persisted its snapshot, and after any execution on another host
+    // has parked it. This is what fixes the race — pre-chain, every
+    // concurrent resume read the same pre-any-resume snapshot.
+    const parked = await claimParkedRun(storage, interrupt, resumeValue);
+    if (!parked) return;
+    const freshRun = parked.run;
     // Resume the DAG scheduler. If a serialized snapshot exists
     // (post-DAG), hydrate it and mark the suspended node as
     // completed with the resolved value. If not (legacy linear
@@ -1595,7 +1863,7 @@ export async function dispatchGateResume(
           };
     // AWAIT here — the chain's whole purpose is that the next
     // resume's snapshot read sees this executor's persist.
-    await executeRun(storage, freshRun, wf.definition, resumeOptions);
+    await executeRun(storage, freshRun, wf.definition, { ...resumeOptions, ...(parked.claimed ? { executionPreclaimed: true } : {}) });
   }).catch((err) => {
     log.error('resume dispatch failed', {
       runId: interrupt.runId,
@@ -1622,7 +1890,9 @@ export async function resolveAndResume(
   interruptId: string,
   resumeValue: unknown,
   reviewer?: {
-    subjectRef?: string;
+    /** ADR 1355 — the authenticated person, built from the request. A lane that knows
+     *  one cannot pass a bare id. Absent on a token lane and on host-internal ones. */
+    decider?: DeciderIdentity;
     capabilityToken?: boolean;
     /** ADR 1009 (corrected 2026-12-20) — `false` when a REQUEST lane is not a
      *  person in the app (`isInteractiveSessionLane`): an `owk_` key, the test
@@ -1679,6 +1949,17 @@ export async function resolveAndResume(
   // ADR 1009 — the same rule for an approval in a run that read untrusted content.
   // Corrected 2026-12-20: any credential lane, not only a `bearer:` one (an `owk_` key decided here unchecked).
   if ((reviewer?.capabilityToken === true || reviewer?.sessionLane === false) && reviewer.preclaimed !== true) await assertApprovalTokenLaneTrusted(storage, interrupt);
+  // ADR 1009 P2b (RFC 0256 §C, user decision 2026-12-21, rule 4) — a call the
+  // untrusted-write hold put to the run's creator is decided ONLY by a person
+  // signed in to the app: never a capability token or an emailed link, never an
+  // API key (the creator's own included), never a host lane that names no person.
+  // `approverRefs` (the creator) then refuses anyone else in `assertEligibleApprover`.
+  // The host's own expiry (preclaimed) still closes it, fail-closed.
+  if (reviewer?.preclaimed !== true
+    && (interrupt.data as { profile?: unknown } | null | undefined)?.profile === UNTRUSTED_HOLD_PROFILE
+    && (reviewer === undefined || reviewer.capabilityToken === true || reviewer.sessionLane === false || reviewer.tokenPresented === true || !isHumanSignInSubject(reviewer.resolvedBy))) {
+    throw new OpenwopError('forbidden', 'Only the person who started this run can approve this call, signed in to the app.', 403, { interruptId, reason: 'approval_requires_session' });
+  }
   // ADR 1120 (Book AI P53) — a gate configured `decide: 'signed-in'` is never decided
   // by presenting its resume token, on any token door. Keyed on the RECORDED gate data,
   // so a leaked or newly minted token does not bypass it. The run-scoped door is the
@@ -1710,7 +1991,7 @@ export async function resolveAndResume(
   // its `interrupt.resolved` row (fail-soft; the resume never depends on it).
   const announceResolved = (outcome: 'accepted' | 'rejected', value: unknown): Promise<void> => notifyInterruptResolved({
     runId: interrupt.runId, interruptId, kind: interrupt.kind, outcome, data: interrupt.data, resumeValue: value,
-    ...(reviewer?.subjectRef ? { decidedBy: reviewer.subjectRef } : {}),
+    ...(reviewer?.decider ? { decidedBy: reviewer.decider.ref } : {}),
   });
   // ADR 0778 D3/D7 — refusals that must precede ANY claim, in the one choke point
   // every lane shares (the node route checked some of these itself; `/reviews`,
@@ -1721,7 +2002,7 @@ export async function resolveAndResume(
   // webhooks), before anything is claimed. Host-internal resumes (a timer, a
   // skip, a preclaimed expiry) pass no reviewer or are preclaimed, and keep
   // their host-built values.
-  if (reviewer && reviewer.preclaimed !== true && (reviewer.subjectRef !== undefined || reviewer.capabilityToken !== undefined)) {
+  if (reviewer && reviewer.preclaimed !== true && (reviewer.decider !== undefined || reviewer.capabilityToken !== undefined)) {
     assertResumeMatchesSchema(interrupt.resumeSchema, resumeValue);
     assertAnswersNameRaisedQuestions(interrupt, resumeValue); // ADR 1013 D8
   }
@@ -1784,9 +2065,8 @@ export async function resolveAndResume(
     );
   }
   // ADR 1058 / RFC 0258 §D — a spent `withdraw` loopback no longer offers
-  // `refine`. The by-node route already enforces `actions` (`validateResumeValue`),
-  // but this shared choke point (token, reviews, MCP) does not, so the withdrawal
-  // is enforced here for every lane. Scoped to the loopback marker on the data,
+  // `refine`. Enforced here for every lane, ahead of D11's general rule, because
+  // this refusal says why the action is gone. Scoped to the loopback marker on the data,
   // so no gate without a loopback changes behaviour.
   if (interrupt.kind === 'approval' && isRefineResolution(resumeValue)) {
     const d = (interrupt.data ?? {}) as Record<string, unknown> & { actions?: unknown };
@@ -1800,6 +2080,11 @@ export async function resolveAndResume(
       );
     }
   }
+  // ADR 0778 D11 — an approval is decided by a value that says so, on every lane,
+  // with an action the gate offers. After the two refusals above, whose answers say
+  // more. Before any claim or vote, so the gate stays open. The host's own expiry is
+  // preclaimed and carries its action.
+  if (interrupt.kind === 'approval' && reviewer?.preclaimed !== true) await assertNamesDecision(storage, hostSuite, interrupt, resumeValue);
   if (interrupt.kind === 'credential') {
     assertCredentialResumeShape(resumeValue);
     await assertCredentialAuthorizedResolves(storage, interrupt, resumeValue);
@@ -1809,7 +2094,7 @@ export async function resolveAndResume(
   const hostRun = await storage.getRun(interrupt.runId);
   const hostHandler = hostRun ? hostRunInterruptHandler(hostRun.workflowId) : undefined;
   if (hostRun && hostHandler && reviewer?.preclaimed !== true) {
-    await hostHandler.authorize({ run: hostRun, interrupt, resumeValue, ...(reviewer?.subjectRef ? { decidedBy: reviewer.subjectRef } : {}) });
+    await hostHandler.authorize({ run: hostRun, interrupt, resumeValue, decider: reviewer?.decider });
   }
 
   // ADR 0074 — broadcast a `review.updated` cache hint at each terminal outcome
@@ -1837,7 +2122,7 @@ export async function resolveAndResume(
   };
 
   // ADR 0070 — gate a quorum vote on WHO is voting, in three tiers:
-  //   (a) a bound authenticated USER (`subjectRef`): pin the identity and enforce
+  //   (a) a bound authenticated USER (`decider`): pin the identity and enforce
   //       `assertEligibleApprover` (approverRefs membership / approvals:respond);
   //   (b) an RFC 0093 CAPABILITY TOKEN (a signed interrupt token, or a bearer /
   //       API-key principal with no bound user): the token authorizes access and
@@ -1847,15 +2132,16 @@ export async function resolveAndResume(
   //   (c) anon / no identity: a quorum or ACL'd vote fails closed.
   // (Interrupts that are neither quorum gates nor ACL'd — clarification, open
   // single-approver, conversation — are untouched: both helpers no-op.)
-  const reviewerRef = reviewer?.subjectRef;
+  const decider = reviewer?.decider;
+  const reviewerRef = decider?.ref;
   // Denial-only requester aliases apply before eligibility too: an API key
   // owned by the requester must not acquire a different refusal path simply
   // because it is not itself a listed approver. Delegated identities are
   // checked again after the existing eligibility resolver below.
   const autonomyApproval = interrupt.kind === 'approval' && isAutonomyGateData(interrupt.data) && !isRejectingResume(resumeValue);
   const autonomyRun = autonomyApproval ? await storage.getRun(interrupt.runId) : null;
-  const refuseSelfApproval = (): never => {
-    throw new OpenwopError('forbidden_scope', 'You requested this step, so someone else has to approve it.', 403,
+  const refuseSelfApproval = (message = 'You requested this step, so someone else has to approve it.'): never => {
+    throw new OpenwopError('forbidden_scope', message, 403,
       { reason: 'autonomy_self_approval_refused' });
   };
   // the sole-admin self-approval ADR (D1) — the one escape: a person in their own session who is the only
@@ -1863,7 +2149,7 @@ export async function resolveAndResume(
   let soleAdmin: Promise<SoleAdminVerdict> | undefined;
   const refuseUnlessSoleAdmin = async (actedBy?: string): Promise<void> => {
     const run = autonomyRun;
-    const voter = reviewerRef;
+    const voter = decider;
     if (!run || !voter || actedBy) return refuseSelfApproval();
     const approverOrgId = (run.metadata as Record<string, unknown> | undefined)?.approverOrgId;
     const required = (interrupt.data as { requiredApprovals?: unknown } | undefined)?.requiredApprovals;
@@ -1882,7 +2168,7 @@ export async function resolveAndResume(
     });
     if (!(await soleAdmin).allowed) refuseSelfApproval();
   };
-  if (autonomyRun && reviewerRef && await isAutonomyRequester(autonomyRun, [reviewerRef])) await refuseUnlessSoleAdmin();
+  if (autonomyRun && decider && await isAutonomyRequester(autonomyRun, [decider])) await refuseUnlessSoleAdmin();
   // ADR 0198 — eligibility returns the CONSUMED vote identity: the reviewer
   // themselves normally; the covered principal when they vote as a delegate
   // (with `actedBy` preserving who really clicked). The ledger dedups on the
@@ -1898,8 +2184,13 @@ export async function resolveAndResume(
   // CORRECTED (the sole-admin self-approval ADR (D1)): the narrow sole-admin escape applies here too, and
   // never to a delegate's vote (`actedBy`) or a token lane (no `reviewerRef`).
   if (autonomyRun) {
-    const voters = [reviewerRef, voteIdentity?.countAs, voteIdentity?.actedBy];
+    const named = [voteIdentity?.countAs, voteIdentity?.actedBy].filter((v): v is string => Boolean(v) && v !== reviewerRef);
+    const voters = [decider, ...(await Promise.all(named.map((v) => recordedIdentity(autonomyRun.tenantId, v))))];
     if (voters.some(Boolean) && await isAutonomyRequester(autonomyRun, voters)) await refuseUnlessSoleAdmin(voteIdentity?.actedBy);
+    const conflict = await singleVoteConflict(autonomyRun, interrupt.data, reviewerRef, resumeValue);
+    if (conflict === 'covered') refuseSelfApproval('The person you are covering requested this step, so someone else has to approve it.');
+    // A link proves no session, so the sole-admin exemption cannot be asked here.
+    if (conflict === 'self') refuseSelfApproval('You requested this step, so this link cannot approve it. Someone else has to approve it. If you are the only person who can, sign in and approve it in the app.');
   }
 
   // Quorum-gate handling: accumulate votes (durable ledger) until threshold met.
@@ -1909,7 +2200,7 @@ export async function resolveAndResume(
   // Best-effort: an orphaned interrupt leaves the row untenanted (the eraser's
   // legacy full-scan fallback still reaches it by reviewer ref).
   const tenantId = (await storage.getRun(interrupt.runId))?.tenantId;
-  const quorumResult = await recordQuorumVote(interruptId, interrupt.data, resumeValue, reviewerRef, voteIdentity, tenantId);
+  const quorumResult = await recordQuorumVote(interruptId, interrupt.data, resumeValue, decider, voteIdentity, tenantId);
   const quorumOutcome = quorumResult?.outcome ?? null;
   // RFC 0093 §D.2 — the override path (whether it bypassed quorum or counted
   // as one vote) MUST emit `approval.overridden { principal, reason }` AND

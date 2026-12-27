@@ -9,6 +9,11 @@
  *
  * The message-modifiers (web search, workflow tools) live at the COMPOSER now
  * (they change the next message), not here — see ChatInput's leadingControls.
+ *
+ * ADR 1284 — on a phone (Material 3 compact window, < 600px) the header leads
+ * with the agent and the conversation's subject instead (`CompactChatBar`): the
+ * model zone, the cost, the feature actions, the workbench / members / channel
+ * toggles all move into ⋮ More; the rail toggle and New chat stay as icons.
  */
 
 import { Button } from '../ui/Button.js';
@@ -22,7 +27,10 @@ import { formatUsd, sessionCostUsd } from './lib/cost.js';
 import { HashIcon, MenuIcon, MoreHorizontalIcon, PanelRightIcon, SettingsIcon, UsersIcon } from '../ui/icons/index.js';
 import { Avatar } from '../ui/Avatar.js';
 import { Menu, type MenuEntry } from '../ui/Menu.js';
-import { ChatHeaderFeatureActions } from './ChatHeaderFeatureActions.js';
+import { ChatHeaderFeatureActions, useChatHeaderMenuActions } from './ChatHeaderFeatureActions.js';
+import { CompactChatBar, useCompactModelMenu } from './CompactChatBar.js';
+import { useCompactWindow } from './lib/useCompactWindow.js';
+import { defaultAssistantPersona } from './activeAgents/constants.js';
 
 interface Props {
   config: BYOKActiveConfig;
@@ -84,6 +92,10 @@ interface Props {
   membersOpen?: boolean;
   /** Participant count shown on the toggle. */
   memberCount?: number;
+  /** ADR 1284 — the answering agent's display name (the compact header's title). */
+  agentName?: string | undefined;
+  /** ADR 1284 — the conversation's subject name (the compact header's second line). */
+  subjectName?: string | undefined;
 }
 
 export function ChatHeader({
@@ -110,6 +122,8 @@ export function ChatHeader({
   onToggleMembers,
   membersOpen = false,
   memberCount = 0,
+  agentName,
+  subjectName,
 }: Props): JSX.Element {
   const { t } = useTranslation('chat');
   const totalCost = sessionCostUsd(session);
@@ -135,23 +149,70 @@ export function ChatHeader({
     ...(onImport ? [{ id: 'import', label: t('importConversation'), title: t('importConversationTitle'), onSelect: () => importInputRef.current?.click() }] : []),
   ];
 
+  // ADR 1284 — the compact header's ⋮ carries what the wide row shows inline. Both
+  // hooks run on every render (rules of hooks); their output is used on compact only.
+  const compact = useCompactWindow();
+  const featureMenu = useChatHeaderMenuActions({ sessionId: session.id, hasTurns, ...(lastUserText ? { lastUserMessage: lastUserText } : {}) });
+  const modelMenu = useCompactModelMenu({
+    config, stored: byokStored ?? true, onChangeProvider: onOpenSettings, onRemoveProvider: onRemoveKey, modelSwitcher, costUsd: totalCost,
+  });
+
+  const importInput = onImport ? (
+    <input
+      ref={importInputRef}
+      type="file"
+      accept=".json,application/json"
+      className="u-hidden"
+      aria-label={t('importConversation')}
+      onChange={(e) => { const f = e.target.files?.[0]; if (f) onImport(f); e.target.value = ''; }}
+    />
+  ) : null;
+
+  const railToggle = onToggleRail ? (
+    <Button
+      onClick={onToggleRail}
+      aria-label={railOpen ? t('closeChatTools') : t('openChatTools')}
+      aria-pressed={railOpen}
+      title={t('chatToolsTitle')}
+      variant="quiet" className="chathdr-rail-btn"
+    >
+      <MenuIcon size={16} />
+      {railBadgeCount > 0 && (
+        <span className="chathdr-badge">{railBadgeCount}</span>
+      )}
+    </Button>
+  ) : null;
+
+  if (compact) {
+    const compactItems: MenuEntry[] = [
+      modelMenu.item,
+      ...(onToggleWorkbench ? [{ id: 'workbench', label: workbenchOpen ? t('workbenchHide') : t('workbenchShow'), onSelect: onToggleWorkbench }] : []),
+      ...(onToggleMembers ? [{ id: 'members', label: t('membersToggleAria', { count: memberCount }), onSelect: onToggleMembers }] : []),
+      ...(onOpenChannelDetails ? [{ id: 'channel-settings', label: t('channelSettingsAria'), onSelect: onOpenChannelDetails }] : []),
+      ...featureMenu.items,
+      ...moreItems,
+    ];
+    return (
+      <>
+        <CompactChatBar
+          className="chathdr"
+          leading={railToggle}
+          title={channelContext ? `#${channelContext.name}` : (agentName ?? defaultAssistantPersona())}
+          subject={subjectName}
+          onNewChat={hasTurns ? onNewChat : undefined}
+          menuItems={compactItems}
+        />
+        {importInput}
+        {modelMenu.dialog}
+        {featureMenu.dialog}
+      </>
+    );
+  }
+
   return (
     <div className="chathdr">
       <div className="chathdr-context">
-        {onToggleRail && (
-          <Button
-            onClick={onToggleRail}
-            aria-label={railOpen ? t('closeChatTools') : t('openChatTools')}
-            aria-pressed={railOpen}
-            title={t('chatToolsTitle')}
-            variant="quiet" className="chathdr-rail-btn"
-          >
-            <MenuIcon size={16} />
-            {railBadgeCount > 0 && (
-              <span className="chathdr-badge">{railBadgeCount}</span>
-            )}
-          </Button>
-        )}
+        {railToggle}
         {/* Unified model zone — the BYOK provider identity + the per-exchange
             switcher read as ONE control rather than two competing affordances. */}
         <span className="chathdr-model">
@@ -253,16 +314,7 @@ export function ChatHeader({
             items={moreItems}
           />
         )}
-        {onImport && (
-          <input
-            ref={importInputRef}
-            type="file"
-            accept=".json,application/json"
-            className="u-hidden"
-            aria-label={t('importConversation')}
-            onChange={(e) => { const f = e.target.files?.[0]; if (f) onImport(f); e.target.value = ''; }}
-          />
-        )}
+        {importInput}
       </div>
     </div>
   );

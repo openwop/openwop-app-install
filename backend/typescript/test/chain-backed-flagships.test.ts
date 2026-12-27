@@ -43,6 +43,7 @@ const CHANNELS = [
   'campaign-studio.channel.email-sequence',
   'campaign-studio.channel.creative-briefs',
   'campaign-studio.channel.social-posts',
+  'campaign-studio.channel.sms', // ADR 1347 D9
 ];
 
 let loadErrors: unknown[] = [];

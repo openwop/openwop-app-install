@@ -3,8 +3,9 @@
  * workspace Sidebar and the admin rail). Guards what assistive technology sees:
  * the section disclosure state (aria-expanded) and a collapsed list leaving the
  * tree, the lock's localized accessible name, the badge, and the destination
- * name surviving compact (icon-only) mode. The `sr-only` class read is the only
- * jsdom-observable signal that the compact label is visually hidden (ceiling).
+ * name surviving compact (rail) mode. Since ADR 1350 D2 the rail label is
+ * visible under the icon; the class read is the only jsdom-observable signal
+ * that it is not the screen-reader-only span it used to be (ceiling).
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { cleanup, render, screen } from '@testing-library/react';
@@ -35,9 +36,12 @@ describe('shared navigation rail primitives', () => {
     expect(screen.queryByText('Beta')).toBeNull();
   });
 
-  it('keeps a compact destination label available to assistive technology', () => {
+  it('shows a compact (rail) destination label under the icon, and it still names the link (ADR 1350 D2)', () => {
     render(<a href="/settings"><NavRailItemContent classPrefix="admin-nav" icon={<SettingsIcon />} label="Settings" locked={false} lockedLabel="Restricted" compact /></a>);
     expect(screen.getByRole('link', { name: 'Settings' })).toBeTruthy();
-    expect(screen.getByText('Settings').className).toBe('sr-only');
+    const label = screen.getByText('Settings');
+    expect(label.className).toBe('nav-rail-item-rail-label');
+    // Not the drawer label class, which the collapsed rules hide.
+    expect(label.classList.contains('admin-nav-label')).toBe(false);
   });
 });

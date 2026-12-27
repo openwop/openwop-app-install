@@ -75,7 +75,7 @@ schedule, integration, public route, or admin surface:
   where the model can act on errors — one bounded error-fed repair. Pick the
   right lane (see "AI information-exchange architecture" below): provider-native
   tools for chat turns, structured outputs and tools for in-run intent, MCP
-  for external integrations. Tracked in `docs/steward/LLM-EXCHANGE-AUDIT.md` at the repo
+  for external integrations. Tracked in `docs/steward/LLM-EXCHANGE-AUDIT.md` (upstream only) at the repo
   root — a new model-facing surface should land with its row and tripwire.
 - **Record non-trivial decisions.** New architecture, cross-cutting seams,
   auth/RBAC/BYOK/replay behavior, public unauthenticated surfaces, workflow
@@ -119,7 +119,7 @@ not create a smaller second copy of the system beside it.
 > separate backend. The data architecture this diagram compresses (engine
 > tables, the `host_ext_kv` document store, pgvector, GCS, KMS) is reviewed and
 > graded in the 2026-11-26 data-architecture review — see
-> `docs/research/feature-data-map.md` § 0 for the current-state summary.
+> `docs/data-catalog.json` (and the `/data-catalog` page) for what each store holds.
 
 **Dependency direction is strict and downward.** The frontend never imports backend internals. The backend never imports frontend code. Both layers consume `@openwop/openwop` for wire types — same package, different surface.
 
@@ -219,7 +219,7 @@ not feature-local inventions.
   to chains/stacks is **DONE** — the `BackendFeature.builtinWorkflows` field is gone
   (declaring one is a TypeScript error), `host/builtinWorkflows.ts` is deleted, and
   the `LEGACY_PINNED_WORKFLOWS` quarantine is drained to EMPTY / ratchet-frozen (ADR
-  0472 P4); the history is tracked in `docs/steward/builtin-workflow-migration-audit.md`.
+  0472 P4); the history is tracked in `docs/steward/builtin-workflow-migration-audit.md` (upstream only).
   The `*BuiltinWorkflows` arrays still in `src/features/**` are the chain-backed SSoT
   sources P4 registers, NOT the retired seam.) Two capabilities the pack format
   does not yet express — **sub-chain nesting** (a chain node holding another
@@ -246,7 +246,7 @@ notifications, governance, and capability discovery aligned across the app.
 The app's value proposition is that a model can build and automate the app
 itself, so every model↔app conversation is architecture, not prompt trivia.
 There are exactly THREE channels, each with one owner — do not invent a fourth
-or use one lane for another's job (audited + tracked in `docs/steward/LLM-EXCHANGE-AUDIT.md`
+or use one lane for another's job (audited + tracked in `docs/steward/LLM-EXCHANGE-AUDIT.md` (upstream only)
 at the repo root; re-runs of `/grade-ai-exchange` update that file):
 
 1. **Chat-time tools (provider-native function calling)** — how an agent asks

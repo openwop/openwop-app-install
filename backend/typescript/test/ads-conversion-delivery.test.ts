@@ -5,10 +5,11 @@
  *
  * Pins:
  *  - withdrawn consent between intake and send ⇒ the row is DROPPED and
- *    nothing is sent; an erased visitor (tombstone) likewise;
+ *    nothing is sent; an erased visitor (tombstone) likewise; a visitor with
+ *    marketing consent but no `advertising` yes too (ADR 1289 D7);
  *  - a row with no visitor key, or an unreadable consent, is HELD (not sent,
  *    not lost) — the unreadable leg makes `isAllowed` throw (vi.mock below),
- *    the same failure `marketingAllowedOrUnreadable` maps to 'unreadable';
+ *    the same failure `advertisingAllowedForSubject` maps to 'unreadable';
  *  - a failed send records the platform's last error (health card), cleared on
  *    success; health counts per platform and says when the read was capped;
  *  - `campaign-sync.conversions-dispatch` runs to `completed` and sends;
@@ -96,6 +97,10 @@ afterAll(async () => {
   await new Promise<void>((r) => server.close(() => r()));
 });
 
+/** The visitor's own yes to advertising (ADR 1289 D1: only the public lane grants it). */
+const grantAds = (tenantId: string, subjectKey: string) =>
+  recordConsent({ tenantId, subjectKey, categories: { advertising: true }, source: 'public:test' });
+
 beforeEach(async () => { metaHits = []; metaStatus = 200; consentRead.fail = false; await __resetPixels(); });
 
 describe('ADR 0907 D7 — consent re-checked at send', () => {
@@ -107,26 +112,24 @@ describe('ADR 0907 D7 — consent re-checked at send', () => {
   });
   const adapter = () => makeAdsAdapter({ storage, tenantId: T, runId: 'cd-run', actingUserId: 'u1', orgId: ORG });
 
-  it('withdrawn consent DROPS the row and sends nothing; an erased visitor too; a consented row is sent', async () => {
-    const consent = getToggleDefault('consent');
-    if (consent) await saveConfig({ ...consent, status: 'on' }, 'test');
-    try {
-      await upsertPixel(T, ORG, { platform: 'meta', pixelId: 'PX' });
-      await recordConsent({ tenantId: T, subjectKey: 'vk-yes', categories: { marketing: true }, source: 'test' });
-      await recordConsent({ tenantId: T, subjectKey: 'vk-later-no', categories: { marketing: true }, source: 'test' });
-      await relayConversion(T, ORG, { eventId: 'ok-1', eventName: 'purchase', visitor: 'vk-yes' });
-      await relayConversion(T, ORG, { eventId: 'withdrawn-1', eventName: 'purchase', visitor: 'vk-later-no' });
-      await relayConversion(T, ORG, { eventId: 'erased-1', eventName: 'purchase', visitor: 'vk-erased' });
-      // Between intake and the hourly run: one visitor withdraws, one is erased.
-      await recordConsent({ tenantId: T, subjectKey: 'vk-later-no', categories: { marketing: false }, source: 'test' });
-      await writeErasureTombstone(T, 'vk-erased');
+  it('withdrawn consent DROPS the row and sends nothing; an erased visitor too; marketing without advertising too; a consented row is sent', async () => {
+    await upsertPixel(T, ORG, { platform: 'meta', pixelId: 'PX' });
+    await grantAds(T, 'vk-yes');
+    await grantAds(T, 'vk-later-no');
+    await grantAds(T, 'vk-erased');
+    // ADR 1289 D7 — the marketing umbrella is not the advertising choice.
+    await recordConsent({ tenantId: T, subjectKey: 'vk-marketing-only', categories: { marketing: true }, source: 'test' });
+    await relayConversion(T, ORG, { eventId: 'ok-1', eventName: 'purchase', visitor: 'vk-yes' });
+    await relayConversion(T, ORG, { eventId: 'withdrawn-1', eventName: 'purchase', visitor: 'vk-later-no' });
+    await relayConversion(T, ORG, { eventId: 'erased-1', eventName: 'purchase', visitor: 'vk-erased' });
+    await relayConversion(T, ORG, { eventId: 'marketing-1', eventName: 'purchase', visitor: 'vk-marketing-only' });
+    // Between intake and the hourly run: one visitor withdraws, one is erased.
+    await recordConsent({ tenantId: T, subjectKey: 'vk-later-no', categories: { advertising: false }, source: 'test' });
+    await writeErasureTombstone(T, 'vk-erased');
 
-      expect(await deliverQueuedConversions(adapter(), T, ORG)).toEqual({ sent: 1, dropped: 2, held: 0, expired: 0 });
-      expect(metaHits.flatMap((h) => h.eventIds)).toEqual(['ok-1']);
-      expect((await listConversions(T, ORG)).map((r) => r.eventId)).toEqual(['ok-1']);
-    } finally {
-      if (consent) await saveConfig(consent, 'test');
-    }
+    expect(await deliverQueuedConversions(adapter(), T, ORG)).toEqual({ sent: 1, dropped: 3, held: 0, expired: 0 });
+    expect(metaHits.flatMap((h) => h.eventIds)).toEqual(['ok-1']);
+    expect((await listConversions(T, ORG)).map((r) => r.eventId)).toEqual(['ok-1']);
   });
 
   it('a row with no visitor key to check is HELD — never sent unverified, never lost', async () => {
@@ -153,6 +156,7 @@ describe('ADR 0907 D7 — consent re-checked at send', () => {
   it('a failed send records the last error per platform (health), cleared once it succeeds', async () => {
     await upsertPixel(T, ORG, { platform: 'meta', pixelId: 'PX' });
     await upsertPixel(T, ORG, { platform: 'tiktok', pixelId: 'TT' }); // configured, not live (D2)
+    await grantAds(T, 'vk-any');
     await relayConversion(T, ORG, { eventId: 'err-1', eventName: 'purchase', visitor: 'vk-any' });
     metaStatus = 400;
     expect(await deliverQueuedConversions(adapter(), T, ORG)).toEqual({ sent: 0, dropped: 0, held: 0, expired: 0 });
@@ -212,6 +216,8 @@ describe('campaign-sync.conversions-dispatch — real executor + forks (ADR 0907
     const orgId = (await owner.post('/host/openwop-app/orgs', { name: 'Acme' })).body.orgId!;
     await createSecretConnection({ tenantId, provider: 'meta-ads', kind: 'bearer', secret: 'META', scope: 'user', userId });
     await upsertPixel(tenantId, orgId, { platform: 'meta', pixelId: 'PX' });
+    await grantAds(tenantId, 'vk-1');
+    await grantAds(tenantId, 'vk-2');
     await relayConversion(tenantId, orgId, { eventId: 'chain-1', eventName: 'purchase', visitor: 'vk-1' });
 
     const found = getChain('campaign-sync.conversions-dispatch');
@@ -267,6 +273,7 @@ describe('lead amendment — no backlog flush, no double send (ADR 0907 D7)', ()
   });
   const adapter = () => makeAdsAdapter({ storage, tenantId: T, runId: 'cdw-run', actingUserId: 'u1', orgId: ORG });
   const relayAt = async (iso: string, eventId: string): Promise<void> => {
+    await grantAds(T, `vk-${eventId}`);
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date(iso));
     try { await relayConversion(T, ORG, { eventId, eventName: 'purchase', visitor: `vk-${eventId}`, ip: '203.0.113.1', userAgent: 'UA' }); }
@@ -291,6 +298,7 @@ describe('lead amendment — no backlog flush, no double send (ADR 0907 D7)', ()
 
   it('(c) what the manual ADR 0297 path already delivered is never re-sent when scheduled delivery runs; a re-posted eventId is one row', async () => {
     await upsertPixel(T, ORG, { platform: 'meta', pixelId: 'PX' });
+    await grantAds(T, 'vk-d');
     await relayConversion(T, ORG, { eventId: 'dup-1', eventName: 'purchase', visitor: 'vk-d' });
     // The manual route's path delivers it…
     expect((await deliverQueuedConversions(adapter(), T, ORG)).sent).toBe(1);

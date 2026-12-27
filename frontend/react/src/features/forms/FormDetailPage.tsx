@@ -26,6 +26,7 @@ import { useTranslation } from 'react-i18next';
 import i18n from '../../i18n/index.js';
 import { formatDateTime } from '../../i18n/format.js';
 import { PageHeader } from '../../ui/PageHeader.js';
+import { Tabs, TabPanel, useUrlTab } from '../../ui/Tabs.js';
 import { confirm } from '../../ui/confirm.js';
 import { Notice } from '../../ui/Notice.js';
 import { StateCard } from '../../ui/StateCard.js';
@@ -36,18 +37,24 @@ import { toast } from '../../ui/toast.js';
 import { useLiveRegion } from '../../ui/announce.js';
 import { useUnsavedChangesWarning, useConfirmDiscardUnsaved } from '../../ui/useUnsavedChangesWarning.js';
 import { useFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
+import { FormBehaviorPanel } from './FormBehaviorPanel.js';
 import { bidiIsolate } from '../../lib/bidi.js';
 import { ArrowDownIcon, ArrowUpIcon, ClipboardIcon, GlobeIcon, InboxIcon, LockIcon, PlusIcon, SaveIcon, SendIcon, TrashIcon } from '../../ui/icons/index.js';
 import { copyToClipboard } from '../../ui/copyToClipboard.js';
 import {
-  deleteForm, deleteSubmission, releaseSubmission, retrySubmissionContact, getForm, hostedFormUrl, listIntakeLists, listOrgs, listSubmissionsPage, publicFormUrl,
-  setFormStatus, updateForm, FIELD_TYPES, FormsRequestError, isPageBreak,
-  type FieldType, type FormDef, type FormEnding, type FormField, type IntakeBinding, type Submission,
+  deleteForm, deleteSubmission, releaseSubmission, retrySubmissionContact, getForm, hostedFormUrl, listDisplayPages, listIntakeLists, listOrgs, listSubmissionsPage, publicFormUrl,
+  setFormStatus, updateForm, FIELD_TYPES, FormsRequestError, isPageBreak, hasOptions,
+  type DisplayPageRef, type FieldType, type FormDef, type FormDisplay, type FormEnding, type FormField, type IntakeBinding, type Submission,
+  listContactFieldOptions, type ContactFieldOption, type ContactMapRow,
 } from './formsClient.js';
 import { statusChipClass } from './FormViews.js';
 import { FieldWhenEditor, controllerKeyOf, whenProblem } from './FieldWhenEditor.js';
 import { FormEndingsEditor, endingProblem, endingsForSave, followRename } from './FormEndingsEditor.js';
+import { FormDisplaysEditor, displayProblem } from './FormDisplaysEditor.js';
 import { effectiveKey, slug } from './fieldKeys.js';
+import { ContactMapEditor, contactMapForSave } from './ContactMapEditor.js';
+import { FormAlertPeople } from './FormAlertPeople.js';
+import { FormSlackPost } from './FormSlackPost.js';
 
 /** The SERVER's caps on authored strings (`formsService`: MAX_TITLE, MAX_LABEL,
  *  MAX_SUBMIT_MESSAGE, MAX_DESCRIPTION), pinned to those constants by
@@ -115,7 +122,7 @@ type DraftField = FormField & { _rid: string };
 /** ADR 0246 — the intake routing draft. An empty `listId` means "not routed"
  *  (cleared on save); a set `listId` requires a `titleField`. */
 interface DraftIntake { listId: string; titleField: string; requesterField: string; notesField: string }
-interface Draft { title: string; fields: DraftField[]; createToContact: boolean; createTicket: boolean; alertOnSubmission: boolean; strictSpamCheck: boolean; emailOptInField: string; submitMessage: string; endings: FormEnding[]; intake: DraftIntake }
+interface Draft { title: string; fields: DraftField[]; createToContact: boolean; createTicket: boolean; alertOnSubmission: boolean; strictSpamCheck: boolean; emailOptInField: string; submitMessage: string; endings: FormEnding[]; displays: FormDisplay[]; intake: DraftIntake; contactMap: ContactMapRow[]; alertUserIds: string[]; alertEmail: boolean }
 
 const EMPTY_INTAKE: DraftIntake = { listId: '', titleField: '', requesterField: '', notesField: '' };
 
@@ -174,11 +181,17 @@ function toDraft(f: FormDef): Draft {
     emailOptInField: f.emailOptInField ?? '',
     submitMessage: f.submitMessage ?? '',
     endings: f.endings ?? [],
+    contactMap: f.contactMap ?? [],
+    alertUserIds: f.alertUserIds ?? [],
+    alertEmail: f.alertEmail === true,
+    displays: f.displays ?? [],
     intake: f.intakeBinding
       ? { listId: f.intakeBinding.listId, titleField: f.intakeBinding.titleField, requesterField: f.intakeBinding.requesterField ?? '', notesField: f.intakeBinding.notesField ?? '' }
       : { ...EMPTY_INTAKE },
   };
 }
+
+const FORM_TABS = ['build', 'analysis', 'submissions'] as const;
 
 export function FormDetailPage(): JSX.Element {
   const { t } = useTranslation('forms');
@@ -208,6 +221,17 @@ export function FormDetailPage(): JSX.Element {
   const [notFound, setNotFound] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [draft, setDraft] = useState<Draft | null>(null);
+  // ADR 1323 D5 — the contact fields the map can fill. Read only once the map is on
+  // screen (CRM on and the form makes contacts), so a form that makes none reads nothing.
+  const [contactFieldOptions, setContactFieldOptions] = useState<ContactFieldOption[] | null>(null);
+  const [contactFieldsFailed, setContactFieldsFailed] = useState(false);
+  const mapShown = crmAccess.enabled && draft?.createToContact === true;
+  useEffect(() => {
+    if (!mapShown || contactFieldOptions !== null) return undefined;
+    let live = true;
+    listContactFieldOptions().then((o) => { if (live) setContactFieldOptions(o); }).catch(() => { if (live) { setContactFieldOptions([]); setContactFieldsFailed(true); } }); // attributes still mappable
+    return () => { live = false; };
+  }, [mapShown, contactFieldOptions]);
   const [dirty, setDirty] = useState(false);
 
   // Removing `maxLength` means a value CAN exceed its cap, so the save path is
@@ -221,6 +245,7 @@ export function FormDetailPage(): JSX.Element {
     if (overBy(draft.submitMessage, CAPS.submitMessage)) over.push(t('submitMessageLabel'));
     // FRM-03 — an ending that cannot be saved, or could never be reached, is named.
     draft.endings.forEach((e, idx) => { if (endingProblem(draft.fields, e)) over.push(t('blockerEnding', { n: idx + 1 })); });
+    draft.displays.forEach((d, idx) => { if (displayProblem(d)) over.push(t('blockerDisplay', { n: idx + 1 })); });
     const seenKeys = new Set<string>();
     draft.fields.forEach((f, idx) => {
       if (overBy(f.label, CAPS.label) || overBy(f.description ?? '', CAPS.description)) over.push(f.label || f.key);
@@ -257,6 +282,9 @@ export function FormDetailPage(): JSX.Element {
     return over;
   }, [draft, form, t]);
   const [subs, setSubs] = useState<Submission[] | null>(null);
+  // The boards keep building the form, reading where people stop, and reading what
+  // they sent apart. The tab lives in ?tab so a link can open any of them.
+  const [tab, setTab] = useUrlTab('tab', FORM_TABS, 'build');
   const [subsCursor, setSubsCursor] = useState<string | null>(null);
   /** ADR 0584 (FORM-UX-1) — the operator-visible abuse numbers. Before these,
    *  a form losing 100% of its leads to a false-positive honeypot looked
@@ -270,6 +298,8 @@ export function FormDetailPage(): JSX.Element {
   // `null` = still loading (the file's T[]|null loading convention) so the empty
   // "no lists" message never flashes before the fetch resolves.
   const [intakeLists, setIntakeLists] = useState<Array<{ id: string; name: string }> | null>(null);
+  /** FRM-10 — this org's pages for the display picker; a failed read is not "no pages". */
+  const [displayPages, setDisplayPages] = useState<DisplayPageRef[] | null | 'failed'>(null);
   const [subsQuery, setSubsQuery] = useState('');
   /** ADR 0584 §Correction (FORM-UX-1b) — the HELD filter. A form that accrues
    *  quarantined rows buries its real leads in them, and the "Held" chip alone
@@ -390,10 +420,38 @@ export function FormDetailPage(): JSX.Element {
     return () => { live = false; };
   }, [orgId]);
 
+  // Read only when a display names pages, so most form edits never ask.
+  const needsPages = draft?.displays.some((d) => 'pageIds' in d.pages) ?? false;
+  useEffect(() => {
+    if (!orgId || !needsPages) return undefined;
+    setDisplayPages(null);
+    let live = true;
+    void listDisplayPages(orgId)
+      .then((p) => { if (live) setDisplayPages(p); })
+      .catch(() => { if (live) setDisplayPages('failed'); });
+    return () => { live = false; };
+  }, [orgId, needsPages]);
+
+  /** FRM-10 (ADR-1324 D1) — before a form starts opening over live pages, say which. */
+  const confirmDisplays = useCallback(async (displays: readonly FormDisplay[], confirmLabel: string): Promise<boolean> => {
+    const on = displays.filter((d) => d.enabled);
+    if (on.length === 0) return true;
+    const ids = new Set(on.flatMap((d) => ('pageIds' in d.pages ? d.pages.pageIds : [])));
+    let body = t('displaysConfirmAll');
+    if (!on.some((d) => 'all' in d.pages)) {
+      const pages = Array.isArray(displayPages) ? displayPages : await listDisplayPages(orgId).catch(() => null);
+      // Every named page is gone: nothing will open, so there is nothing to agree to.
+      if (pages && !pages.some((p) => ids.has(p.pageId))) return true;
+      const names = (pages ?? []).filter((p) => ids.has(p.pageId)).map((p) => p.title);
+      body = names.length > 0 ? t('displaysConfirmPages', { pages: names.join(', ') }) : t('displaysConfirmCount', { count: ids.size });
+    }
+    return confirm({ title: t('displaysConfirmTitle'), body, confirmLabel });
+  }, [displayPages, orgId, t]);
+
   const visibleSubs = useMemo(() => (subs ?? []).filter((s) => {
     if (subsHeldOnly && !s.flagged) return false;
     const q = subsQuery.trim().toLowerCase();
-    return !q || Object.entries(s.values).some(([k, v]) => k.toLowerCase().includes(q) || String(v).toLowerCase().includes(q));
+    return !q || Object.entries(s.values).some(([k, v]) => k.toLowerCase().includes(q) || (Array.isArray(v) ? v.join(' ') : String(v)).toLowerCase().includes(q));
   }), [subs, subsQuery, subsHeldOnly]);
   /** How many of the LOADED rows are held — the filter chip's count. Distinct
    *  from `subsAbuse.flagged`, which is the form's true lifetime-held total
@@ -403,6 +461,8 @@ export function FormDetailPage(): JSX.Element {
 
   const save = useCallback(async () => {
     if (!form || !draft) return;
+    const displaysChanged = JSON.stringify(draft.displays) !== JSON.stringify(form.displays ?? []);
+    if (form.status === 'published' && displaysChanged && !(await confirmDisplays(draft.displays, t('displaysConfirmSave')))) return;
     setBusy(true);
     try {
       const fields = draft.fields
@@ -415,6 +475,10 @@ export function FormDetailPage(): JSX.Element {
         }))
         .filter((f) => f.key && f.label.trim());
       const sm = draft.submitMessage.trim();
+      // ADR 1323 D5 — sent only when it changed: the server checks the contact fields
+      // when the map is sent, and a field deleted since must not block an unrelated save.
+      const nextMap = contactMapForSave(draft.contactMap, fields);
+      const mapPatch = JSON.stringify(nextMap ?? []) === JSON.stringify(form.contactMap ?? []) ? {} : { contactMap: nextMap };
       // ADR 0246 — a set listId + titleField sends the binding; an empty listId
       // clears it (null). Guard: a chosen list REQUIRES a title field.
       let intakeBinding: IntakeBinding | null = null;
@@ -427,12 +491,20 @@ export function FormDetailPage(): JSX.Element {
           ...(draft.intake.notesField ? { notesField: draft.intake.notesField } : {}),
         };
       }
-      const saved = await updateForm(orgId, form.formId, { title: draft.title.trim() || t('untitledForm'), fields, createToContact: draft.createToContact, createTicket: draft.createTicket, alertOnSubmission: draft.alertOnSubmission, strictSpamCheck: draft.strictSpamCheck, emailOptInField: draft.emailOptInField || null, submitMessage: sm, ...(draft.endings.length > 0 || (form.endings?.length ?? 0) > 0 ? { endings: endingsForSave(draft.endings) } : {}), intakeBinding });
+      const saved = await updateForm(orgId, form.formId, { title: draft.title.trim() || t('untitledForm'), fields, createToContact: draft.createToContact, createTicket: draft.createTicket, alertOnSubmission: draft.alertOnSubmission, strictSpamCheck: draft.strictSpamCheck, emailOptInField: draft.emailOptInField || null, submitMessage: sm, ...(draft.endings.length > 0 || (form.endings?.length ?? 0) > 0 ? { endings: endingsForSave(draft.endings) } : {}), ...(displaysChanged ? { displays: draft.displays } : {}), ...mapPatch,
+        // FRM-11 A1 — sent only when the saved form or the draft has people or the email
+        // copy, so saving a form that never used them changes nothing about them.
+        ...(draft.alertUserIds.length > 0 || (form.alertUserIds?.length ?? 0) > 0 ? { alertUserIds: draft.alertUserIds.length ? draft.alertUserIds : null } : {}),
+        ...(draft.alertEmail || form.alertEmail === true ? { alertEmail: draft.alertEmail } : {}),
+        intakeBinding });
       setForm(saved); setDirty(false);
+      // The server drops deleted pages (and switches off a display left with none). Keep
+      // showing the old ids and the next save would send pages that no longer exist.
+      setDraft((d) => (d && d.displays === draft.displays ? { ...d, displays: saved.displays ?? [] } : d));
       toast.success(t('saved'));
     } catch (e) { toastFailure(e, 'saveFailed'); }
     finally { setBusy(false); }
-  }, [form, draft, orgId, t, toastFailure]);
+  }, [form, draft, orgId, t, toastFailure, confirmDisplays]);
 
   const togglePublish = useCallback(async () => {
     if (!form) return;
@@ -442,9 +514,10 @@ export function FormDetailPage(): JSX.Element {
     if (dirty) { toast.error(t('publishSaveFirst')); return; }
     if (form.status === 'published'
       && !(await confirm({ title: t('unpublishConfirm', { name: form.title }), body: t('unpublishBody'), danger: true, confirmLabel: t('unpublish') }))) return;
+    if (form.status !== 'published' && !(await confirmDisplays(form.displays ?? [], t('publish')))) return;
     try { setForm(await setFormStatus(orgId, form.formId, form.status === 'published' ? 'draft' : 'published')); }
     catch (e) { toastFailure(e, 'publishFailed'); }
-  }, [form, dirty, orgId, t, toastFailure]);
+  }, [form, dirty, orgId, t, toastFailure, confirmDisplays]);
 
   const remove = useCallback(async () => {
     if (!form) return;
@@ -540,7 +613,8 @@ export function FormDetailPage(): JSX.Element {
       const labelOf = (k: string): string => form.fields.find((f) => f.key === k)?.label || k;
       const header = [...cols.map(labelOf), t('csvSubmittedAt'), t('csvHeld'), t('csvDestination'), t('subMetaReferrer'), t('csvUtm'), t('csvContext')].map(esc).join(',');
       const lines = all.map((sub) => [
-        ...cols.map((k) => sub.values[k] ?? ''),
+        // ADR 1323 D1 — one cell per question: a multiple-choice answer joined with "; ".
+        ...cols.map((k) => { const v = sub.values[k]; return Array.isArray(v) ? v.join('; ') : v ?? ''; }),
         sub.createdAt,
         // Empty on a clean row — an operator scanning the column sees the held
         // ones, not a column of "no".
@@ -689,10 +763,16 @@ export function FormDetailPage(): JSX.Element {
     requestAnimationFrame(() => document.getElementById('forms-optin-picker')?.focus());
   };
 
-  const patchField = (i: number, patch: Partial<FormField>): void => {
+  /** `drop` removes settings the field's new kind may not carry (ADR 1323 D1). */
+  const patchField = (i: number, patch: Partial<FormField>, drop: ReadonlyArray<'when' | 'sensitivity' | 'autocomplete' | 'description' | 'errorMessage' | 'display' | 'consent'> = []): void => {
     editDraft((d) => {
       const before = d.fields[i];
-      const fields = d.fields.map((f, j) => j === i ? { ...f, ...patch } : f);
+      const fields = d.fields.map((f, j) => {
+        if (j !== i) return f;
+        const next = { ...f, ...patch };
+        for (const k of drop) delete next[k];
+        return next;
+      });
       // R2 FRM2-1 — the email opt-in designation must FOLLOW its field: a key
       // rename used to leave `emailOptInField` dangling, which bricked every
       // save (server 400) with the clearing control unrendered. Follow the
@@ -828,6 +908,10 @@ export function FormDetailPage(): JSX.Element {
         }
       />
 
+      <Tabs idBase="form-detail" label={t('detailTabsLabel')} value={tab} onChange={setTab} items={FORM_TABS.map((k) => ({ id: k, label: t(`detailTab_${k}`) }))} />
+      <TabPanel idBase="form-detail" tabId={tab}>
+      <div className="u-gap-3 u-flex u-flex-col">
+      {tab === 'build' ? (<>
       <div className="surface-card u-gap-2">
         <div className="u-flex u-gap-2 u-items-center u-wrap">
           <h2 className="u-fs-16 u-m-0 u-flex-1">{t('editForm')}</h2>
@@ -875,7 +959,8 @@ export function FormDetailPage(): JSX.Element {
             {/* ADR 0850 D7 — conditional visibility is AUTHORED here now (ADR 0808
                 shipped the model; this page could only display it). A condition
                 that can never be met is a named save blocker above. */}
-            <FieldWhenEditor fields={draft.fields} index={i} onChange={(when) => setFieldWhen(i, when)} />
+            {/* ADR 1323 D1 — a hidden field cannot be conditional. */}
+            {f.type === 'hidden' ? null : <FieldWhenEditor fields={draft.fields} index={i} onChange={(when) => setFieldWhen(i, when)} />}
             <div className="u-flex u-gap-1 u-items-center u-wrap">
               <input value={f.label} onChange={(e) => patchField(i, { label: e.target.value })} placeholder={t(brk ? 'pageBreakLabelPlaceholder' : 'fieldLabelPlaceholder')} aria-label={t(brk ? 'pageBreakLabelPlaceholder' : 'fieldLabelAria')} className="u-flex-1" />
               <input
@@ -885,11 +970,20 @@ export function FormDetailPage(): JSX.Element {
                 aria-invalid={keyInvalid(f.key)}
                 aria-describedby={keyInvalid(f.key) ? `key-err-${f._rid}` : undefined}
               />
-              <select value={f.type} onChange={(e) => patchField(i, { type: e.target.value as FieldType })} aria-label={t('fieldTypeAria')} className="u-w-auto">
+              <select value={f.type} onChange={(e) => {
+                const type = e.target.value as FieldType;
+                // ADR 1323 D1 — what a hidden field may not carry is cleared when it becomes one,
+                // so the form saves instead of being refused for a setting no longer shown.
+                // The radio look belongs to a select only, so it goes with any other kind.
+                // ADR 1323 D2 — consent words belong to a checkbox only.
+                const off = [...(type === 'select' ? [] : ['display'] as const), ...(type === 'checkbox' ? [] : ['consent'] as const)];
+                if (type === 'hidden') patchField(i, { type, required: false }, [...off, 'when', 'sensitivity', 'autocomplete', 'description', 'errorMessage']);
+                else patchField(i, { type }, off);
+              }} aria-label={t('fieldTypeAria')} className="u-w-auto">
                 {/* R2 FRM2-11 — human labels, not raw catalog ids, x4 locales. */}
                 {FIELD_TYPES.map((ft) => <option key={ft} value={ft}>{t(`fieldType_${ft}`)}</option>)}
               </select>
-              {brk ? null : <label className="u-label-sm u-flex u-gap-1 u-items-center"><input type="checkbox" checked={f.required} onChange={(e) => patchField(i, { required: e.target.checked })} /> {t('fieldRequired')}</label>}
+              {brk || f.type === 'hidden' ? null : <label className="u-label-sm u-flex u-gap-1 u-items-center"><input type="checkbox" checked={f.required} onChange={(e) => patchField(i, { required: e.target.checked })} /> {t('fieldRequired')}</label>}
               {/* R2 FRM2-10 — keyboard-reachable reordering (rows are keyed by
                   _rid, so DOM identity — and focus — survives the swap). The
                   move is announced via the list-level live region below. */}
@@ -901,7 +995,7 @@ export function FormDetailPage(): JSX.Element {
                 line. Without this, a hand-built select saved options: [] and
                 shipped a public dropdown containing only "Choose…" that
                 validated nothing. */}
-            {f.type === 'select' ? (
+            {hasOptions(f.type) ? (
               <label className="u-label-sm">{t('fieldOptionsLabel')}
                 <textarea
                   rows={3}
@@ -912,11 +1006,52 @@ export function FormDetailPage(): JSX.Element {
                 />
               </label>
             ) : null}
+            {/* ADR 1323 D1 — a select may be drawn as radio buttons: a look, not a kind. */}
+            {f.type === 'select' ? (
+              <label className="u-label-sm u-flex u-gap-1 u-items-center">
+                <input type="checkbox" checked={f.display === 'radio'} onChange={(e) => patchField(i, { display: e.target.checked ? 'radio' : undefined })} />
+                {t('fieldDisplayRadio')}
+              </label>
+            ) : null}
+            {/* ADR 1323 D1 — a hidden field is filled from the link, or holds a fixed value.
+                It is never required, conditional or sensitive (the server refuses each). */}
+            {f.type === 'hidden' ? (
+              <div className="u-grid u-gap-1">
+                <p className="u-label-sm muted u-m-0">{t('fieldHiddenHint')}</p>
+                <div className="u-flex u-gap-2 u-wrap">
+                  <label className="u-label-sm">{t('fieldHiddenParam')}
+                    <input value={f.hidden?.param ?? ''} maxLength={64}
+                      onChange={(e) => patchField(i, { hidden: { ...f.hidden, param: e.target.value || undefined } })}
+                      aria-label={t('fieldHiddenParamAria', { label: f.label || f.key || String(i + 1) })} />
+                  </label>
+                  <label className="u-label-sm">{t('fieldHiddenValue')}
+                    <input value={f.hidden?.value ?? ''}
+                      onChange={(e) => patchField(i, { hidden: { ...f.hidden, value: e.target.value || undefined } })}
+                      aria-label={t('fieldHiddenValueAria', { label: f.label || f.key || String(i + 1) })} />
+                  </label>
+                </div>
+              </div>
+            ) : null}
             {/* F9 (round 3) — number constraints, the options-editor precedent:
                 authorable ONLY on number fields; empty input CLEARS (undefined
                 rides the patch spread and serializes absent — the explicit
                 clear, not absent-means-keep). Server sanitize drops stale
                 constraints if the type later changes. */}
+            {/* ADR 1323 D2 — consent words, shown in full under the box. Each response keeps
+                the exact words; changing them makes a new version, and a visitor who read the
+                old words is asked to read the new ones before the tick counts. */}
+            {f.type === 'checkbox' ? (
+              <label className="u-label-sm">{t('fieldConsentLabel')}
+                <textarea
+                  rows={3}
+                  maxLength={2000}
+                  value={f.consent?.text ?? ''}
+                  onChange={(e) => patchField(i, { consent: e.target.value ? { ...f.consent, text: e.target.value } : undefined })}
+                  aria-label={t('fieldConsentAria', { label: f.label || f.key || String(i + 1) })}
+                />
+                <span className="muted">{f.consent?.version ? t('fieldConsentVersion', { n: f.consent.version }) : t('fieldConsentHint')}</span>
+              </label>
+            ) : null}
             {f.type === 'number' ? (
               <div className="u-flex u-gap-2 u-wrap">
                 {(['min', 'max', 'step'] as const).map((c) => (
@@ -953,7 +1088,7 @@ export function FormDetailPage(): JSX.Element {
               role="status"
             >{keyInvalid(f.key) ? t('fieldKeyInvalid') : ''}</span>
             <CharCount value={f.label} max={CAPS.label} />
-            {brk ? null : (<>
+            {brk || f.type === 'hidden' ? null : (<>
             {/* UX_UPGRADE-forms F-G1 — optional per-field help text. Its own
                 row so it can breathe at the width the guidance needs. */}
             <input
@@ -963,6 +1098,14 @@ export function FormDetailPage(): JSX.Element {
               aria-label={t('fieldDescriptionAria', { label: f.label || f.key || String(i + 1) })}
             />
             <CharCount value={f.description ?? ''} max={CAPS.description} />
+            {/* ADR 1323 D1 — the author's own words when this answer fails a check. */}
+            <input
+              value={f.errorMessage ?? ''}
+              maxLength={200}
+              onChange={(e) => patchField(i, { errorMessage: e.target.value || undefined })}
+              placeholder={t('fieldErrorMessagePlaceholder')}
+              aria-label={t('fieldErrorMessageAria', { label: f.label || f.key || String(i + 1) })}
+            />
             {/* ADR 0951 D2 — what the field collects. A page with a sensitive
                 field is never session-recorded. */}
             <label className="u-label-sm">{t('fieldSensitivity')}
@@ -1026,6 +1169,15 @@ export function FormDetailPage(): JSX.Element {
         ) : draft.createToContact ? (
           <Notice variant="info">{t('crmDisabledNotice')}</Notice>
         ) : null}
+        {crmAccess.enabled && draft.createToContact ? (
+          <ContactMapEditor
+            questions={draft.fields.filter((f) => !isPageBreak(f) && effectiveKey(f)).map((f) => ({ key: effectiveKey(f), label: f.label, type: f.type }))}
+            rows={draft.contactMap}
+            custom={contactFieldOptions ?? []}
+            customFailed={contactFieldsFailed}
+            onChange={(contactMap) => editDraft((d) => ({ ...d, contactMap }))}
+          />
+        ) : null}
         {/* ADR 0850 D1 (user decision 2026-10-07) — a support ticket per
             submission is a per-form OPT-IN, off by default, filed in THIS
             form's own workspace desk. Same optional-integration shape as CRM:
@@ -1045,6 +1197,11 @@ export function FormDetailPage(): JSX.Element {
           {t('alertOnSubmission')}
         </label>
         {draft.alertOnSubmission ? <p className="muted u-fs-12 u-m-0">{t('alertOnSubmissionHelp')}</p> : null}
+        {draft.alertOnSubmission ? (
+          <FormAlertPeople orgId={orgId} formId={formId} saved={form} selected={draft.alertUserIds} email={draft.alertEmail}
+            onChange={({ alertUserIds, alertEmail }) => editDraft((d) => ({ ...d, alertUserIds, alertEmail }))} />
+        ) : null}
+        {form ? <FormSlackPost formId={formId} clientOrgId={orgId} /> : null}
         {/* FRM-06 — every form holds a submission sent faster than a person
             can type. This opt-in also holds one that arrives without the
             form's timer, which a cached page or an old open tab can cause, so
@@ -1099,6 +1256,7 @@ export function FormDetailPage(): JSX.Element {
           <CharCount value={draft.submitMessage} max={CAPS.submitMessage} />
         </label>
         <FormEndingsEditor fields={draft.fields} endings={draft.endings} onChange={(endings) => editDraft((d) => ({ ...d, endings }))} />
+        <FormDisplaysEditor displays={draft.displays} pages={displayPages} formTitle={draft.title} onChange={(displays) => editDraft((d) => ({ ...d, displays }))} />
 
         {/* ADR 0246 — route submissions to a priority-matrix intake list. */}
         <div className="surface-inset u-gap-2 u-flex u-flex-col">
@@ -1164,7 +1322,13 @@ export function FormDetailPage(): JSX.Element {
         ) : <span className="u-label-sm">{t('publishToGetUrl')}</span>}
       </div>
 
+      </>) : null}
+
+      {/* ADR 1322 D1 — where people stop on this form (counts and timing only). */}
+      {tab === 'analysis' ? <FormBehaviorPanel orgId={orgId} formId={formId} /> : null}
+
       {/* Submissions for this form */}
+      {tab === 'submissions' ? (
       <div className="surface-card u-gap-2">
         <div className="u-flex u-items-center u-gap-2 u-flex-wrap">
           <h2 id="forms-subs-heading" tabIndex={-1} className="u-fs-16 u-m-0 u-flex u-gap-1 u-items-center"><InboxIcon /> {t('submissionsHeading')}</h2>
@@ -1235,8 +1399,9 @@ export function FormDetailPage(): JSX.Element {
             // expandable detail that shows full values + the attribution meta
             // the client type used to strip. R2 FRM2-14 — leads carry a TIME.
             const labelFor = (k: string): string => form.fields.find((f) => f.key === k)?.label ?? k;
-            const show = (v: string | number | boolean): string =>
-              typeof v === 'boolean' ? t(v ? 'valueYes' : 'valueNo') : String(v);
+            // ADR 1323 D1 — a multiple-choice answer reads as its options, comma-separated.
+            const show = (v: string | number | boolean | string[]): string =>
+              typeof v === 'boolean' ? t(v ? 'valueYes' : 'valueNo') : Array.isArray(v) ? v.join(', ') : String(v);
             const compact = Object.entries(s.values).map(([k, v]) => `${labelFor(k)}: ${show(v)}`).join(' · ');
             const metaEntries: Array<[string, string]> = [
               ...(s.meta?.referrer ? [[t('subMetaReferrer'), s.meta.referrer] as [string, string]] : []),
@@ -1276,6 +1441,10 @@ export function FormDetailPage(): JSX.Element {
                   {Object.entries(s.values).map(([k, v]) => (
                     <div key={k}><dt>{labelFor(k)}</dt><dd>{show(v)}</dd></div>
                   ))}
+                  {/* ADR 1323 D2 — the consent evidence: which version of the words, and the answer. */}
+                  {(s.consents ?? []).map((c) => (
+                    <div key={`c:${c.field}`}><dt>{t('consentRecordLabel', { label: labelFor(c.field) })}</dt><dd>{t(c.given ? 'consentGiven' : 'consentNotGiven', { version: c.version })}</dd></div>
+                  ))}
                   {metaEntries.map(([k, v]) => (
                     <div key={`m:${k}`}><dt className="muted">{k}</dt><dd className="muted">{v}</dd></div>
                   ))}
@@ -1285,6 +1454,9 @@ export function FormDetailPage(): JSX.Element {
                   ) : null}
                   {s.error === 'suppressed' || s.error === 'erased' ? (
                     <div key="suppressed"><dt className="muted">{t('errSuppressed')}</dt><dd className="muted">{t('errSuppressedBody')}</dd></div>
+                  ) : null}
+                  {s.contactMapDropped?.length ? (
+                    <div key="map-dropped"><dt className="muted">{t('contactMapDroppedLabel')}</dt><dd className="muted">{t('contactMapDroppedBody', { fields: s.contactMapDropped.join(', ') })}</dd></div>
                   ) : null}
                   {deliveryFailed(s) ? (
                     <div key="delivery">
@@ -1327,6 +1499,9 @@ export function FormDetailPage(): JSX.Element {
           </Button>
         ) : null}
       </div>
+      ) : null}
+      </div>
+      </TabPanel>
     </div>
   );
 }

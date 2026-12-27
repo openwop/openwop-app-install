@@ -41,6 +41,8 @@ import { registerTenantEntitlementCheck } from '../src/host/entitlementSeam.js';
 import { PUBLIC_LAPSE_GRACE_ENV, __resetPublicLapse, registerEntitlementEndedAtSource } from '../src/host/publicLapse.js';
 import { addDomain, verifyDomain, invalidateHostCache } from '../src/host/customDomains.js';
 import { upsertPixel } from '../src/features/campaign-connectors/pixelService.js';
+import { mergeConsentCategories } from '../src/features/consent/consentService.js';
+import { mintPublicSubjectToken } from '../src/features/consent/publicSubjectToken.js';
 import { upsertMarketingEvent, bindFormToEvent } from '../src/features/webinars/entities/marketingEvent.js';
 import { computeEventCounts } from '../src/features/webinars/webinarSyncService.js';
 import { runSubmissionSinks } from '../src/features/forms/submissionSinks.js';
@@ -156,6 +158,7 @@ const storeLapsed = refusal(404, 'Store not found.');
 
 let funnelSlug = '';
 let partnerToken = '';
+let pixelToken = '';
 let webinarSeq = 0;
 const PROVIDER_EVENT = 'lapse-777';
 
@@ -187,7 +190,7 @@ const LANES: Lane[] = [
     // The lane's unavailable shape is an EMPTY list (it answers like the toggle).
     name: 'pixels', featureId: 'campaign-connectors',
     probe: async () => judge(
-      await anon().get(`/host/openwop-app/public/${encodeURIComponent(orgId)}/pixels?vk=vis-1`),
+      await anon().get(`/host/openwop-app/public/${encodeURIComponent(orgId)}/pixels?ct=${encodeURIComponent(pixelToken)}`),
       (r) => { const px = prop(r, 'pixels'); return r.status === 200 && Array.isArray(px) && px.length === 1; },
       (r) => { const px = prop(r, 'pixels'); return r.status === 200 && Array.isArray(px) && px.length === 0; },
     ),
@@ -195,7 +198,7 @@ const LANES: Lane[] = [
   {
     name: 'conversions relay', featureId: 'campaign-connectors',
     probe: async () => judge(
-      await anon().post(`/host/openwop-app/public/${encodeURIComponent(orgId)}/conversions`, { vk: 'vis-1', eventId: `e-${Date.now()}-${Math.random()}`, eventName: 'lead' }),
+      await anon().post(`/host/openwop-app/public/${encodeURIComponent(orgId)}/conversions`, { ct: pixelToken, eventId: `e-${Date.now()}-${Math.random()}`, eventName: 'lead' }),
       (r) => r.status === 202 && typeof prop(r, 'eventId') === 'string' && prop(r, 'reason') === undefined,
       (r) => r.status === 202 && prop(r, 'recorded') === false && prop(r, 'reason') === 'not_enabled',
     ),
@@ -267,6 +270,10 @@ async function seedLaneFixtures(): Promise<void> {
   funnelSlug = 'lapse-path';
 
   await upsertPixel(tenantId, orgId, { platform: 'meta', pixelId: 'px-lapse' });
+  // ADR 1289 D3 — the served shape needs a consent token that said yes to advertising.
+  const minted = mintPublicSubjectToken(tenantId);
+  await mergeConsentCategories({ tenantId, subjectKey: minted.subjectKey, categories: { advertising: true }, source: `public:${orgId}` });
+  pixelToken = minted.token;
 
   const ev = await upsertMarketingEvent({ tenantId, orgId, provider: 'zoom', providerEventId: PROVIDER_EVENT, title: 'Lapse webinar' });
   await bindFormToEvent(tenantId, orgId, 'form:lapse', ev.eventId);

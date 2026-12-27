@@ -28,6 +28,8 @@ const FILES = [
   'backend/typescript/package.json', 'backend/typescript/package-lock.json', 'backend/typescript/src/version.ts',
   SQLITE, POSTGRES, 'backend/typescript/src/host/appMigrations.ts',
   'frontend/react/package.json', 'frontend/react/package-lock.json',
+  // ADR 1217 D6 / P8: the gate checks the latest release's Upgrading-from block.
+  'CHANGELOG.md',
 ];
 
 let copy: string;

@@ -26,6 +26,7 @@ import { stageComposerDraft } from '../../chat/composerSeed.js';
 import { chosenSetup, usualBriefSetup, UsualSetupFields } from './BriefUsualSetup.js';
 import { BriefEditor, ClientBrandSelect, StatusChip, splitLines, joinLines, type BrandCatalogState, type TFn } from './BriefEditor.js';
 import { MegaphoneIcon, PlusIcon, TrashIcon } from '../../ui/icons/index.js';
+import { PersonaCard } from './PersonaCard.js';
 import {
   listPersonas, createPersona, updatePersona, deletePersona,
   listBriefs, createBrief, deleteBrief,
@@ -397,17 +398,9 @@ function PersonasTab({ t, orgs, orgsFailed, brands, brandsState, onDisabled, onE
           {visiblePersonas.length === 0 ? (
             <StateCard icon={<MegaphoneIcon size={22} />} title={t('noMatchTitle')} body={t('noMatchBody')} action={<Button variant="secondary" size="sm" onClick={clearFilters}>{t('clearFilters')}</Button>} />
           ) : (
-          <ul className="surface-card list-view u-list-none u-m-0">
+          <ul className="persona-grid u-list-none u-m-0 u-p-0">
             {visiblePersonas.map((p) => (
-              <li key={p.id} className="list-row">
-                <button type="button" className="list-row-id" onClick={() => selectPersona(p.id)}>
-                  <span className="list-row-name-wrap">
-                    <span className="list-row-name-line"><span className="list-row-name u-fw-600">{p.name}</span>{p.role ? <span className="muted u-fs-13">{p.role}</span> : null}</span>
-                  </span>
-                </button>
-                <div className="list-row-name-line"><span className="chip chip--muted">{t(`buyerStage_${p.buyerStage}`)}</span>{p.painPoints.length ? <span className="chip chip--muted">{t('painPointsCount', { count: p.painPoints.length })}</span> : null}</div>
-                <Button variant="quiet" size="sm" aria-label={t('common:delete')} onClick={() => setConfirmDelete(p)}><TrashIcon size={15} /></Button>
-              </li>
+              <PersonaCard key={p.id} persona={p} onOpen={() => selectPersona(p.id)} onDelete={() => setConfirmDelete(p)} />
             ))}
           </ul>
           )}

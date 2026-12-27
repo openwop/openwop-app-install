@@ -33,14 +33,17 @@ import { join } from 'node:path';
 
 const calls: string[] = [];
 let failures: Error[] = [];
+let reportAs: string | null = null;
 vi.mock('../src/providers/dispatch.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/providers/dispatch.js')>();
+  const { noteServedModel } = await import('../src/providers/servedModelReports.js');
   return {
     ...actual,
     dispatchChat: vi.fn(async (req: { model: string }) => {
       calls.push(req.model);
       const next = failures.shift();
       if (next) throw next;
+      noteServedModel('anthropic', req.model, reportAs);
       return { completion: `answered by ${req.model}`, usage: { inputTokens: 1, outputTokens: 1 } };
     }),
   };
@@ -189,6 +192,32 @@ describe('ADR 1016 D3 — the route is decided on EVERY exchange of the real cha
       .find((t) => field(t, 'role') === 'agent');
     expect(agentTurn, 'the agent turn was persisted').toBeDefined();
     expect(field(agentTurn, 'agent', 'model', 'model'), 'provenance names what ANSWERED').toBe(OWN);
+  });
+});
+
+describe('the models a chat turn called, and the one the provider says served it', () => {
+  it('a turn that fell back and failed carries both models in its text and in details.modelsCalled', async () => {
+    const interrupt = await seedConversation('r-called-both', BYOK);
+    failures = [new Error('anthropic_404: model not available for this key'), new Error('anthropic_400: bad request')];
+    const err = await exchange(interrupt, LONG).then(() => null, (e: unknown) => e);
+    failures = [];
+    expect(field(err, 'message')).toMatch(new RegExp(`\\(anthropic/${BIG}, then anthropic/${OWN}\\)$`));
+    expect(field(err, 'details', 'modelsCalled')).toEqual([`anthropic/${BIG}`, `anthropic/${OWN}`]);
+  });
+
+  it('the provider\'s own answer is disclosed as a host event BEFORE the reply; silence discloses nothing', async () => {
+    const interrupt = await seedConversation('r-served-report', BYOK);
+    await exchange(interrupt, 'hello');
+    reportAs = 'claude-haiku-4-5-20251001';
+    try { await exchange(interrupt, 'again'); } finally { reportAs = null; }
+    const events = await storage.listEvents('r-served-report');
+    const served = events.filter((e) => e.type === 'openwop-app.conversation.model-served');
+    expect(served).toHaveLength(1);
+    expect(served[0]!.payload).toMatchObject({ provider: 'anthropic', model: OWN, servedModel: 'claude-haiku-4-5-20251001' });
+    const replies = events.filter((e) => e.type === 'conversation.exchanged' && field(e.payload, 'turn', 'role') === 'agent');
+    expect(replies).toHaveLength(2);
+    expect(served[0]!.sequence).toBeGreaterThan(replies[0]!.sequence);
+    expect(served[0]!.sequence).toBeLessThan(replies[1]!.sequence);
   });
 });
 

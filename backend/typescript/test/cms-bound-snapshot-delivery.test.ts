@@ -71,7 +71,7 @@ const detailsOf = (b: ErrBody): RefusalDetails | undefined =>
 type PageBody = Page & ErrBody;
 interface SharedBody { sharedSectionId: string; data: Record<string, unknown> }
 /** The anonymous delivery body. */
-interface DeliveryBody { experiment?: { variant: string }; sections: Array<{ type: string; data: Record<string, unknown> }> }
+interface DeliveryBody { experiment?: { variant: string }; layoutVersion?: number; sections: Array<{ type: string; data: Record<string, unknown> }> }
 interface Client {
   get: <T = PageBody>(p: string) => Promise<Res<T>>;
   post: <T = PageBody>(p: string, b?: unknown) => Promise<Res<T>>;
@@ -162,6 +162,31 @@ async function pageWithSnapshotOnlyContent(
   expect(started.status, JSON.stringify(started.body)).toBe(200);
   return { pageId, slug, exp: started.body };
 }
+
+// ADR 1279 (BEH-09) — the page JSON names the version whose sections it carries, and
+// the site reports that number with heat. A variant visitor saw the snapshot, so a
+// map of their visits must be drawn on the snapshot's layout, not the live page's.
+describe('ADR 1279 — the version a variant visitor is told is the snapshot they were served', () => {
+  it('a candidate visitor is told the snapshot version; an anonymous read is told the live version', async () => {
+    const { c, orgId } = await ownerOrg();
+    const { pageId, slug, exp } = await pageWithSnapshotOnlyContent(c, orgId, {
+      sections: [{ type: 'hero', data: { heading: 'Old' } }, { type: 'cta', data: { label: 'Go', url: '/agents' } }],
+      strippedSections: [{ type: 'hero', data: { heading: 'New' } }],
+    });
+    const rows = (await c.get<{ versions: Array<{ versionId: string; version: number }> }>(cms(orgId, `/pages/${pageId}/versions`))).body.versions;
+    const oldest = Math.min(...rows.map((r) => r.version));
+    const live = (await c.get<{ version: number }>(cms(orgId, `/pages/${pageId}`))).body.version;
+    expect(live).toBeGreaterThan(oldest);
+    const variant = await publicVariantRead(orgId, slug, exp);
+    expect(variant.body.experiment?.variant).toBe('candidate');
+    expect(variant.body.sections).toHaveLength(2);
+    expect(variant.body.layoutVersion).toBe(oldest);
+    const anon = await fetch(`${BASE}/host/openwop-app/public/${encodeURIComponent(orgId)}/pages/${encodeURIComponent(slug)}`);
+    const anonBody = (await anon.json()) as DeliveryBody;
+    expect(anonBody.experiment).toBeUndefined();
+    expect(anonBody.layoutVersion).toBe(live);
+  });
+});
 
 describe('F1a — a shared section referenced ONLY by a bound snapshot is an ungated lane to live content', () => {
   it('refuses the shared-section edit, and the variant visitor never sees the rewrite', async () => {

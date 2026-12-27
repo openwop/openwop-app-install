@@ -23,6 +23,7 @@ import { getGovernancePolicy } from '../../host/governanceService.js';
 import { getApproval, createCommerceSpendApproval } from '../../host/approvalService.js';
 import { recordCommerceAction } from './telemetry.js';
 import { resolvePrice, resolveSellable } from './pricing.js';
+import { nextPriceHistory, type PriceHistoryEntry } from './priceHistory.js';
 import { computeOrderPromotions, commitOrderPromotionHolds, releaseOrderPromotionHolds, type AppliedPromotion } from './promotionSeam.js';
 import { fireProductDeleted } from './productLifecycleSeam.js';
 import { accrueCommission, reverseCommission, __resetAffiliates } from './affiliate.js';
@@ -299,12 +300,16 @@ export interface Product {
    *  reference refuses it. Absent ⇒ listed (additive, no migration). Read it only
    *  through `isPubliclyListed`. */
   unlisted?: boolean;
+  /** ADR-1329 D3 — what this product really sold at, oldest first, at most 60 entries.
+   *  Server-written only. Absent on a product not saved since that ADR. Proves value
+   *  claims (`priceHistory.ts`); never read to charge. */
+  priceHistory?: PriceHistoryEntry[];
   createdBy: string; createdAt: string; updatedAt: string;
 }
 
 /** ADR 1098 — the ONE public-visibility predicate: active AND not unlisted. Every
  *  public or outward-facing product lane filters through this (pinned by
- *  `adr1098-unlisted-product-lanes.test.ts`); quotes and operator lanes use
+ *  `adr1098-unlisted-products.test.ts`); quotes and operator lanes use
  *  `active` alone. */
 export function isPubliclyListed(p: Pick<Product, 'active' | 'unlisted'>): boolean {
   return p.active !== false && p.unlisted !== true;
@@ -337,8 +342,9 @@ export function refuseUnlistedProduct(p: Pick<Product, 'productId' | 'unlisted'>
 // Inventory (ledger), both here — generic kernel writes are blocked, so the
 // stock ledger stays authoritative by construction (money-truth).
 import {
-  mintSystemType, getSystemEntities, countSystemEntities, iterateSystemEntities, listSystemTypeTenants, type EntityRecord,
+  mintSystemType, getSystemEntities, countSystemEntities, iterateSystemEntities, listSystemTypeTenants, systemEntityTargetResolver, type EntityRecord,
 } from '../../host/contentKernel/entitiesService.js';
+import { registerReferenceTargetResolver } from '../../host/referenceTargetResolvers.js';
 import { makeKernelAdapter } from '../../host/contentKernel/kernelAdapter.js';
 import {
   afterSystemWrite, beforeSystemWrite, ensureSystemIndexBuilt, indexedCount, indexedFamilyCount,
@@ -390,6 +396,8 @@ const legacyProducts = new DurableCollection<Product>('commerce:product', (p) =>
 declareCollection('commerce:product', { // ADR 1169 P2
   owner: 'commerce', description: 'The legacy pre-kernel product row: catalog fields, price, inventory, variants, media tokens and the creating user, read by the kernel migration', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'superseded by the entity kernel store; the migration copies rows and no code deletes them' },
 });
+// ADR 1222 D8 — the live rows are kernel `commerce.product` records; the scan and the delete engine resolve ids there.
+registerReferenceTargetResolver('commerce:product', systemEntityTargetResolver(COMMERCE_PRODUCT_TYPE));
 
 /** The kernel-backed product store (KERNEL-5 shared factory). `cas` is
  *  byte-identical over ext.product — the inventory-decrement money path. */
@@ -922,6 +930,7 @@ export async function createProduct(input: { tenantId: string; orgId: string; cr
     ...(unlisted ? { unlisted: true as const } : {}),
     createdBy: input.createdBy, createdAt: ts, updatedAt: ts,
   };
+  p.priceHistory = nextPriceHistory(null, p, ts); // ADR-1329 D3
   await products.put(p);
   recordCommerceAction('product.created', p, input.createdBy, { productId: p.productId, name: p.name, type: p.type });
   schedulePublicAssetResync('commerce-product', p.tenantId, p.productId); // ADR 1122 P1b
@@ -990,6 +999,7 @@ export async function updateProduct(tenantId: string, orgId: string, productId: 
     if (clearsInventory) delete merged.inventory;
     else if (cur.inventory !== undefined) merged.inventory = cur.inventory;
     else delete merged.inventory;
+    merged.priceHistory = nextPriceHistory(cur, merged, merged.updatedAt); // ADR-1329 D3 — from the row this replaces, not the stale read
     if (await products.cas(cur, merged)) saved = merged;
   }
   if (!saved) throw new OpenwopError('internal_error', 'Product update contention — please retry.', 503, { productId });
@@ -1208,7 +1218,9 @@ function couponDiscount(coupon: Coupon, subtotal: number, currency: string): num
 }
 const orderRows = new DurableCollection<Order>('commerce:order', (o) => o.orderId, undefined, (o) => o.tenantId);
 declareCollection('commerce:order', { // ADR 1169 P2
-  owner: 'commerce', description: 'A commerce order: CRM contact, line snapshots, totals, tax, shipping address, payment and fulfillment status, refunds and the creating user', tenantKey: 'indexed', pii: ['contactId', 'shippingAddress', 'createdBy', 'source'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a financial record kept for tax law and never deleted by a route; erasure and the guest-shipping retention pass anonymize the shipping address, but createdBy is not scrubbed' },
+  owner: 'commerce', description: 'A commerce order: CRM contact, line snapshots, totals, tax, shipping address, payment and fulfillment status, refunds and the creating user', tenantKey: 'indexed', pii: ['contactId', 'shippingAddress', 'createdBy', 'source'], erasure: 'eraser', eraser: 'eraseCommerce', retention: { kind: 'permanent', reason: 'a financial record kept for tax law and never deleted by a route; erasure and the guest-shipping retention pass anonymize the shipping address, but createdBy is not scrubbed' },
+  // ADR 1222 D9 — a contact delete keeps the order (the `commerce-saved-pm` hook only clears pmSaveRequested).
+  references: [{ field: 'contactId', target: 'crm:contact', onDelete: 'keep' }],
 });
 
 // ── ADR 1110 P5 — the declared order index (systemIndex over commerce's own store) ──
@@ -1324,7 +1336,7 @@ function refundLeaseExpired(r: RefundLedgerEntry, now = Date.now()): boolean {
 }
 const refundLedger = new DurableCollection<RefundLedgerEntry>('commerce:refund', (r) => r.refundLedgerId, undefined, (r) => r.tenantId);
 declareCollection('commerce:refund', { // ADR 1169 P2
-  owner: 'commerce', description: 'A partial-refund ledger row: order, refund key, amount, provider, Stripe refund id, claim state and the acting user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a money record; deleted only when a refund claim moved no money' },
+  owner: 'commerce', description: 'A partial-refund ledger row: order, refund key, amount, provider, Stripe refund id, claim state and the acting user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseCommerce', retention: { kind: 'permanent', reason: 'a money record; deleted only when a refund claim moved no money' },
 });
 
 // DEF-5 (ADR 0239) — outstanding-reservation due-index. Holds ONE small row per LIVE
@@ -1840,7 +1852,7 @@ export interface StockMovement {
 }
 const stockMovements = new DurableCollection<StockMovement>('commerce:stock-movement', (m) => m.movementId, undefined, (m) => m.tenantId);
 declareCollection('commerce:stock-movement', { // ADR 1169 P2
-  owner: 'commerce', description: 'One inventory movement on a product: delta, resulting stock, reason, order and acting user', tenantKey: 'indexed', pii: ['actor'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the stock audit trail; no delete path' },
+  owner: 'commerce', description: 'One inventory movement on a product: delta, resulting stock, reason, order and acting user', tenantKey: 'indexed', pii: ['actor'], erasure: 'eraser', eraser: 'eraseCommerce', retention: { kind: 'permanent', reason: 'the stock audit trail; no delete path' },
 });
 // Census wave G — `actor` is the member who adjusted stock, or whose order moved it; scrubStockMovementActor re-attributes it.
 declarePiiFields('commerce:stock-movement', ['actor'], { maskGloballyByFieldName: false });
@@ -1917,6 +1929,18 @@ const orderPaidObservers: OrderObserver[] = [];
 const orderRefundObservers: OrderObserver[] = [];
 export function registerOrderPaidObserver(fn: OrderObserver): void { orderPaidObservers.push(fn); }
 export function registerOrderRefundObserver(fn: OrderObserver): void { orderRefundObservers.push(fn); }
+/** Test-only (ADR 1237 P2): snapshot both observer lists; the returned function puts
+ *  them back exactly. A warm worker restores the worker-start snapshot before each
+ *  file, so an observer an earlier file (or its boot) added never sees a later file's orders. */
+export function __snapshotOrderObservers(): () => void {
+  const paid = [...orderPaidObservers];
+  const refund = [...orderRefundObservers];
+  return () => { orderPaidObservers.splice(0, orderPaidObservers.length, ...paid); orderRefundObservers.splice(0, orderRefundObservers.length, ...refund); };
+}
+/** Test-only: how many observers each list holds. */
+export function __orderObserverCounts(): { paid: number; refund: number } {
+  return { paid: orderPaidObservers.length, refund: orderRefundObservers.length };
+}
 async function notifyObservers(list: OrderObserver[], order: Order, what: string): Promise<void> {
   for (const fn of list) {
     try { await fn(order); } catch (err) {
@@ -2470,7 +2494,7 @@ export interface CartLine { productId: string; quantity: number }
 export interface Cart { cartId: string; tenantId: string; orgId: string; userId: string; lines: CartLine[]; updatedAt: string }
 const carts = new DurableCollection<Cart>('commerce:cart', (c) => c.cartId, undefined, (c) => c.tenantId);
 declareCollection('commerce:cart', { // ADR 1169 P2
-  owner: 'commerce', description: 'The server-side shopping cart of one user in one org: product lines and update time', tenantKey: 'indexed', pii: ['userId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no TTL; cleared at checkout and deleted on subject erasure' },
+  owner: 'commerce', description: 'The server-side shopping cart of one user in one org: product lines and update time', tenantKey: 'indexed', pii: ['userId'], erasure: 'eraser', eraser: 'eraseCommerce', retention: { kind: 'permanent', reason: 'no TTL; cleared at checkout and deleted on subject erasure' },
 });
 const cartId = (tenantId: string, orgId: string, userId: string): string => `${tenantId}:${orgId}:${userId}`;
 
@@ -2663,7 +2687,7 @@ export interface SavedPaymentMethod {
 }
 const savedPms = new DurableCollection<SavedPaymentMethod>('commerce:saved-pm', (r) => r.id, undefined, (r) => r.tenantId);
 declareCollection('commerce:saved-pm', { // ADR 1169 P2
-  owner: 'commerce', description: 'A saved Stripe payment method reference captured with consent from a paid order: contact, Stripe customer and payment method ids', tenantKey: 'indexed', pii: ['contactId', 'stripeCustomerId', 'paymentMethodId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no TTL; deleted when its CRM contact is deleted or on subject erasure' },
+  owner: 'commerce', description: 'A saved Stripe payment method reference captured with consent from a paid order: contact, Stripe customer and payment method ids', tenantKey: 'indexed', pii: ['contactId', 'stripeCustomerId', 'paymentMethodId'], erasure: 'eraser', eraser: 'eraseCommerce', retention: { kind: 'permanent', reason: 'no TTL; deleted when its CRM contact is deleted or on subject erasure' },
   references: [{ field: 'contactId', target: 'crm:contact', onDelete: 'cascade' }],
 });
 

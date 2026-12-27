@@ -1,6 +1,8 @@
 # ADR 1215 — The release train and the upgrade proof
 
-Status: Accepted (2026-12-05). P1–P4 implemented (see Implementation record); P5–P9 open.
+Status: Accepted (2026-12-05). P1–P5, P6a, P7 and P8 implemented (see Implementation record); P9 done in effect (0.24.0 and every release since were cut with the fragment and a fixture: 0.24.0, 0.25.0, 0.25.1, 0.26.0 are in the set); P6, the four oldest fixtures (0.1.0, 0.2.0, 0.11.0, 0.14.0), open: machine time, and whether those tags still build is unknown.
+
+> **CORRECTED 2026-12-25:** this line said "P5–P9 open" for a week after P5 (`2454f5aa67`), P6a (`36e23fdec1`), P7 (`e4746f60ea`, `55e28ccc7f`) and P8 (`701328d998`) landed on `main`. Measured from `git log origin/main --grep="ADR 1215"` and the fixture directory.
 Date: 2026-12-03
 Plan tasks: WL-4, WL-6 (content), WL-8, WL-14, MIG-6, MIG-7, MIG-8, and the definition of releases A–F
 

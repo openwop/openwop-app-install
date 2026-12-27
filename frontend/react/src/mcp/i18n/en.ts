@@ -74,4 +74,5 @@ export const messages = {
   keyNotYours: 'Someone else’s',
   mayAskApproval: 'May ask for approval',
   toolsHelpMountOff: 'When this deployment accepts AI clients, a client signed in as you will be able to use these.',
+  workspaceOnlyNotice: "You signed in through this workspace's own sign-on, so you cannot create a key. Ask an owner or admin who signs in directly.",
 } as const;

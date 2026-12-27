@@ -9,7 +9,7 @@
 import { existsSync, readdirSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import type { FeatureRatchetDeclarations } from '../../src/features/types.js';
-import { featureSourceRoots } from './featureSourceRoots.js';
+import { ADOPTER_FEATURES_ROOT, featureSourceRoots } from './featureSourceRoots.js';
 
 const SRC_ROOT = join(__dirname, '..', '..', 'src');
 
@@ -18,6 +18,10 @@ export interface CollectedRatchetDeclarations {
   featureDir: string;
   /** The directory relative to `src/`, `/`-separated (`features/x`, `adopter/features/x`). */
   srcRel: string;
+  /** Where the package lives: upstream's `src/features/` or an adopter's
+   *  `src/adopter/features/` (ADR 1031). An adopter's stores are never in
+   *  upstream's committed artifacts (e.g. `docs/data-catalog.json`). */
+  origin: 'first-party' | 'adopter';
   declarations: FeatureRatchetDeclarations;
 }
 
@@ -33,6 +37,7 @@ export async function collectFeatureRatchetDeclarations(): Promise<CollectedRatc
       out.push({
         featureDir: dir.name,
         srcRel: relative(SRC_ROOT, join(root, dir.name)).split(sep).join('/'),
+        origin: root === ADOPTER_FEATURES_ROOT ? 'adopter' : 'first-party',
         declarations: mod.ratchetDeclarations,
       });
     }

@@ -29,7 +29,7 @@ export const STORAGE_PORT_METHODS = {
   /** `runs` rows: lifecycle, listing, removal stamps. */
   runs: [
     'insertRun', 'getRun', 'getRunsByIds', 'updateRun', 'mergeRunMetadata',
-    'listRuns', 'listRunSummaries', 'listRunsByParent', 'listTenantActivity',
+    'listRuns', 'listRunsCompletedBetween', 'listRunSummaries', 'listRunsByParent', 'listTenantActivity',
     'hasRunForWorkflow', 'countActiveRunsByNode', 'listRunsPastRemoval', 'listRunIdsWithLiveDependents',
     'clearRunRemoval', 'deleteRun', 'countAdmissionHolding',
   ],
@@ -51,6 +51,7 @@ export const STORAGE_PORT_METHODS = {
     'appendAnalyticsOutbox', 'listPendingAnalyticsOutbox',
     'markAnalyticsOutboxExported', 'analyticsOutboxBacklog',
     'hasPendingAnalyticsOutbox', 'deleteAnalyticsOutboxForTenant',
+    'listAnalyticsOutboxForSubject', 'deleteAnalyticsOutboxForSubject',
     'analyticsOutboxTenantsPresent', 'analyticsOutboxHasTenant',
     'pruneExportedAnalyticsOutbox',
   ],
@@ -61,7 +62,8 @@ export const STORAGE_PORT_METHODS = {
   ],
   /** Webhook subscriptions and the delivery retry queue. */
   webhooks: [
-    'insertWebhook', 'getWebhook', 'rotateWebhookSecret',
+    'insertWebhook', 'getWebhook', 'rotateWebhookSecret', 'setWebhookCreator',
+    'listTenantsWithUnknownWebhookCreators',
     'retireExpiredWebhookSecrets', 'blankTerminalDeliverySecrets',
     'deleteWebhook', 'listWebhooks', 'enqueueWebhookDelivery',
     'claimDueWebhookDeliveries', 'markWebhookDeliveryDelivered',
@@ -84,6 +86,8 @@ export const STORAGE_PORT_METHODS = {
     'getWorkspaceFile', 'listWorkspaceFiles', 'putWorkspaceFile',
     'deleteWorkspaceFile',
   ],
+  /** ADR 1219 D3 — media bytes for installs with no object store. */
+  mediaBytes: ['mediaBytesPut', 'mediaBytesGet', 'mediaBytesGetRange', 'mediaBytesDelete'],
   audit: ['appendAudit', 'listAudit', 'countAuditRows'],
   /** BYOK secrets, host-level and tenant-scoped (encrypted at rest). */
   secrets: [
@@ -152,10 +156,13 @@ export const STORAGE_PORT_METHODS = {
   /** The host-extension key/value store (`host_ext_kv`) and its upkeep. */
   kv: [
     'kvGet', 'kvSet', 'kvList', 'kvListContaining', 'kvScanContaining',
-    'kvListPage', 'kvCount', 'kvCountOlderThan', 'kvNamespaceStats',
+    'kvListPage', 'kvCount', 'kvCountOlderThan', 'kvNamespaceStats', 'kvTenantCounts',
     'kvListUnstamped', 'kvStampBatch', 'kvCountUnstamped',
     'kvListWithoutJsonCopy', 'kvCountJsonCopyTooLarge', 'kvFillJsonCopyBatch',
     'kvCountWithoutJsonCopy', 'kvDelete', 'kvCompareAndDelete',
+    'kvExpiredPage', 'kvCountExpired',
+    'listHostExtIndexes', 'buildHostExtIndex', 'dropHostExtIndex',
+    'kvListExpiryUnstamped', 'kvStampExpiryBatch', 'kvCountExpiryUnstamped', 'kvClearExpiryBatch',
     'kvCompareAndSwap', 'kvFenced', 'listHostExtTenantActivity',
   ],
   /** ADR 1203 — typed tables: every `defineTable` table, through one port so
@@ -170,7 +177,7 @@ export const STORAGE_PORT_METHODS = {
    *  delete and reassignment, the ADR 1165 tenant backfills, per-surface row
    *  statistics. */
   maintenance: [
-    'pruneTerminalRuns', 'walkRunChildRuns', 'pruneWebhookDeliveries', 'countPrunableEngineRows',
+    'pruneTerminalRuns', 'walkRunChildRuns', 'cleanRunChildOrphans', 'pruneWebhookDeliveries', 'countPrunableEngineRows',
     'deleteAllTenantData', 'reassignTenant', 'backfillAuditTenant',
     'backfillRunChildrenTenant', 'backfillParentTenant', 'countRowsMissingTenant', 'surfaceRowStats',
   ],

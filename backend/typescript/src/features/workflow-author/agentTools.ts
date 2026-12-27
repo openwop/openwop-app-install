@@ -100,7 +100,7 @@ export function registerWorkflowAuthorAgentTools(): void {
   // `resolveDisabledPacks` so the Architect never plans a node the palette hides.
   registerFeatureAgentTool({
     // TRUSTED: returns the CLOSED-WORLD node catalog — host-authored vocabulary.
-    contentTrust: 'trusted',
+    contentTrust: 'trusted', contentOrigin: 'workspace',
     effect: 'read',
     // ADR 0604 (TOCC-2) — closed world: an elided enum/id list here makes the
     // model author against a catalog that is not this host's.
@@ -148,7 +148,7 @@ export function registerWorkflowAuthorAgentTools(): void {
   // node labels/prompts, and a workflow instantiated from a chain pack carries
   // PACK-authored strings. Do not "fix" the inconsistency by matching the siblings.
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     // ADR 0604 (TOCC-2) — closed world: an elided enum/id list here makes the
     // model author against a catalog that is not this host's.
@@ -189,7 +189,7 @@ export function registerWorkflowAuthorAgentTools(): void {
   // ── validate: closed-world re-check WITHOUT persisting (stateless). ─────────
   registerFeatureAgentTool({
     // TRUSTED: verdicts over the model's OWN draft; echoes no stored text.
-    contentTrust: 'trusted',
+    contentTrust: 'trusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: WORKFLOW_AUTHOR_VALIDATE_TOOL_ID,
@@ -221,7 +221,7 @@ export function registerWorkflowAuthorAgentTools(): void {
   // human-initiated turn.
   registerFeatureAgentTool({
     // TRUSTED: host-minted id + ack.
-    contentTrust: 'trusted',
+    contentTrust: 'trusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: WORKFLOW_AUTHOR_PERSIST_TOOL_ID,

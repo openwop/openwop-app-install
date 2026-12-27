@@ -20,7 +20,8 @@ import { join } from 'node:path';
 
 // Resolved from the vitest root (frontend/react), not `import.meta.url`.
 const CMS_DIR = join(process.cwd(), 'src', 'features', 'cms');
-const CSS = readFileSync(join(process.cwd(), 'src', 'styles', 'global.css'), 'utf8');
+const CSS = readFileSync(join(process.cwd(), 'src', 'styles', 'global.css'), 'utf8')
+  + readdirSync(CMS_DIR).filter((f) => f.endsWith('.css')).map((f) => readFileSync(join(CMS_DIR, f), 'utf8')).join('\n');
 
 /** Classes whose own rule sets `list-style: none` (the last compound in a selector). */
 function unmarkedListClasses(css: string): Set<string> {
@@ -62,5 +63,38 @@ describe('CMS lists with hidden markers keep their list role (Safari/VoiceOver)'
 
   it('every such <ol>/<ul> in features/cms carries role="list"', () => {
     expect(offenders()).toEqual([]);
+  });
+});
+
+/**
+ * A clean-up on 2026-10-05 took the styles of the section picker, the AI bar, the
+ * comparison view and the pre-publish checklist out of `global.css` while the screens
+ * still used them, and they showed unstyled until December.
+ */
+describe('CMS editor classes have styles', () => {
+  it('every `cms-` class a screen names has a rule', () => {
+    const HOOKS = new Set(['cms-cv-richbox']); // read by code, styled by nothing
+    const styled = new Set([...CSS.matchAll(/\.(cms-[a-z0-9-]+)/g)].map((m) => m[1]));
+    const missing = new Set<string>();
+    let named = 0;
+    for (const file of readdirSync(CMS_DIR).filter((f) => f.endsWith('.tsx'))) {
+      for (const m of readFileSync(join(CMS_DIR, file), 'utf8').matchAll(/className=(?:"([^"]*)"|\{`([^`]*)`\})/g)) {
+        for (const c of (m[1] ?? m[2] ?? '').split(/\s+/)) {
+          if (!/^cms-[a-z0-9-]*[a-z0-9]$/.test(c)) continue;
+          named += 1;
+          if (!styled.has(c) && !HOOKS.has(c)) missing.add(`${file}: ${c}`);
+        }
+      }
+    }
+    expect(named).toBeGreaterThan(50);
+    expect([...missing]).toEqual([]);
+  });
+
+  it('every dialog in the app keeps the card that gives it a background', () => {
+    const src = join(process.cwd(), 'src');
+    const uses = readdirSync(src, { recursive: true, encoding: 'utf8' }).filter((f) => f.endsWith('.tsx') && !f.includes('__tests__'))
+      .flatMap((f) => [...readFileSync(join(src, f), 'utf8').matchAll(/className="([^"]*\bhire-modal\b[^"]*)"/g)].map((m) => ({ f, cls: m[1]! })));
+    expect(uses.length).toBeGreaterThan(5);
+    expect(uses.filter((u) => !u.cls.includes('surface-card'))).toEqual([]);
   });
 });

@@ -22,7 +22,7 @@ export async function exportCampaignBriefData(tenantId: string): Promise<Feature
   for (const b of briefs) {
     versions.push(...await listBriefVersions(tenantId, b.id));
     angles.push(...await listAngles(tenantId, b.id));
-    vocEvidence.push(...await listVocEvidence(tenantId, b.id));
+    vocEvidence.push(...await listVocEvidence(tenantId, b.id, { subject: 'all' }));
     targetingPacks.push(...await listTargetingPacks(tenantId, b.id));
   }
   return {

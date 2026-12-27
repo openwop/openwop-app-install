@@ -35,7 +35,7 @@ async function entitiesEnabled(scope: BundleScope): Promise<boolean> {
 
 export function registerEntitiesAgentTools(): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     // ADR 0604 (TOCC-2) — closed world: an elided enum/id list here makes the
     // model author against a catalog that is not this host's.
@@ -86,7 +86,7 @@ export function registerEntitiesAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: ENTITIES_QUERY_TOOL_ID,

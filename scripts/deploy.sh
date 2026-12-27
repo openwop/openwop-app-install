@@ -278,6 +278,11 @@ if [ -f "$ROOT/scripts/lib/release-bus.sh" ]; then
   RUN_TARGET="$(release_bus_targets backend)"
   if [ "$PREFLIGHT_ONLY" -eq 0 ]; then
     deploy_bus_end() {
+      # A deploy the queue refused never started (no start event): it is REFUSED, not FAILED.
+      if [ "${DEPLOY_BUS_REFUSED:-0}" = 1 ]; then
+        printf '{"kind":"deploy","phase":"refused","exit":%s,"commit":"%s","targets":"%s","result":"REFUSED"}' "$1" "$SHA" "$BUS_TARGETS"
+        return 0
+      fi
       printf '{"kind":"deploy","phase":"end","exit":%s,"commit":"%s","revision":"%s","targets":"%s","result":"%s"}' \
         "$1" "$SHA" "${CREATED:-}" "$BUS_TARGETS" "$([ "$1" -eq 0 ] && echo VERIFIED || echo "FAILED rc=$1")"
     }
@@ -307,8 +312,17 @@ if [ -f "$ROOT/scripts/lib/release-bus.sh" ]; then
     # The lease outlives a slow deploy (certify + the ADR 0802 hour hold + build,
     # and since ADR 1169 a migration rehearsal and the 15-minute canary):
     # a STALE lease never blocks, so a short one would let a second deploy in.
+    # Unattended (OPENWOP_DEPLOY_UNATTENDED=1, set by deploy-queued.sh) a bus that
+    # cannot be read, or a same-target wait that hit its bound, refuses with 75
+    # instead of shipping beside another machine (2026-12-21/22: five overlaps).
+    BUS_RC=0
     release_bus_acquire_hold "$DEPLOY_BUS_ID" deploy deploy_bus_end --commit "$SHA" \
-      --targets "$BUS_TARGETS" --expected-min 45 --ttl-min 105
+      --targets "$BUS_TARGETS" --expected-min 45 --ttl-min 105 || BUS_RC=$?
+    if [ "$BUS_RC" -ne 0 ]; then
+      echo "deploy: refused — unattended, and the same-target release queue could not clear this deploy (rc $BUS_RC)." >&2
+      DEPLOY_BUS_REFUSED=1
+      exit "$BUS_RC"
+    fi
     release_bus publish "{\"kind\":\"deploy\",\"phase\":\"start\",\"commit\":\"$SHA\",\"backend\":$DO_BACKEND,\"targets\":\"$BUS_TARGETS\"}"
   fi
 else
@@ -722,7 +736,7 @@ if [ "$DO_BACKEND" -eq 1 ]; then
   fi
   # ADR 1166 D10 / ADR 1169 F5 — the deployer-role fence, IMMEDIATELY before the shift.
   if ! deploy_role_check; then exit 1; fi
-  echo "▶ traffic → $CREATED (by name; commit $SHA verified on the revision)"
+  echo "▶ traffic → $CREATED (by name; commit $SHA verified on the revision)  [$(date -u +%Y-%m-%dT%H:%M:%SZ)]"
   if ! gcloud run services update-traffic "$OPENWOP_DEPLOY_SERVICE" --to-revisions "$CREATED=100" \
       --region "$OPENWOP_DEPLOY_REGION" --project "$OPENWOP_DEPLOY_PROJECT" --account "$OPENWOP_DEPLOY_ACCOUNT" --quiet; then
     echo "deploy: the traffic shift to $CREATED FAILED — $PREV_REVISION should still serve; check before anything else." >&2
@@ -801,6 +815,8 @@ POST_SHIP_RC=$?
 if [ "$POST_SHIP_RC" -ne 0 ]; then
   exit "$POST_SHIP_RC"
 fi
+# ADR 1253 P2 — "time to verified" is this event's time less the start event's. Advisory; never fails the deploy.
+release_bus publish "{\"kind\":\"deploy\",\"phase\":\"verified\",\"commit\":\"$SHA\",\"revision\":\"${CREATED:-}\",\"targets\":\"${BUS_TARGETS:-}\"}" || true
 # ── ADR 1169 F5 — the canary window, a JUDGE after verify and the smoke ──────
 # The new revision serves 100%, verify and the smoke passed. Watch it for
 # OPENWOP_CANARY_MIN minutes against the previous revision's own baseline. A

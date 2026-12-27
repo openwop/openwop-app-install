@@ -9,6 +9,7 @@
  * section renderer (billing stays the owner; no prices baked here).
  */
 import { useEffect, useState } from 'react';
+import { trackPageview } from './visitorSignal.js';
 import { useTranslation } from 'react-i18next';
 import { brand } from '../../brand/brand.js';
 import { PublicPageLoading } from './PublicPageLoading.js';
@@ -18,6 +19,7 @@ import { fetchPublicPageResult, type PublicPage } from './siteClient.js';
 import { applySeo } from './siteSeo.js';
 import type { FaqItem } from './pricingFaq.js';
 import { useFormat } from '../../i18n/useFormat.js';
+import { usePublicHeat } from './usePublicHeat.js';
 
 /** The bare fallback section shown when no `pricing` CMS page is authored yet.
  *  `contactUrl` gives an unpriced plan (Enterprise) a real "Contact us" — the
@@ -50,6 +52,9 @@ export function PricingPage(): JSX.Element {
   // Only fetched when the fallback is actually shown (an authored page wins).
   const [faqItems, setFaqItems] = useState<FaqItem[] | null>(null);
   const fallback = done && !(page && page.sections.length > 0);
+  // BEH-01 (ADR 1288) — the pricing page's clicks, authored or the plain tier grid,
+  // under the key a custom domain's `/pricing` uses.
+  usePublicHeat(SYSTEM_SITE_ORG, done ? 'pricing' : null, page?.experiment?.experimentId);
 
   useEffect(() => {
     let live = true;
@@ -67,6 +72,9 @@ export function PricingPage(): JSX.Element {
       setDegraded(r.status === 'error');
       setDone(true);
       if (r.status === 'ok') undos.push(applySeo(r.page));
+      // ADR 1276 D4 (ANL-03) — the page shows in every case (an authored page, or the
+      // tier grid), so it counts once the read settles; a variant when one was assigned.
+      undos.push(trackPageview(SYSTEM_SITE_ORG, r.status === 'ok' ? r.page.experiment : undefined));
     });
     return () => { live = false; for (const u of undos.reverse()) u(); };
   }, [t, attempt]);

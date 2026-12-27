@@ -9,6 +9,7 @@
  */
 import { Suspense, lazy, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
 import { Button } from '../../ui/Button.js';
 import { PageHeader } from '../../ui/PageHeader.js';
 import { StateCard } from '../../ui/StateCard.js';
@@ -220,6 +221,7 @@ export function CommercePage(): JSX.Element {
         {!orgId ? <Skeleton /> : (
         <>
           <PaymentsNotice orgId={orgId} />
+          <StoreFigures orgId={orgId} />
           {/* The ONE tablist primitive (DESIGN.md §5 — MUST NOT hand-roll a second
               role=tablist): roving tabindex + aria-controls/labelledby wiring. */}
           <Tabs
@@ -1162,6 +1164,52 @@ function CouponForm({ orgId, catalogCurrency, onDone }: { orgId: string; catalog
   );
 }
 
+type FigureBand = { currency: string; figures: { key: string; label: string; value: string }[] };
+/** The store's sales figures, one band per currency sold in (DEF-6). The paid-order
+ *  count is currency-agnostic, so it shows once, on the first band. */
+function summaryBands(sum: CommerceSummary | null, t: TFunction, fmt: ReturnType<typeof useFormat>): FigureBand[] {
+  if (!sum) return [];
+  const ccys = sum.byCurrency.length > 0 ? sum.byCurrency : [{ currency: sum.currency, gmv: sum.gmv, netRevenue: sum.netRevenue, aov: sum.aov, paidOrders: 0, couponUsage: [] }];
+  return ccys.map((c, i) => ({
+    currency: c.currency,
+    figures: [
+      { key: `gmv-${c.currency}`, label: t('gmv'), value: fmt.currency(c.gmv, c.currency) },
+      { key: `net-${c.currency}`, label: t('netRevenue'), value: fmt.currency(c.netRevenue, c.currency) },
+      { key: `aov-${c.currency}`, label: t('aov'), value: fmt.currency(c.aov, c.currency) },
+      ...(i === 0 ? [{ key: 'paid', label: t('paidOrders'), value: String(sum.orderCounts.paid + sum.orderCounts.fulfilled) }] : []),
+    ],
+  }));
+}
+
+/** The Campaign Studio Store board leads with the money: the sales figures sit
+ *  above the tabs, not inside Reports. Loading shows nothing; a failed read says
+ *  so in one quiet line (the tabs below stay usable). */
+function StoreFigures({ orgId }: { orgId: string }): JSX.Element | null {
+  const { t } = useTranslation('commerce');
+  const fmt = useFormat();
+  const [sum, setSum] = useState<CommerceSummary | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let active = true; setSum(null); setFailed(false);
+    void commerceSummary(orgId).then((r) => { if (active) setSum(r); }).catch(() => { if (active) setFailed(true); });
+    return () => { active = false; };
+  }, [orgId]);
+  const bands = useMemo(() => summaryBands(sum, t, fmt), [sum, t, fmt]);
+  if (failed) return <p className="muted u-fs-13 u-m-0">{t('storeFiguresFailed')}</p>;
+  if (!sum) return null;
+  const multiCurrency = bands.length > 1;
+  return (
+    <div className="u-grid u-gap-2" data-testid="store-figures">
+      {bands.map((b) => (
+        <div key={b.currency} className="u-grid u-gap-1">
+          {multiCurrency ? <span className="chip">{b.currency}</span> : null}
+          <KeyFigureBand figures={b.figures} ariaLabel={multiCurrency ? t('reportsFiguresLabelForCurrency', { currency: b.currency }) : t('reportsFiguresLabel')} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function ReportsTab({ orgId }: { orgId: string }): JSX.Element {
   const { t } = useTranslation('commerce');
   const fmt = useFormat();
@@ -1170,22 +1218,9 @@ function ReportsTab({ orgId }: { orgId: string }): JSX.Element {
   const load = useCallback(() => { setSum(null); setLoadError(false); void commerceSummary(orgId).then(setSum).catch(() => setLoadError(true)); }, [orgId]);
   useEffect(() => { let active = true; setSum(null); setLoadError(false); void commerceSummary(orgId).then((r) => { if (active) setSum(r); }).catch(() => { if (active) setLoadError(true); }); return () => { active = false; }; }, [orgId]);
 
-  // The canonical stat surface (DESIGN.md §4.5/§5.1 — the serif-numeral figure band),
-  // not a hand-rolled surface-card grid. DEF-6 — one band per currency the org sold in;
-  // the paid-order count is currency-agnostic, shown once on the primary band.
-  const bands = useMemo(() => {
-    if (!sum) return [];
-    const ccys = sum.byCurrency.length > 0 ? sum.byCurrency : [{ currency: sum.currency, gmv: sum.gmv, netRevenue: sum.netRevenue, aov: sum.aov, paidOrders: 0, couponUsage: [] }];
-    return ccys.map((c, i) => ({
-      currency: c.currency,
-      figures: [
-        { key: `gmv-${c.currency}`, label: t('gmv'), value: fmt.currency(c.gmv, c.currency) },
-        { key: `net-${c.currency}`, label: t('netRevenue'), value: fmt.currency(c.netRevenue, c.currency) },
-        { key: `aov-${c.currency}`, label: t('aov'), value: fmt.currency(c.aov, c.currency) },
-        ...(i === 0 ? [{ key: 'paid', label: t('paidOrders'), value: String(sum.orderCounts.paid + sum.orderCounts.fulfilled) }] : []),
-      ],
-    }));
-  }, [sum, t, fmt]);
+  // The sales figures moved above the tabs (StoreFigures); this tab keeps the
+  // breakdowns. `multiCurrency` still decides whether each breakdown names its currency.
+  const bands = useMemo(() => summaryBands(sum, t, fmt), [sum, t, fmt]);
   // Per-currency top products (ADR 0239 follow-on) — only currencies that actually have sales.
   const topProductBands = useMemo(
     () => (sum?.byCurrency ?? []).filter((c) => c.topProducts.length > 0).map((c) => ({ currency: c.currency, topProducts: c.topProducts })),
@@ -1197,12 +1232,6 @@ function ReportsTab({ orgId }: { orgId: string }): JSX.Element {
   const multiCurrency = bands.length > 1;
   return (
     <div className="u-grid u-gap-3">
-      {bands.map((b) => (
-        <div key={b.currency} className="u-grid u-gap-1">
-          {multiCurrency ? <span className="chip">{b.currency}</span> : null}
-          <KeyFigureBand figures={b.figures} ariaLabel={multiCurrency ? t('reportsFiguresLabelForCurrency', { currency: b.currency }) : t('reportsFiguresLabel')} />
-        </div>
-      ))}
       <div className="surface-card u-p-4 u-grid u-gap-2">
         <strong>{t('topProducts')}</strong>
         {/* ADR 0239 follow-on — top products are bucketed PER currency, so revenue shows

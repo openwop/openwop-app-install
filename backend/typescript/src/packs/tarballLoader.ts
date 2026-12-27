@@ -156,9 +156,11 @@ export async function loadPackFromManifest(packDir: string): Promise<NodeModule 
     // when the build held its bare typeId live. Unknown nodes retain ADR1048's
     // fail-closed floor. No candidate publishes a census row before acceptance.
     const floor = classifyUnbuiltPackNode(typeId, manifest.nodes?.find((n) => n.typeId === typeId));
+    const nodeVersion = manifest.nodes?.find((n) => n.typeId === typeId)?.version;
     const module: NodeModule = {
       typeId,
       version: manifest.version,
+      ...(typeof nodeVersion === 'string' ? { nodeVersion } : {}),
       ...(floor?.served ? { sideEffecting: true } : {}),
       // ADR 0555 P1 — provenance + isolation eligibility travel WITH the
       // registered module. The executor cannot re-derive either at dispatch
@@ -283,6 +285,7 @@ function registerRefusalStubs(
     if (!declared || typeof declared.typeId !== 'string') continue;
     const stub: NodeModule = {
       typeId: declared.typeId,
+      // Already the node's own version, so a pin is compared with the right one.
       version: declared.version ?? manifest.version,
       executionRefusal: { code, message },
       // eslint-disable-next-line @typescript-eslint/require-await

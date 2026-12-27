@@ -32,6 +32,7 @@ import { checkByokChatBudget, recordByokChatUsage } from '../../aiProviders/byok
 import type { ConversationTurn } from '../conversation.js';
 import { asText, isContentParts } from './contentParts.js';
 import type { ServedModel } from '../turnAttribution.js';
+import type { NoteModelCall } from './modelsCalled.js';
 
 const MAX_TOKENS = 1024;
 
@@ -230,7 +231,7 @@ export type ExchangeNotice = ByokBudgetNotice | DeepRunBudgetNotice;
  *  ephemeral key; when that key has expired the resolver returns null and we
  *  surface a clean `credential_unavailable` instead of a 500, so the UI can prompt
  *  the user to re-enter it rather than silently failing mid-thread. */
-export async function dispatchReply(run: RunRecord, messages: ChatMessage[], onDelta?: (delta: string) => Promise<void> | void, webSearchOverride?: boolean, modelOverride?: { provider?: string; model?: string }, tier?: ConversationModelTierInput, route?: RoutingTarget | null): Promise<{ completion: string; budgetWarning?: ByokBudgetNotice; served?: ServedModel }> {
+export async function dispatchReply(run: RunRecord, messages: ChatMessage[], onDelta?: (delta: string) => Promise<void> | void, webSearchOverride?: boolean, modelOverride?: { provider?: string; model?: string }, tier?: ConversationModelTierInput, route?: RoutingTarget | null, onModelCall?: NoteModelCall): Promise<{ completion: string; budgetWarning?: ByokBudgetNotice; served?: ServedModel }> {
   const inputs = (run.inputs ?? {}) as { provider?: unknown; model?: unknown; credentialRef?: unknown; webSearch?: unknown; compatEndpointId?: unknown };
   const credentialRef = typeof inputs.credentialRef === 'string' ? inputs.credentialRef : 'managed:openwop-free';
   // ADR 0130 Phase 3b + ADR 0124 Phase 3 + CS-GB-1 + ADR 1016 — the ONE resolver:
@@ -249,6 +250,7 @@ export async function dispatchReply(run: RunRecord, messages: ChatMessage[], onD
   const webSearch = resolveWebSearchPreference(webSearchOverride, inputs.webSearch);
 
   if (provider === 'mock') {
+    onModelCall?.('mock', model);
     const r = await dispatchChat({ provider: 'mock', model, apiKey: '', messages, maxTokens: MAX_TOKENS, ...(onDelta ? { onDelta } : {}) });
     return { completion: r.completion, served: { provider: 'mock', model } };
   }
@@ -299,6 +301,7 @@ export async function dispatchReply(run: RunRecord, messages: ChatMessage[], onD
         { credentialRef },
       );
     }
+    onModelCall?.(COPILOT_PROVIDER_ID, model);
     const r = await withLlmSpan(PROVIDER_DISPATCH_SPAN, { provider: 'copilot', model }, async () => {
       const out = await dispatchChat({ provider: 'copilot', model, apiKey: token, baseUrl: endpoint, messages, maxTokens: MAX_TOKENS, ...(onDelta ? { onDelta } : {}) });
       annotateCacheUsage(out.usage);
@@ -322,6 +325,7 @@ export async function dispatchReply(run: RunRecord, messages: ChatMessage[], onD
         { credentialRef },
       );
     }
+    onModelCall?.('subscription', model);
     const r = await withLlmSpan(PROVIDER_DISPATCH_SPAN, { provider: 'compat', model }, async () => {
       const out = await dispatchChat({ provider: 'compat', model, apiKey: token, baseUrl: endpoint, messages, maxTokens: MAX_TOKENS, ...(onDelta ? { onDelta } : {}) });
       annotateCacheUsage(out.usage); // ADR 0148 A2
@@ -346,6 +350,7 @@ export async function dispatchReply(run: RunRecord, messages: ChatMessage[], onD
     }
     // ADR 0118 — instrument the dispatch with a span carrying ONLY provider/model
     // (the allowlist drops prompt/key/baseUrl); the §D base-URL never reaches it.
+    onModelCall?.('compat', model);
     const r = await withLlmSpan(PROVIDER_DISPATCH_SPAN, { provider: 'compat', model }, async () => {
       const out = await dispatchChat({ provider: 'compat', model, apiKey: resolved.apiKey, baseUrl: resolved.baseUrl, messages, maxTokens: MAX_TOKENS, ...(onDelta ? { onDelta } : {}) });
       annotateCacheUsage(out.usage); // ADR 0148 A2
@@ -408,6 +413,7 @@ export async function dispatchReply(run: RunRecord, messages: ChatMessage[], onD
   const attempt = (m: string) => withLlmSpan(PROVIDER_DISPATCH_SPAN, { provider, model: m }, async () => {
     // ADR 1012 — the provider runs this search; a replay must not reach it.
     if (webSearch) assertEffectAllowed('network-egress', `native-web-search ${provider}`);
+    onModelCall?.(provider, m);
     const out = await dispatchChat({ provider: provider as ProviderId, model: m, apiKey, messages, maxTokens: MAX_TOKENS, ...(webSearch ? { webSearch: true } : {}), ...(onDelta ? { onDelta } : {}) });
     annotateCacheUsage(out.usage); // ADR 0148 A2
     return out;

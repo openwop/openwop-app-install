@@ -8,11 +8,14 @@
  *  - `ownerFromRun` (the AI outputs' owner) for a client-stamped run, a project run
  *    attributed through a project board card and through a project-fired schedule,
  *    a run with both (the project's org wins), and an unstamped run (the root).
+ *  - D5.1, the reads: the media service's organization-only lookups, counted per file
+ *    from the code. A feature reads an asset through `readAssetAs`.
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
+import ts from 'typescript';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import type { Storage } from '../src/storage/storage.js';
@@ -90,6 +93,219 @@ function client() {
     return { status: res.status, body: (text ? JSON.parse(text) : undefined) as T };
   };
 }
+
+/** The media service's lookups that check the tenant or the organization, not the project. */
+const ORG_ONLY = new Set([
+  'getAsset', 'getAssetByIdForTenant', 'getAssetByServeToken', 'getAssetByServeTokenForTenant',
+  'listAssets', 'listAssetsPage', 'listAssetsForTenant', 'autotagAsset',
+  'updateAsset', 'markUsed', 'setGroundingFidelity', 'setAssetSizes', // write by id, and answer with the row
+]);
+
+/** The other exported functions of the media service that answer with an asset. */
+const SAFE = new Set([
+  'readAssetAs', 'selectAssets', 'assetReadFilter', 'listReadablePage', // take the reader (`selectAssets` is counted below)
+  'viewAsset', 'stampGroundingIfAbsent', 'stampLikenessConsentIfAbsent', 'mergeAssetMetadataOnDedup', // take a row the caller already read
+  'createAsset', // the caller's own new file
+  'findAssetByContentHash', // only a file with the same owner as the one being stored
+  'setAssetOwnerSubject', // checks both projects itself
+]);
+
+/**
+ * How many times each file uses one of them. The number may only go down: a new use is
+ * a file handed to someone who may not open its project. Use `readAssetAs`; for a list
+ * use `filterReadableAssets`.
+ *
+ * `shown to nobody` — bookkeeping, seeds, erasure, and checks that answer no one.
+ * `checked beside it` — the project check is in the same function.
+ * `OPEN` — still checks the organization only. ADR 1211 D5.1 lists them.
+ */
+const ORG_ONLY_USES: Record<string, number> = {
+  // shown to nobody
+  'features/campaign-ops/collaboration/intake.ts': 1, // erasure of a supplier's details
+  'features/campaign-orchestration/campaignService.ts': 1, // usage counts
+  'features/campaign-orchestration/campaignShowcaseSeed.ts': 5, // demo data
+  'features/creative-briefs/creativeBriefsService.ts': 1, // usage counts
+  'features/documents/documentsService.ts': 1, // deletes a document's exports
+  'host/demoMediaSeed.ts': 3, // demo data
+  'host/systemSiteBlog.ts': 1, // the system site's own library
+  // which photos a product has, by id and hash; `productShotSource` reads the bytes as the run's person
+  'features/commerce/productMedia.ts': 1,
+  // checked beside it
+  'features/media/routes.ts': 5, // list, and the tag proposal, the smaller copies and two edits behind `getReadableAsset`
+  'features/comments/commentsService.ts': 1, // an admin's delete passes; everyone else is asked
+  'features/campaign-orchestration/routes.ts': 1, // the request for a review
+  'features/campaign-orchestration/creativeReview.ts': 1, // reads the row the route has checked
+  // the product check re-reads the catalog's photos and the render's own layers; the photos it
+  // judges are OPEN (`productShotSource`, which hands a photo out, reads it as the run's person)
+  'features/creative-briefs/fidelityService.ts': 5,
+  'features/campaign-orchestration/variants/variantSetService.ts': 1, // a file the set already holds
+  'features/creative-video/videoService.ts': 3, // which project the still and the video are in now, and the verdict on the video it just made
+  // OPEN
+  'features/kb/kbService.ts': 1,
+  'features/media/feature.ts': 1, // a social post's image
+  'host/adsAdapter.ts': 1,
+  'host/artifactProjection.ts': 2,
+  'host/creativePublishGate.ts': 2,
+};
+
+/**
+ * How many times each FEATURE file reads a stored file by its token alone
+ * (`resolveMediaAsset`: no tenant, organization or project check). May only go down: a
+ * new read uses `readTokenAs`.
+ */
+const TOKEN_USES: Record<string, number> = {
+  // media's own code, and rows it read through a checked lookup in the same function
+  'features/media/imageGenRoutes.ts': 3,
+  'features/media/mediaStorage.ts': 1,
+  'features/media/surface.ts': 1,
+  'features/creative-briefs/fidelityService.ts': 1,
+  'features/slides/export/slidesExport.ts': 1, // `ownerIfCopyable` decides on each image
+  'features/podcasts/podcastsAccess.ts': 1, // the ingest rule, stricter than `readTokenAs`
+  'features/profiles/routes.ts': 1, // `passesOwnerScope` beside it: a profile has no organization
+  // a published episode's audio, and a duration that goes only into the episode
+  'features/podcasts/publicRoutes.ts': 2,
+  'features/podcasts/routes.ts': 2,
+  // the token's shape and tenant; `assertReadablePicks` asks about a new pick
+  'features/publishing/publishingService.ts': 1,
+  // the hash of an old photo that has none stored; the bytes go nowhere
+  'features/commerce/productMedia.ts': 1,
+  // meshes have no project
+  'features/cad/bom.ts': 1,
+  'features/cad/cadExport.ts': 1,
+  // the brand's logo is set for the workspace; the other is a layer already read
+  'features/creative-briefs/render/renderService.ts': 2,
+  'features/campaign-orchestration/variants/variantSetService.ts': 1, // the hash of an old file that has none stored
+  'features/creative-video/videoService.ts': 1,
+  'features/entities/common.ts': 1, // is the check: a record has no organization for `readTokenAs`, so it asks `subjectReadsAsset`
+  // OPEN
+  'features/kb/kbService.ts': 1,
+};
+
+/** Each use of an organization-only lookup in one source text, and each `selectAssets`
+ *  call without a reader. Found from the import, so a renamed import counts too. Passing
+ *  one on (`export { getAsset } from`, `export * from`) counts: its users would not be seen. */
+function orgOnlyUses(text: string, from = 'mediaService', only: ReadonlySet<string> = ORG_ONLY): { uses: number; unfiltered: number } {
+  const sf = ts.createSourceFile('x.ts', text, ts.ScriptTarget.Latest, true);
+  const fromMedia = (n: ts.Node | undefined): boolean => !!n && ts.isStringLiteral(n) && (n.text === `./${from}.js` || n.text.endsWith(`/${from}.js`));
+  const importsMedia = (n: ts.Node | undefined): boolean =>
+    !!n && ts.isAwaitExpression(n) && ts.isCallExpression(n.expression) && n.expression.expression.kind === ts.SyntaxKind.ImportKeyword && fromMedia(n.expression.arguments[0]);
+  const local = new Map<string, string>();
+  let whole = 0; // `import * as media` and `export * from` hide the names, so each counts as a use
+  const names = (n: ts.Node): void => {
+    if (ts.isImportDeclaration(n) && fromMedia(n.moduleSpecifier)) {
+      const b = n.importClause?.namedBindings;
+      if (b && ts.isNamespaceImport(b)) whole += 1;
+      if (b && ts.isNamedImports(b)) for (const e of b.elements) local.set(e.name.text, (e.propertyName ?? e.name).text);
+    }
+    if (ts.isExportDeclaration(n) && fromMedia(n.moduleSpecifier) && !n.isTypeOnly) {
+      const c = n.exportClause;
+      if (c && ts.isNamedExports(c)) whole += c.elements.filter((e) => !e.isTypeOnly && only.has((e.propertyName ?? e.name).text)).length;
+      else whole += 1;
+    }
+    if (importsMedia(n)) {
+      const d = n.parent;
+      if (ts.isVariableDeclaration(d) && ts.isObjectBindingPattern(d.name)) {
+        for (const e of d.name.elements) if (ts.isIdentifier(e.name)) local.set(e.name.text, e.propertyName && ts.isIdentifier(e.propertyName) ? e.propertyName.text : e.name.text);
+      } else whole += 1;
+    }
+    ts.forEachChild(n, names);
+  };
+  names(sf);
+  let uses = whole;
+  let unfiltered = 0;
+  const visit = (n: ts.Node): void => {
+    if (ts.isImportDeclaration(n) || ts.isObjectBindingPattern(n)) return;
+    if (ts.isIdentifier(n) && only.has(local.get(n.text) ?? '') && !ts.isTypeQueryNode(n.parent)
+      && !(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) && !(ts.isPropertyAssignment(n.parent) && n.parent.name === n)) uses += 1;
+    if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && local.get(n.expression.text) === 'selectAssets' && n.arguments.length < 4) unfiltered += 1;
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return { uses, unfiltered };
+}
+
+/** The exported functions of a media service source that answer with an asset, or whose
+ *  answer has no written type. A type that holds an asset (a page, a selection) counts. */
+function assetAnswers(text: string): string[] {
+  const sf = ts.createSourceFile('x.ts', text, ts.ScriptTarget.Latest, true);
+  const holders = new Set(['MediaAsset']);
+  const holds = (n: ts.Node): boolean => {
+    if (ts.isTypeReferenceNode(n) && !ts.isIndexedAccessTypeNode(n.parent) && holders.has(n.typeName.getText(sf))) return true;
+    if (ts.isExpressionWithTypeArguments(n) && holders.has(n.expression.getText(sf))) return true;
+    return ts.forEachChild(n, (c) => holds(c) || undefined) ?? false;
+  };
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const s of sf.statements) {
+      if ((ts.isInterfaceDeclaration(s) || ts.isTypeAliasDeclaration(s)) && !holders.has(s.name.text) && holds(s)) { holders.add(s.name.text); grew = true; }
+    }
+  }
+  const out: string[] = [];
+  const answer = (name: string, type: ts.TypeNode | undefined): void => { if (!type || holds(type)) out.push(name); };
+  for (const s of sf.statements) {
+    if (!ts.canHaveModifiers(s) || !ts.getModifiers(s)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) continue;
+    if (ts.isFunctionDeclaration(s) && s.name) answer(s.name.text, s.type);
+    if (ts.isVariableStatement(s)) {
+      for (const d of s.declarationList.declarations) {
+        if (ts.isIdentifier(d.name) && d.initializer && (ts.isArrowFunction(d.initializer) || ts.isFunctionExpression(d.initializer))) answer(d.name.text, d.initializer.type ?? d.type);
+      }
+    }
+  }
+  return out;
+}
+
+describe('ADR 1211 D5.1 — a feature reads a media file as a person, not as an organization', () => {
+  it('organization-only lookups are the pinned ones, and every selection names its reader', () => {
+    const found: Record<string, number> = {};
+    const unfiltered: string[] = [];
+    for (const f of walk(SRC)) {
+      const file = relative(SRC, f);
+      const text = readFileSync(f, 'utf8');
+      if (file === 'features/media/mediaService.ts' || !text.includes('mediaService.js')) continue;
+      const got = orgOnlyUses(text);
+      if (got.uses > 0) found[file] = got.uses;
+      if (got.unfiltered > 0) unfiltered.push(file);
+    }
+    expect(unfiltered).toEqual([]);
+    expect(found, 'A new lookup: read the file with `readAssetAs`. A removed one: lower the number here.').toEqual(ORG_ONLY_USES);
+  });
+
+  it('a feature reads a file by its token alone only where it is pinned', () => {
+    const found: Record<string, number> = {};
+    for (const f of walk(join(SRC, 'features'))) {
+      const file = relative(SRC, f);
+      if (file.includes('__tests__') || file === 'features/media/mediaService.ts') continue;
+      const { uses } = orgOnlyUses(readFileSync(f, 'utf8'), 'inMemorySurfaces', new Set(['resolveMediaAsset']));
+      if (uses > 0) found[file] = uses;
+    }
+    expect(found, 'A new read: use `readTokenAs`. A removed one: lower the number here.').toEqual(TOKEN_USES);
+  });
+
+  it('every media function that answers with an asset is listed as safe or organization-only', () => {
+    const answers = assetAnswers(readFileSync(join(SRC, 'features/media/mediaService.ts'), 'utf8'));
+    expect(answers.filter((n) => !SAFE.has(n) && !ORG_ONLY.has(n)), 'Does it check the project of the file? Then SAFE, with how. Otherwise ORG_ONLY, and count its users.').toEqual([]);
+    expect([...SAFE].filter((n) => !answers.includes(n) || ORG_ONLY.has(n)), 'stale').toEqual([]);
+    const probe = 'export interface MediaAsset { a: 1 } export interface Page { rows: MediaAsset[] } ';
+    expect(assetAnswers(`${probe}export async function peek(): Promise<Page> { return x; }`)).toEqual(['peek']);
+    expect(assetAnswers(`${probe}export const peek = async (): Promise<MediaAsset> => x;`)).toEqual(['peek']);
+    expect(assetAnswers(`${probe}export function peek() { return x; }`)).toEqual(['peek']);
+    expect(assetAnswers(`${probe}export function hash(a: MediaAsset): string { return x; } function inner(): MediaAsset { return x; }`)).toEqual([]);
+  });
+
+  it('the count sees a renamed import, a late import, a whole-module import and a re-export', () => {
+    expect(orgOnlyUses("import { getAsset as g } from '../media/mediaService.js'; g(t, o, id);").uses).toBe(1);
+    expect(orgOnlyUses("async function f() { const { listAssets: l } = await import('../media/mediaService.js'); return l(t, o); }").uses).toBe(1);
+    expect(orgOnlyUses("import * as media from '../media/mediaService.js'; media.getAsset(t, o, id);").uses).toBe(1);
+    expect(orgOnlyUses("import { readAssetAs } from '../media/mediaService.js'; readAssetAs(t, o, id, who);").uses).toBe(0);
+    expect(orgOnlyUses("export { getAsset as g, readAssetAs } from '../media/mediaService.js';").uses).toBe(1);
+    expect(orgOnlyUses("export * from '../media/mediaService.js';").uses).toBe(1);
+    expect(orgOnlyUses("import { getAsset } from '../media/mediaService.js'; export { getAsset };").uses).toBe(1);
+    expect(orgOnlyUses("export type { MediaAsset } from '../media/mediaService.js';").uses).toBe(0);
+    expect(orgOnlyUses("import { getAsset } from './assetService.js'; getAsset(t, o, id);").uses).toBe(0);
+    expect(orgOnlyUses("import { getAsset } from '../media/mediaService.js'; type Row = ReturnType<typeof getAsset>;").uses).toBe(0);
+    expect(orgOnlyUses("import { selectAssets } from '../media/mediaService.js'; selectAssets(t, o, {});").unfiltered).toBe(1);
+  });
+});
 
 describe('ADR 1211 P0 — ownerFromRun derives the owner from host-written attribution', () => {
   it('client stamp, project board card, project schedule, both, and none', async () => {

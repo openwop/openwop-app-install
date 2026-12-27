@@ -59,7 +59,7 @@ const progress = new DurableCollection<TutorialProgressRecord>(
   (r) => r.tenantId,
 );
 declareCollection('tutorial-progress', { // ADR 1169 P2
-  owner: 'tutorials', description: 'The completed step ids of one user on one tutorial', tenantKey: 'indexed', pii: ['userId', 'key'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the learner is erased' },
+  owner: 'tutorials', description: 'The completed step ids of one user on one tutorial', tenantKey: 'indexed', pii: ['userId', 'key'], erasure: 'eraser', eraser: 'eraseTutorialProgressForSubject', retention: { kind: 'permanent', reason: 'kept until the learner is erased' },
 });
 
 /** Deterministic key ⇒ the upsert is idempotent and a retry cannot duplicate. */

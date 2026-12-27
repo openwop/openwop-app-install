@@ -22,6 +22,7 @@
 
 import type { EmailAdapterDeps, EmailSendArgs, EmailSendResult } from './emailAdapter.js';
 import { listUnsubscribeHeaders } from './emailAdapter.js'; // ADR 0848 D7 — call-time use only (the two modules import each other)
+import { calendarMimeType } from './emailAttachments.js';
 import { assertSmtpDialAllowed } from './smtpEgress.js';
 import { resolveConnectionCredential } from '../features/connections/connectionsService.js';
 import { stampConnectionUse } from './connectionInjection.js';
@@ -85,6 +86,7 @@ export interface SmtpMessage {
   replyTo?: string;
   /** ADR 0848 D7 — the RFC 8058 pair only (`listUnsubscribeHeaders`), never a free map. */
   headers?: Record<string, string>;
+  attachments?: Array<{ filename: string; content: string; contentType: string }>;
 }
 /** Minimal transporter shape — lets tests inject a fake instead of a socket. */
 export interface SmtpTransport { sendMail(msg: SmtpMessage): Promise<{ messageId?: string }>; }
@@ -240,6 +242,7 @@ export async function sendViaSmtp(
     ...(args.text !== undefined ? { text: args.text } : {}),
     ...(args.html !== undefined ? { html: args.html } : {}),
     ...(args.replyTo ? { replyTo: args.replyTo } : {}),
+    ...(args.attachments?.length ? { attachments: args.attachments.map((a) => ({ filename: a.filename, content: a.content, contentType: calendarMimeType(a) })) } : {}),
     // ADR 1266 D1 — the send tag, on every SMTP message (and as an SES message tag,
     // which SES event publishing echoes when the connection uses a configuration set).
     headers: {

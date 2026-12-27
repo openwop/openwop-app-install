@@ -351,6 +351,8 @@ function PixelsCard({ orgId, liveConversions }: { orgId: string; liveConversions
   // ADR 0907 D5 — Google conversions upload to a customer, per conversion action.
   const [googleCustomerId, setGoogleCustomerId] = useState('');
   const [actionLines, setActionLines] = useState('');
+  // ADR 1289 D10 — the label Google's browser event needs to report a lead.
+  const [leadLabel, setLeadLabel] = useState('');
   const [busy, setBusy] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
@@ -405,15 +407,15 @@ function PixelsCard({ orgId, liveConversions }: { orgId: string; liveConversions
 
   const save = async (): Promise<void> => {
     if (!pixelId.trim() || busy) return;
-    let googleFields: { googleCustomerId?: string; conversionActions?: Record<string, string> | null } = {};
+    let googleFields: { googleCustomerId?: string; conversionActions?: Record<string, string> | null; leadConversionLabel?: string | null } = {};
     if (platform === 'google') {
       const { map, bad } = parseActionLines(actionLines);
       if (bad.length > 0) { setSaveError(t('conversionActionsBadLines', { lines: bad.slice(0, 3).join('; ') })); return; }
-      googleFields = { ...(googleCustomerId.trim() ? { googleCustomerId: googleCustomerId.trim() } : {}), conversionActions: Object.keys(map).length > 0 ? map : null };
+      googleFields = { ...(googleCustomerId.trim() ? { googleCustomerId: googleCustomerId.trim() } : {}), conversionActions: Object.keys(map).length > 0 ? map : null, leadConversionLabel: leadLabel.trim() || null };
     }
     setBusy(true);
     setSaveError(null);
-    try { await upsertPixel(orgId, { platform, pixelId: pixelId.trim(), ...googleFields }); setPixelId(''); setGoogleCustomerId(''); setActionLines(''); await load(); }
+    try { await upsertPixel(orgId, { platform, pixelId: pixelId.trim(), ...googleFields }); setPixelId(''); setGoogleCustomerId(''); setActionLines(''); setLeadLabel(''); await load(); }
     catch (e) { setSaveError(e instanceof Error ? e.message : t('actionFailed')); } // GT-2: never swallow a failed save
     finally { setBusy(false); }
   };
@@ -452,6 +454,8 @@ function PixelsCard({ orgId, liveConversions }: { orgId: string; liveConversions
               onChange={(e) => setGoogleCustomerId(e.target.value)} autoComplete="off" spellCheck={false} />
             <TextareaField label={t('conversionActionsMapLabel')} help={t('conversionActionsMapHelp')} value={actionLines} rows={3}
               onChange={(e) => setActionLines(e.target.value)} spellCheck={false} />
+            <TextField label={t('leadConversionLabelLabel')} help={t('leadConversionLabelHelp')} value={leadLabel}
+              onChange={(e) => setLeadLabel(e.target.value)} autoComplete="off" spellCheck={false} />
           </>
         ) : null}
         <Button type="submit" variant="primary" size="sm" disabled={busy || !pixelId.trim()}>{t('savePixel')}</Button>

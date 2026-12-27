@@ -11,6 +11,8 @@
  * @see host/conversationLifecycle.ts (the sibling this mirrors)
  * @see docs/adr/0334-canvas-document-rich-text-editor.md (DATA-1)
  */
+import { noteTestWipe, restoreMapUnion } from './testWipes.js';
+
 export interface CanvasDeletedEvent {
   tenantId: string;
   canvasId: string;
@@ -82,8 +84,16 @@ export async function fireAfterCanvasStateWrite(e: CanvasStateWriteEvent): Promi
   }
 }
 
+/** Test-only: the registered delete-handler and state-write-hook keys, sorted. */
+export function __canvasLifecycleHookKeysForTests(): string[] {
+  return [...new Set([...handlers.keys(), ...writeHooks.keys()])].sort();
+}
+
 /** Test-only: drop all registrations so suites don't leak handlers across files. */
 export function __resetCanvasLifecycleHooks(): void {
+  // ADR 1237 P2 class 9: a delete handler registers at module import (onCanvasDeleted at top level).
+  const saved = [new Map(handlers), new Map(writeHooks)] as const;
+  noteTestWipe('canvasLifecycleHooks', () => { restoreMapUnion(handlers, saved[0]); restoreMapUnion(writeHooks, saved[1]); });
   handlers.clear();
   writeHooks.clear();
 }

@@ -34,6 +34,7 @@ import { announce } from '../ui/announce.js';
 import { CopyIcon, KeyIcon, PlugIcon, RotateCwIcon, ShieldIcon, TrashIcon, WrenchIcon } from '../ui/icons/index.js';
 import { classifyHttpError } from '../client/classifyHttpError.js';
 import { loadErrorMessage } from '../client/loadErrorMessage.js';
+import { useWorkspaceOnlySession } from '../client/useWorkspaceOnlySession.js';
 import { useScopeWriteAccess, writeErrorMessage } from '../lib/writeAccess.js';
 import { useFormat } from '../i18n/useFormat.js';
 import {
@@ -153,6 +154,7 @@ function KeysCard({ endpoint }: { endpoint: string }): JSX.Element {
   const labelId = useId();
   const labelErrorId = useId();
   const canAct = useScopeWriteAccess('workspace:write');
+  const workspaceOnly = useWorkspaceOnlySession();
   const labelRef = useRef<HTMLInputElement>(null);
   const copyConfigRef = useRef<HTMLButtonElement>(null);
   const keysHeadingRef = useRef<HTMLHeadingElement>(null);
@@ -246,7 +248,8 @@ function KeysCard({ endpoint }: { endpoint: string }): JSX.Element {
         </div>
       )}
 
-      <form className="mcp-key-form" noValidate onSubmit={(e) => { e.preventDefault(); void create(); }}>
+      {workspaceOnly && <Notice variant="info">{t('workspaceOnlyNotice')}</Notice>}
+      <form className="mcp-key-form" hidden={workspaceOnly} noValidate onSubmit={(e) => { e.preventDefault(); void create(); }}>
         <div className="field">
           <label htmlFor={labelId}>{t('keyLabel')}</label>
           <input

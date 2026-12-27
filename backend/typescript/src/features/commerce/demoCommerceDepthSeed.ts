@@ -32,6 +32,7 @@ import { createAffiliate, listAffiliates } from './affiliate.js';
 import { createProductFieldDef, listProductFieldDefs } from './productFields.js';
 import { subscribeToProduct, listProductSubscriptions, cancelSubscription } from './subscriptions.js';
 import { createQuote, sendQuote, acceptQuote, listQuotes } from './quotes.js';
+import { SEES_ALL } from '../crm/contactVisibility.js';
 import { mediaServeTokenByKey } from '../../host/demoMediaSeed.js';
 import {
   SOLSTICE_CATALOG, SOLSTICE_PRODUCT_FIELD_DEFS, SOLSTICE_PRICE_LISTS, SOLSTICE_COUPONS,
@@ -183,7 +184,7 @@ export async function seedDemoCommerceDepth(tenantId: string): Promise<{ created
     for (const q of SOLSTICE_QUOTES) {
       const lines = q.lines.map((l) => ({ productId: idBySlug.get(l.slug)!, quantity: l.quantity })).filter((l) => l.productId);
       if (!lines.length) continue;
-      const quote = await createQuote({ tenantId, orgId, createdBy: DEMO_COMMERCE_ACTOR, lines, companyId: COMPANY_ID(q.companySlug), dealId: DEAL_ID(q.dealSlug), contactId: CONTACT_ID(q.companySlug, 0) });
+      const quote = await createQuote({ tenantId, orgId, createdBy: DEMO_COMMERCE_ACTOR, viewer: async () => SEES_ALL, lines, companyId: COMPANY_ID(q.companySlug), dealId: DEAL_ID(q.dealSlug), contactId: CONTACT_ID(q.companySlug, 0) });
       if (q.advanceTo === 'sent' || q.advanceTo === 'accepted') await sendQuote(tenantId, orgId, quote.quoteId, {});
       if (q.advanceTo === 'accepted') await acceptQuote(tenantId, orgId, quote.quoteId, { actor: DEMO_COMMERCE_ACTOR });
       created += 1;

@@ -23,7 +23,7 @@
  */
 import { config, fetchOpts, authedHeaders } from '../client/config.js';
 
-export type PaywallSurface = 'locked-page' | 'sidebar' | 'palette' | 'admin-rail' | 'admin-overview' | 'chat-picker';
+export type PaywallSurface = 'locked-page' | 'sidebar' | 'palette' | 'admin-rail' | 'admin-overview' | 'chat-picker' | 'page-card';
 export type PaywallMetric = 'impression' | 'click';
 interface PaywallEvent { metric: PaywallMetric; featureId: string; surface: PaywallSurface }
 

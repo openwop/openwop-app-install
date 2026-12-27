@@ -272,6 +272,7 @@ export const messages = {
   loadErrorBody: 'Algo deu errado ao buscar. Verifique sua conexão e tente novamente.',
   retry: 'Tentar de novo',
   reportsFiguresLabel: 'Números de receita',
+  storeFiguresFailed: "Não foi possível carregar os números de vendas. As abas abaixo continuam funcionando.",
   reportsFiguresLabelForCurrency: 'Números de receita em {{currency}}',
   status_pending: 'pendente',
   status_paid: 'pago',

@@ -150,6 +150,14 @@ describe('ADR 1154 D9 — which page /campaign-studio is', () => {
     expect(screen.queryByTestId('where')).toBeNull();
   });
 
+  it('ADR 0954 D10: a lead notice sent earlier opens that lead in that client’s queue', async () => {
+    render(<MemoryRouter initialEntries={['/campaign-studio?client=org-a&lead=contact%3A1']}><Routes>
+      <Route path="/campaign-studio" element={<CampaignStudioHubPage />} />
+      <Route path="*" element={<WhereWithQuery />} />
+    </Routes></MemoryRouter>);
+    expect((await screen.findByTestId('where')).textContent).toBe('/crm?tab=leads&client=org-a&lead=contact%3A1');
+  });
+
   it('the home: no tablist, and the Library is described cards, never the old hub pages', async () => {
     h.visible.add('campaign-orchestration');
     showHub();
@@ -163,14 +171,16 @@ describe('ADR 1154 D9 — which page /campaign-studio is', () => {
     expect(within(library).getByRole('link', { name: /Brand/ }).textContent).toContain('Voice, visuals and guardrails');
   });
 
-  it('Operations, Performance and Intelligence each get a Library card while their hub route is visible', async () => {
+  it('Clients, Performance and Intelligence each get a Library card while their hub route is visible', async () => {
     h.visible.add('campaign-orchestration');
     h.hubRoutes = [...HUB_ROUTES, ...['/campaign-ops', '/campaign-performance', '/campaign-intelligence'].map((path) => ({ path, element: <div /> }))];
     showHub();
     const library = await section('Library');
     const hrefs = within(library).getAllByRole('link').map((a) => a.getAttribute('href'));
     expect(hrefs.slice(-3)).toEqual(['/campaign-ops', '/campaign-performance', '/campaign-intelligence']);
-    expect(within(library).getByRole('link', { name: /Client requests/ }).textContent).toContain('approval rules');
+    expect(within(library).getByRole('link', { name: /^Clients/ }).textContent).toContain('memory per client');
+    expect(within(library).getByRole('link', { name: /^Team directory/ }).textContent).toContain('profile and skills');
+    expect(within(library).getByRole('link', { name: /^Connections/ }).textContent).toContain('email and other apps');
     expect(within(library).getByRole('link', { name: /Import and sync results/ })).toBeTruthy();
     expect(within(library).getByRole('link', { name: /Cross-campaign intelligence/ })).toBeTruthy();
   });
@@ -248,12 +258,15 @@ describe('ADR 1154 D9 — the home', () => {
       .map((el) => (el.classList.contains('step-bar__seg--done') ? 'done' : el.classList.contains('step-bar__seg--now') ? 'now' : '-'));
     expect(segs('Plan, step 2 of 6')).toEqual(['done', 'now', '-', '-', '-', '-']);
     expect(segs('Create, step 3 of 6')).toEqual(['done', 'done', 'now', '-', '-', '-']);
-    const springRow = screen.getByRole('link', { name: 'Spring push' }).closest('tr') as HTMLElement;
+    const springRow = screen.getByRole('link', { name: 'Spring push' }).closest('li') as HTMLElement;
     expect(springRow.textContent).toContain('Goal not set yet');
     expect(springRow.textContent).not.toContain('Grow trials');
-    const autumnRow = screen.getByRole('link', { name: 'Autumn sale' }).closest('tr') as HTMLElement;
+    const autumnRow = screen.getByRole('link', { name: 'Autumn sale' }).closest('li') as HTMLElement;
     expect(autumnRow.textContent).toContain('Clear stock');
-    expect(within(autumnRow).getAllByRole('cell')[3]?.textContent).toBe(formatRelativeTime(HOME.campaigns[1]!.updatedAt));
+    expect(within(autumnRow).getByTestId('campaign-updated').textContent).toBe(`Updated ${formatRelativeTime(HOME.campaigns[1]!.updatedAt)}`);
+    // Rows can share a next step, so its link is described by its own campaign's name.
+    const next = within(autumnRow).getByRole('link', { name: 'Decide what is waiting' });
+    expect(document.getElementById(next.getAttribute('aria-describedby') ?? '')?.textContent).toBe('Autumn sale');
     const campaigns = await section('Campaigns');
     expect(within(campaigns).getByRole('link', { name: 'Set the goal' }).getAttribute('href')).toBe('/campaign-studio/campaigns/cmp_a/plan');
     expect(within(campaigns).getByRole('link', { name: 'Decide what is waiting' }).getAttribute('href')).toBe('/campaign-studio/campaigns/cmp_b/review');
@@ -290,6 +303,36 @@ describe('ADR 1154 D9 — the home', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Create campaign' }));
     expect((await screen.findByTestId('where')).textContent).toBe('/campaign-studio/campaigns/cmp-new/brief');
     expect(h.createCampaignWithBrief).toHaveBeenCalledWith({ orgId: 'org-a', name: 'Spring launch', productName: 'Trail shoe' });
+  });
+
+  // ADR-1346: both ways the home makes a campaign, at the plan limit.
+  it('a full plan is said on the home and in the New campaign dialog, with the way to the plan', async () => {
+    const full = Object.assign(new Error('SERVER ENGLISH'), { details: { reason: 'plan_limit_reached', limitKey: 'activeCampaigns', limit: 2, count: 2 } });
+    h.campaignForBrief.mockRejectedValue(full); h.createCampaignWithBrief.mockRejectedValue(full);
+    showHomeRouted();
+    fireEvent.click(await screen.findByRole('button', { name: 'Winter idea' }));
+    expect((await screen.findByRole('link', { name: 'See your plan' })).getAttribute('href')).toBe('/billing');
+    fireEvent.click(screen.getByRole('button', { name: 'New campaign' }));
+    const dialog = await screen.findByRole('dialog');
+    await within(dialog).findByRole('option', { name: 'Client A' });
+    fireEvent.change(within(dialog).getByLabelText(/Campaign name/), { target: { value: 'Third' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Create campaign' }));
+    expect((await within(dialog).findByRole('link', { name: 'See your plan' })).getAttribute('href')).toBe('/billing');
+    expect(within(dialog).getByText('Active campaign limit reached: this workspace uses 2 of the 2 in your plan. Complete or archive a campaign, or change your plan.')).toBeTruthy();
+    expect(screen.queryByText('SERVER ENGLISH')).toBeNull();
+  });
+
+  // ADR 1246 P9. Sabotage: opening the dialog with an empty name (dropping what was
+  // typed in the start card), or creating straight from the card, reds this case.
+  it('the start card carries the typed name into the dialog and creates nothing by itself', async () => {
+    showHomeRouted();
+    const start = await section('Start a campaign');
+    fireEvent.change(within(start).getByLabelText('Campaign name'), { target: { value: 'Filter kit reorder' } });
+    fireEvent.click(within(start).getByRole('button', { name: 'New campaign' }));
+    const dialog = await screen.findByRole('dialog');
+    await within(dialog).findByRole('option', { name: 'Client A' });
+    expect((within(dialog).getByLabelText(/Campaign name/) as HTMLInputElement).value).toBe('Filter kit reorder');
+    expect(h.createCampaignWithBrief).not.toHaveBeenCalled();
   });
 
   it('nothing waiting is said only when the server could say', async () => {

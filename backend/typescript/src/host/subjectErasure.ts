@@ -17,6 +17,7 @@ import { classifySubjectErasersForBuild } from './subjectEraserManifest.js';
 import { recordEntry } from './tracegateEntry.js';
 
 import { subjectHashingLogger } from './subjectErasureLog.js';
+import { noteTestWipe, restoreArrayUnion } from './testWipes.js';
 // Every subject identifier this file logs is hashed (subjectErasureLog.ts).
 const log = subjectHashingLogger(createLogger('host.subjectErasure'));
 
@@ -111,6 +112,15 @@ export class SubjectEraserRowError extends Error {
   }
 }
 
+/** An eraser failed on something only the host's operator can settle, at a provider the
+ *  workspace cannot look into. The result says so: a retry alone will not help. */
+export class SubjectEraserNeedsOperatorError extends Error {
+  constructor(readonly provider: 'stripe', cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = 'SubjectEraserNeedsOperatorError';
+  }
+}
+
 export interface SubjectEraserRowGuard {
   /** Run one row's erasure. A throw is recorded, not propagated; resolves `undefined` then. */
   row<R>(work: () => Promise<R> | R, rowId?: string): Promise<R | undefined>;
@@ -170,7 +180,11 @@ async function withEraserTimeout<T>(work: Promise<T>, ms: number, eraser: string
  * anonymizes this tenant's rows keyed by `subjectKey`; a key from a different identity space
  * simply matches nothing (a harmless no-op).
  */
-export type SubjectEraser = (tenantId: string, subjectKey: string) => Promise<void | SubjectEraseReport>;
+export type SubjectEraser = (tenantId: string, subjectKey: string) => Promise<void | SubjectEraseReport | SubjectKeptOutside>;
+
+/** An erased person's data that stays with a provider we cannot erase from. Counts nothing:
+ *  it only makes the erasure result say so, for the operator to finish there. */
+export interface SubjectKeptOutside { keptOutside: 'stripe' }
 
 /**
  * WF-TWIN-3 / GEN-TWIN-4 — what an eraser ACTUALLY touched.
@@ -420,6 +434,8 @@ async function eraseSubjectUnderRequest(
   let rowsTouched = 0;
   const reporting = new Set<number>();
   const rowsByEraser = new Map<number, number>();
+  const keptOutside = new Map<number, 'stripe'>();
+  const needsOperator = new Map<number, 'stripe'>();
   const timedOut = new Set<number>();
   // R2 CN-SP-6 — a failed eraser must be NAMEABLE to the operator (the market
   // bar is per-system outcomes; an anonymous index gives nothing to escalate
@@ -434,7 +450,8 @@ async function eraseSubjectUnderRequest(
       try { eraserProbe?.(eraserName(i)); } catch { /* measurement only */ }
       try {
         const report = await withEraserTimeout(Promise.resolve(erasers[i]!(tenantId, key)), timeoutMs, eraserName(i));
-        if (report && typeof report.rowsTouched === 'number') {
+        if (report && 'keptOutside' in report) keptOutside.set(i, report.keptOutside);
+        if (report && 'rowsTouched' in report && typeof report.rowsTouched === 'number') {
           reporting.add(i);
           rowsTouched += report.rowsTouched;
           rowsByEraser.set(i, (rowsByEraser.get(i) ?? 0) + report.rowsTouched);
@@ -445,6 +462,7 @@ async function eraseSubjectUnderRequest(
         // event so an operator can tell "errored" from "never answered".
         failedErasers.add(i);
         if (err instanceof SubjectEraserTimeoutError) timedOut.add(i);
+        if (err instanceof SubjectEraserNeedsOperatorError) needsOperator.set(i, err.provider);
         const event = err instanceof SubjectEraserTimeoutError ? 'subject_eraser_timeout' : 'subject_eraser_failed';
         log.error(event, {
           tenantId,
@@ -507,11 +525,13 @@ async function eraseSubjectUnderRequest(
   // happened to my data in each system" and not only "how many failed". A failure
   // on ANY of the subject's keys is the store's outcome, whatever its other keys did.
   const stores: SubjectErasureStoreLine[] = erasers.map((_, i) => {
-    const store = eraserName(i);
-    if (failedErasers.has(i)) return { store, outcome: timedOut.has(i) ? 'timed-out' : 'failed' };
-    if (!reporting.has(i)) return { store, outcome: 'ran' };
+    const outside = keptOutside.get(i);
+    const operator = needsOperator.get(i);
+    const line = { store: eraserName(i), ...(outside ? { keptOutside: outside } : {}), ...(operator ? { needsOperator: operator } : {}) };
+    if (failedErasers.has(i)) return { ...line, outcome: timedOut.has(i) ? 'timed-out' : 'failed' };
+    if (!reporting.has(i)) return { ...line, outcome: 'ran' };
     const rows = rowsByEraser.get(i) ?? 0;
-    return { store, outcome: rows > 0 ? 'erased' : 'nothing-found', rowsTouched: rows };
+    return { ...line, outcome: rows > 0 ? 'erased' : 'nothing-found', rowsTouched: rows };
   });
   for (const id of missing) stores.push({ store: id, outcome: 'never-registered' });
   for (const id of excluded) stores.push({ store: id, outcome: 'not-in-build' });
@@ -537,6 +557,10 @@ export interface SubjectErasureStoreLine {
   outcome: 'erased' | 'nothing-found' | 'ran' | 'failed' | 'timed-out' | 'never-registered' | 'not-in-build';
   /** Present only when the eraser reported a count. */
   rowsTouched?: number;
+  /** The provider that still holds this person's data, for an operator to delete there. */
+  keptOutside?: 'stripe';
+  /** Failed on something only the host's operator can settle, at this provider. */
+  needsOperator?: 'stripe';
 }
 
 /** The outcome of a DSAR fan-out. `failed === 0` alone is NOT a success test —
@@ -567,7 +591,17 @@ export interface SubjectErasureResult {
 
 /** Test-only: clear registered erasers. Marks the registry SYNTHETIC, which
  *  suppresses the expected-set check (see `missingSubjectErasers`). */
-export function __resetSubjectErasers(): void { erasers.length = 0; syntheticRegistry = true; }
+export function __resetSubjectErasers(): void {
+  const saved = [...erasers];
+  const wasSynthetic = syntheticRegistry;
+  noteTestWipe('subjectErasers', () => { restoreArrayUnion(erasers, saved); syntheticRegistry = wasSynthetic; });
+  erasers.length = 0;
+  syntheticRegistry = true;
+}
 
 /** Test-only: clear registered subject-key resolvers (mirrors `__resetSubjectErasers`). */
-export function __resetSubjectKeyResolvers(): void { resolvers.length = 0; }
+export function __resetSubjectKeyResolvers(): void {
+  const saved = [...resolvers];
+  noteTestWipe('subjectKeyResolvers', () => restoreArrayUnion(resolvers, saved));
+  resolvers.length = 0;
+}

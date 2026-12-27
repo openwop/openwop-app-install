@@ -47,6 +47,8 @@ export const NODE_FEATURE_REQUIREMENTS: Readonly<Record<string, NodeFeatureEntry
   'feature.campaign-channels.nodes.publish-ad-variants': { optional: ['documents', 'campaign-brief'] },
   'feature.campaign-channels.nodes.publish-creative-briefs': { required: ['documents'], optional: ['campaign-brief'] },
   'feature.campaign-channels.nodes.publish-social-posts': { required: ['documents'], optional: ['campaign-brief'] },
+  // ADR 1347 D9 — the texts become SMS templates in the Email feature.
+  'feature.campaign-channels.nodes.publish-sms': { required: ['email'], optional: ['campaign-brief'] },
   'feature.campaign-channels.nodes.record-outcome': { optional: ['campaign-orchestration'] },
   // attachAssets is best-effort.
   'feature.campaign-channels.nodes.render-concepts': { required: ['media'], optional: ['campaign-orchestration'] },

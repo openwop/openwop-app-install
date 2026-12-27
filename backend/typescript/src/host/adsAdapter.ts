@@ -35,7 +35,11 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { campaignForRun, campaignOfBriefRecord, readCampaignRunTag } from './campaignRefs.js';
+import { campaignForBrief, campaignForRun, campaignOfBriefRecord, readCampaignRunTag } from './campaignRefs.js';
+import { assertOrgScope, getOrg, isMembershipRootedWorkspace, membershipDefinesPresence, resolveSubjectScopesUnion } from './accessControlService.js';
+import { isPersonalTenantId } from './requestSubject.js';
+import { canonicalDecider } from './delegatedSubject.js';
+import { OpenwopError } from '../types.js';
 import { runClientStamp } from './runClientOrg.js';
 import { canonicalJSON } from './jcs.js';
 import { stripSourceMarkersDeep } from './contentRules/sourceMarkers.js';
@@ -52,7 +56,7 @@ import { getGovernancePolicy } from './governanceService.js';
 import { compileApproverSpec } from './autonomyPolicy/compile.js';
 import { blockedCode, campaignStopReason, enforceCampaignAction, noticeAfterEffect, type CampaignStopReason, type EnforceVerdict } from './autonomyPolicy/enforce.js';
 import { recordApprovalWaiter } from './autonomyPolicy/waiters.js';
-import { createCampaignSpendApproval, getApproval } from './approvalService.js';
+import { addCampaignSpendRequesters, createCampaignSpendApproval, getApproval } from './approvalService.js';
 import { emitHostEvent } from './hostEventDispatcher.js';
 import { stampDeliveryRequest } from './adsDeliveryRequests.js';
 import {
@@ -494,19 +498,23 @@ export function isAdsOwnershipRefusal(error: unknown): error is AdsOwnershipRefu
  *  sets to `run.tenantId` and each feature route sets to the org it authorized.
  *  Node config and call args never reach this, so a pack cannot pick its org.
  *  A route that names a client org other than its run's stamp is refused. */
-async function adsActingOrg(deps: BrokeredEgressDeps): Promise<{ orgId: string } | { refused: AdsOwnershipRefusal }> {
+async function adsActingOrg(deps: BrokeredEgressDeps): Promise<{ orgId: string; stamped: boolean; cause?: string } | { refused: AdsOwnershipRefusal }> {
   let run: Awaited<ReturnType<BrokeredEgressDeps['storage']['getRun']>>;
   try { run = await deps.storage.getRun(deps.runId); } catch { return { refused: 'forbidden_scope' }; }
+  // ADR 0832 D3 — the member who caused an actorless run. It only narrows here.
+  let cause: { cause?: string } = {};
   if (run) {
     if (run.tenantId !== deps.tenantId) return { refused: 'forbidden_scope' };
-    const stamp = runClientStamp(run.metadata as Record<string, unknown> | undefined);
+    const metadata = run.metadata as Record<string, unknown> | undefined;
+    if (typeof metadata?.orgScopeSubject === 'string' && metadata.orgScopeSubject.trim()) cause = { cause: metadata.orgScopeSubject };
+    const stamp = runClientStamp(metadata);
     if (stamp && 'refused' in stamp) return { refused: 'forbidden_scope' };
     if (stamp) {
       if (deps.orgId && deps.orgId !== deps.tenantId && deps.orgId !== stamp.orgId) return { refused: 'forbidden_scope' };
-      return { orgId: stamp.orgId };
+      return { orgId: stamp.orgId, stamped: true, ...cause };
     }
   }
-  return deps.orgId ? { orgId: deps.orgId } : { refused: 'forbidden_scope' };
+  return deps.orgId ? { orgId: deps.orgId, stamped: false, ...cause } : { refused: 'forbidden_scope' };
 }
 
 /** The seam both write doors call before anything else: the campaign must be the
@@ -522,6 +530,94 @@ async function adsOwnershipRefusal(deps: BrokeredEgressDeps, target: { platform:
   } catch {
     return 'capability_not_provided';
   }
+}
+
+/** ADR 1022 follow-up — which orgs of a tenant hold an ad account: they name it in
+ *  their sync settings, or they launched on it. campaign-connectors registers its
+ *  one rule here (`orgsHoldingAdAccounts`, which its settings save also asks),
+ *  because core cannot import the feature. Unregistered, or a read that throws,
+ *  refuses every publish and audience upload. */
+export type AdsAccountHoldersReader = (tenantId: string, target: { platform: AdPlatform; adAccountId: string }) => Promise<ReadonlySet<string>>;
+let accountHoldersReader: AdsAccountHoldersReader | null = null;
+export function setAdsAccountHoldersReader(fn: AdsAccountHoldersReader | null): void { accountHoldersReader = fn; }
+export function getAdsAccountHoldersReader(): AdsAccountHoldersReader | null { return accountHoldersReader; }
+
+/** May this person write for client `orgId`: workspace staff (`workspace:write` on
+ *  the workspace itself), or a writer in that client. Staff exist only where the root
+ *  membership is the tenant-wide authority; elsewhere the union counts a role in ANY
+ *  org, so it proves nothing about this one. A lane with no person behind it, a
+ *  personal workspace, and a tenant where membership does not define presence pass,
+ *  as they do on the other run-lane floors (ADR 0830 D1, ADR 1121). */
+async function mayWriteForClient(tenantId: string, person: string | undefined, orgId: string): Promise<boolean> {
+  const rooted = isMembershipRootedWorkspace(tenantId);
+  if (!person || isPersonalTenantId(tenantId) || !(rooted || membershipDefinesPresence(tenantId))) return true;
+  if (rooted && (await resolveSubjectScopesUnion(tenantId, person)).scopes.includes('workspace:write')) return true;
+  try { await assertOrgScope(tenantId, person, orgId, 'workspace:write'); return true; }
+  catch (err) {
+    if (err instanceof OpenwopError && (err.code === 'not_found' || err.code === 'forbidden_scope')) return false;
+    throw err;
+  }
+}
+
+/** Why the ad-account seam refused a publish or an audience upload. */
+export type AdsAccountRefusal = 'ad_account_other_client' | 'invalid_ad_account_id' | 'ad_account_owner_unreadable' | AdsOwnershipRefusal;
+type AdsAccountPass = { orgId: string; holders: ReadonlySet<string>; requester?: string; cause?: string };
+
+/**
+ * ADR 1022 follow-up — the check both `publishAd` and `syncAudience` make before
+ * anything else: the ad account the caller named must not be another client's. An
+ * account nobody holds is allowed.
+ *
+ * The acting client is the run's stamp, else the client of the brief's campaign,
+ * else `deps.orgId`. A route's own client org is authorized, so a brief from another
+ * client is refused rather than followed. When a run carries no stamp, the caller
+ * chose the brief, so the run's person must be able to write for the brief's client,
+ * and for whoever holds the account; the second also holds when only the workspace is
+ * known.
+ */
+async function checkAdAccount(deps: BrokeredEgressDeps, target: { platform: AdPlatform; adAccountId: string; briefId?: string }): Promise<AdsAccountPass | { refused: AdsAccountRefusal }> {
+  // Every other platform sends only the digits; Meta sends the id as written.
+  if (!normAdAccount(target.adAccountId) || (target.platform === 'meta' && !/^(?:act_)?[0-9]+$/.test(target.adAccountId))) return { refused: 'invalid_ad_account_id' };
+  const read = accountHoldersReader;
+  if (!read) return { refused: 'capability_not_provided' };
+  try {
+    const acting = await adsActingOrg(deps);
+    if ('refused' in acting) return acting;
+    const briefOrg = !acting.stamped && target.briefId ? (await campaignForBrief(deps.tenantId, target.briefId))?.orgId : undefined;
+    const named = acting.stamped || acting.orgId !== deps.tenantId; // a client the caller did not choose
+    if (named && briefOrg !== undefined && briefOrg !== acting.orgId) return { refused: 'forbidden_scope' };
+    const orgId = briefOrg ?? acting.orgId;
+    const holders = await read(deps.tenantId, { platform: target.platform, adAccountId: target.adAccountId });
+    if ((named || briefOrg !== undefined) && [...holders].some((h) => h !== orgId)) return { refused: 'ad_account_other_client' };
+    const person = deps.actingUserId ?? acting.cause;
+    if (!named) {
+      for (const h of holders) {
+        // The workspace itself is a holder like any other where its root membership is an authority.
+        if (h === deps.tenantId && !isMembershipRootedWorkspace(deps.tenantId)) continue;
+        if (!(await mayWriteForClient(deps.tenantId, person, h))) return { refused: 'ad_account_other_client' };
+      }
+      // Even an unclaimed account: the launch is recorded as the brief's client's.
+      if (briefOrg !== undefined && !(await mayWriteForClient(deps.tenantId, person, briefOrg))) return { refused: 'forbidden_scope' };
+    }
+    // A key is recorded as the person who issued it: once the key is revoked its own id names
+    // nobody, and an unnamed requester blocks every approver.
+    const asker = person ? (await canonicalDecider(deps.tenantId, person)) ?? person : undefined;
+    return { orgId, holders, ...(asker ? (deps.actingUserId ? { requester: asker } : { cause: asker }) : {}) };
+  } catch (e) {
+    log.warn('ads account owner read failed — refusing', { platform: target.platform, error: e instanceof Error ? e.name : 'unknown' });
+    return { refused: 'ad_account_owner_unreadable' };
+  }
+}
+
+/** The approval's sentence about who holds the account. */
+async function accountHolderSentence(tenantId: string, account: AdsAccountPass): Promise<string> {
+  const nameOf = async (orgId: string): Promise<string> => {
+    if (orgId === tenantId) return 'this workspace';
+    const org = await getOrg(orgId).catch(() => null);
+    return `client "${org && org.tenantId === tenantId ? org.name : orgId}"`;
+  };
+  if (account.holders.size > 0) return `The ad account belongs to ${(await Promise.all([...account.holders].sort().map(nameOf))).join(' and ')}.`;
+  return `No client has claimed the ad account. The upload is for ${await nameOf(account.orgId)}.`;
 }
 
 /** ADR 1022 D1 — the ONE "does this dispatch belong to org O" rule (was a
@@ -587,6 +683,23 @@ async function deliveryRequestOrg(deps: BrokeredEgressDeps, platform: AdPlatform
  *  Platform 4xx rejections (bad payload, auth) are NOT breaker failures. */
 export function isBreakerReportableFailure(error: unknown): boolean {
   return /request_failed|timeout|http[_ ]5\d\d/i.test(String(error));
+}
+
+/** ADR 1154 D5 (follow-up 2026-12-23) — the campaign a spend approval raised
+ *  OUTSIDE a campaign run belongs to, from the brief it names (one campaign per
+ *  brief, ADR 0941). A label for the campaign's review list only: read after the
+ *  spend key is fixed, never part of it or of any gate check, and any failure
+ *  just leaves the label off. The campaign must be that brief's own, and when the
+ *  adapter acts for a client org the campaign must be that org's, so a label never
+ *  crosses clients. A workflow run's adapter acts for the tenant
+ *  (`orgId: run.tenantId`), so a run gets only the tenant-scoped brief lookup —
+ *  the same attribution the dispatch ledger uses (`campaignForRun`). */
+async function spendLabelCampaign(deps: BrokeredEgressDeps, briefId: string | undefined): Promise<string | undefined> {
+  if (!briefId) return undefined;
+  const ref = await campaignForBrief(deps.tenantId, briefId).catch(() => null);
+  if (!ref || ref.briefId !== briefId) return undefined;
+  if (deps.orgId && deps.orgId !== deps.tenantId && ref.orgId !== deps.orgId) return undefined;
+  return ref.campaignId;
 }
 
 async function evaluateSpendGate(
@@ -674,13 +787,14 @@ async function evaluateSpendGate(
     }
   }
   const compiled = policyAsk ? compileApproverSpec(policyAsk.approver, { actionClass: kind, lane: 'approval' }) : null;
+  const labelCampaignId = policyAsk?.campaignId ?? await spendLabelCampaign(deps, describe.briefId);
   const approval = await createCampaignSpendApproval({
     ...(compiled ? { policy: compiled.approvalPolicy } : {}),
     ...(policyAsk?.orgId ? { orgId: policyAsk.orgId } : {}),
     ...(policyAsk?.requesters.length ? { submitters: policyAsk.requesters } : {}),
     ...(policyAsk?.requesterCauses.length ? { submitterCauses: policyAsk.requesterCauses } : {}),
     ...(policyAsk ? { autonomySourceRunId: policyAsk.runId } : {}),
-    ...(policyAsk?.campaignId ? { campaignId: policyAsk.campaignId } : {}),
+    ...(labelCampaignId ? { campaignId: labelCampaignId } : {}),
     tenantId: deps.tenantId,
     spendKind: kind === 'ads.publish' ? 'publish' : kind === 'ads.launch' ? 'launch' : 'budget',
     platform: describe.platform,
@@ -794,6 +908,33 @@ function recordAdsAction(deps: BrokeredEgressDeps, action: string, fields: Recor
   if (eventType) {
     void emitHostEvent({ type: eventType, tenantId: deps.tenantId, payload });
   }
+}
+
+/**
+ * ADR 0952 D10 — a write that cannot be logged does not happen. Before a platform
+ * write the adapter AWAITS a `campaign.ads.intent` row (what, target, actor, `from`,
+ * `to`, cause); the result row that follows carries the same `changeId`. A change
+ * that raises spend is refused (`audit_unavailable`) when the row cannot be written.
+ * One that lowers it (a pause, a budget cut) is never held back: it is tried three
+ * times, a last failure is logged as an error, and the caller reports `auditPending`.
+ */
+async function recordAdsIntent(
+  deps: BrokeredEgressDeps,
+  lowers: boolean,
+  fields: { action: string; platform: AdPlatform; adAccountId: string; platformCampaignId: string; from: unknown; to: unknown; cause?: Record<string, unknown> },
+): Promise<{ changeId: string; logged: boolean } | null> {
+  const changeId = randomUUID();
+  const at = new Date().toISOString();
+  const payload = { tenantId: deps.tenantId, ...(deps.orgId ? { orgId: deps.orgId } : {}), actor: deps.actingUserId ?? 'system', at, changeId, ...fields };
+  for (let attempt = 0; attempt < (lowers ? 3 : 1); attempt++) {
+    try {
+      await deps.storage.appendAudit({ timestamp: at, principalId: deps.actingUserId ?? 'system', action: 'campaign.ads.intent', resource: fields.platformCampaignId, outcome: 'success', payload });
+      return { changeId, logged: true };
+    } catch (err) {
+      if (attempt === (lowers ? 2 : 0)) log.error('ads change intent not logged', { action: fields.action, lowers, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  return lowers ? { changeId, logged: false } : null;
 }
 
 /** Fork-stable: tenant + brief + platform + a hash of the ad content. NO runId.
@@ -1668,9 +1809,15 @@ export type UpdateBudgetResult =
   | { outcome: 'failed'; error: string }
   | { outcome: 'requires_approval'; approvalId: string; autonomy?: true }
   | { outcome: 'preview'; platform: AdPlatform; dailyBudgetMinor: number; target: string }
-  | { outcome: 'updated'; platform: AdPlatform; dailyBudgetMinor: number; target: string };
+  /** `auditPending`: a cut that went ahead though its change log could not be written (ADR 0952 D10). */
+  | { outcome: 'updated'; platform: AdPlatform; dailyBudgetMinor: number; target: string; auditPending?: true };
 
 type MetaCampaignOwner = { outcome: 'ok'; accountId: string; status?: unknown } | { outcome: 'no_connection' } | { outcome: 'failed'; error: string };
+
+/** ADR 0952 D10 — called by a budget writer right before its platform write, with the
+ *  daily budget the platform answered in the same read the writer needs anyway (`null`
+ *  when it did not answer one). Returns an error code to refuse the write, else null. */
+type BudgetWriteGate = (fromMinor: number | null) => Promise<string | null>;
 
 /** Meta campaign IDs are global. Bind the target to the account used for money,
  * approvals and caps before any mutation; another accessible account is not enough. */
@@ -1715,7 +1862,7 @@ async function metaBudgetTarget(deps: BrokeredEgressDeps, campaignId: string): P
   return { outcome: 'ok', level: 'adset', id: budgeted[0]!.id as string, value: Number(budgeted[0]!.daily_budget) };
 }
 
-async function metaBudget(deps: BrokeredEgressDeps, args: UpdateBudgetArgs): Promise<UpdateBudgetResult> {
+async function metaBudget(deps: BrokeredEgressDeps, args: UpdateBudgetArgs, gate?: BudgetWriteGate): Promise<UpdateBudgetResult> {
   // Meta: update the daily budget where it lives — the campaign (CBO) or its one
   // budgeted ad set (ABO, what our own dispatch creates). Target is that object.
   if (args.dryRun) return { outcome: 'preview', platform: 'meta', dailyBudgetMinor: args.dailyBudgetMinor, target: args.campaignId };
@@ -1730,6 +1877,8 @@ async function metaBudget(deps: BrokeredEgressDeps, args: UpdateBudgetArgs): Pro
   const t = await metaBudgetTarget(deps, args.campaignId);
   if (t.outcome !== 'ok') return t.outcome === 'no_connection' ? t : { outcome: 'failed', error: t.error };
   const target = t.id;
+  const refused = gate ? await gate(metaBudgetToMinor(t.value, c.currency)) : null;
+  if (refused) return { outcome: 'failed', error: refused };
   const r = await brokeredPost(deps, { provider: PLATFORM_PROVIDER.meta, url: `${metaApiBase()}/${encodeURIComponent(target)}`, body: JSON.stringify({ daily_budget: value.value }) });
   if (r.outcome === 'no_connection') return { outcome: 'no_connection' };
   if (r.outcome !== 'sent') return { outcome: 'failed', error: r.outcome === 'request_failed' ? (r.timedOut ? 'timeout' : 'request_failed') : r.outcome };
@@ -1740,7 +1889,7 @@ async function metaBudget(deps: BrokeredEgressDeps, args: UpdateBudgetArgs): Pro
   return { outcome: 'updated', platform: 'meta', dailyBudgetMinor: args.dailyBudgetMinor, target };
 }
 
-async function googleBudget(deps: BrokeredEgressDeps, args: UpdateBudgetArgs): Promise<UpdateBudgetResult> {
+async function googleBudget(deps: BrokeredEgressDeps, args: UpdateBudgetArgs, gate?: BudgetWriteGate): Promise<UpdateBudgetResult> {
   const devToken = resolveDeveloperToken(deps.tenantId);
   const customerId = args.adAccountId.replace(/[^0-9]/g, '');
   if (args.dryRun) return { outcome: 'preview', platform: 'google', dailyBudgetMinor: args.dailyBudgetMinor, target: `customers/${customerId} campaign ${args.campaignId}` };
@@ -1755,17 +1904,23 @@ async function googleBudget(deps: BrokeredEgressDeps, args: UpdateBudgetArgs): P
   const amountMicros = String(micros.value);
   const extraHeaders = { 'developer-token': devToken };
   const base = googleApiBase();
-  // 1) Resolve the campaign's budget resourceName.
-  const query = `SELECT campaign.campaign_budget FROM campaign WHERE campaign.id = ${args.campaignId.replace(/[^0-9]/g, '')}`;
+  // 1) Resolve the campaign's budget resourceName, and its amount (ADR 0952 D10: the
+  //    value before the change, from the same read).
+  const query = `SELECT campaign.campaign_budget, campaign_budget.amount_micros FROM campaign WHERE campaign.id = ${args.campaignId.replace(/[^0-9]/g, '')}`;
   const q = await brokeredPost(deps, { provider: PLATFORM_PROVIDER.google, url: `${base}/customers/${customerId}/googleAds:search`, body: JSON.stringify({ query }), extraHeaders });
   if (q.outcome === 'no_connection') return { outcome: 'no_connection' };
   if (q.outcome !== 'sent') return { outcome: 'failed', error: q.outcome === 'request_failed' ? (q.timedOut ? 'timeout' : 'request_failed') : q.outcome };
-  let qjson: { results?: Array<{ campaign?: { campaignBudget?: string; campaign_budget?: string } }>; error?: { message?: string } };
+  let qjson: { results?: Array<{ campaign?: { campaignBudget?: string; campaign_budget?: string }; campaignBudget?: { amountMicros?: string | number } }>; error?: { message?: string } };
   try { qjson = (await q.res.json()) as typeof qjson; } catch { return { outcome: 'failed', error: 'bad_response' }; }
   const budgetRn = qjson.results?.[0]?.campaign?.campaignBudget ?? qjson.results?.[0]?.campaign?.campaign_budget;
   if (!q.res.ok || qjson.error || !budgetRn) return { outcome: 'failed', error: qjson.error?.message ?? 'budget_not_found' };
   // The lookup used the connection too — stamp it (both legs recorded, code-review nit).
   await stampConnectionUse(deps.storage, deps.runId, q.provenance).catch((e) => log.warn('ads budget lookup connectionUse stamp failed', { error: e instanceof Error ? e.message : String(e) }));
+  if (gate) {
+    const was = Number(qjson.results?.[0]?.campaignBudget?.amountMicros);
+    const refused = await gate(Number.isFinite(was) && was > 0 ? googleMicrosToMinor(was, c.currency) : null);
+    if (refused) return { outcome: 'failed', error: refused };
+  }
   // 2) Mutate the budget's amount (updateMask targets amount_micros only).
   const m = await brokeredPost(deps, {
     provider: PLATFORM_PROVIDER.google, extraHeaders,
@@ -1870,11 +2025,11 @@ export interface SetDeliveryStatusArgs {
   dryRun?: boolean;
 }
 export type SetDeliveryStatusResult =
-  | { outcome: 'updated' | 'unchanged'; platform: AdPlatform; status: DeliveryStatus; ceiling?: string }
+  | { outcome: 'updated' | 'unchanged'; platform: AdPlatform; status: DeliveryStatus; ceiling?: string; auditPending?: true }
   | { outcome: 'preview'; platform: AdPlatform; status: DeliveryStatus; plan: AdPlanStep[] }
   | { outcome: 'requires_approval'; approvalId: string }
   | { outcome: 'refused'; error: 'policy_unreadable' | 'policy_disabled' | 'autonomy_blocked' | CampaignStopReason | 'circuit_open' | 'cap_exceeded' | 'cap_unenforceable'
-      | 'launch_outcome_unknown' | 'launch_approval_missing' | 'launch_approval_changed' | 'launch_claim_unreadable' | AdsOwnershipRefusal; capId?: string }
+      | 'launch_outcome_unknown' | 'launch_approval_missing' | 'launch_approval_changed' | 'launch_claim_unreadable' | 'audit_unavailable' | AdsOwnershipRefusal; capId?: string }
   /** The ad's campaign was stopped (or deleted) around a launch. After the platform
    *  write, `error` is the stop when the ad was confirmed paused again, else
    *  `ad_may_be_running` with the stop as `stopReason`. */
@@ -2340,19 +2495,27 @@ async function linkedinCampaignBudget(deps: BrokeredEgressDeps, a: GetCampaignBu
   return { outcome: 'ok', platform: 'linkedin', dailyBudgetMinor: Math.round(major * 10 ** exp) };
 }
 
-async function tiktokBudget(deps: BrokeredEgressDeps, args: UpdateBudgetArgs): Promise<UpdateBudgetResult> {
+async function tiktokBudget(deps: BrokeredEgressDeps, args: UpdateBudgetArgs, gate?: BudgetWriteGate): Promise<UpdateBudgetResult> {
   if (args.dryRun) return { outcome: 'preview', platform: 'tiktok', dailyBudgetMinor: args.dailyBudgetMinor, target: args.campaignId };
   const c = await readAccountCurrency(deps, 'tiktok', args.adAccountId);
   if (c.outcome === 'no_connection') return { outcome: 'no_connection' };
   if (c.outcome === 'failed') return { outcome: 'failed', error: c.error === 'account_currency_unknown' ? c.error : `account_currency_unreadable:${c.error}` };
   const v = platformBudget('tiktok', args.dailyBudgetMinor, c.currency);
   if (!v.ok || typeof v.value !== 'number') return { outcome: 'failed', error: v.ok ? 'bad_budget' : v.error };
+  if (gate) {
+    // TikTok's writer reads nothing else first: the campaign row is one more read.
+    const row = await tiktokCampaignRow(deps, args.adAccountId, args.campaignId);
+    const major = row.outcome === 'ok' && row.row.budget_mode === 'BUDGET_MODE_DAY' ? Number(row.row.budget) : NaN;
+    const exp = isoExponent(c.currency);
+    const refused = await gate(Number.isFinite(major) && major > 0 && exp !== null ? Math.round(major * 10 ** exp) : null);
+    if (refused) return { outcome: 'failed', error: refused };
+  }
   const w = await tiktokPost(deps, 'campaign/update/', buildTiktokBudgetBody(args.adAccountId, args.campaignId, v.value));
   if (w.outcome !== 'ok') return w.outcome === 'failed' ? { outcome: 'failed', error: w.error } : w;
   await stampConnectionUse(deps.storage, deps.runId, w.provenance).catch((e) => log.warn('ads budget connectionUse stamp failed', { error: e instanceof Error ? e.message : String(e) }));
   return { outcome: 'updated', platform: 'tiktok', dailyBudgetMinor: args.dailyBudgetMinor, target: args.campaignId };
 }
-async function linkedinBudget(deps: BrokeredEgressDeps, args: UpdateBudgetArgs): Promise<UpdateBudgetResult> {
+async function linkedinBudget(deps: BrokeredEgressDeps, args: UpdateBudgetArgs, gate?: BudgetWriteGate): Promise<UpdateBudgetResult> {
   if (args.dryRun) return { outcome: 'preview', platform: 'linkedin', dailyBudgetMinor: args.dailyBudgetMinor, target: args.campaignId };
   const cs = await linkedinGroupCampaigns(deps, args.adAccountId, args.campaignId);
   if (cs.outcome !== 'ok') return cs;
@@ -2364,6 +2527,13 @@ async function linkedinBudget(deps: BrokeredEgressDeps, args: UpdateBudgetArgs):
   const v = platformBudget('linkedin', args.dailyBudgetMinor, c.currency);
   if (!v.ok || typeof v.value !== 'string') return { outcome: 'failed', error: v.ok ? 'bad_budget' : v.error };
   const target = String(cs.campaigns[0].id);
+  if (gate) {
+    const b = cs.campaigns[0].dailyBudget;
+    const exp = isoExponent(b?.currencyCode);
+    const major = Number(b?.amount);
+    const refused = await gate(exp !== null && Number.isFinite(major) && major > 0 ? Math.round(major * 10 ** exp) : null);
+    if (refused) return { outcome: 'failed', error: refused };
+  }
   const w = await linkedinPatch(deps, `${linkedinApiBase()}/rest/adAccounts/${liAcct(args.adAccountId)}/adCampaigns/${target}`, buildLinkedinBudgetPatch(v.value, c.currency));
   if (w.outcome !== 'ok') return w.outcome === 'failed' ? { outcome: 'failed', error: w.error } : w;
   await stampConnectionUse(deps.storage, deps.runId, w.provenance).catch((e) => log.warn('ads budget connectionUse stamp failed', { error: e instanceof Error ? e.message : String(e) }));
@@ -2409,12 +2579,16 @@ export function makeAdsAdapter(deps: BrokeredEgressDeps): AdsAdapter {
     },
     async syncAudience(args) {
       if (args.platform !== 'meta' && args.platform !== 'google') return { outcome: 'unsupported', platform: args.platform };
+      const account = await checkAdAccount(deps, args);
+      if ('refused' in account) return { outcome: 'failed', error: account.refused };
       if (args.memberHashes.length === 0) return { outcome: 'failed', error: 'empty_audience' };
       // PII-adjacent gate (ADR 0217): unlike the spend threshold, the DEFAULT is
       // require-approval — an unset policy still asks a human before member
       // hashes leave the host. Only an explicit 'draft-only'… has no meaning
       // here (no preview surface), so it behaves as approval too.
-      const spendKey = `adsaud:${createHash('sha256').update(JSON.stringify([deps.tenantId, args.platform, args.adAccountId, args.audienceName, args.membersKey])).digest('hex')}`;
+      // The acting client is in the key: the approval names a client, so it never covers another.
+      const spendKey = `adsaud:${createHash('sha256').update(JSON.stringify([deps.tenantId, account.orgId, args.platform, args.adAccountId, args.audienceName, args.membersKey])).digest('hex')}`;
+      const requesters = { ...(account.requester ? { submitters: [account.requester] } : {}), ...(account.cause ? { submitterCauses: [account.cause] } : {}) };
       let policy: Awaited<ReturnType<typeof getGovernancePolicy>> = null;
       try { policy = await getGovernancePolicy(deps.tenantId); }
       catch (e) {
@@ -2432,14 +2606,22 @@ export function makeAdsAdapter(deps: BrokeredEgressDeps): AdsAdapter {
         if (approval && approval.tenantId === deps.tenantId) {
           if (approval.status === 'approved') approved = true;
           else if (approval.status === 'rejected') return { outcome: 'failed', error: 'audience_approval_rejected' };
-          else return { outcome: 'requires_approval', approvalId: approval.approvalId };
+          else {
+            // A second person asking for the same upload is a requester too.
+            try { await addCampaignSpendRequesters(approval.approvalId, requesters); }
+            catch (e) {
+              log.warn('ads audience requester not recorded', { approvalId: approval.approvalId, error: e instanceof Error ? e.message : String(e) });
+              return { outcome: 'failed', error: 'approval_requester_not_recorded' };
+            }
+            return { outcome: 'requires_approval', approvalId: approval.approvalId };
+          }
         }
       }
       if (!approved) {
         const approval = await createCampaignSpendApproval({
-          tenantId: deps.tenantId, spendKind: 'audience', platform: args.platform,
+          tenantId: deps.tenantId, ...(account.orgId !== deps.tenantId ? { orgId: account.orgId } : {}), ...requesters, spendKind: 'audience', platform: args.platform,
           adAccountId: args.adAccountId, dailyBudgetMinor: 0, spendIdemKey: spendKey,
-          proposal: `Upload a ${args.memberHashes.length}-member hashed custom audience "${args.audienceName}" to ${args.platform} (${args.adAccountId})`,
+          proposal: `Upload a ${args.memberHashes.length}-member hashed custom audience "${args.audienceName}" to ${args.platform} (${args.adAccountId}). ${await accountHolderSentence(deps.tenantId, account)}`,
         });
         await spendApprovals.put({ spendKey, tenantId: deps.tenantId, approvalId: approval.approvalId }).catch((e) =>
           log.warn('ads audience-approval map write failed', { spendKey, error: e instanceof Error ? e.message : String(e) }));
@@ -2557,19 +2739,35 @@ export function makeAdsAdapter(deps: BrokeredEgressDeps): AdsAdapter {
           return { outcome: 'requires_approval', approvalId: gate.approvalId, ...(gate.autonomy ? { autonomy: true as const } : {}) };
         }
       }
+      // ADR 0952 D10 — the intent is logged right before the platform write, inside each
+      // writer, with the budget the platform answered in the read the writer makes anyway
+      // (after its own target, ownership and currency checks). A budget it could not read
+      // cannot prove a cut, so it is refused like a raise; pausing is the never-held door.
+      // A holder, not a `let`: the writer assigns it through the gate, which TS's flow analysis cannot see.
+      const logged: { intent: { changeId: string; logged: boolean } | null } = { intent: null };
+      const gate: BudgetWriteGate = async (fromMinor) => {
+        if (fromMinor === null) return 'budget_unreadable';
+        logged.intent = await recordAdsIntent(deps, effective.dailyBudgetMinor < fromMinor, {
+          action: 'budget-updated', platform: effective.platform, adAccountId: effective.adAccountId, platformCampaignId: effective.campaignId,
+          from: fromMinor, to: effective.dailyBudgetMinor,
+        });
+        return logged.intent ? null : 'audit_unavailable';
+      };
       // ADR 0952 P5 — TikTok/LinkedIn writers exist but are `unsupported` until sandbox-verified.
-      const result = effective.platform === 'meta' ? await metaBudget(deps, effective)
-        : effective.platform === 'google' ? await googleBudget(deps, effective)
+      const result = effective.platform === 'meta' ? await metaBudget(deps, effective, gate)
+        : effective.platform === 'google' ? await googleBudget(deps, effective, gate)
         : !adsBudgetWriterEnabled(effective.platform) && !effective.dryRun ? ({ outcome: 'unsupported', platform: effective.platform } as UpdateBudgetResult)
-        : effective.platform === 'tiktok' ? await tiktokBudget(deps, effective)
-        : await linkedinBudget(deps, effective);
+        : effective.platform === 'tiktok' ? await tiktokBudget(deps, effective, gate)
+        : await linkedinBudget(deps, effective, gate);
       if (result.outcome === 'updated') {
         recordAdsAction(deps, 'budget-updated', {
           platform: effective.platform, platformCampaignId: effective.campaignId,
           adAccountId: effective.adAccountId, dailyBudgetMinor: effective.dailyBudgetMinor,
+          ...(logged.intent ? { changeId: logged.intent.changeId } : {}),
         });
         // ADR 0942 D7 — a notify-after decision tells its people AFTER the change landed.
         if (notice) await noticeAfterEffect(deps.tenantId, notice, 'ads.budget', `Daily budget set to ${effective.dailyBudgetMinor} (minor units) on ${effective.platform} campaign ${effective.campaignId}.`);
+        if (logged.intent && !logged.intent.logged) return { ...result, auditPending: true };
       }
       return result;
     },
@@ -2720,6 +2918,16 @@ export function makeAdsAdapter(deps: BrokeredEgressDeps): AdsAdapter {
         return { outcome: 'refused', error: 'ad_may_be_running', stopReason: stop };
       };
 
+      // ADR 0952 D10 — log the intent before the write: `from` is the status read above.
+      const intent = await recordAdsIntent(deps, args.status === 'paused', {
+        action: args.status === 'paused' ? 'delivery-paused' : 'delivery-activated', platform: args.platform, adAccountId: args.adAccountId,
+        platformCampaignId: args.campaignId, from: current.status, to: args.status,
+        cause: { reason: args.reason.kind, ...(args.reason.ref ? { reasonRef: args.reason.ref } : {}), ...(gateApproval ? { approvalId: gateApproval.approvalId } : {}) },
+      });
+      if (!intent) {
+        if (launchClaim && gateApproval) await releaseUnusedLaunch(launchClaim, gateApproval);
+        return { outcome: 'refused', error: 'audit_unavailable' };
+      }
       const w = args.platform === 'meta' ? await writeMetaStatus(deps, args)
         : args.platform === 'google' ? await writeGoogleStatus(deps, args, devToken)
         : args.platform === 'tiktok' ? await writeTiktokStatus(deps, args)
@@ -2749,14 +2957,14 @@ export function makeAdsAdapter(deps: BrokeredEgressDeps): AdsAdapter {
       recordAdsAction(deps, args.status === 'paused' ? 'delivery-paused' : 'delivery-activated', {
         platform: args.platform, adAccountId: args.adAccountId, platformCampaignId: args.campaignId,
         status: { meta: metaStatusLiteral, google: googleStatusLiteral, tiktok: tiktokStatusLiteral, linkedin: linkedinStatusLiteral }[args.platform](args.status),
-        reason: args.reason.kind, ...(args.reason.ref ? { reasonRef: args.reason.ref } : {}),
+        reason: args.reason.kind, ...(args.reason.ref ? { reasonRef: args.reason.ref } : {}), changeId: intent.changeId,
       });
       const undone = await undoLateLaunch(false);
       if (undone) return undone;
       // ADR 0571 D4 — the platform confirmed it: record what this app asked for.
       // (An undone late launch returned above; its own pause stamped `paused`.)
       await stampDeliveryRequest(deps.tenantId, await deliveryRequestOrg(deps, args.platform, args.adAccountId, args.campaignId), args.platform, args.campaignId, { status: args.status, by: args.reason.kind, at: new Date().toISOString() });
-      return { outcome: 'updated', platform: args.platform, status: args.status, ...(ceilingNote ? { ceiling: ceilingNote } : {}) };
+      return { outcome: 'updated', platform: args.platform, status: args.status, ...(ceilingNote ? { ceiling: ceilingNote } : {}), ...(intent.logged ? {} : { auditPending: true as const }) };
     },
     async getCampaignBudget(args) {
       if (!adsReaderEnabled(args.platform)) return { outcome: 'unsupported', platform: args.platform, reason: 'not_sandbox_verified' };
@@ -2812,6 +3020,8 @@ export function makeAdsAdapter(deps: BrokeredEgressDeps): AdsAdapter {
       if (args.dailyBudgetMinor !== undefined && (!Number.isSafeInteger(args.dailyBudgetMinor) || args.dailyBudgetMinor < 0)) return { outcome: 'failed', error: 'invalid_budget' };
       const strategy = STRATEGIES[args.platform];
       if (!strategy) return { outcome: 'failed', error: 'unsupported_platform' };
+      const account = await checkAdAccount(deps, args);
+      if ('refused' in account) return { outcome: 'failed', error: account.refused };
 
       // ADR 0411 §P3c — video-dispatch guards, BEFORE any spend-gate/approval side
       // effect. Google/LinkedIn are not reel targets (no video creative surface here);
@@ -2935,12 +3145,14 @@ export function makeAdsAdapter(deps: BrokeredEgressDeps): AdsAdapter {
             if (approval.status !== 'approved') return { outcome: 'requires_approval', approvalId: approval.approvalId };
             /* approved — human overrode, proceed */
           } else {
+            const labelCampaignId = await spendLabelCampaign(deps, args.briefId);
             const created = await createCampaignSpendApproval({
               tenantId: deps.tenantId,
               spendKind: 'publish',
               platform: args.platform,
               adAccountId: args.adAccountId,
               ...(args.briefId ? { briefId: args.briefId } : {}),
+              ...(labelCampaignId ? { campaignId: labelCampaignId } : {}),
               dailyBudgetMinor: args.dailyBudgetMinor ?? 0,
               spendIdemKey: cKey,
               proposal: `BRAND COMPLIANCE: ${cv.reason ?? 'content flagged'}${typeof cv.score === 'number' ? ` (score ${cv.score})` : ''} — approve to publish anyway.`,

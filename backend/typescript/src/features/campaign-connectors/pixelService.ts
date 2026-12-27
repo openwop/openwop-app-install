@@ -3,9 +3,9 @@
  * NOT a new package). Two halves:
  *
  *  1. Pixel configs — per-org client-side pixel ids (Meta/Google/TikTok). The
- *     PUBLIC read is consent-gated at the route ('marketing' — ad pixels are
- *     marketing, not analytics) so an unconsented visitor never even learns
- *     which pixels a site runs.
+ *     PUBLIC read is consent-gated at the route (the visitor's strict
+ *     `advertising` choice, ADR 1289 D3) so an unconsented visitor never even
+ *     learns which pixels a site runs.
  *  2. The conversions relay (CAPI) — a QUEUE with the privacy-critical halves
  *     done here: server-side SHA-256 hashing of the email identifier (the raw
  *     address is NEVER stored) and eventId dedup (a retried beacon can't
@@ -22,26 +22,11 @@ import { OpenwopError } from '../../types.js';
 import { cleanString } from '../../host/boundedStrings.js';
 import { GOOGLE_CONVERSION_ACTION_RE } from '../../host/adsWire.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
-import { isAllowed } from '../consent/consentService.js';
-import { createLogger } from '../../observability/logger.js';
 
-const consentLog = createLogger('features.campaign-connectors');
+/** ADR 1289 D6 — the shapes of a Google tag id (Ads `AW-`, GA4 `G-`, a Google tag
+ *  `GT-`, Floodlight `DC-`). The site runtime loads nothing else. */
+export const GOOGLE_TAG_ID_RE = /^(AW|G|GT|DC)-[A-Z0-9-]{4,30}$/;
 
-/**
- * ADR 0849 D4 (architect H4), hoisted here by ADR 0907 D7 (architect G2) so the
- * public intake AND the send-time re-check call ONE function: an unreadable
- * consent is NOT a grant. It answers like a refusal and says so in the log (the
- * ADR 0657 D5 / CNWF-6 shape) — the class only, since a storage message can
- * embed the row key.
- */
-export async function marketingAllowedOrUnreadable(tenantId: string, vk: string, lane: 'pixels' | 'conversions' | 'conversions-send'): Promise<boolean | 'unreadable'> {
-  try {
-    return await isAllowed(tenantId, vk, 'marketing');
-  } catch (err) {
-    consentLog.warn('consent_unreadable', { tenantId, lane, error: err instanceof Error ? err.name : 'unknown' });
-    return 'unreadable';
-  }
-}
 
 export const PIXEL_PLATFORMS = ['meta', 'google', 'tiktok'] as const;
 export type PixelPlatform = (typeof PIXEL_PLATFORMS)[number];
@@ -58,6 +43,10 @@ export interface PixelConfig {
    *  (`customers/<cid>/conversionActions/<id>`). An event with no entry is
    *  never sent to Google — an event name is not a conversion action. */
   conversionActions?: Record<string, string>;
+  /** Google ONLY (ADR 1289 D10): the Google Ads conversion LABEL of the lead
+   *  conversion action, for the browser event (`send_to: AW-<id>/<label>`). Needs an
+   *  `AW-` tag id. Not a secret: Google's own snippet puts it on the page. */
+  leadConversionLabel?: string;
   updatedAt: string;
 }
 
@@ -66,14 +55,21 @@ declareCollection('campaign-connectors:pixel', { // ADR 1169 P2
   owner: 'campaign-connectors', description: 'The ad pixel config of one org and platform: pixel id, active flag, Google Ads customer id and conversion action names', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until a user removes the pixel' },
 });
 
-export async function upsertPixel(tenantId: string, orgId: string, input: { platform: unknown; pixelId: unknown; active?: unknown; googleCustomerId?: unknown; conversionActions?: unknown }): Promise<PixelConfig> {
+/** A Google Ads conversion label: the part after the slash in `AW-123/<label>`. */
+const GOOGLE_CONVERSION_LABEL_RE = /^[A-Za-z0-9_-]{6,64}$/;
+
+export async function upsertPixel(tenantId: string, orgId: string, input: { platform: unknown; pixelId: unknown; active?: unknown; googleCustomerId?: unknown; conversionActions?: unknown; leadConversionLabel?: unknown }): Promise<PixelConfig> {
   const platform = String(input.platform ?? '');
   if (!(PIXEL_PLATFORMS as readonly string[]).includes(platform)) {
     throw new OpenwopError('validation_error', `platform must be one of: ${PIXEL_PLATFORMS.join(', ')}`, 400, { field: 'platform' });
   }
   const pixelId = cleanString(input.pixelId, 100);
   if (!pixelId) throw new OpenwopError('validation_error', 'A pixelId is required.', 400, { field: 'pixelId' });
-  let google: Pick<PixelConfig, 'googleCustomerId' | 'conversionActions'> = {};
+  // ADR 1289 D6 — a Google id the site runtime could never load is refused on save.
+  if (platform === 'google' && !GOOGLE_TAG_ID_RE.test(pixelId)) {
+    throw new OpenwopError('validation_error', 'A Google pixelId is a Google tag id such as AW-123456789 or G-ABC123DEF4.', 400, { field: 'pixelId' });
+  }
+  let google: Pick<PixelConfig, 'googleCustomerId' | 'conversionActions' | 'leadConversionLabel'> = {};
   if (platform === 'google') {
     const prev = await pixels.get(`${tenantId}:${orgId}:google`).catch(() => undefined);
     const cid = input.googleCustomerId === undefined ? prev?.googleCustomerId : String(input.googleCustomerId ?? '').replace(/[^0-9]/g, '');
@@ -96,7 +92,15 @@ export async function upsertPixel(tenantId: string, orgId: string, input: { plat
         actions = Object.keys(out).length > 0 ? out : undefined;
       }
     }
-    google = { ...(cid ? { googleCustomerId: cid } : {}), ...(actions ? { conversionActions: actions } : {}) };
+    // ADR 1289 D10 — absent keeps the stored label; null or '' clears it.
+    let label = prev?.leadConversionLabel;
+    if (input.leadConversionLabel !== undefined) {
+      const given = input.leadConversionLabel === null ? '' : String(input.leadConversionLabel).trim();
+      if (given !== '' && !GOOGLE_CONVERSION_LABEL_RE.test(given)) throw new OpenwopError('validation_error', 'A conversion label is the part after the slash in AW-123456789/AbC-D_efG12.', 400, { field: 'leadConversionLabel' });
+      label = given || undefined;
+    }
+    if (label && !pixelId.startsWith('AW-')) throw new OpenwopError('validation_error', 'A conversion label needs a Google Ads tag id (AW-…).', 400, { field: 'leadConversionLabel' });
+    google = { ...(cid ? { googleCustomerId: cid } : {}), ...(actions ? { conversionActions: actions } : {}), ...(label ? { leadConversionLabel: label } : {}) };
   }
   const row: PixelConfig = {
     id: `${tenantId}:${orgId}:${platform}`, tenantId, orgId,
@@ -118,9 +122,11 @@ export async function removePixel(tenantId: string, orgId: string, platform: str
   return true;
 }
 
-/** The consented public projection — platform + id only. */
-export async function publicPixelsForOrg(tenantId: string, orgId: string): Promise<Array<{ platform: PixelPlatform; pixelId: string }>> {
-  return (await listPixels(tenantId, orgId)).filter((p) => p.active).map((p) => ({ platform: p.platform, pixelId: p.pixelId }));
+/** The consented public projection — platform + id, and a Google pixel's lead
+ *  conversion label (ADR 1289 D10), which the page needs to report a lead. */
+export async function publicPixelsForOrg(tenantId: string, orgId: string): Promise<Array<{ platform: PixelPlatform; pixelId: string; leadConversionLabel?: string }>> {
+  return (await listPixels(tenantId, orgId)).filter((p) => p.active)
+    .map((p) => ({ platform: p.platform, pixelId: p.pixelId, ...(p.platform === 'google' && p.leadConversionLabel ? { leadConversionLabel: p.leadConversionLabel } : {}) }));
 }
 
 // ── the conversions relay queue ──────────────────────────────────────────────
@@ -163,7 +169,7 @@ export interface ConversionEvent {
 
 const conversions = new DurableCollection<ConversionEvent>('campaign-connectors:conversion', (c) => c.id, undefined, (c) => c.tenantId);
 declareCollection('campaign-connectors:conversion', { // ADR 1169 P2
-  owner: 'campaign-connectors', description: 'A queued conversion relay event of an org: event, hashed email and phone, consent visitor key, IP, user agent, click ids, page URL, value, delivery status and errors', tenantKey: 'indexed', pii: ['emailHash', 'phoneHash', 'phoneHashE164', 'visitor', 'ip', 'userAgent', 'fbc', 'fbp', 'ttclid', 'gclid', 'gbraid', 'wbraid', 'pageUrl'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it, and a send time consent drop deletes the row' },
+  owner: 'campaign-connectors', description: 'A queued conversion relay event of an org: event, hashed email and phone, consent visitor key, IP, user agent, click ids, page URL, value, delivery status and errors', tenantKey: 'indexed', pii: ['emailHash', 'phoneHash', 'phoneHashE164', 'visitor', 'ip', 'userAgent', 'fbc', 'fbp', 'ttclid', 'gclid', 'gbraid', 'wbraid', 'pageUrl'], erasure: 'eraser', eraser: 'eraseCampaignConversions', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it, and a send time consent drop deletes the row' },
 });
 
 // ADR 0907 D6 — the relay row's personal data, declared for erasure/export/

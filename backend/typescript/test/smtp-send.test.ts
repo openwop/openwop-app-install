@@ -184,6 +184,14 @@ describe('SMTP transport + adapter dispatch (ADR 0201)', () => {
     expect((meta?.connectionUse as Array<{ provider?: string }> | undefined)?.some((u) => u.provider === 'smtp')).toBe(true);
   });
 
+  it('a calendar file reaches the SMTP message as text, its type naming the METHOD so a cancellation is read as one; a send without one carries no attachments', async () => {
+    const ics = { filename: 'invite.ics', content: 'BEGIN:VCALENDAR\r\nMETHOD:CANCEL\r\n', contentType: 'text/calendar' as const };
+    await sendViaSmtp(deps(), { ...args, attachments: [ics] }, 'tsmtp:k-ics', fake);
+    expect(lastMail?.attachments).toEqual([{ ...ics, contentType: 'text/calendar; method=CANCEL' }]);
+    await sendViaSmtp(deps(), args, 'tsmtp:k-no-ics', fake);
+    expect(lastMail && 'attachments' in lastMail).toBe(false);
+  });
+
   it('SHARED ledger dedups a replay — the adapter returns the prior send WITHOUT a second transport call', async () => {
     // Seed the ledger via the transport, then the adapter (real factory) must dedup
     // on the same fork-stable key and never dial.

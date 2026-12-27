@@ -11,6 +11,7 @@
  */
 import { mediaOwnerOf, type BundleScope, type MediaOwner } from '../../host/inMemorySurfaces.js';
 import { ownerFromRun } from '../../host/assetOwnerOfRun.js';
+import { actingPersonOnce } from '../../host/actingRun.js';
 import { surfaceStr as str, surfaceOptStr as optStr, type FeatureSurface } from '../../host/featureSurfaces.js';
 import { updateCanvasForTenant, getCanvasForCaller, canvasWriteAllowed, type CanvasCaller } from '../../host/canvasSurface.js';
 import { catalogTypeListForPrompt, projectComponentCatalog } from './componentCatalog.js';
@@ -24,8 +25,13 @@ export function buildAppBuilderSurface(scope: BundleScope): FeatureSurface {
   // ADR 0768 Phase 0 — every canvas load goes through THE shared predicate with
   // the run's acting user. A run with no acting user (schedule/webhook) is
   // refused on member-owned canvases (fail-closed; subjectReadAllowed).
-  // ADR 1160 D2 — a run with no person keeps its tenant-wide reach, said explicitly.
-  const caller: CanvasCaller = scope.actingUserId ? { subject: scope.actingUserId } : { orgSystemLane: 'system:run-without-person' };
+  // ADR 1160 D2 — a run with no person keeps its tenant-wide reach, said explicitly. A
+  // sub-workflow asks as the person behind the run that started it, as `ctx.canvas` does.
+  const behind = actingPersonOnce(scope);
+  const caller = async (): Promise<CanvasCaller> => {
+    const who = await behind();
+    return who ? { subject: who.subject } : { orgSystemLane: 'system:run-without-person' };
+  };
   return {
     // export({ target, canvasId? , app? }) → { assetToken, serveUrl, fileName, fileCount, sizeBytes, warnings }
     export: async (args) => {
@@ -53,7 +59,7 @@ export function buildAppBuilderSurface(scope: BundleScope): FeatureSurface {
       if (!state) {
         const canvasId = optStr(args.canvasId);
         if (!canvasId) throw new OpenwopError('invalid_request', 'export needs `app` (inline model) or `canvasId`.', 400);
-        const canvas = await getCanvasForCaller(tenantId, canvasId, caller);
+        const canvas = await getCanvasForCaller(tenantId, canvasId, await caller());
         if (!canvas) throw new OpenwopError('not_found', `canvas '${canvasId}' not found`, 404);
         state = canvas.state;
         owner = mediaOwnerOf(tenantId, canvas);
@@ -95,7 +101,7 @@ export function buildAppBuilderSurface(scope: BundleScope): FeatureSurface {
     // node's tenant-scoped read (the version is the CAS basis).
     getDesign: async (args) => {
       const canvasId = str(args.canvasId);
-      const canvas = await getCanvasForCaller(tenantId, canvasId, caller);
+      const canvas = await getCanvasForCaller(tenantId, canvasId, await caller());
       if (!canvas || canvas.canvasTypeId !== 'canvas.app-builder') {
         throw new OpenwopError('not_found', `canvas '${canvasId}' not found`, 404);
       }
@@ -119,12 +125,12 @@ export function buildAppBuilderSurface(scope: BundleScope): FeatureSurface {
       if (v.errors.length) {
         throw new OpenwopError('validation_error', `repaired app is invalid: ${v.errors[0]!.message}`, 422, { errors: v.errors.slice(0, 10) });
       }
-      const existing = await getCanvasForCaller(tenantId, canvasId, caller);
+      const existing = await getCanvasForCaller(tenantId, canvasId, await caller());
       if (!existing || existing.canvasTypeId !== 'canvas.app-builder') {
         throw new OpenwopError('not_found', `canvas '${canvasId}' not found`, 404);
       }
       // ADR 0886 D1 — WRITE on the owner, decided in the owner's org.
-      if (!(await canvasWriteAllowed(tenantId, existing, caller))) {
+      if (!(await canvasWriteAllowed(tenantId, existing, await caller()))) {
         throw new OpenwopError('forbidden_scope', 'Missing required scope: workspace:write on the canvas owner', 403, { requiredScope: 'workspace:write' });
       }
       const res = await updateCanvasForTenant(tenantId, canvasId, app as never, {
@@ -186,9 +192,11 @@ export function buildAppBuilderSurface(scope: BundleScope): FeatureSurface {
       const rec = await getDeployment(tenantId, str(args.deployKey));
       // ADR 0835 AB2-CD-5 — the record is its org's: membership in that org (the
       // read floor), never just knowledge of the key.
-      if (rec && scope.actingUserId) {
+      const who = rec ? await behind() : null;
+      if (rec && who) {
         const { assertRunOrgScope } = await import('../../host/accessControlService.js');
-        await assertRunOrgScope(tenantId, scope.actingUserId, rec.orgId, 'workspace:read');
+        // In a sub-workflow only the workspace's own owner passes without a membership.
+        await assertRunOrgScope(tenantId, who.subject, rec.orgId, 'workspace:read', { cause: !scope.actingUserId && who.personalTenant !== tenantId });
       }
       return { deployment: rec };
     },

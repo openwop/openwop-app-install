@@ -37,7 +37,7 @@ import {
   type ArtifactDocumentRecord as DocumentRecord,
   type ArtifactDocumentVersion as DocumentVersion,
 } from './documentArtifactSource.js';
-import { getAssetByIdForTenant, viewAsset, listAssetsForTenant, type MediaAsset } from '../features/media/mediaService.js';
+import { assetReadFilter, filterReadableAssets, getAssetByIdForTenant, viewAsset, listAssetsForTenant, type MediaAsset } from '../features/media/mediaService.js';
 import { getRunArtifact, listRunArtifactsForTenant, type RunArtifactRecord, listRunArtifactsForRun, displayRunArtifactTitle } from './runArtifactStore.js';
 import type { Subject } from './subject.js';
 import { canReadChatArtifact, chatArtifactRunId, type ChatArtifactLane } from './chatArtifactScope.js';
@@ -311,9 +311,20 @@ async function resolveMediaArtifact(tenantId: string, subject: string | undefine
   const parsed = parseArtifactId(artifactId);
   if (!parsed || parsed.source !== 'media') return null;
   const asset = await getAssetByIdForTenant(tenantId, parsed.sourceId);
-  if (!asset) return null;
+  if (!asset || !(await assetReadFilter(tenantId, subject)(asset))) return null; // ADR 1211 D5.1 — its project
   const access = await resolveEffectiveAccess(tenantId, { ...(subject ? { subject } : {}), orgId: asset.orgId });
   return access.scopes.includes('workspace:read') ? asset : null;
+}
+
+/** ADR 1211 D5.1 — the Library's media rows, without a private project's for someone who
+ *  cannot open that project: the media library's own rule, so the two lists agree. A row
+ *  whose check fails is left out and logged (as ART-3), never listed. */
+async function projectReadableAssets(tenantId: string, subject: string | undefined, rows: MediaAsset[]): Promise<MediaAsset[]> {
+  const reads = assetReadFilter(tenantId, subject);
+  return filterReadableAssets(rows, (a) => reads(a).catch((err: unknown) => {
+    log.warn('artifact_library_project_access_failed', { tenantId, error: err instanceof Error ? err.message : String(err) });
+    return false;
+  }));
 }
 
 export async function getArtifact(tenantId: string, subject: string | undefined, artifactId: string): Promise<ArtifactProjection | null> {
@@ -500,7 +511,7 @@ export function isLibraryAsset(a: ArtifactProjection): boolean {
 export async function listArtifacts(tenantId: string, subject: string | undefined): Promise<ArtifactProjection[]> {
   const [docs, assets, runs] = await Promise.all([
     listArtifactDocumentsForTenant(tenantId),
-    listAssetsForTenant(tenantId),
+    listAssetsForTenant(tenantId).then((rows) => projectReadableAssets(tenantId, subject, rows)),
     listRunArtifactsForTenant(tenantId),
   ]);
   // Batch: resolve workspace:read ONCE per distinct org across all candidate records.
@@ -525,8 +536,9 @@ export async function listArtifacts(tenantId: string, subject: string | undefine
   // door-pair whose single-GET (`authorizeDocument`) is project-gated; without
   // this it enumerates a private project's docs to a non-member org viewer. A
   // project-owned doc is membership-scoped: consult the ONE subjectAccess seam
-  // (null ⇒ org gate stands). Media rows carry no project owner; run rows are
-  // project-gated below through the run their output came from (ADR 1133).
+  // (null ⇒ org gate stands). Media rows were project-gated as they were read
+  // (`projectReadableAssets`); run rows are project-gated below through the run their
+  // output came from (ADR 1133).
   const visibleDocs = (await Promise.all(docs.map(async (d) => {
     if (!canRead.get(d.orgId)) return null;
     // ADR 0838 D3 — THE document read predicate (was a second copy).

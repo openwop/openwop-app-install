@@ -40,7 +40,7 @@ import { upsertFromPrincipal } from '../src/features/users/usersService.js';
 import { persistRecords } from '../src/features/campaign-connectors/performanceService.js';
 import { createReport, getDefinition, getReport, listReports, publishReport } from '../src/features/campaign-ops/reports/reportService.js';
 import { reportFireGate, reportJobId, CLIENT_REPORT_CHAIN_ID } from '../src/features/campaign-ops/reports/schedule.js';
-import { getJob } from '../src/host/schedulingService.js';
+import { getJob, setJobEnabled } from '../src/host/schedulingService.js';
 import { buildCampaignOpsSurface } from '../src/features/campaign-ops/surface.js';
 import { nodes as opsNodes } from '../../../packs/feature.campaign-ops.nodes/index.mjs';
 import type { ReportDefinition } from '../src/features/campaign-ops/reports/types.js';
@@ -55,6 +55,7 @@ import { __awaitRunResumeChainForTests, resolveAndResume } from '../src/routes/i
 import { getRunArtifact, runArtifactKey } from '../src/host/runArtifactStore.js';
 import { getEventLog } from '../src/executor/eventLog.js';
 import { bareRunId } from './support/bareRunId.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 let BASE: string;
 let server: http.Server;
@@ -211,10 +212,10 @@ describe('ADR 0957 P1b — run-now HTTP route through the real executor', () => 
 
   it('rejecting the real review keeps the report unpublished', async () => {
     const { runId, report, interrupt } = await launchToReview();
-    await expect(resolveAndResume(storage, hostSuite, interrupt.interruptId, { action: 'reject' }, { subjectRef: operatorUserId }))
+    await expect(resolveAndResume(storage, hostSuite, interrupt.interruptId, { action: 'reject' }, { decider: actor(operatorUserId) }))
       .rejects.toMatchObject({ httpStatus: 403 });
     expect((await storage.getInterrupt(interrupt.interruptId))?.resolvedAt).toBeUndefined();
-    await resolveAndResume(storage, hostSuite, interrupt.interruptId, { action: 'reject' }, { subjectRef: adminUserId });
+    await resolveAndResume(storage, hostSuite, interrupt.interruptId, { action: 'reject' }, { decider: actor(adminUserId) });
     await __awaitRunResumeChainForTests(runId);
     expect((await storage.getRun(runId))?.status).toBe('failed');
     expect((await getReport(TENANT, orgA, report.reportId))?.status).toBe('in_review');
@@ -421,6 +422,40 @@ describe('ADR 0957 P1 — scheduling', () => {
     expect(await getJob(jobId)).toMatchObject({ cronExpr: '0 9 * * 1', inputs: { definitionVersion: 2 } });
     expect((await call(operatorCookie, 'PATCH', `/clients/${orgA}/report-definitions/${def.definitionId}`, DEF)).status).toBe(200);
     expect(await getJob(jobId)).toBeNull();
+  });
+
+  it('a paused report stays paused through an edit, and is resumed from the report by whoever resumes it', async () => {
+    const schedule = { cron: '0 9 1 * *' };
+    const def = await newDefinition({ schedule });
+    const path = `/clients/${orgA}/report-definitions/${def.definitionId}`;
+    const jobId = reportJobId(TENANT, orgA, def.definitionId);
+    expect((await call(operatorCookie, 'POST', `${path}/schedule/pause`)).body).toEqual({ paused: true });
+    expect((await getJob(jobId))?.enabled).toBe(false);
+
+    // Only the title changed. The pin still moves to the new version.
+    expect((await call(operatorCookie, 'PATCH', path, { ...DEF, title: 'Renamed', schedule })).status).toBe(200);
+    expect(await getJob(jobId)).toMatchObject({ enabled: false, inputs: { definitionVersion: 2 } });
+
+    expect((await call(adminCookie, 'POST', `${path}/schedule/resume`)).body).toEqual({ paused: false });
+    const resumed = await getJob(jobId);
+    expect(resumed).toMatchObject({ enabled: true, inputs: { definitionVersion: 2 }, metadata: { orgScopeSubject: adminUserId } });
+    expect(await reportFireGate(resumed!)).toBeNull();
+
+    // A new time is a new schedule, so it runs. Pausing in Schedules is the same pause.
+    await setJobEnabled(jobId, false);
+    expect((await call(operatorCookie, 'PATCH', path, { ...DEF, schedule: { cron: '0 9 * * 1' } })).status).toBe(200);
+    expect((await getJob(jobId))?.enabled).toBe(true);
+  });
+
+  it('pause and resume refuse a report with no schedule, and another client\'s report', async () => {
+    const def = await newDefinition();
+    for (const action of ['pause', 'resume']) {
+      const none = await call<{ details?: { reason?: string } }>(operatorCookie, 'POST', `/clients/${orgA}/report-definitions/${def.definitionId}/schedule/${action}`);
+      expect(none.status, none.raw).toBe(409);
+      expect(none.body.details?.reason).toBe('report_not_scheduled');
+      expect((await call(operatorCookie, 'POST', `/clients/${orgB}/report-definitions/${def.definitionId}/schedule/${action}`)).status).toBe(404);
+    }
+    expect(await getJob(reportJobId(TENANT, orgA, def.definitionId))).toBeNull();
   });
 
   it('an invalid cadence is refused before anything is written', async () => {

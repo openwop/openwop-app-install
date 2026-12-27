@@ -16,6 +16,7 @@ import { Notice } from '../../ui/Notice.js';
 import { toast } from '../../ui/toast.js';
 import { confirm } from '../../ui/confirm.js';
 import { BotIcon, ClipboardIcon, TrashIcon } from '../../ui/icons/index.js';
+import { useWorkspaceOnlySession } from '../../client/useWorkspaceOnlySession.js';
 import { useFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
 import { copyToClipboard } from '../../ui/copyToClipboard.js';
 import {
@@ -118,6 +119,7 @@ function ClientsCard({ orgId }: { orgId: string }): JSX.Element {
     return (clients ?? []).filter((c) => !q || c.name.toLowerCase().includes(q) || c.scopes.some((s) => s.toLowerCase().includes(q)));
   }, [clients, query]);
 
+  const workspaceOnly = useWorkspaceOnlySession();
   const [clientsError, setClientsError] = useState<string | null>(null);
   const [settlement, setSettlement] = useState<UcpSettlement>('demo');
 
@@ -141,9 +143,10 @@ function ClientsCard({ orgId }: { orgId: string }): JSX.Element {
             see the siblings of mints a DUPLICATE OAuth credential against the
             merchant's agent-commerce surface. Removed, not disabled — a disabled
             button still implies "you may provision here once ready". */}
-        {clientsError ? null : <Button variant="primary" onClick={() => setCreating(true)}>{t('newClient')}</Button>}
+        {clientsError || workspaceOnly ? null : <Button variant="primary" onClick={() => setCreating(true)}>{t('newClient')}</Button>}
       </div>
 
+      {workspaceOnly ? <Notice variant="info">{t('workspaceOnlyNotice')}</Notice> : null}
       {settlement === 'refused_live' ? <Notice variant="warning">{t('liveRefusedNotice')}</Notice> : null}
 
       {secret ? (
@@ -155,7 +158,7 @@ function ClientsCard({ orgId }: { orgId: string }): JSX.Element {
         </div>
       ) : null}
 
-      {creating ? <ClientForm orgId={orgId} onClose={() => setCreating(false)} onCreated={(c) => { setSecret(c); setCreating(false); reload(); }} /> : null}
+      {creating && !workspaceOnly ? <ClientForm orgId={orgId} onClose={() => setCreating(false)} onCreated={(c) => { setSecret(c); setCreating(false); reload(); }} /> : null}
 
       {clientsError ? (
         // "No agent clients yet" + a Provision CTA was previously what a FAILED
@@ -173,7 +176,7 @@ function ClientsCard({ orgId }: { orgId: string }): JSX.Element {
           icon={<BotIcon />}
           title={t('noClients')}
           body={t('noClientsBody')}
-          action={<Button variant="primary" onClick={() => setCreating(true)}>{t('newClient')}</Button>}
+          action={workspaceOnly ? undefined : <Button variant="primary" onClick={() => setCreating(true)}>{t('newClient')}</Button>}
         />
       ) : (
         <>

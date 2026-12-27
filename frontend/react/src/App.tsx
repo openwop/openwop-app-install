@@ -66,6 +66,7 @@ function CommandPaletteLazy(): JSX.Element | null {
 }
 
 import { RateLimitBanner } from './chrome/RateLimitBanner.js';
+import { DataHealthBanner } from './chrome/DataHealthBanner.js';
 import { NavTelemetry } from './chrome/NavTelemetry.js';
 import { NotificationNavigator } from './notifications/NotificationNavigator.js';
 // ADR 0874: unknown-route recovery loads on that route, like other page bodies.
@@ -490,6 +491,8 @@ export function App() {
         <Suspense fallback={null}><InMemoryHostBanner /></Suspense>
         {/* ADR 0640 — a rate limit presents as many unrelated failures; say so once. */}
         <RateLimitBanner />
+        {/* ADR 1217 D6 — superadmins only: a Data Health check needs an operator. */}
+        <DataHealthBanner />
         <NavTelemetry />
         {/* CMNT-UX-4 — registers the router navigator with notificationStore so a
             desktop-toast / native-shell click actually navigates the SPA. */}

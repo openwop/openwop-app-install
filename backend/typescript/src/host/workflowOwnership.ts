@@ -39,7 +39,7 @@ import { getChainBackedWorkflow } from './chainBackedWorkflows.js';
 // ADR 0794 D2 — the shared-id predicates live beside the mint (`workflowId.ts`),
 // because they are an authorization rule that depends on the id grammar.
 export { PUBLIC_WORKFLOW_ID, SHARED_WORKFLOW_ID, isSharedWorkflowId } from './workflowId.js';
-import { isSharedWorkflowId } from './workflowId.js';
+import { isSharedWorkflowId, isSingleOwnerWorkflowId } from './workflowId.js';
 
 const log = createLogger('host.workflowOwnership');
 
@@ -377,12 +377,19 @@ export async function getOwned(tenantId: string, workflowId: string): Promise<Wo
   return store.get(ownKey(tenantId, workflowId));
 }
 
+/** Whether purging `tenantId` deletes this definition, or only its ownership row. */
+async function purgeDeletesDef(tenantId: string, workflowId: string): Promise<boolean> {
+  if (isSharedWorkflowId(workflowId)) return false;
+  return isSingleOwnerWorkflowId(workflowId) || !(await isAuthoredByOtherTenant(tenantId, workflowId));
+}
+
 /** ADR 0473 (grade-data D1) — tenant-teardown purge of the tenant's authored
  *  workflow DEFINITIONS. Registry rows live under `wfreg:` (not `hostext:`,
  *  no JSON tenantId), so the generic teardown walk never reaches them and
  *  agent-composed draft bodies — exactly the "may embed user prose" class the
  *  redactor residual names — would survive account deletion. Deletes a def
- *  only when NO other tenant also owns the id (the dual-ownership edge);
+ *  only when NO other tenant also owns the id (the dual-ownership edge), except
+ *  an id that can only have one owner: its definition goes with either row;
  *  ownership rows themselves are removed for this tenant either way (their
  *  store is hostext-purged too — this keeps ordering-independence). MUST run
  *  BEFORE `purgeTenantHostExt`, which deletes the ownership rows this reads. */
@@ -397,7 +404,7 @@ export async function purgeTenantOwnedWorkflowDefs(
     // it is the last owner: tenants that forked away (or were retracted) still
     // have runs stamped with the id, and the deletion cascade drops every
     // tenant's revisions. Only this tenant's ownership row goes.
-    if (!isSharedWorkflowId(row.workflowId) && !(await isAuthoredByOtherTenant(tenantId, row.workflowId))) {
+    if (await purgeDeletesDef(tenantId, row.workflowId)) {
       deleteDef(row.workflowId);
       defsDeleted += 1;
     }
@@ -408,7 +415,7 @@ export async function purgeTenantOwnedWorkflowDefs(
 
 /**
  * ADR 1191 grade fix W3WF-3 — the workflow ids `purgeTenantOwnedWorkflowDefs`
- * WILL delete for `tenantId` (owned, not shared, authored by no other tenant),
+ * WILL delete for `tenantId` (the one rule both ask is `purgeDeletesDef`),
  * read BEFORE the purge. The teardown compare then probes each `wfreg:` row:
  * one still there after the teardown is a leftover the ownership purge alone
  * would hide. Read-only.
@@ -416,7 +423,7 @@ export async function purgeTenantOwnedWorkflowDefs(
 export async function deletableOwnedWorkflowIds(tenantId: string): Promise<string[]> {
   const out: string[] = [];
   for (const row of await listOwned(tenantId)) {
-    if (!isSharedWorkflowId(row.workflowId) && !(await isAuthoredByOtherTenant(tenantId, row.workflowId))) out.push(row.workflowId);
+    if (await purgeDeletesDef(tenantId, row.workflowId)) out.push(row.workflowId);
   }
   return out;
 }
@@ -454,6 +461,12 @@ export async function isAuthoredByAnyTenant(workflowId: string): Promise<boolean
  */
 async function ownersOf(workflowId: string): Promise<WorkflowOwnershipRecord[]> {
   return store.listContainingText(workflowId, (r) => r.workflowId === workflowId);
+}
+
+/** ORS-4 — the tenants holding an ownership row for `workflowId` (one narrowed
+ *  read, `ownersOf`), for the orphan scan's cross-tenant check. */
+export async function workflowOwnerTenants(workflowId: string): Promise<string[]> {
+  return (await ownersOf(workflowId)).map((r) => r.tenantId);
 }
 
 /** Every workflowId owned by SOME tenant, materialized in ONE scan — so a
@@ -506,6 +519,9 @@ export async function isAuthoredByOtherTenant(tenantId: string, workflowId: stri
  * `tenantId` must neither read nor EXECUTE it, because another tenant owns it.
  *
  * - a SHARED id (ADR 0789) is one definition every tenant runs — never foreign;
+ * - an id derived from one workspace (`isSingleOwnerWorkflowId`) — foreign when any
+ *   other tenant holds a row, even beside the caller's own. It has one rightful
+ *   owner, so with two rows nobody runs it until one is gone;
  * - an id the tenant owns — never foreign (point lookup, the common case);
  * - otherwise foreign iff some OTHER tenant owns it. An UNOWNED id (host system
  *   workflows, catalog source A, conformance fixtures) stays open to everyone.
@@ -527,7 +543,7 @@ export async function isWorkflowForeignTo(tenantId: string, workflowId: string):
   if (isSharedWorkflowId(workflowId)) return false;
   if (!isHostExtPersistenceInitialized() && (process.env.VITEST || process.env.NODE_ENV === 'test')) return false;
   try {
-    if (await getOwned(tenantId, workflowId)) return false;
+    if (!isSingleOwnerWorkflowId(workflowId) && await getOwned(tenantId, workflowId)) return false;
     return await isAuthoredByOtherTenant(tenantId, workflowId);
   } catch (err) {
     log.error('workflow_ownership_check_failed', {

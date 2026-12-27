@@ -15,6 +15,11 @@
  * the single primary output, and the durable row's contents (-r3-durable-r2).
  */
 
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
 import {
   loadWorkflowChainPacks,
@@ -47,6 +52,38 @@ describe('workflow-chain pack loader — discovery', () => {
 
   it('returns null for an unknown chain', () => {
     expect(getChain('nope.missing')).toBeNull();
+  });
+});
+
+// The quick gate's check (`scripts/check-pack-event-names.mjs`) must refuse what this
+// loader refuses. Red if the check stops reading the schema or its result.
+describe('the static chain pack check agrees with the loader', () => {
+  const REPO = fileURLToPath(new URL('../../../', import.meta.url));
+  const real = JSON.parse(readFileSync(join(REPO, 'examples/workflow-chain-packs/crm-ops/pack.json'), 'utf8')) as Record<string, unknown>;
+  const check = (manifest: Record<string, unknown>) => {
+    const root = mkdtempSync(join(tmpdir(), 'chain-pack-check-'));
+    try {
+      mkdirSync(join(root, 'p'));
+      writeFileSync(join(root, 'p', 'pack.json'), JSON.stringify(manifest));
+      const r = spawnSync(process.execPath, [join(REPO, 'scripts/check-pack-event-names.mjs'), '--packs', root], { encoding: 'utf8' });
+      _resetChainRegistryForTest();
+      const codes = loadWorkflowChainPacks({ roots: [root] }).errors.map((e) => e.code);
+      return { status: r.status, out: `${r.stdout}${r.stderr}`, codes };
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      _resetChainRegistryForTest();
+      loadWorkflowChainPacks({ roots: defaultWorkflowChainPackRoots() });
+    }
+  };
+
+  it('passes a description at the 1,024 character limit and refuses one over it, or an unknown field', () => {
+    const atLimit = check({ ...real, description: 'x'.repeat(1024) });
+    expect([atLimit.status, atLimit.codes], atLimit.out).toEqual([0, []]);
+    const over = check({ ...real, description: 'x'.repeat(1025) });
+    expect([over.status, over.codes], over.out).toEqual([1, ['workflow_chain_pack_manifest_invalid']]);
+    expect(over.out).toContain('/description must NOT have more than 1024 characters');
+    const unknown = check({ ...real, madeUp: true });
+    expect([unknown.status, unknown.codes], unknown.out).toEqual([1, ['workflow_chain_pack_manifest_invalid']]);
   });
 });
 

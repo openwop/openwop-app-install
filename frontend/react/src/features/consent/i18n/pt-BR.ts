@@ -78,6 +78,8 @@ export const messages = {
   receiptStore_erased_one: "{{count}} linha excluída ou limpa.",
   receiptStore_erased_other: "{{count}} linhas excluídas ou limpas.",
   "receiptStore_nothing-found": "Verificado; nenhum dado desta pessoa foi encontrado.",
+  receiptAskOperatorStripe: "Esta pessoa tem uma assinatura em uma conta do Stripe que este host não consegue acessar, então ela ainda pode estar sendo cobrada. Peça ao operador deste host que verifique no Stripe e confirme que a assinatura terminou. Depois, tente de novo.",
+  receiptKeptAtStripe: "O Stripe ainda mantém o cadastro de cliente desta pessoa, com o e-mail, e as faturas anteriores. Exclua o cliente no Stripe para concluir. A assinatura mantida na sua loja conserva o ID de assinatura do Stripe, que leva a esse cliente.",
   receiptStore_ran: "Executou sem erro. Não informa quantas linhas alterou.",
   receiptStore_failed: "Falhou. Os dados desta pessoa ainda podem estar lá.",
   "receiptStore_timed-out": "Não respondeu a tempo. Os dados desta pessoa ainda podem estar lá.",

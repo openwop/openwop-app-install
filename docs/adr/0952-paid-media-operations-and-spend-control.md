@@ -7,7 +7,7 @@ tools, the currency-aware spend threshold) are built. P2 (the Meta native ceilin
 writer stays unverified until David's sandbox exists. P5 (TikTok and LinkedIn budget and status writers) is built,
 fixture-only and unverified, for the same reason. P7 (the product feed from the commerce catalog: a signed
 feed URL plus an API push to Meta Catalog and Google Merchant Center) is built; the push is fixture-only and
-unverified, and catalog campaigns are still OPEN. See § Implementation record.
+unverified, and catalog campaigns are still OPEN. See § Implementation record. · **Addition 2026-12-22: accepted, phases open** (limits audit bulk edits alerts)
 
 **Date:** 2026-10-19
 **Program:** Campaign Studio (ADRs 0941–0962), Tier 2. Plan: the program brief
@@ -811,3 +811,165 @@ each closes this, or corrects the columns.
 Not built: images in the file (Meta's image column needs an uploaded image's name or hash), TikTok and
 LinkedIn files, and more than one ad group or ad set.
 
+---
+
+## Addition 2026-12-22 — day and account limits, audit, bulk edits, alerts, platform AI choices
+
+Accepted (user direction: build all planned work). Requirements: ADS-04, ADS-06, ADS-08, ADS-09,
+ADS-15 (R2). ADS-03's remaining step, sandbox proof of the status writers, is the user's.
+
+**Read on `f3d6e28813`:**
+
+- `SpendCap` covers a campaign or a client, per month or for life (`campaign-intel/spendCaps.ts:55`).
+- `recordAdsAction` (`host/adsAdapter.ts:785`) is not awaited. A failed append only logs a warning, and
+  no old value is kept.
+- `ReallocationPlan` (`campaign-intel/reallocation.ts:94`) is one approved, hashed, resumable list of
+  budget changes with a result per change. It has no undo.
+- `detectAnomalies` (`campaign-intel/budgetPlanner.ts`) asks for |z| ≥ 3 against a mean that includes
+  the tested day. The largest possible |z| is (n − 1) / √n, so nothing can fire below 11 days, though
+  `MIN_POINTS` says 7. Fatigue (`intelligence.ts` `forecastCampaigns`) alerts nobody.
+- `runPacingCheck` compares totals only, and no schedule exists unless a person makes one.
+
+### D9 — Limits by ad account and by day
+
+`CapScope` gains `{ kind: 'account'; platform; adAccountId }`. `CapPeriod` gains `calendar-day`. Both
+ride the existing create, coverage, state and watchdog code.
+
+- **An account cap covers the whole account**, including campaigns the app did not make, from
+  `getAccountMetrics`. A breach pauses the campaigns this app may pause (dispatched or linked). It
+  names the ones it may not, and alerts. The account must be in the client's settings.
+- **The day is the ad account's day.** `periodKey` uses the account timezone the platform reports. If
+  it is unknown the cap is `cap_unenforceable`, so a launch is refused.
+- **Launch and raise are checked ahead.** With a day cap, the sum of the daily budgets of covered
+  active campaigns plus the new one must fit in it. An unreadable budget refuses.
+- **A paused campaign stays paused the next day.** A person switches it on.
+- **Platforms may spend over a daily budget.** The panel says how far, with a link to the platform's
+  page, and says how often the watchdog runs. It never claims a day cap is exact.
+- `DEFAULT_MAX_STALE_MINUTES` for a day cap is 60. The watchdog schedule for a client with one is
+  hourly (D13).
+
+### D10 — A write that cannot be logged does not happen
+
+> **Correction to the 2026-12-19 addition** ("the value before a change is derived on read, not
+> recorded on write"). That avoided a platform read before every write. The status writer already reads
+> first, and `getCampaignBudget` is one call beside a person's approval, so the cost is small and the
+> derived value is wrong whenever someone changed the budget on the platform. Old values are now
+> recorded. The reader keeps the derived value only for rows from before this.
+
+Before a platform write the adapter awaits a `campaign.ads.intent` audit row: action, target, actor,
+`from`, `to`, and the approval, plan or cap that caused it. After it, the existing row records the
+result with the same `changeId`.
+
+- If the intent row cannot be written, the write is refused with `audit_unavailable`.
+- **Lowering exposure is never held back.** A pause, a budget cut and an audience removal go ahead;
+  the append is retried three times, a last failure is logged as an error, and the result says
+  `auditPending`, which the screen shows as "done, not logged".
+- `from` is what the platform answered. If it cannot be read, a raise is refused and a cut records
+  `from: null` with the reason.
+- An intent with no result is shown as "not confirmed", never as done.
+- Every `campaign.ads.*` row gains `platformAdId` where it is about one ad. Audience changes are
+  included (the ADR 0217 addition). `adChangeHistory.ts` reads the pairs and can filter to one ad.
+
+### D11 — Bulk edits are the same plan
+
+`ReallocationPlan` becomes the one change plan: `source.kind` gains `bulk_edit` and `undo`, and `ops`
+becomes a union. Stored budget plans read as before.
+
+```ts
+type ChangeOp =
+  | { kind: 'budget'; /* today's ReallocationOp */ }
+  | { kind: 'status'; target; from: DeliveryStatus; to: DeliveryStatus }
+  | { kind: 'name' | 'copy' | 'landing_url'; target; from: Record<string, string>; to: Record<string, string> }
+  | { kind: 'targeting'; target; from: unknown; to: unknown };
+```
+
+- **Preview:** the plan reads every current value first. The screen shows old and new per row and the
+  rows that will be refused, with why.
+- **One approval** covers the hash. Its kind is `campaign-spend`. Applying re-reads each target; a
+  value that moved is `stale`, and that row is skipped.
+- **Order:** pauses and cuts first, then neutral edits, then raises, then launches. After a failure,
+  no raise or launch runs.
+- **Launches keep their own gate.** `to: active` goes through `ads.launch` per campaign.
+- New copy, link and targeting run the policy check, brand check, UTM policy and caps first.
+- New adapter method `updateEntity` with a status table per platform in `adsWire.ts` and
+  `OPENWOP_ADS_VERIFIED_ENTITY_WRITERS`. Where a platform cannot edit an ad in place (most copy), the
+  row says "makes a new paused ad", and that is what it does.
+- At most 100 rows. Route: the existing `/reallocations*` family with `kind`.
+
+### D12 — Undo
+
+"Undo" on an applied plan, or on an outside change (ADR 1310 D3), proposes
+a plan whose `to` is the recorded `from`. It is offered only for rows the platform confirmed, needs its
+own approval, and is refused for a row changed since. Undoing a pause is a launch. An ad replaced by a
+new one is undone by pausing the new one and proposing the old one. Spend already made is not undone,
+and the button's text says so.
+
+### D13 — Alerts that fire, on a schedule that exists
+
+- **Anomaly fix.** The tested day is compared with the 7 to 28 days before it, not with itself. A flat
+  history uses a floor of 10% of the mean as its spread. The latest complete day only is alerted.
+- **Fatigue.** The verdict is `creativeFatigue` of ADR 1311 D5; this phase owns only the
+  alert, on a change into `fatigued`. Until that lands, the campaign-level estimate alerts, with at least
+  1,000 impressions in each half.
+- **Daily pacing.** `buildPacing` adds the day's target (what is left, divided by the days left) and
+  yesterday's spend. Bands: under 50%, over 120%, over 150%.
+- All go through `emitToOrg` and the `campaign-intel:pacing` memo, whose key gains the alert kind, so
+  each fires once per episode. Each has the action it needs: open, pause or propose a budget change.
+  None acts alone. A person can mute a kind per client.
+- **Schedule.** When a person saves a client's sync settings with an account, or first publishes an ad,
+  the app registers two jobs through `registerJob`: metrics daily at 06:00 in the client's timezone,
+  then the pacing check. They run as that person, are listed on the page and in Schedules, and carry a
+  fire gate with `managedBy` like `campaign-autopilot/scheduledLaunch.ts`. Turning one off is
+  remembered. If that person leaves, the existing removed-member pause applies and the client's
+  admins are told.
+
+### D14 — Platform AI features are a client's choice, sent every time
+
+`ConnectorSettings` gains `platformAi: Record<PlatformAiFeature, 'off' | 'on'>` with who set it. The
+closed list per platform lives in `adsWire.ts`: Meta creative enhancements, text variations and
+audience expansion; Google final-URL expansion, generated text assets and AI-expanded matching; TikTok
+automatic creative and targeting expansion; LinkedIn audience expansion and the partner network.
+
+- **Not set means off,** and off is **sent**, because platforms default several of these to on.
+- Every create sends every listed choice. If the platform refuses the field, the create fails; it is
+  never retried without it.
+- After creating, the adapter reads the settings back. A difference is `platform_ai_mismatch`, the ad
+  stays paused and launch is refused.
+- The launch step and the dry run list each choice. A change is audited (D10) and applies to new ads;
+  existing ads change through D11.
+- Exact field names come from each platform's reference at build time, with its URL and date beside
+  the table. The sandbox check covers them.
+
+### P6 re-affirmed
+
+D7, the `openwop.ads.campaign` destination on ADR 0922's `DestinationAdapter`
+(`campaign-ops/types.ts:171`), is still wanted. It delegates to a one-row change plan (D11), so a
+client's change request and a bulk edit share one approval, one audit and one undo.
+
+### Matrix and RFC verdict
+
+No new package, toggle, collection, route family or tool. Changed node outputs bump
+`feature.campaign-intel.nodes`. Access: `workspace:write` on the client; approvals keep their
+eligibility rules. Replay: plans are hashed and claimed; no key holds a run id. Data: optional fields on
+`spend-cap`, `realloc-plan`, `connector-settings`; people's ids tombstoned by the existing erasers.
+Host-extension only: **no RFC.**
+
+### Phases
+
+| Phase | Files | Accept when | Tests to extend; sabotage |
+|---|---|---|---|
+| P8 Audit (D10) | `adsAdapter.ts`, `adChangeHistory.ts`, `AdChangeHistory.tsx` | Storage down: a raise makes no call, a pause does | `ads-spend-gate-fail-closed`, `ads-campaign-budget`, `ads-delivery-status`; stop awaiting the intent row → red |
+| P9 Limits (D9) | `spendCaps.ts`, intel `routes.ts`, `SpendCapsPanel.tsx` | A launch that would pass the day cap is refused; unknown timezone refuses | `campaign-intel-spend-caps`; use UTC for the day → red |
+| P10 Alerts and schedule (D13) | `budgetPlanner.ts`, `pacing.ts`, `intelligence.ts`, `syncService.ts`, chain pack | A spike on day 8 alerts once; saving settings makes both jobs once | `campaign-intel-goal-anomaly`, `campaign-intel-attribution-pacing`; put the tested day back in the mean → red |
+| P11 Platform AI (D14) | `adsWire.ts`, `adsAdapter.ts`, `syncService.ts`, `SyncSettingsCard.tsx`, launch step | With nothing set, every create body carries each off value | `ads-adapter-{meta,google,tiktok,linkedin}`; omit unset choices → red |
+| P12 Bulk edits and undo (D11, D12) | `reallocation.ts`, `adsAdapter.ts`, `adsWire.ts`, intel `routes.ts`, `ReallocationPlansPanel.tsx` | A changed value is skipped; undo of a raise restores the recorded value after approval | `campaign-intel-reallocation`; skip the re-read → red |
+| P6 Destination (D7) | `campaign-ops` adapters | A client's budget request applies through one plan | the campaign-ops change-set tests; call `updateBudget` directly → red |
+
+Order: P8, then P9 to P11 in any order, then P12, then P6. All edit `adsAdapter.ts`, so land them one
+at a time.
+
+### Open questions, with the default taken
+
+1. Resume after a day cap at midnight? **No.** A person switches spend on.
+2. May an agent propose a bulk edit? **Yes,** through the existing propose tool, never apply.
+3. **(User)** Any platform AI feature on by default for your own accounts? **Off** until you choose.

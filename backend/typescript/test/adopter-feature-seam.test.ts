@@ -34,6 +34,7 @@ import {
   scanAdopterBackendFeatures,
 } from '../scripts/gen-adopter-features.mjs';
 import { adopterClosureViolations } from '../../../scripts/gen-distribution.mjs';
+import { DRAFT_REL, renderDraft, writeDraft } from '../scripts/draft-collection-declarations.mjs';
 import { composeBackendFeatures } from '../src/features/composeFeatures.js';
 import { BACKEND_FEATURES } from '../src/features/index.js';
 import { ADOPTER_BACKEND_FEATURES } from '../src/features/adopterFeatures.generated.js';
@@ -110,6 +111,60 @@ describe('gen-adopter-features: directory → static module', () => {
   it('the scan ignores dot-dirs and __tests__', () => {
     const root = pkg({ 'src/adopter/features/.cache/x': '', 'src/adopter/features/__tests__/x.test.ts': '' });
     expect(scanAdopterBackendFeatures(root)).toEqual([]);
+  });
+});
+
+describe('ADR 1217 D5 (P3) — collection declarations: the draft is never imported', () => {
+  const ENTRIES = [
+    { namespace: 'alpha:widgets', declared: false, owner: 'alpha', indexed: true },
+    { namespace: 'misc:cache', declared: false, owner: 'misc', indexed: false },
+    { namespace: 'crm:contact', declared: true, owner: 'crm', indexed: true },
+    { namespace: 'gone:store', declared: false, owner: 'gone', indexed: false, registered: false as const },
+  ];
+
+  it('drafts one call per undeclared, registered namespace, with REVIEW on what a person must decide', () => {
+    const src = renderDraft(ENTRIES, ['alpha']);
+    expect(src.match(/declareCollection\(/g)).toHaveLength(2);
+    expect(src).not.toContain("'crm:contact'");
+    expect(src).not.toContain("'gone:store'");
+    const alpha = src.slice(src.indexOf("declareCollection('alpha:widgets'"), src.indexOf("declareCollection('misc:cache'"));
+    // Read mechanically: the owner is an adopter feature, and the collection has a tenant index.
+    expect(alpha).toContain("owner: 'alpha',\n");
+    expect(alpha).toContain("tenantKey: 'indexed',");
+    for (const field of ['description', 'pii', 'erasure', 'retention', 'references']) {
+      expect(alpha).toMatch(new RegExp(`${field}: [^\\n]*REVIEW:`));
+    }
+    const misc = src.slice(src.indexOf("declareCollection('misc:cache'"));
+    expect(misc).toMatch(/owner: 'misc', \/\/ REVIEW:/);
+    expect(misc).toMatch(/tenantKey: 'field', \/\/ REVIEW:/);
+  });
+
+  it('writes the draft beside, not as, the imported file; the generator does not import it', () => {
+    const root = pkg({ 'src/adopter/features/alpha/feature.ts': 'export const alphaFeature = {};' });
+    const { file, drafted } = writeDraft(ENTRIES, root);
+    expect(drafted).toBe(2);
+    expect(file).toBe(join(root, DRAFT_REL));
+    expect(readFileSync(file!, 'utf8')).toContain("owner: 'alpha',\n");
+    const r = generateAdopterFeatures({ pkgRoot: root, write: false });
+    expect(r.withDeclarations).toBe(false);
+    expect(r.featuresSource).not.toContain('collectionDeclarations');
+    // Nothing undeclared: no file at all (an empty draft would carry an unused import).
+    expect(writeDraft(ENTRIES.filter((e) => e.declared), pkg({}))).toEqual({ file: null, drafted: 0 });
+  });
+
+  it('a renamed file still holding a REVIEW: marker is refused; a reviewed one is imported before the features', () => {
+    const draft = renderDraft(ENTRIES, ['alpha']);
+    expect(() => generateAdopterFeatures({ pkgRoot: pkg({ 'src/adopter/collectionDeclarations.ts': draft }), write: false }))
+      .toThrow(/still has \d+ REVIEW: marker\(s\) \(first at line \d+\)/);
+    const reviewed = "import { declareCollection } from '../host/dataCatalog.js';\ndeclareCollection('alpha:widgets', { owner: 'alpha' } as never);\n";
+    const r = generateAdopterFeatures({
+      pkgRoot: pkg({ 'src/adopter/collectionDeclarations.ts': reviewed, 'src/adopter/features/alpha/feature.ts': 'export const alphaFeature = {};' }),
+      write: false,
+    });
+    expect(r.withDeclarations).toBe(true);
+    const at = r.featuresSource.indexOf("import '../adopter/collectionDeclarations.js';");
+    expect(at).toBeGreaterThan(-1);
+    expect(at).toBeLessThan(r.featuresSource.indexOf('import { alphaFeature }'));
   });
 });
 

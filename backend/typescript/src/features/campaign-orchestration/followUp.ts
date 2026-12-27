@@ -26,7 +26,7 @@ import { OpenwopError } from '../../types.js';
 import { runOrgScopeFilter } from '../../host/accessControlService.js';
 import { createLogger } from '../../observability/logger.js';
 import { followUpBrief } from '../campaign-brief/briefService.js';
-import { ensureDraftCampaign, setCampaignParent } from './campaignService.js';
+import { assertCampaignRoom, ensureDraftCampaign, getCampaignByBrief, setCampaignParent } from './campaignService.js';
 import type { MarketingCampaign } from './types.js';
 
 const log = createLogger('campaign-orchestration.follow-up');
@@ -50,6 +50,8 @@ export async function startFollowUp(input: {
   }
   if (!parent.briefId) throw refuse('This campaign has no brief to start a follow-up from.', 422, 'brief_missing');
   const briefId = input.briefId ?? randomUUID();
+  // Before the brief is copied. A follow-up that already exists adds no campaign.
+  if (!input.briefId || !(await getCampaignByBrief(tenantId, briefId))) await assertCampaignRoom(tenantId, actingUserId);
   const made = await followUpBrief(tenantId, parent.briefId, actingUserId, { id: briefId, ...(input.name ? { name: input.name } : {}) });
   if (!made) throw refuse('This campaign\'s brief no longer exists, so a follow-up cannot copy it.', 422, 'brief_missing');
   // A brief already at this id that is not in the parent's client is not this follow-up.

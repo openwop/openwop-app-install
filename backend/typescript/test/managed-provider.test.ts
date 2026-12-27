@@ -43,12 +43,14 @@ import { join } from 'node:path';
 import { openStorage } from '../src/storage/index.js';
 import { resetCachedMasterKey } from '../src/byok/encryption.js';
 import {
+  __resetManagedProviderForTests,
   _clearManagedCacheForTests,
   GLOBAL_USAGE_TENANT,
   bootstrapManagedProvider,
   configureManagedProvider,
   dispatchManagedChat,
   dispatchManagedToolsRound,
+  eraseSubjectManagedUsage,
   getManagedProviderStatuses,
   isManagedCredentialRef,
   managedProviderIdFromRef,
@@ -577,5 +579,18 @@ describe('dispatchManagedToolsRound (ADR 1011)', () => {
     expect(round.finishReason).toBe('length');
     // Exact: the truncated arguments are NOT partially parsed into the input.
     expect(round.toolUses).toEqual([{ id: 'c1', name: 'send', input: {}, argumentsInvalid: true }]);
+  });
+});
+
+describe('__resetManagedProviderForTests (ADR 1237 P2)', () => {
+  it('drops the configured storage, so a later file in a warm worker never reads a closed one', async () => {
+    const erase = (): Promise<void> => eraseSubjectManagedUsage('ws:warm', 'user:warm');
+    await expect(erase()).resolves.toBeUndefined();
+    const closed = await openStorage('memory://');
+    configureManagedProvider({ storage: closed, dataDir: mkdtempSync(join(tmpdir(), 'owp-managed-')) });
+    await closed.close();
+    await expect(erase(), 'the leak: a closed storage is still used').rejects.toThrow(/not open/);
+    __resetManagedProviderForTests();
+    await expect(erase()).resolves.toBeUndefined();
   });
 });

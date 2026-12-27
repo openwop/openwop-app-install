@@ -15,7 +15,8 @@ import { registerWalkthroughAuthorTool, WALKTHROUGH_REGISTER_DRAFT_TOOL_ID } fro
 import { registerWalkthroughNodes } from '../src/host/walkthroughNodes.js';
 import { createAgentToolProvider } from '../src/host/agentToolProvider.js';
 import { getRegisteredWorkflow, deleteRegisteredWorkflow, listRegisteredWorkflows } from '../src/host/workflowsRegistry.js';
-import { removeOwnership } from '../src/host/workflowOwnership.js';
+import { createMember, createOrg } from '../src/host/accessControlService.js';
+import { recordOwnership, removeOwnership } from '../src/host/workflowOwnership.js';
 
 const TENANT = 'org:tour-author';
 let runTool: (input: Record<string, unknown>) => Promise<{ content: string; isError?: boolean }>;
@@ -29,7 +30,10 @@ beforeAll(async () => {
   registerWalkthroughNodes(); // the ui.walkthrough.* node types must exist for validation
   createHostAdapterSuite({ storage });
   registerWalkthroughAuthorTool();
-  const provider = createAgentToolProvider({ tenantId: TENANT, agentProfileId: 'agent-tour' });
+  await createOrg({ tenantId: TENANT, orgId: TENANT, name: 'Root', createdBy: 'test' });
+  await createMember({ tenantId: TENANT, orgId: TENANT, subject: 'user:tour', displayName: 'Editor', roles: ['editor'] });
+  await createMember({ tenantId: TENANT, orgId: TENANT, subject: 'user:tour-viewer', displayName: 'Viewer', roles: ['viewer'] });
+  const provider = createAgentToolProvider({ tenantId: TENANT, agentProfileId: 'agent-tour', actingUserId: 'user:tour' });
   runTool = (input) => provider.executeTool({ name: WALKTHROUGH_REGISTER_DRAFT_TOOL_ID, input });
 });
 afterEach(async () => { for (const id of registered.splice(0)) { deleteRegisteredWorkflow(id); await removeOwnership(TENANT, id); } });
@@ -79,5 +83,58 @@ describe('walkthroughs.register-draft (ADR 0368 P6c)', () => {
     const nameless = await runTool({ steps: [{ actionId: 'a.b.c' }] });
     expect(nameless.isError).toBe(true);
     expect(parse(nameless).message).toBe('name is required.');
+  });
+
+  const all = () => listRegisteredWorkflows({ includeTransient: true, includeArchived: true }).length;
+  const STEPS = [{ actionId: 'campaign-studio.new-brief.click', narration: 'Open a new brief.' }];
+
+  it('needs a person behind the turn', async () => {
+    const before = all();
+    const r = await createAgentToolProvider({ tenantId: TENANT, agentProfileId: 'agent-tour' })
+      .executeTool({ name: WALKTHROUGH_REGISTER_DRAFT_TOOL_ID, input: { name: 'Nobody', steps: STEPS } });
+    if (!r.isError) registered.push(parse(r).workflowId as string);
+    expect(r.isError).toBe(true);
+    expect(parse(r).error).toBe('acting_user_required');
+    expect(all()).toBe(before);
+  });
+
+  it('needs a person who may change workflows', async () => {
+    const before = all();
+    const r = await createAgentToolProvider({ tenantId: TENANT, agentProfileId: 'agent-tour', actingUserId: 'user:tour-viewer' })
+      .executeTool({ name: WALKTHROUGH_REGISTER_DRAFT_TOOL_ID, input: { name: 'Viewer', steps: STEPS } });
+    if (!r.isError) registered.push(parse(r).workflowId as string);
+    expect(r.isError).toBe(true);
+    expect(parse(r)).toMatchObject({ error: 'forbidden_scope', requiredScope: 'workspace:write' });
+    expect(all()).toBe(before);
+  });
+
+  it('counts toward the one budget of unsaved AI drafts', async () => {
+    const prior = process.env.OPENWOP_AGENT_TRANSIENT_WORKFLOWS_MAX;
+    process.env.OPENWOP_AGENT_TRANSIENT_WORKFLOWS_MAX = '2';
+    try {
+      // One draft from another kind, then one walkthrough: the budget is full.
+      const other = 'walkthrough-budget-other-draft';
+      registered.push(other);
+      await recordOwnership(TENANT, other, { name: 'Proposal', nodeCount: 1, transient: true });
+      const first = await runTool({ name: 'First', steps: STEPS });
+      expect(first.isError, first.content).toBeUndefined();
+      registered.push(parse(first).workflowId as string);
+
+      const before = all();
+      const over = await runTool({ name: 'Over', steps: STEPS });
+      if (!over.isError) registered.push(parse(over).workflowId as string);
+      expect(over.isError).toBe(true);
+      expect(parse(over).message).toMatch(/unsaved AI-generated drafts/i);
+      expect(all()).toBe(before);
+
+      // Freeing a slot lets the next one in.
+      await removeOwnership(TENANT, other);
+      const next = await runTool({ name: 'Next', steps: STEPS });
+      expect(next.isError, next.content).toBeUndefined();
+      registered.push(parse(next).workflowId as string);
+    } finally {
+      if (prior === undefined) delete process.env.OPENWOP_AGENT_TRANSIENT_WORKFLOWS_MAX;
+      else process.env.OPENWOP_AGENT_TRANSIENT_WORKFLOWS_MAX = prior;
+    }
   });
 });

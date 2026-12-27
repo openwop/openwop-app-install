@@ -31,6 +31,7 @@ import {
   INVARIANT,
   type AllowlistEntry,
 } from '../../../scripts/check-feature-import-boundary.mjs';
+import { CATALOG_WALK_TIMEOUT_MS } from './helpers/catalogWalkTimeout.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const GATE = join(ROOT, 'scripts', 'check-feature-import-boundary.mjs');
@@ -159,6 +160,13 @@ describe('classify — one verdict per way "reachable" fails', () => {
   });
 });
 
+// Both real-tree runs below call `generate()` for every committed manifest, and the
+// first call's import-closure scan (cached for the rest of the process) parses the backend and frontend `features/` trees with the
+// TypeScript compiler (the same cost helpers/catalogWalkTimeout.ts documents). The
+// sabotage case pays it again in its child process. MEASURED 2026-12-22: 9.5 s alone
+// at load ~21, 11–15.6 s each at load 18–35, and over the 15 s default in full
+// gates. A cheaper scan (`mayHaveCrossFeatureEdge`) cut ~30% of the CPU; the rest
+// is inherent, so each case gets the walk timeout rather than reddening gates.
 describe('the real tree', () => {
   it('is green against the committed allowlist, and the allowlist is exact (no stale entries)', () => {
     const r = checkFeatureImportBoundary();
@@ -166,7 +174,7 @@ describe('the real tree', () => {
     expect(r.stale, formatReport(r)).toEqual([]);
     // The backlog exists; the gate is not green because the tree is clean.
     expect(r.allowlisted.length).toBeGreaterThan(0);
-  });
+  }, CATALOG_WALK_TIMEOUT_MS);
 
   it('every allowlist entry carries an owner and a reason', () => {
     const parsed = JSON.parse(readFileSync(ALLOWLIST, 'utf8')) as { entries: AllowlistEntry[] };
@@ -202,5 +210,5 @@ describe('the real tree', () => {
     // core-shrink S8, so naming it here would test a fixed import.)
     expect(out).toMatch(/frontend\/react\/src\/[\w/.-]+\.tsx?:\d+ imports features\/[\w/.-]+\.js — '[a-z-]+' \((?:standalone|bundle '[a-z-]+')\) is EXCLUDED by [a-z-]+/);
     expect(out).toMatch(/features\/site has NO registry id/);
-  });
+  }, CATALOG_WALK_TIMEOUT_MS);
 });

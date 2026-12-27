@@ -13,6 +13,7 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto';
+import { assertPlanRoom } from '../../host/planLimitsSeam.js';
 import { OpenwopError } from '../../types.js';
 import { DurableCollection, hostExtStorage } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
@@ -44,6 +45,7 @@ declareCollection('campaign-orchestration:campaignversion', { // ADR 1169 P2
 declareCollection('campaign-orchestration:campaign', { // ADR 1169 P2
   owner: 'campaign-orchestration', description: 'A marketing campaign of an org: brief, name, objective, brand, personas, channels, kernel, budget, UTM schema, goal, product refs, autonomy binding, attention flags, channel state, ads not confirmed paused, the creating user and the owning user, or a retired marker', tenantKey: 'id-prefix', pii: ['createdBy', 'ownerUserId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a delete replaces the row with a retired marker naming a successor id and fires the campaign delete hooks' },
   rowKey: { kind: 'tenant-id', separator: '::' }, // ADR 1188 grade fix DEL-5: `${tenantId}::${id}`
+  retiredField: 'retired', // ADR 1222 D8 — the retired marker is gone for the scan too, not only the engine
 });
 const campaignVersions = new DurableCollection<CampaignVersion>('campaign-orchestration:campaignversion', (v) => v.versionId);
 declareCollection('campaign-orchestration:brief-index', { // ADR 1169 P2
@@ -288,6 +290,31 @@ export async function campaignOfBriefRecord(tenantId: string, briefId: string, m
   return index?.campaignId ? { campaignId: index.campaignId, deleted: true } : null;
 }
 
+/** ADR-1346 D1 — the plan limit this feature enforces: campaigns that have not ended. */
+export const PLAN_LIMIT_ACTIVE_CAMPAIGNS = 'activeCampaigns';
+
+/** Sample campaigns are written by the seeders, which sign as `demo:<seed>`. No sign-in
+ *  produces that, and the workflow surface refuses it as a run's `createdBy`. */
+export const isSampleActor = (actor: string): boolean => actor.startsWith('demo:');
+
+/** Refuses when the plan has no room for one more. `ensureDraftCampaign` always asks; a
+ *  caller that writes a brief first asks before that, so a refusal leaves no brief. */
+export async function assertCampaignRoom(tenantId: string, actor: string): Promise<void> {
+  if (isSampleActor(actor)) return;
+  await assertPlanRoom(tenantId, PLAN_LIMIT_ACTIVE_CAMPAIGNS, 'active campaigns', async () => (await listCampaigns(tenantId))
+    .filter((c) => !hasEnded(c) && !isSampleActor(c.createdBy)).length);
+}
+
+const isEndStatus = (s: CampaignStatus): boolean => s === 'completed' || s === 'archived';
+const hasEnded = (c: MarketingCampaign): boolean => isEndStatus(c.status) || c.pausedAfterEnd === true;
+
+/** ADR-1346 — bringing an ended campaign back takes a slot, like a new one. Pausing is
+ *  never refused: a stop must always work, so a campaign paused after it ended stays
+ *  uncounted (`pausedAfterEnd`) and is checked when it leaves the pause. */
+export async function assertStatusRoom(c: MarketingCampaign, status: CampaignStatus): Promise<void> {
+  if (hasEnded(c) && !isEndStatus(status) && status !== 'paused') await assertCampaignRoom(c.tenantId, c.createdBy);
+}
+
 /** ADR 0941 D2 — a new brief starts at its deterministic id. Re-ignition after
  * retirement converges on the one opaque successor fixed by the retirement CAS.
  * The brief index is a reservation, not permission to reuse a retired identity. */
@@ -300,6 +327,7 @@ export async function ensureDraftCampaign(tenantId: string, brief: CampaignBrief
       if (slot.index?.campaignId !== slot.id) await briefIndex.compareAndSwap(slot.index, { tenantId, briefId: brief.id, campaignId: slot.id });
       return { campaign: slot.campaign, created: false };
     }
+    await assertCampaignRoom(tenantId, actor);
     const now = new Date().toISOString();
     const draft: MarketingCampaign = {
       ...buildCampaignFromBrief(brief), id: slot.id, version: 1, ignitedAt: now,
@@ -352,7 +380,7 @@ export async function finalizeFromBrief(tenantId: string, brief: CampaignBrief, 
   // survive a brief edit for review/history, but cannot finalize new messaging
   // until a kernel generated from the current context has been approved.
   if (brief.kernelStale) {
-    throw new OpenwopError('conflict', 'This brief has a stale messaging kernel. Generate and approve a fresh kernel before finalizing.', 409, { reason: 'kernel_stale', briefId: brief.id });
+    throw new OpenwopError('conflict', 'This brief\'s core message is out of date. Generate and approve a fresh one before finalizing.', 409, { reason: 'kernel_stale', briefId: brief.id });
   }
   const payload = buildCampaignFromBrief(brief);
   const ensured = opts?.expectedCampaignId !== undefined
@@ -394,10 +422,14 @@ export async function updateCampaignStatus(
   tenantId: string, campaignId: string, status: CampaignStatus, actor = 'system',
   opts: { adPause?: CampaignAdPause; unlessFrom?: readonly CampaignStatus[] } = {},
 ): Promise<MarketingCampaign | null> {
+  const current = await getCampaign(tenantId, campaignId);
+  if (current && !opts.unlessFrom?.includes(stopOf(current) ?? current.status)) await assertStatusRoom(current, status);
   const written = await mutateCampaign(tenantId, campaignId, (c) => {
     if (opts.unlessFrom?.includes(stopOf(c) ?? c.status)) return null;
     const next: MarketingCampaign = { ...c, status, updatedAt: new Date().toISOString() };
     delete next.stoppedFrom;
+    delete next.pausedAfterEnd;
+    if (status === 'paused' && hasEnded(c)) next.pausedAfterEnd = true;
     const kept = status === 'active' || isStoppedStatus(status) ? null : stopOf(c);
     if (kept) next.stoppedFrom = kept;
     else delete next.adPause;
@@ -422,15 +454,24 @@ export async function recordChannelOutcome(
   tenantId: string,
   campaignId: string,
   channel: CampaignChannel,
-  outcome: { runId: string; state: ChannelOutcomeState },
+  outcome: { runId: string; state: ChannelOutcomeState; kernelAt?: string },
 ): Promise<{ campaign: MarketingCampaign; changed: boolean } | null> {
   let changed = false;
   const written = await mutateCampaign(tenantId, campaignId, (c) => {
     const prior = c.channelState?.[channel];
-    changed = !(prior && prior.runId === outcome.runId && prior.state === outcome.state);
+    // CMP-06 (ADR 1274 D3) — the core message a run was made from is the one the brief
+    // held at the run's FIRST record; every later record of the same run keeps it,
+    // an unknown one (`null`) included. The run's first record is the first one the
+    // run itself made: a host claim (`claimed`) for the run does not count. A record
+    // of the run with no value at all was made before this existed: unknown, never
+    // filled in from the core the brief holds today (review of #7235).
+    const sameRun = !!prior && prior.runId === outcome.runId;
+    const firstOwn = !sameRun || prior.claimed === true;
+    const kernelAt: string | null = firstOwn ? (outcome.kernelAt ?? null) : (prior.kernelAt ?? null);
+    changed = !(sameRun && !firstOwn && prior.state === outcome.state && (prior.kernelAt ?? null) === kernelAt);
     if (!changed) return null;
-    const at = new Date().toISOString();
-    return { ...c, channelState: { ...(c.channelState ?? {}), [channel]: { runId: outcome.runId, state: outcome.state, at } }, updatedAt: at };
+    const at = sameRun && prior.state === outcome.state ? prior.at : new Date().toISOString();
+    return { ...c, channelState: { ...(c.channelState ?? {}), [channel]: { runId: outcome.runId, state: outcome.state, at, kernelAt } }, updatedAt: new Date().toISOString() };
   });
   return written ? { campaign: written.after, changed } : null;
 }
@@ -450,7 +491,7 @@ export async function claimChannelRetry(
     won = c.channelState?.[channel]?.runId === input.endedRunId;
     if (!won) return null;
     const at = new Date().toISOString();
-    return { ...c, channelState: { ...(c.channelState ?? {}), [channel]: { runId: input.newRunId, state: 'drafting', at } }, updatedAt: at };
+    return { ...c, channelState: { ...(c.channelState ?? {}), [channel]: { runId: input.newRunId, state: 'drafting', at, claimed: true } }, updatedAt: at };
   });
   return written ? won : null;
 }
@@ -482,7 +523,7 @@ export async function claimChannelStart(
     prior = c.channelState?.[channel];
     if (prior) return null;
     const at = new Date().toISOString();
-    return { ...c, channelState: { ...(c.channelState ?? {}), [channel]: { runId: input.newRunId, state: 'drafting', at } }, updatedAt: at };
+    return { ...c, channelState: { ...(c.channelState ?? {}), [channel]: { runId: input.newRunId, state: 'drafting', at, claimed: true } }, updatedAt: at };
   });
   if (!written) return null;
   return prior ? { prior } : true;

@@ -16,9 +16,19 @@
  * WHY A CHAIN PACK MUST NOT HARDCODE ONE AT ALL (`1892`): the event belongs to
  * the INSTALLING HOST, not to the pack. A pack that names a host event is
  * binding a name it does not own. Template it and let the host supply it.
+ *
+ * SECOND RULE: every chain pack manifest must satisfy the v2 schema the loader
+ * compiles (`backend/typescript/src/host/workflowChainPackLoader.ts`), with the same
+ * ajv options. The loader refuses the WHOLE pack on any finding, so a description over
+ * 1,024 characters took all five campaign channels down in PR #7341, and only the full
+ * suite could say so.
+ *
+ *   node scripts/check-pack-event-names.mjs                verify the repo's packs
+ *   node scripts/check-pack-event-names.mjs --packs <dir>  check another set of chain packs (the behaviour test)
  */
 import { readFileSync, readdirSync, existsSync, statSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { createRequire } from 'node:module';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -58,7 +68,14 @@ function packFiles(dir) {
   return out;
 }
 
-const files = [...packFiles(join(ROOT, 'examples', 'workflow-chain-packs')), ...packFiles(join(ROOT, 'packs'))];
+const packsArg = process.argv.indexOf('--packs');
+if (packsArg !== -1 && !process.argv[packsArg + 1]) {
+  console.error('✗ check-pack-event-names: --packs needs a directory.');
+  process.exit(1);
+}
+const CHAIN_PACKS = packsArg === -1 ? join(ROOT, 'examples', 'workflow-chain-packs') : resolve(process.argv[packsArg + 1]);
+const chainFiles = packFiles(CHAIN_PACKS);
+const files = packsArg === -1 ? [...chainFiles, ...packFiles(join(ROOT, 'packs'))] : chainFiles;
 
 /**
  * Names this repo KNOWS are wrong and has not yet moved. SHRINK-ONLY: a name
@@ -79,7 +96,7 @@ let templates = 0;
  *  because templating a binding MOVES the name into the default and a gate that
  *  only read `eventName` would go green on the change that hid it. */
 function check(name, file, where) {
-  const rel = file.slice(ROOT.length + 1);
+  const rel = relative(ROOT, file);
   if (named.has(name)) return;                       // a protocol event
   if (ADMITTED.has(name)) { admittedSeen.add(name); return; }
   if (!VENDOR.test(name)) { findings.push({ rel, name, where, why: 'not a valid vendor type (events.md §Types)' }); return; }
@@ -101,11 +118,75 @@ for (const f of files) {
   }
 }
 
+// ── the manifests against the v2 schema ─────────────────────────────────────
+const SCHEMAS = join(ROOT, 'schemas', 'v2');
+const readSchema = (file) => JSON.parse(readFileSync(join(SCHEMAS, file), 'utf8'));
+
+/** The loader's validator (`host/v2SchemaCompile.ts`): same options, same `$ref` closure. */
+function chainManifestValidator() {
+  const require = createRequire(join(ROOT, 'backend', 'typescript', 'package.json'));
+  const Ajv2020 = require('ajv/dist/2020.js').default;
+  const ajv = new Ajv2020({ allErrors: true, strict: false });
+  require('ajv-formats').default(ajv);
+  const root = 'workflow-chain-pack-manifest.schema.json';
+  const seen = new Set([root]);
+  const addRefs = (node) => {
+    if (!node || typeof node !== 'object') return;
+    for (const [key, value] of Object.entries(node)) {
+      if (key !== '$ref' || typeof value !== 'string') { addRefs(value); continue; }
+      const file = value.split('#')[0].replace(/^\.\//, '');
+      if (!file || file.includes('/') || file.includes(':') || seen.has(file)) continue;
+      seen.add(file);
+      const sibling = readSchema(file);
+      ajv.addSchema(sibling);
+      addRefs(sibling);
+    }
+  };
+  const schema = readSchema(root);
+  addRefs(schema);
+  return ajv.compile(schema);
+}
+
+const validManifest = chainManifestValidator();
+const invalidManifests = [];
+let manifests = 0;
+const inChainDir = new Set(chainFiles);
+for (const f of files) {
+  if (basename(f) !== 'pack.json') continue;
+  let manifest;
+  try { manifest = JSON.parse(readFileSync(f, 'utf8')); } catch (err) {
+    invalidManifests.push({ rel: relative(ROOT, f), errors: [`not readable JSON: ${err.message}`] });
+    continue;
+  }
+  // In the chain pack directory every pack is judged, so a misspelled `kind` is a finding too.
+  if (!inChainDir.has(f) && manifest?.kind !== 'workflow-chain') continue;
+  manifests += 1;
+  if (!validManifest(manifest)) {
+    invalidManifests.push({ rel: relative(ROOT, f), errors: validManifest.errors.map((e) => `${e.instancePath || '/'} ${e.message}`) });
+  }
+}
+
 // Shrink-only: an admission that no longer matches anything is stale and must go.
 for (const [name] of ADMITTED) {
   if (!admittedSeen.has(name)) {
     findings.push({ rel: 'scripts/check-pack-event-names.mjs', name, where: 'ADMITTED', why: 'STALE admission — this name no longer appears; delete the line' });
   }
+}
+
+if (manifests === 0 && invalidManifests.length === 0) {
+  console.error('✗ check-pack-event-names: found NO chain pack manifests — the scan is broken, not the packs.');
+  process.exit(1);
+}
+if (invalidManifests.length > 0) {
+  console.error(`✗ check-pack-event-names: ${invalidManifests.length} chain pack manifest(s) break schemas/v2/workflow-chain-pack-manifest.schema.json. The loader refuses each whole pack, so none of its chains would load:`);
+  for (const m of invalidManifests) {
+    console.error(`  ${m.rel}`);
+    for (const e of m.errors.slice(0, 10)) console.error(`    ${e}`);
+  }
+  // Exit code, not exit(): the event findings below still print in the same run.
+  process.exitCode = 1;
+} else {
+  console.log(`✓ check-pack-event-names: ${manifests} chain pack manifest(s) satisfy the v2 schema`);
 }
 
 // A scan that matched nothing is a broken query, not a clean repo.
@@ -117,7 +198,7 @@ if (literals + templates === 0) {
 console.log(`▶ check-pack-event-names: ${literals} literal binding(s), ${templates} templated, across ${files.length} pack file(s)`);
 if (findings.length === 0) {
   console.log(`✓ every literal names a protocol event or a registered vendor org (${named.size} codemap names, ${registered.size} registered orgs).`);
-  process.exit(0);
+  process.exit(process.exitCode ?? 0);
 }
 console.error(`\n✗ ${findings.length} chain-pack event binding(s) name something no conformant host may emit:\n`);
 for (const f of findings) console.error(`  ${f.rel}\n    "${f.name}" — ${f.why}`);

@@ -264,3 +264,87 @@ describe('R2 F4 — a required checkbox must be TRUE (consent semantics)', () =>
     expect(out.news).toBe(false); // an OPTIONAL checkbox still records an explicit no
   });
 });
+
+describe('ADR 1323 D1 — multiple choice, hidden fields, the radio look and the author\'s error text', () => {
+  beforeEach(async () => {
+    initHostExtPersistence(openSqliteStorage(':memory:'));
+    await __resetFormsStore();
+  });
+  const build = (fields: unknown[]) => createForm({ tenantId: TENANT_A, orgId: ORG, title: 'Kinds', createdBy: USER, fields: fields as FormDef['fields'] });
+  const refusal = async (fields: unknown[]) => {
+    try { await build(fields); } catch (e) { return [(e as OpenwopError).httpStatus, (e as OpenwopError).details?.reason]; }
+    return 'saved';
+  };
+
+  it('saves each new setting only where it means something, and refuses the rest by name', async () => {
+    const f = await build([
+      { key: 'topics', label: 'Topics', type: 'multiselect', required: true, options: ['Pricing', 'Support', 'Pricing', 'Demo'] },
+      { key: 'size', label: 'Size', type: 'select', required: false, options: ['S', 'M'], display: 'radio', errorMessage: '  Pick a size.  ' },
+      { key: 'campaign', label: 'Campaign', type: 'hidden', required: false, hidden: { param: 'utm_campaign', value: 'none' } },
+    ]);
+    expect(f.fields.map((x) => [x.key, x.type, x.options ?? null, x.display ?? null, x.hidden ?? null, x.errorMessage ?? null])).toEqual([
+      ['topics', 'multiselect', ['Pricing', 'Support', 'Demo'], null, null, null],
+      ['size', 'select', ['S', 'M'], 'radio', null, 'Pick a size.'],
+      ['campaign', 'hidden', null, null, { param: 'utm_campaign', value: 'none' }, null],
+    ]);
+    expect(await refusal([{ key: 'a', label: 'A', type: 'multiselect', required: false, options: [] }])).toEqual([400, 'no_options']);
+    expect(await refusal([{ key: 'a', label: 'A', type: 'text', required: false, display: 'radio' }])).toEqual([400, 'display']);
+    expect(await refusal([{ key: 'a', label: 'A', type: 'select', required: false, options: ['x'], display: 'tiles' }])).toEqual([400, 'display']);
+    expect(await refusal([{ key: 'a', label: 'A', type: 'text', required: false, errorMessage: 'x'.repeat(201) }])).toEqual([400, 'too_long']);
+    const hid = { key: 'h', label: 'H', type: 'hidden' };
+    expect(await refusal([{ ...hid, required: true, hidden: { param: 'ref' } }])).toEqual([400, 'hidden_required']);
+    expect(await refusal([{ key: 'q', label: 'Q', type: 'text', required: false }, { ...hid, required: false, hidden: { param: 'ref' }, when: { type: 'truthy', left: 'fields.q' } }])).toEqual([400, 'hidden_conditional']);
+    expect(await refusal([{ ...hid, required: false, hidden: { param: 'ref' }, sensitivity: 'health' }])).toEqual([400, 'hidden_sensitive']);
+    expect(await refusal([{ ...hid, required: false, hidden: { param: 'E-Mail' } }])).toEqual([400, 'hidden_param_personal']);
+    expect(await refusal([{ ...hid, required: false, hidden: { param: 'phone_number' } }])).toEqual([400, 'hidden_param_personal']);
+    expect(await refusal([{ ...hid, required: false, hidden: { param: 'a b' } }])).toEqual([400, 'hidden_param']);
+    expect(await refusal([{ ...hid, required: false, hidden: {} }])).toEqual([400, 'hidden_source']);
+  });
+
+  it('a multiple-choice answer keeps declared options once each, in option order; required means at least one', async () => {
+    const f = await build([
+      { key: 'topics', label: 'Topics', type: 'multiselect', required: true, options: ['Pricing', 'Support', 'Demo'] },
+      { key: 'extras', label: 'Extras', type: 'multiselect', required: false, options: ['Gift wrap', 'Card'] },
+    ]);
+    expect(validateValues(f, { topics: ['Demo', 'Pricing', 'Demo'] })).toEqual({ topics: ['Pricing', 'Demo'] });
+    expect(validateValues(f, { topics: 'Support', extras: [] })).toEqual({ topics: ['Support'] });
+    expect(() => validateValues(f, { topics: [] })).toThrow(/required/);
+    expect(() => validateValues(f, {})).toThrow(/required/);
+    expect(() => validateValues(f, { topics: ['Pricing', 'Refunds'] })).toThrow(/not an allowed option/);
+    expect(() => validateValues(f, { topics: ['Pricing', 7] })).toThrow(/list of options/);
+    expect(() => validateValues(f, { topics: { 0: 'Pricing' } })).toThrow(/list of options/);
+  });
+
+  it('a hidden field stores the link text, falls back to its fixed value, and a fixed-only one cannot be replaced by a post', async () => {
+    const f = await build([
+      { key: 'name', label: 'Name', type: 'text', required: false },
+      { key: 'campaign', label: 'Campaign', type: 'hidden', required: false, hidden: { param: 'utm_campaign', value: 'direct' } },
+      { key: 'source', label: 'Source', type: 'hidden', required: false, hidden: { value: 'spring-fair' } },
+      { key: 'ref', label: 'Ref', type: 'hidden', required: false, hidden: { param: 'ref' } },
+    ]);
+    expect(validateValues(f, { campaign: '  launch  ', source: 'forged', ref: 'partner-9' })).toEqual({ campaign: 'launch', source: 'spring-fair', ref: 'partner-9' });
+    expect(validateValues(f, {})).toEqual({ campaign: 'direct', source: 'spring-fair' });
+    expect(() => validateValues(f, { ref: 'x'.repeat(5001) })).toThrow(/too long/);
+    expect(() => validateValues(f, { ref: ['a'] })).toThrow(/MUST be a string/);
+  });
+
+  it('a condition on a multiple-choice answer uses contains, so a later question appears only for that option', async () => {
+    const f = await build([
+      { key: 'topics', label: 'Topics', type: 'multiselect', required: true, options: ['Pricing', 'Support'] },
+      { key: 'budget', label: 'Budget', type: 'text', required: true, when: { type: 'contains', left: 'fields.topics', right: 'Pricing' } },
+    ]);
+    expect(() => validateValues(f, { topics: ['Support', 'Pricing'] })).toThrow(/budget.*required/);
+    expect(validateValues(f, { topics: ['Support'], budget: 'ignored' })).toEqual({ topics: ['Support'] });
+  });
+
+  it('erasure and export find an email inside a multiple-choice answer, and the eraser replaces the whole answer', async () => {
+    const f = await build([{ key: 'copy', label: 'Copy to', type: 'multiselect', required: true, options: ['ana@example.test', 'team@example.test'] }]);
+    const sub = await recordSubmission(f, validateValues(f, { copy: ['team@example.test', 'ana@example.test'] }), {});
+    const { eraseFormsSubject, exportFormsSubject } = await import('../src/features/forms/erasure.js');
+    const exported = await exportFormsSubject(TENANT_A, 'ANA@example.test');
+    expect(JSON.stringify(exported)).toContain(sub.submissionId);
+    expect(await eraseFormsSubject(TENANT_A, ' Ana@Example.test ')).toEqual({ rowsTouched: 1 });
+    const [after] = await listSubmissions(TENANT_A, ORG, f.formId);
+    expect(after?.values).toEqual({ copy: 'erased:subject' });
+  });
+});

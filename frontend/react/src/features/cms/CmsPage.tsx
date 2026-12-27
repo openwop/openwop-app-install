@@ -10,6 +10,7 @@
  * tokens.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { scrollBehavior } from '../../ui/motion.js';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useParams } from 'react-router-dom';
 import { formatDateTime } from '../../i18n/format.js';
@@ -28,20 +29,42 @@ import { Skeleton } from '../../ui/Skeleton.js';
 import { IconButton } from '../../ui/IconButton.js';
 import { Modal } from '../../ui/Modal.js';
 import { toast } from '../../ui/toast.js';
-import { ArrowLeftIcon, ClockIcon, CopyIcon, FileTextIcon, GlobeIcon, LinkIcon, MoreHorizontalIcon, PencilIcon, PlusIcon, RedoIcon, RotateCwIcon, SaveIcon, SearchIcon, ShieldIcon, SparklesIcon, TrashIcon, UndoIcon, XIcon, ListIcon } from '../../ui/icons/index.js';
+import { ArrowLeftIcon, ClockIcon, CopyIcon, FileTextIcon, GlobeIcon, LinkIcon, PackageIcon, MoreHorizontalIcon, PencilIcon, PlusIcon, RedoIcon, RotateCcwIcon, RotateCwIcon, SaveIcon, SearchIcon, ShieldIcon, SparklesIcon, TrashIcon, UndoIcon, XIcon, ListIcon, MessageSquareIcon } from '../../ui/icons/index.js';
 import { Menu } from '../../ui/Menu.js';
 import { ViewToggle, useViewMode } from '../../ui/ViewToggle.js';
 import { PublicPreviewFrame } from './PublicPreviewFrame.js';
+import { SitePreview } from './SitePreview.js';
+import { DYNAMIC_VALUE_MAX, safeDynamicValue, scanDynamicText, type DynamicParam, type DynamicValues } from './dynamicText.js';
 import { useConfirmDiscardUnsaved, useUnsavedChangesWarning } from '../../ui/useUnsavedChangesWarning.js';
 import { RenderSections } from './SectionRenderer.js';
 import { PageExperimentsPanel } from './PageExperimentsPanel.js';
+import { PreviewDeviceContext } from './DeviceSettingsField.js';
 import { SectionFields, SectionsEditor, localeLabel } from './SectionsEditor.js';
-import { CmsCanvas } from './CmsCanvas.js';
+import { AllSizes, SIZES, useRoomForAllSizes, type SizeDevice } from './AllSizes.js';
+import { CmsCanvas, FollowingPage } from './CmsCanvas.js';
+import { getField, setField, withoutDesign } from './cmsSectionFields.js';
+import { DesignLock, useDesignPolicy } from './designPolicy.js';
+import { AddToReleaseDialog, PageReleaseNotice, usePageRelease } from './PageRelease.js';
+import { Components, componentsPath, useComponentsOf } from './componentClient.js';
+import { releasesPath } from './releaseParts.js';
+import { DesignPolicySettings } from './DesignPolicySettings.js';
+import type { CommitField, PickImage } from './InlineFields.js';
 import { SectionPicker } from './SectionPicker.js';
 import { PageTemplatePicker } from './PageTemplatePicker.js';
-import type { PageTemplate } from './cmsClient.js';
+import { PageImportDialog } from './PageImportDialog.js';
+import type { PageImportPictureResult, PageTemplate } from './cmsClient.js';
 import { SectionAiBar } from './SectionAiBar.js';
+import { PageAssistant, type PagePart } from './PageAssistant.js';
+import { PageComments, type CommentableSection } from './PageComments.js';
+import { usePageComments } from './usePageComments.js';
+import { registerCommandSource } from '../../ui/commandContributions.js';
 import { sectionLabel } from './sectionLabel.js';
+import { fieldName } from '../cms-fields/fieldNames.js';
+import { sectionIdAt, sectionInFrame } from './frameSections.js';
+import { isUnfinished } from './sectionNeeds.js';
+import { mergePage, type EDITABLE_FIELDS } from './mergePage.js';
+import { AgentEditsNote } from './AgentEditsNote.js';
+import { withoutStaleMarks } from './agentUndo.js';
 import { PublishChecklist } from './PublishChecklist.js';
 import { publishChecks } from './publishChecks.js';
 import { useFormSectionStates } from './useFormSectionStates.js';
@@ -49,7 +72,7 @@ import { useSitePagesForChecks } from './useSitePagesForChecks.js';
 import { CmsLanguageSettings } from './CmsLanguageSettings.js';
 import { A11yIssuesPanel } from '../../a11y/A11yIssuesPanel.js';
 import { cmsPageToA11yModel, splitA11yRef } from './cmsA11y.js';
-import { libraryAltOf } from './altFromLibrary.js';
+import { fillAltFromLibrary, libraryAltOf } from './altFromLibrary.js';
 import { a11yCheckAnnouncement, a11yLocateAction, a11yRefPosition, a11ySharedUnreadOf } from './a11yLocation.js';
 import { checkContentA11y, type A11yIssue } from '../../a11y/contentA11y.js';
 import { diffSections, type SectionDiffEntry } from './sectionDiff.js';
@@ -57,7 +80,8 @@ import { resolveSharedRefs } from './resolveSharedRefs.js';
 import { resolvePreviewSections } from './resolvePreviewLocale.js';
 import { stageComposerDraft } from '../../chat/composerSeed.js';
 import { MediaPickerDialog } from '../media/MediaPickerDialog.js';
-import { listAssets } from '../media/mediaClient.js';
+import { withSizes } from '../media/imageSizes.js';
+import { listAssets, uploadAsset } from '../media/mediaClient.js';
 import { createLink, listLinks, revokeLink, sharedPageUrl, type ShareLink } from '../sharing/sharingClient.js';
 import {
   assetUrl,
@@ -78,7 +102,8 @@ import {
   listSharedSections,
   listVersions,
   getVersion,
-  restoreVersion,
+  restoreVersion, rollbackLiveVersion,
+  openLiveDraft, publishLiveDraft, keepLiveDraft,
   savePage,
   schedulePublish,
   scheduleUnpublish,
@@ -96,6 +121,7 @@ import {
   type MediaAssetRef,
   type Org,
   type Page,
+  type PageSiteNav,
   type PageStatus,
   type PageVersion,
   type PageVersionSummary,
@@ -107,8 +133,11 @@ import {
 } from './cmsClient.js';
 import { getSiteConfig, putSiteConfig, invalidateFrontPage, type SiteConfig } from '../site/siteConfigClient.js';
 import { getSeo, putSeo, type PageSeo } from '../publishing/publishingClient.js';
+import { PageMenuFields } from './PageMenuFields.js';
+import { mergeSeo } from '../publishing/mergeSeo.js';
 import { dropUnsavedCopy, keepUnsavedCopy, readUnsavedCopy, type UnsavedCopy } from './unsavedCopy.js';
 import { copyToClipboard } from '../../ui/copyToClipboard.js';
+import './cmsEditor.css';
 
 /** The CMS localizer agent (vendor.openwop-app.cms.agents) — the ADR 0058/0073 chat
  *  deep-link target ("no second chat system"). */
@@ -148,8 +177,8 @@ function orderedActions(status: string): WorkflowAction[] {
 
 /** Public-preview viewport widths — check a page's responsive breakpoints
  *  without leaving the editor. `desktop` = the stage's full width. */
-type PreviewDevice = 'desktop' | 'tablet' | 'mobile';
-const DEVICE_MAXW: Record<PreviewDevice, string | undefined> = { desktop: undefined, tablet: '834px', mobile: '390px' };
+type PreviewDevice = SizeDevice | 'all';
+const DEVICE_MAXW: Record<SizeDevice, string | undefined> = { desktop: undefined, tablet: '834px', mobile: '390px' };
 
 /** Actions that pass through the review checklist before they run. */
 const CHECKED_ACTIONS: ReadonlySet<WorkflowAction> = new Set<WorkflowAction>(['publish', 'approve', 'submit']);
@@ -192,7 +221,9 @@ function hasUnsavedEdits(cur: Page | null, base: Page | null): boolean {
 }
 
 /** The parts of a page the editor changes: what undo and redo restore. */
-type EditableContent = Pick<Page, 'title' | 'slug' | 'sections' | 'tags' | 'kind' | 'category' | 'authorId'>;
+type EditableContent = Pick<Page, (typeof EDITABLE_FIELDS)[number]>;
+/** The server's answer to a save built on an older version of the search settings. */
+const isStaleSeo = (e: unknown): boolean => e instanceof CmsApiError && e.details?.reason === 'stale_write';
 interface EditSnapshot { content: EditableContent; seo: PageSeo | null }
 function editableContent(p: Page): EditableContent {
   // Optional fields are copied only when present (exactOptionalPropertyTypes).
@@ -202,13 +233,20 @@ function editableContent(p: Page): EditableContent {
     ...(p.kind !== undefined ? { kind: p.kind } : {}),
     ...(p.category !== undefined ? { category: p.category } : {}),
     ...(p.authorId !== undefined ? { authorId: p.authorId } : {}),
+    ...(p.siteNav !== undefined ? { siteNav: p.siteNav } : {}),
   };
 }
+/** ADR 1356 correction — the live page changed after this draft was opened. */
+const isLiveMoved = (e: unknown): boolean => e instanceof CmsApiError && e.details?.reason === 'live_moved';
+
+/** Key order is not a change: the server returns the keys in its own order. */
+const navKey = (p: Page | null): string => JSON.stringify(Object.entries(p?.siteNav ?? {}).sort(([a], [b]) => (a < b ? -1 : 1)));
+
 /** Content compared for undo, normalized the way the server returns it (absent
  *  tags are [], absent facets null) and without section ids, which the server
  *  mints on save; so a save is never mistaken for an edit. */
 const contentKey = (p: Page): string => JSON.stringify({
-  title: p.title, slug: p.slug, tags: p.tags ?? [], kind: p.kind ?? 'page', category: p.category ?? null, authorId: p.authorId ?? null,
+  title: p.title, slug: p.slug, tags: p.tags ?? [], kind: p.kind ?? 'page', category: p.category ?? null, authorId: p.authorId ?? null, siteNav: navKey(p),
   sections: p.sections.map(({ sectionId: _id, ...rest }) => rest),
 });
 /** Edits closer together than this undo as one step (a burst of typing). */
@@ -222,23 +260,38 @@ function typedSlug(input: string): string {
   return input.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-/, '').slice(0, 64);
 }
 
-function postFacetPatch(cur: Page, base: Page | null): { kind?: 'page' | 'post'; authorId?: string | null; category?: string | null } {
-  const out: { kind?: 'page' | 'post'; authorId?: string | null; category?: string | null } = {};
+function postFacetPatch(cur: Page, base: Page | null): { kind?: 'page' | 'post'; authorId?: string | null; category?: string | null; siteNav?: PageSiteNav | null } {
+  const out: { kind?: 'page' | 'post'; authorId?: string | null; category?: string | null; siteNav?: PageSiteNav | null } = {};
   if ((cur.kind ?? 'page') !== (base?.kind ?? 'page')) out.kind = cur.kind ?? 'page';
   const curCat = (cur.category ?? '').trim();
   if (curCat !== (base?.category ?? '')) out.category = curCat === '' ? null : curCat;
   if ((cur.authorId ?? null) !== (base?.authorId ?? null)) out.authorId = cur.authorId ?? null;
+  if (navKey(cur) !== navKey(base)) out.siteNav = cur.siteNav ?? null;
   return out;
 }
 
+/** ADR 1369 — the workflows that change or make several pages at once. */
+const MANY_PAGE_CHAINS = [
+  ['cms.launch-from-brief', 'manyPagesBrief'], ['cms.bulk-edit', 'manyPagesEdit'], ['cms.refresh-stale-pages', 'manyPagesRefresh'],
+] as const;
+
 export function CmsPage({ translatorSurface = false }: { translatorSurface?: boolean } = {}): JSX.Element {
-  const { t } = useTranslation('cms');
+  // `comments` names the page's comment button; it is a lazy catalog, so load it here.
+  const { t } = useTranslation(['cms', 'comments']);
   const navigate = useNavigate();
   // ADR 1100 D4 — only the Reviewer link reads this; the CMS itself is always on (header).
   const a11yAccess = useFeatureAccess('accessibility');
   // PAG-12 — whether visits to public pages are counted. Unknown while the toggles
   // load or after they failed to: the checklist then says nothing about it.
+  const inlineAccess = useFeatureAccess('cms-inline-editing'); // ADR 1364
+  const releasesAccess = useFeatureAccess('cms-site-releases'); // ADR 1366
+  const componentsAccess = useFeatureAccess('cms-components'); // ADR 1365
+  const assistantAccess = useFeatureAccess('cms-page-assistant'); // ADR 1368
+  const [assistantOpen, setAssistantOpen] = useState(false);
+  const assistantBtnRef = useRef<HTMLButtonElement>(null);
+  const [pickedPart, setPickedPart] = useState<PagePart | null>(null);
   const analyticsAccess = useFeatureAccess('analytics');
+  const domainsAccess = useFeatureAccess('custom-domains');
   const visitsMeasured = analyticsAccess.loading || analyticsAccess.resolutionFailed ? undefined : analyticsAccess.enabled;
   const { routeOrgId, routePageId } = useParams();
   const [orgId, setOrgId] = useState('');
@@ -253,6 +306,8 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
   const [error, setError] = useState<string | null>(null);
   const [newTitle, setNewTitle] = useState('');
   const [templatesOpen, setTemplatesOpen] = useState(false); // PAG-06: the library is read when this opens
+  const [releaseDialog, setReleaseDialog] = useState(false);
+  const [importOpen, setImportOpen] = useState(false); // ADR-1320 P2: bring in a page by its address
   const [busy, setBusy] = useState(false);
   // Page-list filters (ADR 0206 B3) — server-side narrowing.
   const [q, setQ] = useState('');
@@ -279,6 +334,12 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
   // The workflow action waiting on the review checklist (ADR 0828 phase 3).
   const [pendingAction, setPendingAction] = useState<WorkflowAction | null>(null);
   const [previewDevice, setPreviewDevice] = useState<PreviewDevice>('desktop');
+  const [sizeDevice, setSizeDevice] = useState<SizeDevice>('desktop');
+  const roomForAll = useRoomForAllSizes();
+  // The board gives Versions its own entry in the page header; it opens the
+  // history (on the Page tab) instead of leaving it a closed block to find.
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const historyRef = useRef<HTMLDetailsElement | null>(null);
   // ADR 0592 §5 (CMSLU-5) — preview-in-locale: which locale the Public preview
   // resolves. '' = the base locale. Only locales from the org's configured set
   // are offered (fail-closed by construction).
@@ -303,6 +364,19 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
   const [seo, setSeo] = useState<PageSeo | null>(null);
   const [savedSeo, setSavedSeo] = useState<PageSeo | null>(null);
   const [seoFailed, setSeoFailed] = useState(false);
+  /** The page being shown, one object per opening. A reply that belongs to another opening is
+   *  dropped, so no page shows (or saves) another's content or search settings. `savedPage` /
+   *  `savedSeo`: the reply to a save that was answered during this opening, newer than a read
+   *  that began before it. */
+  const openingRef = useRef<{ orgId: string; pageId: string; savedPage?: Page; savedSeo?: PageSeo } | null>(null);
+  /** Words typed on a live page before its draft opened, with the draft they go into. */
+  const carriedRef = useRef<{ draft: Page; typed: Page } | null>(null);
+  /** The editor's state as last rendered, for a reply that lands after the page was reopened. */
+  const latest = useRef({ selected, savedPage, savedSeo });
+  latest.current = { selected, savedPage, savedSeo };
+  // The search settings were saved elsewhere since they were read. Like `saveConflict`,
+  // it pauses autosave until the person chooses.
+  const [seoConflict, setSeoConflict] = useState(false);
   const seoDirty = seo !== null && savedSeo !== null && JSON.stringify(seo) !== JSON.stringify(savedSeo);
   // Media picker (ADR 0206 B4): resolver for the in-flight pick, if any.
   const [pickerResolve, setPickerResolve] = useState<((token: string | null) => void) | null>(null);
@@ -346,6 +420,10 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
   // control only when the answer is KNOWN to be no (see the hook).
   const { canAdmin } = useCmsOrgAccess(orgId, isSystemScope ? isSiteAdmin : null);
   const knownNotAdmin = canAdmin === false;
+  // ADR 1365 D5 — hidden only when the answer is known to be no; the server decides.
+  const designPolicy = useDesignPolicy(orgId);
+  const designLocked = designPolicy.policy?.mayDesign === false;
+  const structureLocked = designLocked && designPolicy.policy?.lockStructure === true;
   // Translator surface (ADR 0592 §2): the caller's OWN grant. undefined =
   // probing; null = no grant (honest empty state). A FAILED probe is its own
   // state — a failed read must never render as "you have no access"
@@ -530,33 +608,55 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
     // starts, not in an effect keyed on the loaded page: that effect ran after
     // the page rendered and could undo a tab the person had already chosen.
     setWorkspaceMode('edit'); setEditingSectionId(null);
-    setVersions(null); // history reloads lazily for the newly opened page
-    setSaveConflict(null); // a fresh load IS the reload-and-reapply baseline
+    setVersions(null); setHistoryOpen(false); // history reloads lazily for the newly opened page
+    setSaveConflict(null); setSeoConflict(false); // a fresh load IS the reload-and-reapply baseline
     setReview(null); setReviewLoaded(false); setRejectNote(null);
-    void getPage(orgId, pageId).then((p) => { setSelected(p); setSavedPage(p); }).catch((e) => toast.error(apiErrMsg(e, t('openFailed'))));
+    const opening: NonNullable<typeof openingRef.current> = { orgId, pageId };
+    openingRef.current = opening;
+    const isOpen = (): boolean => openingRef.current === opening;
+    const carried = carriedRef.current?.draft.pageId === pageId ? carriedRef.current : null;
+    if (carried) carriedRef.current = null;
+    const shown = getPage(orgId, pageId)
+      .then((read) => {
+        if (!isOpen()) return false;
+        const p = opening.savedPage && opening.savedPage.version > read.version ? opening.savedPage : read;
+        history.current.pageId = null; // Undo must not bring back what this load replaced
+        // A draft somebody saved meanwhile is met by the usual save conflict.
+        if (carried) { setSelected(carried.typed); setSavedPage(carried.draft); return true; }
+        setSelected(p); setSavedPage(p);
+        return true;
+      })
+      .catch((e) => { if (isOpen()) toast.error(apiErrMsg(e, t('openFailed'))); return false; });
     setSeo(null); setSavedSeo(null); setSeoFailed(false);
     if (!translatorSurface) {
+      // Applied after the page itself, so the page being left never shows these.
       void getSeo(orgId, pageId)
-        .then((v) => { const loaded = v ?? { noindex: false }; setSeo(loaded); setSavedSeo(loaded); })
-        .catch(() => setSeoFailed(true));
+        .then(async (v) => {
+          if (!(await shown) || !isOpen()) return;
+          const loaded = opening.savedSeo ?? v ?? { noindex: false }; setSeo(loaded); setSavedSeo(loaded);
+        })
+        .catch(() => { if (isOpen()) setSeoFailed(true); });
     }
     // ADR 0593 D4 (CMSAU-5) — enrichment; a failure renders nothing.
-    void getPageReview(orgId, pageId).then((r) => { setReview(r); setReviewLoaded(true); });
+    void getPageReview(orgId, pageId).then((r) => { if (isOpen()) { setReview(r); setReviewLoaded(true); } });
   }, [orgId, translatorSurface, t, apiErrMsg]);
 
   // The URL is the source of truth for WHICH page is open — deep-linkable +
   // back-button-addressable (/cms/p/:routeOrgId/:routePageId). Opening is a
   // navigation; in-place edits stay `setSelected`.
-  const openPage = useCallback((pageId: string) => navigate(`${translatorSurface ? '/cms/translate' : '/cms/p'}/${encodeURIComponent(orgId)}/${encodeURIComponent(pageId)}`), [navigate, orgId, translatorSurface]);
+  const pagePath = useCallback((pageId: string) => `${translatorSurface ? '/cms/translate' : '/cms/p'}/${encodeURIComponent(orgId)}/${encodeURIComponent(pageId)}`, [orgId, translatorSurface]);
+  const openPage = useCallback((pageId: string) => navigate(pagePath(pageId)), [navigate, pagePath]);
   // Route → scope: adopt the URL's org.
   useEffect(() => { if (routeOrgId && routeOrgId !== orgId) setOrgId(routeOrgId); }, [routeOrgId, orgId]);
   // Route → open/close: open the URL's page once its scope is active; a bare
   // /cms (no page param) closes the detail.
   useEffect(() => {
     if (routePageId) {
-      if (orgId === routeOrgId && selected?.pageId !== routePageId) open(routePageId);
-    } else if (selected) {
-      setSelected(null); setSavedPage(null);
+      // Also when another page's opening was started and then left: back on this page, read it again.
+      if (orgId === routeOrgId && (selected?.pageId !== routePageId || openingRef.current?.pageId !== routePageId)) open(routePageId);
+    } else {
+      openingRef.current = null; // nothing is open: a reply still on its way is dropped
+      if (selected) { setSelected(null); setSavedPage(null); }
     }
   }, [routePageId, routeOrgId, orgId, selected, open]);
 
@@ -566,8 +666,9 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
     // publish history was lost.
     setVersionsFailed(false);
     void listVersions(orgId, pageId)
-      .then(setVersions)
-      .catch(() => { setVersions([]); setVersionsFailed(true); });
+      // ADR 1290 — a one-change test version belongs to its test, not to the page's history.
+      .then((vs) => { if (openingRef.current?.pageId === pageId) setVersions(vs.filter((v) => v.origin !== 'variant')); })
+      .catch(() => { if (openingRef.current?.pageId === pageId) { setVersions([]); setVersionsFailed(true); } });
   }, [orgId]);
 
   // A slow read must not open one page's capture over another page the author moved to.
@@ -616,6 +717,35 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
     }
   }, [orgId, selected, loadPages, loadVersions, t, apiErrMsg]);
 
+  // ADR 1280 D1 — the version readers see. Only when the page's content IS its
+  // published version: a page edited live before every live edit was kept can carry
+  // a stale `publishedVersion`, and marking an older row "Live" would be false.
+  const openHistory = useCallback((): void => {
+    setWorkspaceMode('page');
+    setHistoryOpen(true);
+    // After the Page tab renders, bring the history into view.
+    window.setTimeout(() => historyRef.current?.scrollIntoView?.({ block: 'start', behavior: scrollBehavior() }), 0);
+  }, []);
+  const liveVersion = selected?.status === 'published' && selected.publishedVersion === selected.version ? selected.version : undefined;
+
+  // ADR 1280 D2 (PAG-07) — a live page goes back to a stored version and STAYS live
+  // (restore takes it offline). The gate's refusal is its own message: the remedy is
+  // restore-then-submit, which the server's English names but a toast should say in
+  // the reader's language.
+  const rollback = useCallback(async (versionId: string, versionNo: number) => {
+    if (!selected || selected.status !== 'published') return;
+    if (!(await confirm({ title: t('rollbackConfirmTitle', { version: versionNo }), body: t('rollbackConfirmBody', { version: versionNo }), confirmLabel: t('historyRollback') }))) return;
+    try {
+      const p = await rollbackLiveVersion(orgId, selected.pageId, versionId, selected.version);
+      setSelected(p); setSavedPage(p); loadPages(orgId); loadVersions(p.pageId);
+      toast.success(t('historyRolledBack', { version: versionNo }));
+    } catch (e) {
+      if (e instanceof CmsApiError && e.code === 'conflict' && e.details?.gate) toast.error(t('rollbackGated'));
+      else if (e instanceof CmsApiError && e.code === 'conflict') toast.error(t('restoreConflict'));
+      else toast.error(apiErrMsg(e, t('actionFailed', { action: 'rollback' })));
+    }
+  }, [orgId, selected, loadPages, loadVersions, t, apiErrMsg]);
+
   const create = useCallback(async () => {
     if (!newTitle.trim()) return;
     setBusy(true);
@@ -623,15 +753,25 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
     catch (e) { toast.error(apiErrMsg(e, t('createFailed'))); } finally { setBusy(false); }
   }, [orgId, newTitle, loadPages, openPage, t, apiErrMsg]);
 
+  // ADR-1320 P2 — the accepted import is a new DRAFT; open it like any other new page.
+  const importCreated = useCallback((p: Page, pictures: PageImportPictureResult[]) => {
+    setImportOpen(false); loadPages(orgId); setSelected(p); setSavedPage(p); openPage(p.pageId);
+    const failed = pictures.filter((x) => x.status === 'failed').length;
+    if (failed > 0) toast.warning(t('importCreatedSomePictures', { n: failed }));
+    else toast.success(t('importCreated'));
+  }, [orgId, loadPages, openPage, t]);
+
   // PAG-06 — a new DRAFT from a template, in one create (the server validates the
   // template's sections like any others). The typed title wins over the template's name.
   const createFromTemplate = useCallback(async (tpl: PageTemplate) => {
     setBusy(true);
     try {
-      const p = await createPage(orgId, newTitle.trim() || tpl.name, tpl.sections);
+      // ADR 1365 D5 — someone who may not design gets the template's words, plain.
+      const sections = designLocked ? tpl.sections.map((s) => ({ ...s, data: withoutDesign(s.type, s.data) })) : tpl.sections;
+      const p = await createPage(orgId, newTitle.trim() || tpl.name, sections);
       setNewTitle(''); setTemplatesOpen(false); loadPages(orgId); setSelected(p); setSavedPage(p); openPage(p.pageId); toast.success(t('templatesCreated', { name: tpl.name }));
     } catch (e) { toast.error(apiErrMsg(e, t('createFailed'))); } finally { setBusy(false); }
-  }, [orgId, newTitle, loadPages, openPage, t, apiErrMsg]);
+  }, [orgId, newTitle, designLocked, loadPages, openPage, t, apiErrMsg]);
 
   // Clone (ADR 0206) — a new draft page seeded with the source's sections + tags
   // (create is title-only, so copy the content in a follow-up save), then open it.
@@ -658,6 +798,10 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
     }
     setBusy(true); setSaving(true);
     let pageWritten = false;
+    // While this save is in flight the page may be left, or left and opened again. `now` is the
+    // opening its reply belongs to: null when another page is open, and then nothing on screen changes.
+    const opening = openingRef.current;
+    const now = (): typeof opening => (openingRef.current?.orgId === orgId && openingRef.current.pageId === selected.pageId ? openingRef.current : null);
     try {
       // ADR 0592 §1 — ALWAYS pinned on the editor lane. `selected.version` is
       // only ever written by server merges (save/open/transition/schedule/
@@ -693,13 +837,27 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
         if (saved.scheduledUnpublishAt) out.scheduledUnpublishAt = saved.scheduledUnpublishAt; else delete out.scheduledUnpublishAt;
         return out;
       };
-      setSelected((cur) => (cur && hasUnsavedEdits(cur, selected) ? adoptSchedule({ ...cur, sections: remap(cur.sections), version: saved.version, updatedAt: saved.updatedAt }) : saved));
+      const reopened = now();
+      if (reopened && reopened !== opening) {
+        // Opened again meanwhile, perhaps from a read older than this save. Edits made since
+        // are carried over; if they touch what this save changed, the editor keeps its older
+        // version, so its next save is refused and offers both.
+        reopened.savedPage = saved;
+        const { selected: cur, savedPage: base } = latest.current;
+        if (cur?.pageId === selected.pageId && base && base.version < saved.version) {
+          const merged = mergePage(cur, base, saved);
+          if (merged.both.length === 0) { setSelected(merged.value); setSavedPage(saved); }
+        }
+      } else if (reopened) {
+      setSelected((cur) => (cur?.pageId !== selected.pageId ? cur : hasUnsavedEdits(cur, selected) ? adoptSchedule({ ...cur, sections: remap(cur.sections), version: saved.version, updatedAt: saved.updatedAt }) : saved));
       if (savedPage?.scheduledPublishAt && !saved.scheduledPublishAt) toast.warning(t('scheduleCancelledByEdit'), 0);
       if (idMap.size > 0) {
         setSelectedSectionId((id) => (id ? idMap.get(id) ?? id : id));
         setEditingSectionId((id) => (id ? idMap.get(id) ?? id : id));
       }
-      setSavedPage(saved); setSaveConflict(null); loadPages(orgId);
+      setSavedPage((cur) => (cur?.pageId !== selected.pageId ? cur : saved)); setSaveConflict(null);
+      }
+      loadPages(orgId);
       pageWritten = true;
       if (!opts?.silent && savedPage?.scheduledPublishAt && saved.scheduledPublishAt && saved.scheduledPublishVersion !== savedPage.scheduledPublishVersion) {
         toast.info(t('scheduleKeptOnEdit', { at: formatDateTime(saved.scheduledPublishAt) }));
@@ -709,14 +867,23 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
         const sent = seo;
         let stored: PageSeo;
         try {
-          stored = await putSeo(orgId, selected.pageId, sent);
+          stored = await putSeo(orgId, selected.pageId, sent, savedSeo?.etag);
         } catch (e) {
+          if (isStaleSeo(e) && now() === opening) { setSeoConflict(true); return false; }
           // The page content above DID save; say exactly what did not.
           if (pageWritten) { toast.error(t('seoNotSaved', { reason: apiErrMsg(e, t('saveFailed')) })); return false; }
           throw e;
         }
-        setSavedSeo(stored);
-        setSeo((cur) => (cur && JSON.stringify(cur) !== JSON.stringify(sent) ? cur : stored));
+        const shownNow = now();
+        if (shownNow) {
+          shownNow.savedSeo = stored;
+          // What was typed since: compared with what was sent or, after a reopening, with what that one loaded.
+          const base = shownNow === opening ? sent : latest.current.savedSeo;
+          if (base) { // null: its read is still on its way, and will show `stored`
+            setSavedSeo(stored); setSeoConflict(false);
+            setSeo((cur) => (cur ? mergeSeo(cur, base, stored).value : stored));
+          }
+        }
       }
       if (!opts?.silent) toast.success(t('pageSaved'));
       return true;
@@ -724,14 +891,43 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
       // ADR 0836 — only a VERSION conflict opens the reload/overwrite banner. A
       // gate 409 (`details.gate`, e.g. an SEO save on a gated live page) is a
       // refusal: overwriting would hit the same gate, so it is a toast.
-      if (e instanceof CmsApiError && e.code === 'conflict' && typeof e.details?.currentVersion === 'number' && !e.details?.gate) {
+      if (e instanceof CmsApiError && e.code === 'conflict' && typeof e.details?.currentVersion === 'number' && !e.details?.gate && now() === opening) {
+        // Somebody else saved first. Where the two did not touch the same thing both are kept,
+        // and nothing is sent: the person sees the page with the other changes before it saves.
+        const theirs = await getPage(orgId, selected.pageId).catch(() => null);
+        if (now() !== opening) return false;
+        const { selected: cur, savedPage: was } = latest.current;
+        const merged = theirs && was && cur?.pageId === theirs.pageId ? mergePage(cur, was, theirs) : null;
+        if (merged && merged.both.length === 0) {
+          history.current.pageId = null; // Undo must not take the other person's changes out
+          setSelected(merged.value); setSavedPage(theirs); loadPages(orgId);
+          toast.info(t('saveMerged'));
+          return false;
+        }
         setSaveConflict({ currentVersion: e.details.currentVersion });
       } else {
         toast.error(apiErrMsg(e, t('saveFailed')));
       }
       return false;
     } finally { setBusy(false); setSaving(false); }
-  }, [orgId, selected, savedPage, seo, seoDirty, translatorSurface, canAdmin, loadPages, t, apiErrMsg]);
+  }, [orgId, selected, savedPage, seo, savedSeo?.etag, seoDirty, translatorSurface, canAdmin, loadPages, t, apiErrMsg]);
+
+  // ADR 1368 D3 — the page as saved after a suggestion was accepted. What was typed while
+  // that ran is kept; where both changed one thing, the next save asks which to keep.
+  const adoptAccepted = useCallback((next: Page) => {
+    const { selected: cur, savedPage: was } = latest.current;
+    if (cur?.pageId !== next.pageId) return;
+    const merged = mergePage(cur, was, next);
+    if (merged.both.length > 0) return;
+    setSelected(merged.value); setSavedPage(next); loadPages(orgId);
+  }, [orgId, loadPages]);
+
+  // What a person chose: the section open in its editor, else the last place clicked on the
+  // page. `selectedSectionId` alone is not a choice, because a page opens on its first section.
+  const chosenId = editingSectionId ?? pickedPart?.sectionId;
+  const chosenPart = chosenId && selected?.sections.some((x) => x.sectionId === chosenId)
+    ? (pickedPart?.sectionId === chosenId ? pickedPart : { sectionId: chosenId })
+    : null;
 
   // Conflict recovery (ADR 0592 §1): reload THEIR version (discarding local
   // edits, confirmed), or explicitly OVERWRITE with mine — which refetches the
@@ -755,6 +951,27 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
     } catch (e) { toast.error(apiErrMsg(e, t('saveFailed'))); } finally { setBusy(false); }
   }, [orgId, selected, translatorSurface, loadPages, t, apiErrMsg]);
 
+  // The same two choices for the search settings. Both read the newer record; Overwrite puts
+  // only the fields changed here on top of it.
+  const seoConflictResolve = useCallback(async (choice: 'reload' | 'overwrite') => {
+    const opening = openingRef.current;
+    if (!selected || !seo) return;
+    if (!(await confirm(choice === 'reload'
+      ? { title: t('ui:unsavedLeaveTitle'), body: t('ui:unsavedLeaveBody'), danger: true, confirmLabel: t('ui:unsavedLeaveConfirm') }
+      : { title: t('saveConflictOverwriteConfirmTitle'), body: t('seoConflictOverwriteBody'), danger: true, confirmLabel: t('saveConflictOverwrite') }))) return;
+    setBusy(true);
+    try {
+      const fresh = await getSeo(orgId, selected.pageId);
+      let next: PageSeo = fresh ?? { noindex: false };
+      if (choice === 'overwrite') next = await putSeo(orgId, selected.pageId, mergeSeo(seo, savedSeo, next).value, fresh?.etag);
+      if (openingRef.current !== opening) return;
+      history.current.pageId = null; // Undo must not bring back what this replaced
+      const settled = next;
+      setSeo((cur) => (cur && choice === 'overwrite' ? mergeSeo(cur, seo, settled).value : settled)); setSavedSeo(settled); setSeoConflict(false);
+      if (choice === 'overwrite') toast.success(t('pageSaved'));
+    } catch (e) { toast.error(apiErrMsg(e, t('saveFailed'))); } finally { setBusy(false); }
+  }, [orgId, selected, seo, savedSeo, t, apiErrMsg]);
+
   // ADR 0593 D4 (CMSAU-5) — the SUBMITTER's feedback loop. A rejected page read
   // `draft`, indistinguishable from never-submitted, with the reviewer's reason
   // rendered nowhere. `review` is enrichment: absent ⇒ no claim is made.
@@ -765,6 +982,18 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
   const [rejectNote, setRejectNote] = useState<string | null>(null);
   /** F7(4) — where focus returns when the reason step closes. */
   const rejectBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  /** ADR 1356 correction — a 409 `live_moved`: the live page changed after this draft
+   *  was opened. Says so, and on a clear yes keeps the draft over the version the
+   *  refusal named. Returns the kept draft, or null when the person stepped back. */
+  const keepOverLive = useCallback(async (e: unknown, draftId: string): Promise<Page | null> => {
+    const details = e instanceof CmsApiError ? e.details : undefined;
+    if (details?.reason !== 'live_moved' || typeof details.liveVersion !== 'number') return null;
+    if (!(await confirm({ title: t('draftLiveMovedTitle'), body: t('draftLiveMovedBody'), danger: true, confirmLabel: t('draftLiveMovedKeep') }))) return null;
+    const kept = await keepLiveDraft(orgId, draftId, details.liveVersion);
+    setSelected(kept); setSavedPage(kept);
+    return kept;
+  }, [orgId, t]);
 
   const runAction = useCallback(async (action: WorkflowAction, note?: string): Promise<boolean> => {
     if (!selected) return false;
@@ -777,7 +1006,12 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
     // calls; the workflow buttons disable while in flight (no double-submit).
     setBusy(true);
     try {
-      const p = await transition(orgId, selected.pageId, action, note);
+      const p = await transition(orgId, selected.pageId, action, note).catch(async (e: unknown) => {
+        // The author's choice belongs to submit. An approver cannot make it for them.
+        if (action !== 'submit' || !isLiveMoved(e)) throw e;
+        return (await keepOverLive(e, selected.pageId)) ? transition(orgId, selected.pageId, action, note) : null;
+      });
+      if (!p) return false;
       setSelected(p); setSavedPage(p); loadPages(orgId);
       void getPageReview(orgId, p.pageId).then(setReview);
       // A transition can capture a snapshot — refresh an already-open History
@@ -807,14 +1041,14 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
       return true;
     }
     catch (e) {
-      toast.error(apiErrMsg(e, t('actionFailed', { action })));
+      toast.error(action === 'approve' && isLiveMoved(e) ? t('draftLiveMovedReview') : apiErrMsg(e, t('actionFailed', { action })));
       // ADR 0859 D4 — a refused decide (e.g. separation of duties decided elsewhere)
       // re-reads the review, so a control the server refuses does not stay offered.
       if (action === 'approve' || action === 'reject') void getPageReview(orgId, selected.pageId).then(setReview);
       return false;
     }
     finally { setBusy(false); }
-  }, [orgId, selected, savedPage, seoDirty, save, versions, loadPages, loadVersions, apiErrMsg, t]);
+  }, [orgId, selected, savedPage, seoDirty, save, versions, loadPages, loadVersions, keepOverLive, apiErrMsg, t]);
 
   // ADR 0206 B4 — one in-flight pick at a time; the dialog resolves a token or null.
   const pickMedia = useCallback((): Promise<string | null> => {
@@ -995,6 +1229,55 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
   // Workflow transitions replace both `selected` and `savedPage`, so a status
   // change is never "unsaved". UX CONT-6.
   const dirty = hasUnsavedEdits(selected, savedPage) || seoDirty;
+
+  // ADR 1356 (PAG-07) — draft changes beside the live page. "Edit as draft" opens
+  // (or returns) the live page's one draft; visitors keep the live page while it is
+  // edited. "Publish changes" writes the draft into the live page, which stays live;
+  // under the approval gate the draft is submitted instead, and approval publishes it.
+  const liveTitleOfDraft = selected?.draftOf ? (pages ?? []).find((p) => p.pageId === selected.draftOf)?.title ?? '' : '';
+  const editAsDraft = useCallback(async () => {
+    if (!selected || selected.status !== 'published' || selected.draftOf) return;
+    // The address, tags and search settings belong to the live page; its draft has none to
+    // carry them. Compared with the words left out.
+    if (seoDirty || (savedPage && hasUnsavedEdits({ ...selected, title: savedPage.title, sections: savedPage.sections }, savedPage))) { toast.error(t('draftSeoFirst')); return; }
+    setBusy(true);
+    try {
+      const d = await openLiveDraft(orgId, selected.pageId);
+      // Words typed before choosing the draft go into it. A draft somebody already changed
+      // keeps its own, so the person stays here with what they typed.
+      const typed = hasUnsavedEdits(selected, savedPage);
+      if (typed && savedPage && hasUnsavedEdits({ ...savedPage, title: d.title, sections: d.sections }, savedPage)) { loadPages(orgId); toast.error(t('draftHasOtherEdits')); return; }
+      const shown = typed ? { ...d, title: selected.title, sections: selected.sections } : d;
+      if (typed) carriedRef.current = { draft: d, typed: shown };
+      loadPages(orgId); setSelected(shown); setSavedPage(d); openPage(d.pageId);
+    } catch (e) { toast.error(apiErrMsg(e, t('draftOpenFailed'))); }
+    finally { setBusy(false); }
+  }, [orgId, selected, savedPage, seoDirty, loadPages, openPage, t, apiErrMsg]);
+  const publishDraft = useCallback(async () => {
+    if (!selected?.draftOf) return;
+    if (dirty) { toast.error(t('draftSaveFirst')); return; }
+    if (!(await confirm({ title: t('draftPublishConfirmTitle'), body: t('draftPublishConfirmBody', { title: liveTitleOfDraft }), confirmLabel: t('draftPublish') }))) return;
+    setBusy(true);
+    try {
+      const done = await publishLiveDraft(orgId, selected.pageId, selected.version).catch(async (e: unknown) => {
+        if (!isLiveMoved(e)) throw e;
+        const kept = await keepOverLive(e, selected.pageId);
+        return kept ? publishLiveDraft(orgId, kept.pageId, kept.version) : null;
+      });
+      if (!done) return;
+      const { draftKept, ...live } = done;
+      loadPages(orgId); setSelected(live); setSavedPage(live); openPage(live.pageId);
+      // It asks for something, so it stays until dismissed.
+      if (draftKept) toast.warning(t('draftPublishedKept'), 0);
+      else toast.success(t('draftPublished'));
+    } catch (e) {
+      const reason = e instanceof CmsApiError ? e.details?.reason : undefined;
+      if (e instanceof CmsApiError && e.code === 'conflict' && e.details?.gate) toast.error(t('draftPublishGated'));
+      else if (reason === 'live_page_gone') toast.error(t('draftLiveGone'));
+      else if (e instanceof CmsApiError && e.code === 'conflict') toast.error(t('restoreConflict'));
+      else toast.error(apiErrMsg(e, t('draftPublishFailed')));
+    } finally { setBusy(false); }
+  }, [orgId, selected, dirty, liveTitleOfDraft, loadPages, openPage, keepOverLive, t, apiErrMsg]);
   useUnsavedChangesWarning(dirty);
   // ADR 0592 §6 (CMSLU-2) — the IN-APP half of the dirty guard: the exits THIS
   // page renders ("Back to pages", the org picker) confirm before discarding.
@@ -1034,21 +1317,28 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
     // An unanswered offer is older work: new edits do not overwrite it.
     if (recovery) return undefined;
     const handle = setTimeout(() => {
-      keepUnsavedCopy(orgId, selected.pageId, { baseVersion: savedPage.version, content: editableContent(selected), seo: seoDirty ? seo : null }, Date.now());
+      keepUnsavedCopy(orgId, selected.pageId, { baseVersion: savedPage.version, content: editableContent(selected), seo: seoDirty ? seo : null, seoBase: seoDirty ? savedSeo : null }, Date.now());
     }, UNSAVED_COPY_MS);
     return () => clearTimeout(handle);
-  }, [dirty, selected, savedPage, seo, seoDirty, orgId, translatorSurface, recovery]);
+  }, [dirty, selected, savedPage, seo, savedSeo, seoDirty, orgId, translatorSurface, recovery]);
   const restoreRecovery = useCallback(() => {
     if (!recovery) return;
     setSelected((cur) => {
       if (!cur) return cur;
       const next: Page = { ...cur, ...recovery.content };
-      for (const k of ['tags', 'kind', 'category', 'authorId'] as const) if (!(k in recovery.content)) delete next[k];
+      for (const k of ['tags', 'kind', 'category', 'authorId', 'siteNav'] as const) if (!(k in recovery.content)) delete next[k];
       return next;
     });
-    if (recovery.seo) setSeo(recovery.seo);
+    // Only the search fields this person changed: the record may have been saved since.
+    const kept = recovery.seo;
+    if (kept) setSeo((cur) => (cur ? mergeSeo(kept, recovery.seoBase ?? null, cur).value : cur));
     setRecovery(null);
   }, [recovery]);
+  /** The kept search changes touch a field that was saved since they were made. */
+  const recoverySeoOlder = !!recovery?.seo && savedSeo !== null && recovery.seoBase?.etag !== savedSeo.etag
+    && mergeSeo(recovery.seo, recovery.seoBase ?? null, savedSeo).both.length > 0;
+  /** The kept search changes can be put back only once the current record was read. */
+  const recoveryWaits = !!recovery?.seo && savedSeo === null;
   const discardRecovery = useCallback(() => {
     if (selectedPageId) dropUnsavedCopy(orgId, selectedPageId);
     setRecovery(null);
@@ -1060,6 +1350,23 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
     if (ok && dirty && selectedPageId) { hadUnsaved.current = false; dropUnsavedCopy(orgId, selectedPageId); }
     return ok;
   }, [confirmDiscardAsk, dirty, orgId, selectedPageId]);
+  const leaveTo = (to: string): void => { void confirmDiscard().then((ok) => { if (ok) navigate(to); }); };
+  // The parts of the site beside its pages: buttons in the header, and rows in the ⌘K search.
+  const places = [
+    ...(domainsAccess.enabled && canAdmin !== false ? [{ to: '/domains#site-styles', label: t('siteStylesLink') }] : []),
+    ...(componentsAccess.enabled && !translatorSurface && orgId ? [{ to: componentsPath(orgId), label: t('componentsTitle') }] : []),
+    ...(releasesAccess.enabled && !translatorSurface && !isSystemScope && orgId ? [{ to: releasesPath(orgId), label: t('releasesTitle') }] : []),
+  ];
+  const leaveRef = useRef(leaveTo);
+  leaveRef.current = leaveTo;
+  const placesKey = JSON.stringify(places);
+  useEffect(() => registerCommandSource('cms', () => [
+    ...(JSON.parse(placesKey) as typeof places).map((p) => ({ id: `cms-${p.to}`, label: p.label, hint: t('headerTitle'), group: t('headerTitle'), icon: FileTextIcon, run: () => leaveRef.current(p.to) })),
+    ...(pages ?? []).filter((p) => !p.draftOf).map((p) => ({
+      id: `cms-page-${p.pageId}`, label: p.title, hint: `/${p.slug}`, group: t('cmdkPagesGroup'), icon: FileTextIcon, onSearch: true as const,
+      run: () => leaveRef.current(pagePath(p.pageId)),
+    })),
+  ]), [pages, placesKey, pagePath, t]);
 
   // ── Page workspace: section selection and structure ──
   // Keep a valid selection: the first section when the page opens, the
@@ -1072,11 +1379,26 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
     setSelectedSectionId(selected.sections[0]?.sectionId ?? null);
   }, [selected, selectedSectionId, editingSectionId]);
 
+  const sectionIdsKey = (selected?.sections ?? []).map((s) => s.sectionId).join('\n');
   /** A section's element inside the preview frame (attribute comparison, no
    *  selector escaping). */
   const sectionNode = useCallback((sectionId: string): HTMLElement | null => (
-    Array.from(frameDoc?.querySelectorAll<HTMLElement>('[data-section-id]') ?? []).find((n) => n.getAttribute('data-section-id') === sectionId) ?? null
+    frameDoc ? sectionInFrame(frameDoc, sectionId) : null
   ), [frameDoc]);
+  // ADR 1368 D2 — the text last chosen on the page, for the assistant beside it.
+  useEffect(() => {
+    if (!frameDoc || !assistantOpen) return undefined;
+    const onPick = (e: Event): void => {
+      const at = e.target as Element | null;
+      const sectionId = sectionIdAt(at, sectionIdsKey.split('\n'));
+      if (!sectionId) return;
+      setSelectedSectionId(sectionId);
+      setPickedPart({ sectionId, path: at?.closest('[data-cms-field]')?.getAttribute('data-cms-field') ?? undefined });
+    };
+    frameDoc.addEventListener('focusin', onPick);
+    frameDoc.addEventListener('click', onPick);
+    return () => { frameDoc.removeEventListener('focusin', onPick); frameDoc.removeEventListener('click', onPick); };
+  }, [frameDoc, assistantOpen, sectionIdsKey]);
   /** Open a section for editing in place, on the Edit tab. */
   const selectSection = useCallback((sectionId: string) => {
     setSelectedSectionId(sectionId); setEditingSectionId(sectionId); setWorkspaceMode('edit');
@@ -1144,14 +1466,16 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
     if (editingSectionId === sectionId) setEditingSectionId(null);
   }, [selected, editingSectionId, t]);
   /** Insert a new section at `index` and open it for editing. */
-  const insertSection = useCallback((index: number, section: Section) => {
+  const insertSection = useCallback((index: number, picked: Section) => {
+    // ADR 1365 D5 — a new section starts plain where design is locked.
+    const section = designLocked && !picked.ref ? { ...picked, data: withoutDesign(picked.type, picked.data) } : picked;
     setSelected((p) => {
       if (!p) return p;
       const at = Math.max(0, Math.min(index, p.sections.length));
       return { ...p, sections: [...p.sections.slice(0, at), section, ...p.sections.slice(at)] };
     });
     setSelectedSectionId(section.sectionId); setEditingSectionId(section.sectionId); setWorkspaceMode('edit');
-  }, []);
+  }, [designLocked]);
 
   // Compare and take (ADR 0828 phase 3): copy one section from a past version,
   // or a seeded update, into the draft. The draft autosaves as usual, and Undo
@@ -1205,7 +1529,7 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
     setSelected((cur) => {
       if (!cur) return cur;
       const next: Page = { ...cur, ...snap.content };
-      for (const k of ['tags', 'kind', 'category', 'authorId'] as const) if (!(k in snap.content)) delete next[k];
+      for (const k of ['tags', 'kind', 'category', 'authorId', 'siteNav'] as const) if (!(k in snap.content)) delete next[k];
       return next;
     });
     if (snap.seo) setSeo(snap.seo);
@@ -1235,7 +1559,7 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
       const k = e.key.toLowerCase();
       if (k !== 'z' && k !== 'y') return;
       const el = e.target as HTMLElement | null;
-      if (el && (el.closest('input, textarea, select, [contenteditable="true"]'))) return;
+      if (el && (el.closest('input, textarea, select, [contenteditable]'))) return;
       e.preventDefault();
       if (k === 'y' || e.shiftKey) redo(); else undo();
     };
@@ -1255,21 +1579,19 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
   // ADR 0836 D3 — not on a SCHEDULED draft unless the caller is known to be an
   // admin: a non-admin save cancels the schedule, and that must be a decision
   // (the confirm in `save`), never a keystroke pause.
-  // CMS-HERO-AUTOSAVE-1: a newly inserted Hero is intentionally unfinished.
-  // Keep it dirty/local until its required heading is ready; explicit Save and
-  // every server validation/CAS rule remain authoritative. Shared refs have no
-  // local heading because their content belongs to the referenced section.
-  const incompleteHero = selected?.sections.some((section) => !section.ref && section.type === 'hero'
-    && (typeof section.data.heading !== 'string' || !section.data.heading.trim())) ?? false;
+  // CMS-HERO-AUTOSAVE-1: a newly inserted section is unfinished, and the server refuses a
+  // page that holds one. The page stays local until it is ready; explicit Save and every
+  // server rule remain authoritative.
+  const unfinished = selected?.sections.find(isUnfinished);
   const autosaveDraft = selected?.status === 'draft' && !translatorSurface && !(selected.scheduledPublishAt && canAdmin !== true);
   useEffect(() => {
-    if (!dirty || !autosaveDraft || incompleteHero || busy || saveConflict || autosaveFailedOn.current === selected) return;
+    if (!dirty || !autosaveDraft || unfinished || busy || saveConflict || seoConflict || autosaveFailedOn.current === selected) return;
     const attempt = selected;
     const handle = setTimeout(() => {
       void save({ silent: true }).then((ok) => { autosaveFailedOn.current = ok ? null : attempt; });
     }, AUTOSAVE_MS);
     return () => clearTimeout(handle);
-  }, [dirty, autosaveDraft, incompleteHero, busy, saveConflict, save, selected, seo]);
+  }, [dirty, autosaveDraft, unfinished, busy, saveConflict, seoConflict, save, selected, seo]);
   // ADR 0836 D6 — what a non-admin may not change (the server's live tier): a
   // live or scheduled page's search fields, and a shared section a live or
   // scheduled page renders. Shown read-only with the reason, not offered and 403'd.
@@ -1279,15 +1601,55 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
     ? 'saving'
     : dirty ? (selected?.status === 'published' ? 'unsavedLive' : 'unsaved') : 'saved';
 
+  // ADR 1365 — read where they can be placed, or where this page already has one.
+  const components = useComponentsOf(orgId, componentsAccess.enabled || (selected?.sections.some((s) => s.type === 'component') ?? false) || sharedSections.some((s) => s.type === 'component'));
   // Preview honesty (ADR 0204 C4): resolve shared-section refs the way delivery
   // does, so a ref block never previews blank. Shared by the Outline + Public views.
   // CMS2-B5 — the three-case rule (resolved / genuinely gone / READ FAILED)
   // lives in `resolveSharedRefs`, where it can be tested. Inline in this memo it
   // could not be, and the missing third case shipped.
   const resolvedSections = useMemo<Section[]>(
-    () => resolveSharedRefs(selected?.sections ?? [], sharedSections, sharedFailed),
-    [selected, sharedSections, sharedFailed],
+    () => resolveSharedRefs(selected?.sections ?? [], sharedSections, sharedFailed, components.designs),
+    [selected, sharedSections, sharedFailed, components.designs],
   );
+  // ADR-1317 D6 (PAG-16) — comments on the page and on its sections, on the ONE comments
+  // feature (`cms_page`). The controls are absent while `comments` is off, on the
+  // translator surface (a locale grant is not comment access) and on the front page,
+  // which belongs to no organization.
+  const commentsAccess = useFeatureAccess('comments');
+  const commentsOn = commentsAccess.enabled && !translatorSurface && !isSystemScope;
+  const pageComments = usePageComments(orgId, selected?.pageId ?? '', commentsOn);
+  const [commentsAt, setCommentsAt] = useState<string | null>(null);
+  const commentSections = useMemo<CommentableSection[]>(() => {
+    const saved = new Set((savedPage?.sections ?? []).map((s) => s.sectionId));
+    return resolvedSections.map((s, i) => ({
+      sectionId: s.sectionId,
+      name: `${String(i + 1).padStart(2, '0')} · ${sectionLabel(s) || t(`sectionType_${s.type}`, { defaultValue: s.type })}`,
+      saved: saved.has(s.sectionId),
+    }));
+  }, [resolvedSections, savedPage, t]);
+  /** Focus goes back to the section's own button: it lives in the preview frame, which
+   *  the dialog's focus restore cannot reach. The page button is restored by the dialog. */
+  const closeComments = useCallback(() => {
+    const id = commentsAt;
+    setCommentsAt(null);
+    if (id && id !== 'all') setTimeout(() => sectionNode(id)?.querySelector<HTMLElement>('[data-comments-for]')?.focus(), 0);
+  }, [commentsAt, sectionNode]);
+  // ADR 1351 (PAG-10) — dynamic text: what the page's tokens use, token-shaped
+  // text that would show as written, and the values the public preview tries out.
+  const dynamicScan = useMemo(
+    () => scanDynamicText({ title: selected?.title ?? '', sections: resolvedSections.map((s) => s.data) }),
+    [selected?.title, resolvedSections],
+  );
+  const [previewTry, setPreviewTry] = useState<Partial<Record<DynamicParam, string>>>({});
+  const previewDynamic = useMemo<DynamicValues>(() => {
+    const out: DynamicValues = {};
+    for (const [k, v] of Object.entries(previewTry) as Array<[DynamicParam, string]>) {
+      const safe = safeDynamicValue(v);
+      if (safe) out[k] = safe;
+    }
+    return out;
+  }, [previewTry]);
   // ADR 1100 D3 — the accessibility panel names the section (and, when a section
   // has several pictures, which one) each issue is in, and says when it is shared.
   const describeA11yRef = useCallback((nodeRef: string): string | undefined => {
@@ -1336,9 +1698,120 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
     [resolvedSections, effectivePreviewLocale, baseLocale, withheldLocales],
   );
 
+  // ADR 1364 D3 — a text typed on the page: one undo step, in the language shown.
+  const commitField = useCallback<CommitField>((sectionId, path, value, expected) => {
+    const drawn = previewResolved.sections.find((x) => x.sectionId === sectionId);
+    const next = drawn && getField(drawn.data, path) === expected ? setField(drawn.data, path, value) : null;
+    if (!drawn || !next) { toast.error(t('inlineChanged')); return false; }
+    // A translation holds whole top-level fields, so a list item brings its list.
+    const top = path.split('/')[0]!;
+    history.current.lastAt = 0;
+    setSelected((p) => (p ? { ...p, sections: p.sections.map((x) => {
+      if (x.sectionId !== sectionId) return x;
+      if (effectivePreviewLocale === baseLocale) return withoutStaleMarks(x, { ...x, data: setField(x.data, path, value) ?? x.data });
+      const { [top]: _was, ...overlay } = x.localizations?.[effectivePreviewLocale] ?? {};
+      return withoutStaleMarks(x, { ...x, localizations: { ...x.localizations, [effectivePreviewLocale]: next[top] === undefined ? overlay : { ...overlay, [top]: next[top] } } });
+    }) } : p));
+    setSelectedSectionId(sectionId);
+    history.current.lastAt = 0;
+    return true;
+  }, [previewResolved, effectivePreviewLocale, baseLocale, t]);
+  // ADR 1364 D4 — a picture replaced on the page goes through the media library, like one
+  // chosen in the form: its scan, its quota and the alt text kept there (ADR 1100 D2).
+  // The author may have typed since the picker opened, so the page is read again.
+  const pageNow = useRef(previewResolved);
+  pageNow.current = previewResolved;
+  const replaceImage = useCallback<PickImage>((sectionId, path, file) => {
+    const drawn = (): Record<string, unknown> | undefined => pageNow.current.sections.find((x) => x.sectionId === sectionId)?.data;
+    const before = getField(drawn(), path);
+    const picked = file
+      ? uploadAsset(orgId, file).then((uploaded) => withSizes(orgId, uploaded, file)).then((asset) => { upsertPickedAsset(asset); return asset.serveToken ?? null; })
+      : pickMedia();
+    picked.then((token) => {
+      const data = drawn();
+      if (!token || !data || token === before) return;
+      const placed = getField(data, path) === before ? setField(data, path, token) : null;
+      if (!placed) { toast.error(t('inlineChanged')); return; }
+      const next = fillAltFromLibrary(data, placed, libraryAlt);
+      const inside = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
+      setSelected((p) => (p ? { ...p, sections: p.sections.map((x) => (x.sectionId === sectionId ? withoutStaleMarks(x, { ...x, data: next }) : x)) } : p));
+      setSelectedSectionId(sectionId);
+      history.current.lastAt = 0;
+      const alt = (inside ? getField(next, inside) as Record<string, unknown> : next).alt;
+      if (typeof alt === 'string' && alt.trim()) announce(t('inlineImageDone'));
+      else toast.info(t('inlineImageNeedsAlt'));
+    }).catch((e: unknown) => toast.error(e instanceof Error ? e.message : t('inlineImageFailed')));
+  }, [orgId, pickMedia, upsertPickedAsset, libraryAlt, t]);
+  // The base text is not a translator's to change, and a withheld translation is not
+  // what the page shows: both keep the form.
+  const typeOnPage = inlineAccess.enabled && !previewingWithheld && !(translatorSurface && effectivePreviewLocale === baseLocale);
+  const sharedIds = useMemo(() => new Set((selected?.sections ?? []).filter((x) => x.ref).map((x) => x.sectionId)), [selected]);
+
+  // ADR 1364 D6 — with every size on the screen, the form of one section needs a whole
+  // width, so opening it shows that size alone until it is closed.
+  const allSizes = previewDevice === 'all' && roomForAll && !(workspaceMode === 'edit' && editingSectionId);
+  const oneDevice: SizeDevice = previewDevice === 'all' ? (roomForAll ? sizeDevice : 'desktop') : previewDevice;
+  const pageFrame = (device: SizeDevice, takesEdits: boolean): JSX.Element | null => (!selected ? null : (
+    <SitePreview
+      active={workspaceMode === 'preview' && !translatorSurface && !Object.values(previewTry).some((v) => v.trim() !== '')}
+      orgId={orgId}
+      pageId={selected.pageId}
+      title={selected.title}
+      sections={selected.sections}
+      locale={effectivePreviewLocale}
+      // ADR 1364 D7 — with every size on the screen, only the chosen one takes edits.
+      edit={typeOnPage && takesEdits ? {
+        sections: previewResolved.sections, formOnly: sharedIds, nameOf: (s) => sectionLabel(s) || t(`sectionType_${s.type}`, { defaultValue: s.type }), onField: commitField, onDocument: setFrameDoc,
+        ...(effectivePreviewLocale === baseLocale ? { onImage: replaceImage } : {}),
+      } : undefined}
+    >
+      <PublicPreviewFrame title={allSizes ? `${t('previewModePublic')} — ${t(SIZES.find((x) => x.device === device)!.label)}` : t('previewModePublic')} onDocument={takesEdits ? setFrameDoc : undefined}>
+        {workspaceMode !== 'edit' ? (
+          <RenderSections sections={previewResolved.sections} mode="public" dynamicValues={previewDynamic} />
+        ) : takesEdits ? (
+          <CmsCanvas
+            sections={previewResolved.sections}
+            editingId={editingSectionId}
+            selectedId={selectedSectionId}
+            structure={!translatorSurface && !structureLocked}
+            formOnly={sharedIds}
+            renderEditor={renderSectionEditor}
+            openComments={pageComments.openBySection}
+            handlers={{
+              ...(commentsOn ? { onComments: setCommentsAt } : {}),
+              onEdit: selectSection,
+              onCloseEditor: closeEditor,
+              onMove: moveSection,
+              onReorder: reorderSection,
+              onDuplicate: duplicateSection,
+              onRemove: (id) => void removeSection(id),
+              onInsertAt: setInsertAt,
+              onField: typeOnPage ? commitField : undefined,
+              onImage: typeOnPage && !translatorSurface && effectivePreviewLocale === baseLocale ? replaceImage : undefined,
+            }}
+          />
+        ) : <FollowingPage sections={previewResolved.sections} />}
+      </PublicPreviewFrame>
+    </SitePreview>
+  ));
+
+  // ADR 1366 — a page held by a release goes live with it, so its own launch buttons step aside.
+  const livePageId = selected ? selected.draftOf ?? selected.pageId : undefined;
+  const pageRelease = usePageRelease(orgId, livePageId, releasesAccess.enabled && !translatorSurface && !isSystemScope);
+  const canJoinRelease = releasesAccess.enabled && !translatorSurface && !isSystemScope && !pageRelease.held && (selected?.status === 'draft' || selected?.status === 'published');
+  const heldAction = (a: string): boolean => pageRelease.held !== null && ['publish', 'submit', 'unpublish'].includes(a);
+
+  // ADR 1368 D1 — with the assistant beside the page there is no reason to leave it.
+  const assistantHere = assistantAccess.enabled && !assistantAccess.locked && !translatorSurface && !isSystemScope && !!selected && selected.status !== 'archived';
+
   // The header's "More" menu: occasional actions.
   const headerMoreItems = !selected ? [] : [
-    ...(!translatorSurface && (selected.status === 'draft' || selected.status === 'in_review') ? [{
+    ...(canJoinRelease ? [{
+      id: 'release',
+      label: <><PackageIcon size={13} /> {t('releaseAddMenu')}</>,
+      onSelect: () => { if (dirty) toast.error(t('draftSaveFirst')); else setReleaseDialog(true); },
+    }] : []),
+    ...(!translatorSurface && !assistantHere && selected.status === 'draft' ? [{ // its edit tool takes drafts only
       id: 'assistant',
       label: <><SparklesIcon size={13} /> {t('askContentEditor')}</>,
       onSelect: () => { stageComposerDraft(t('askContentEditorSeed', { title: selected.title })); void navigate(`/?agent=${encodeURIComponent(CMS_CONTENT_EDITOR_AGENT)}`); },
@@ -1381,6 +1854,16 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
           <span className="u-label-sm">{t('canvasEscHint')}</span>
           <Button variant="primary" size="sm" onClick={closeEditor}>{t('canvasDone')}</Button>
         </div>
+        {translatorSurface ? null : (
+          <AgentEditsNote
+            orgId={orgId}
+            pageId={selected.pageId}
+            section={sec}
+            sections={selected.sections}
+            onUndo={(sections) => setSelected((p) => (p ? { ...p, sections } : p))}
+          />
+        )}
+                                <DesignLock.Provider value={designLocked}><Components.Provider value={components}>
                                 <SectionsEditor
                                   key={sectionId}
                                   sections={[sec]}
@@ -1435,13 +1918,14 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
                                     }
                                   }}
                                 />
+                                </Components.Provider></DesignLock.Provider>
         {!translatorSurface && !sec.ref ? (
                                   <SectionAiBar
                                     key={`ai-${sectionId}`}
                                     orgId={orgId}
                                     section={sec}
                                     errorMessage={(e) => apiErrMsg(e, t('aiFailed'))}
-                                    onApply={(data) => setSelected((p) => (p ? { ...p, sections: p.sections.map((x) => (x.sectionId === sectionId ? { ...x, data } : x)) } : p))}
+                                    onApply={(data) => setSelected((p) => (p ? { ...p, sections: p.sections.map((x) => (x.sectionId === sectionId ? withoutStaleMarks(x, { ...x, data }) : x)) } : p))}
                                   />
                                 ) : null}
       </div>
@@ -1493,8 +1977,9 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
   ) : undefined;
 
   return (
+    <PreviewDeviceContext.Provider value={oneDevice}>
     <div data-walkthrough="cms.page">
-      <PageHeader eyebrow={t('headerEyebrow')} title={translatorSurface ? t('translatorHeaderTitle') : t('headerTitle')} lede={translatorSurface ? t('translatorHeaderLede') : t('headerLede')} actions={orgPicker} />
+      <PageHeader eyebrow={t('headerEyebrow')} title={translatorSurface ? t('translatorHeaderTitle') : t('headerTitle')} lede={translatorSurface ? t('translatorHeaderLede') : t('headerLede')} actions={<>{places.map((p) => <Button key={p.to} variant="secondary" onClick={() => leaveTo(p.to)}>{p.label}</Button>)}{orgPicker}</>} />
       {error ? <Notice variant="error">{error}</Notice> : null}
 
       {/* A failed ORGANIZATION read is disclosed even when the page still WORKS.
@@ -1569,6 +2054,7 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
           <summary className="u-label-sm">{t('orgSettingsHeading')}{settings && settings.supportedLocales.length > 0 ? ` · ${t('orgSettingsLocaleCount', { count: settings.supportedLocales.length })}` : ''}{sharedSections.length > 0 ? ` · ${t('sharedHeading', { count: sharedSections.length })}` : ''}</summary>
           <div className="u-mt-2 u-grid u-gap-3">
             <CmsLanguageSettings key={orgId} orgId={orgId} onChange={setSettings} />
+            <DesignPolicySettings state={designPolicy} />
             {/* CMS2-B5 — the fourth consequence of the one swallowed read: with
                 `sharedSections` at `[]` this whole section simply vanished, so
                 the org config screen quietly asserted there are no shared
@@ -1597,6 +2083,20 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
         {!selected ? (
           /* ── Collection landing: list / grid + per-item "…" menu (§4.5 rule 11) ── */
           <>
+            {translatorSurface ? null : (
+            <div className="action-bar u-mb-3">
+              <input value={newTitle} onChange={(e) => setNewTitle(e.target.value)} placeholder={t('newPageTitlePlaceholder')} aria-label={t('newPageTitlePlaceholder')} className="u-w-auto" onKeyDown={(e) => { if (e.key === 'Enter') void create(); }} />
+              <Button variant="primary" size="sm" disabled={busy || !newTitle.trim()} onClick={() => void create()}><PlusIcon size={14} /> {t('newPageAction')}</Button>
+              <Button variant="secondary" size="sm" disabled={busy} onClick={() => setTemplatesOpen(true)}>{t('templatesOpen')}</Button>
+              <Button variant="secondary" size="sm" disabled={busy || !orgId} onClick={() => setImportOpen(true)}>{t('importOpen')}</Button>
+              {/* ADR 1369 D4 — each opens that workflow's own start form. All three end in a release. */}
+              {releasesAccess.enabled && !isSystemScope ? (
+                <Menu label={t('manyPagesMenu')} triggerClassName="secondary btn-sm" triggerContent={t('manyPagesMenu')} portal items={MANY_PAGE_CHAINS.map(([id, key]) => ({
+                  id, label: t(key), onSelect: () => navigate(`/builder?template=${encodeURIComponent(id)}&orgId=${encodeURIComponent(orgId)}`),
+                }))} />
+              ) : null}
+            </div>
+            )}
             <div className="u-flex u-gap-2 u-items-center u-wrap u-mb-3">
               <SearchIcon size={14} aria-hidden />
               <input value={q} onChange={(e) => setQ(e.target.value)} placeholder={t('filterSearchPlaceholder')} aria-label={t('filterSearchPlaceholder')} className="ui-input filterbar-search" />
@@ -1652,13 +2152,6 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
                 ))}
               </div>
             )}
-            {translatorSurface ? null : (
-            <div className="action-bar u-mt-3">
-              <input value={newTitle} onChange={(e) => setNewTitle(e.target.value)} placeholder={t('newPageTitlePlaceholder')} aria-label={t('newPageTitlePlaceholder')} className="u-w-auto" onKeyDown={(e) => { if (e.key === 'Enter') void create(); }} />
-              <Button variant="primary" size="sm" disabled={busy || !newTitle.trim()} onClick={() => void create()}><PlusIcon size={14} /> {t('newPageAction')}</Button>
-              <Button variant="secondary" size="sm" disabled={busy} onClick={() => setTemplatesOpen(true)}>{t('templatesOpen')}</Button>
-            </div>
-            )}
           </>
         ) : (
           /* ── Detail / edit ── */
@@ -1668,7 +2161,15 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
               <strong className="u-fs-16 u-m-0">{selected.title}</strong>
               <span className={statusChipClass(selected.status)}>{t(`status_${selected.status}`)}</span>
               <span className="u-label-sm">/{selected.slug} · v{selected.version}</span>
+              {selected.status === 'published' && selected.publishedVersion !== undefined && selected.publishedVersion !== selected.version
+                ? <span className="u-label-sm" data-testid="cms-live-version">{t('headerLiveIs', { n: selected.publishedVersion })}</span>
+                : null}
               <span className="u-flex-1" />
+              {translatorSurface ? null : (
+                <Button variant="quiet" className="u-w-auto" aria-expanded={historyOpen} onClick={openHistory}>
+                  <ClockIcon size={13} /> {t('versionsOpen')}
+                </Button>
+              )}
               {/* Workflow actions live in the header so publish/unpublish are
                   reachable from any view (Public / Outline / Editor), not only
                   the Editor form. Authority is enforced server-side. */}
@@ -1677,11 +2178,14 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
                   governed draft-patch + submit verbs apply; publishing stays human.
                   Seed the ONE chat with the page context, then deep-link the agent. */}
               <span className="u-label-sm cms-save-state" role="status" data-state={saveState}>{t(`saveState_${saveState}`)}</span>
-              {dirty && autosaveDraft && incompleteHero ? <span className="u-label-sm" role="status">{t('autosaveHeroHeadingNeeded')}</span> : null}
+              {dirty && autosaveDraft && unfinished ? <span className="u-label-sm" role="status">{t('autosaveSectionUnfinished', { section: sectionLabel(unfinished) || t(`sectionType_${unfinished.type}`, { defaultValue: unfinished.type }) })}</span> : null}
               {dirty || saveConflict ? (
                 // A draft saves itself, so Save is secondary there; on a live page
                 // it is the action that matters.
                 <Button variant={selected.status === 'published' ? 'primary' : 'secondary'} size="sm" disabled={busy} onClick={() => void save()}><SaveIcon /> {t('saveAction')}</Button>
+              ) : null}
+              {assistantHere ? (
+                <Button variant="secondary" size="sm" ref={assistantBtnRef} aria-expanded={assistantOpen} onClick={() => setAssistantOpen((v) => !v)}><SparklesIcon size={14} /> {t('assistantOpen')}</Button>
               ) : null}
               {/* The assistant links and the accessibility check are occasional:
                   one "More" menu instead of three more equal-weight buttons. */}
@@ -1695,10 +2199,20 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
                   portal
                 />
               ) : null}
+              {/* ADR 1356 — a live page is changed through its draft; a draft of a live
+                  page is published INTO it, never at its own address. */}
+              {!translatorSurface && selected.status === 'published' && !selected.draftOf ? (
+                <Button variant="secondary" size="sm" disabled={busy} onClick={() => void editAsDraft()}>{t('draftEditAsDraft')}</Button>
+              ) : null}
+              {!translatorSurface && selected.draftOf && selected.status === 'draft' && !pageRelease.held ? (
+                <Button variant="primary" size="sm" disabled={busy} aria-busy={busy} onClick={() => void publishDraft()}>{t('draftPublish')}</Button>
+              ) : null}
               {!translatorSurface ? orderedActions(selected.status)
                 // ADR 0859 D4 — never offer the submitter an Approve the server refuses;
                 // the pending notice below says who has to decide instead.
                 .filter((a) => !(a === 'approve' && (!reviewLoaded || (review?.status === 'pending' && review.awaitingAnotherApprover))))
+                .filter((a) => !(a === 'publish' && selected.draftOf))
+                .filter((a) => !heldAction(a))
                 .map((a) => (
                 <Button
                   key={a}
@@ -1720,6 +2234,21 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
             </div>
             {settingsFailed ? (
               <Notice variant="warning" announce={t('langSettingsUnknown')}>{t('langSettingsUnknown')}</Notice>
+            ) : null}
+            {pageRelease.held && livePageId ? <PageReleaseNotice orgId={orgId} pageId={livePageId} release={pageRelease.held} onChanged={pageRelease.reload} /> : null}
+            {selected.draftOf ? (
+              <Notice
+                variant="info"
+                title={t('draftOfTitle')}
+                actions={(
+                  <>
+                    <Button variant="quiet" size="sm" onClick={() => openPage(selected.draftOf!)}>{t('draftOpenLive')}</Button>
+                    <Button variant="quiet" size="sm" disabled={busy} onClick={() => void remove(selected)}>{t('draftDiscard')}</Button>
+                  </>
+                )}
+              >
+                {liveTitleOfDraft ? t('draftOfBody', { title: liveTitleOfDraft }) : t('draftOfBodyUntitled')}
+              </Notice>
             ) : null}
             {/* ADR 0593 D4 (CMSAU-5 / CMSA-9) — a rejection collects a REASON.
                 This lane sent no body at all, so a reason typed anywhere here
@@ -1821,8 +2350,9 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
                       <strong>{t('unsavedCopyTitle')}</strong>
                       <span>{t('unsavedCopyBody', { at: formatDateTime(new Date(recovery.at).toISOString()) })}</span>
                       {recovery.baseVersion !== selected.version ? <span>{t('unsavedCopyOlder', { then: recovery.baseVersion, now: selected.version })}</span> : null}
+                      {recoverySeoOlder ? <span>{t('unsavedCopySeoOlder')}</span> : null}
                       <div className="u-flex u-gap-2 u-items-center">
-                        <Button variant="secondary" size="sm" disabled={busy} onClick={restoreRecovery}>{t('unsavedCopyRestore')}</Button>
+                        <Button variant="secondary" size="sm" disabled={busy || recoveryWaits} onClick={restoreRecovery}>{t('unsavedCopyRestore')}</Button>
                         <Button variant="secondary" size="sm" disabled={busy} onClick={discardRecovery}>{t('unsavedCopyDiscard')}</Button>
                       </div>
                     </div>
@@ -1840,6 +2370,20 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
                     </div>
                   </Notice>
                 ) : null}
+                {seoConflict ? (
+                  <Notice variant="warning" announce={t('seoConflictTitle')}>
+                    <div className="u-grid u-gap-1" data-testid="seo-conflict">
+                      <strong>{t('seoConflictTitle')}</strong>
+                      <span>{t('seoConflictBody')}</span>
+                      <div className="u-flex u-gap-2 u-items-center">
+                        <Button variant="secondary" size="sm" disabled={busy} onClick={() => void seoConflictResolve('reload')}>{t('saveConflictReload')}</Button>
+                        <Button variant="secondary" size="sm" disabled={busy} onClick={() => void seoConflictResolve('overwrite')}>{t('saveConflictOverwrite')}</Button>
+                      </div>
+                    </div>
+                  </Notice>
+                ) : null}
+            <div className={assistantHere && assistantOpen ? 'cms-beside' : undefined}>
+            <div className="u-minw-0 u-grid u-gap-4">
             <div className="cms-mode-bar">
               <Tabs
                 items={translatorSurface
@@ -1864,11 +2408,20 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
                   portal
                 />
               ) : null}
-              {workspaceMode === 'edit' ? (
+              {workspaceMode === 'edit' || (workspaceMode === 'preview' && typeOnPage) ? (
                 <span className="u-flex u-gap-1">
                   <IconButton label={t('undoAction')} icon={<UndoIcon size={16} />} className="btn-ghost btn-sm" disabled={!canUndo} onClick={undo} />
                   <IconButton label={t('redoAction')} icon={<RedoIcon size={16} />} className="btn-ghost btn-sm" disabled={!canRedo} onClick={redo} />
                 </span>
+              ) : null}
+              {commentsOn ? (
+                <Button
+                  variant="quiet" size="sm"
+                  aria-label={pageComments.openTotal === null ? t('comments:pageComments') : t('comments:pageCommentsOpenAria', { open: pageComments.openTotal })}
+                  onClick={() => setCommentsAt('all')}
+                >
+                  <MessageSquareIcon size={14} /> {t('comments:pageComments')}{pageComments.openTotal ? ` ${pageComments.openTotal}` : ''}
+                </Button>
               ) : null}
               <span className="u-flex-1" />
               {outdatedSummary.length > 0 ? (
@@ -1898,14 +2451,14 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
                 </label>
               ) : null}
               {workspaceMode !== 'page' ? (
-                <label className="u-flex u-gap-1 u-items-center">
-                  <span className="u-label-sm">{t('previewDeviceLabel')}</span>
-                  <select className="u-w-auto" value={previewDevice} onChange={(e) => setPreviewDevice(e.target.value as PreviewDevice)} aria-label={t('previewDeviceLabel')}>
-                    <option value="desktop">{t('deviceDesktop')}</option>
-                    <option value="tablet">{t('deviceTablet')}</option>
-                    <option value="mobile">{t('deviceMobile')}</option>
-                  </select>
-                </label>
+                <span className="u-flex u-gap-1 u-items-center" role="group" aria-label={t('previewDeviceLabel')}>
+                  {/* The board's Desktop / Tablet / Phone segmented control. */}
+                  {(roomForAll ? (['desktop', 'tablet', 'mobile', 'all'] as const) : (['desktop', 'tablet', 'mobile'] as const)).map((d) => (
+                    <Button key={d} variant="primary" className="chip" aria-pressed={(previewDevice === 'all' && !roomForAll ? 'desktop' : previewDevice) === d} onClick={() => setPreviewDevice(d)}>
+                      {t(d === 'desktop' ? 'deviceDesktop' : d === 'tablet' ? 'deviceTablet' : d === 'mobile' ? 'deviceMobile' : 'deviceAll')}
+                    </Button>
+                  ))}
+                </span>
               ) : null}
             </div>
             <TabPanel idBase="cms-mode" tabId={workspaceMode}>
@@ -1979,6 +2532,19 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
                                         </div>
                                         )}
                 </section>
+                {translatorSurface || selected.kind === 'post' ? null : (
+                <section className="cms-page-group" aria-labelledby="cms-pg-menu">
+                  <h2 id="cms-pg-menu" className="u-fs-16 u-m-0">{t('pageGroupMenu')}</h2>
+                  {/* A draft of a live page carries content only (ADR 1356): its menu place is the live page's. */}
+                  {selected.draftOf ? <p className="u-label-sm">{t('menuOnLivePage')}</p> : (
+                    <PageMenuFields
+                      value={selected.siteNav}
+                      isHome={selected.slug === 'home'}
+                      onChange={(siteNav) => setSelected((p) => (p ? { ...p, siteNav } : p))}
+                    />
+                  )}
+                </section>
+                )}
                 <section className="cms-page-group" aria-labelledby="cms-pg-post">
                   <h2 id="cms-pg-post" className="u-fs-16 u-m-0">{t('pageGroupPost')}</h2>
                   {/* ADR 0813 — post settings: list the page on the public blog,
@@ -2075,7 +2641,7 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
                                                 <span className="chip chip--warning"><ClockIcon size={12} /> {t('scheduledChip', { at: formatDateTime(selected.scheduledPublishAt) })}</span>
                                                 {knownNotAdmin ? null : <Button variant="quiet" className="u-w-auto" onClick={() => void unschedule()}>{t('scheduleCancel')}</Button>}
                                               </span>
-                                            ) : knownNotAdmin ? null : (
+                                            ) : knownNotAdmin || pageRelease.held !== null ? null : (
                                               <label className="u-flex u-gap-1 u-items-center">
                                                 <span className="u-label-sm">{t('scheduleAtLabel')}</span>
                                                 <input
@@ -2159,8 +2725,10 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
                                       {translatorSurface ? null : (
                                       <details
                                         key={selected.pageId}
+                                        ref={historyRef}
+                                        open={historyOpen}
                                         className="surface-card u-gap-2"
-                                        onToggle={(e) => { if ((e.target as HTMLDetailsElement).open && versions === null) loadVersions(selected.pageId); }}
+                                        onToggle={(e) => { const open = (e.target as HTMLDetailsElement).open; setHistoryOpen(open); if (open && versions === null) loadVersions(selected.pageId); }}
                                       >
                                         <summary className="u-label-sm"><ClockIcon size={13} /> {t('historyHeading')}</summary>
                                         <div className="u-grid u-gap-1 u-mt-2">
@@ -2172,10 +2740,20 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
                                             <div key={v.versionId} className="u-flex u-gap-2 u-items-center u-wrap">
                                               {v.origin === 'seed'
                                                 ? <span className="chip chip--accent" title={t('historySeedOfferHint')}>{t('historySeedOffer')}</span>
-                                                : <span className="chip chip--muted">v{v.version}</span>}
-                                              <span className="u-label-sm">{formatDateTime(v.publishedAt)} · {v.publishedBy}</span>
+                                                : v.origin === 'agent'
+                                                  ? <span className="chip chip--ai" title={t('historyBeforeAgentHint')}>{t('historyBeforeAgent')}</span>
+                                                  : <span className="chip chip--muted">v{v.version}</span>}
+                                              <span className="u-label-sm">{formatDateTime(v.publishedAt)}{v.origin === 'agent' ? null : <> · {v.publishedBy}</>}</span>
+                                              {liveVersion === v.version && v.origin !== 'seed' && v.origin !== 'agent'
+                                                ? <span className="chip chip--success" title={t('historyLiveHint')}>{t('historyLiveChip')}</span>
+                                                : null}
                                               <span className="u-flex-1" />
                                               <Button variant="quiet" className="u-w-auto" loading={comparingId === v.versionId} disabled={comparingId !== null} onClick={(e) => void compareVersion(v.versionId, e.currentTarget)}>{t('historyDiff')}</Button>
+                                              {knownNotAdmin || selected.status !== 'published' || liveVersion === v.version ? null : (
+                                                <Button variant="quiet" className="u-w-auto" onClick={() => void rollback(v.versionId, v.version)}>
+                                                  <RotateCcwIcon size={13} /> {t('historyRollback')}
+                                                </Button>
+                                              )}
                                               {knownNotAdmin ? null : (
                                                 <Button variant="quiet" className="u-w-auto" onClick={() => void restore(v.versionId, v.version)}>
                                                   <RotateCwIcon size={13} /> {t('historyRestore')}
@@ -2219,60 +2797,113 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
                     )}
                   </div>
                 ) : null}
+                {dynamicScan.invalid.length > 0 ? (
+                  <Notice variant="warning">{t('dynamicInvalid', { tokens: dynamicScan.invalid.join(', '), example: '{{utm_term|Default text}}' })}</Notice>
+                ) : null}
+                {workspaceMode === 'preview' && dynamicScan.used.length > 0 ? (
+                  <fieldset className="u-flex u-gap-2 u-items-center u-wrap">
+                    <legend className="u-label-sm">{t('dynamicPreviewLegend')}</legend>
+                    {dynamicScan.used.map((param) => {
+                      const raw = previewTry[param] ?? '';
+                      const refused = raw.trim() !== '' && !safeDynamicValue(raw);
+                      return (
+                        <label key={param} className="u-flex u-gap-1 u-items-center">
+                          <span className="u-label-sm">{param}</span>
+                          <input
+                            className="ui-input u-w-auto"
+                            value={raw}
+                            maxLength={DYNAMIC_VALUE_MAX * 2}
+                            placeholder={t('dynamicPreviewPlaceholder')}
+                            aria-invalid={refused || undefined}
+                            onChange={(e) => setPreviewTry((prev) => ({ ...prev, [param]: e.target.value }))}
+                          />
+                          {refused ? <span className="u-label-sm">{t('dynamicPreviewRefused', { max: DYNAMIC_VALUE_MAX })}</span> : null}
+                        </label>
+                      );
+                    })}
+                  </fieldset>
+                ) : null}
                 {resolvedSections.length === 0 ? (
                   <StateCard
                     icon={<FileTextIcon />}
                     title={t('previewEmpty')}
-                    {...(workspaceMode === 'edit' && !translatorSurface
+                    {...(workspaceMode === 'edit' && !translatorSurface && !structureLocked
                       ? { action: <Button variant="primary" size="sm" onClick={() => setInsertAt(0)}><PlusIcon size={14} /> {t('canvasAddFirst')}</Button> }
                       : {})}
                   />
                 ) : (
-                  <div className="cms-preview-stage">
-                    <div className="cms-preview-device" style={DEVICE_MAXW[previewDevice] ? { maxWidth: DEVICE_MAXW[previewDevice] } : undefined}>
-                      <PublicPreviewFrame title={t('previewModePublic')} onDocument={setFrameDoc}>
-                        {workspaceMode === 'edit' ? (
-                          <CmsCanvas
-                            sections={previewResolved.sections}
-                            editingId={editingSectionId}
-                            selectedId={selectedSectionId}
-                            structure={!translatorSurface}
-                            renderEditor={renderSectionEditor}
-                            handlers={{
-                              onEdit: selectSection,
-                              onCloseEditor: closeEditor,
-                              onMove: moveSection,
-                              onReorder: reorderSection,
-                              onDuplicate: duplicateSection,
-                              onRemove: (id) => void removeSection(id),
-                              onInsertAt: setInsertAt,
-                            }}
-                          />
-                        ) : (
-                          <RenderSections sections={previewResolved.sections} mode="public" />
-                        )}
-                      </PublicPreviewFrame>
+                  allSizes ? (
+                    <AllSizes
+                      selected={sizeDevice}
+                      onSelect={setSizeDevice}
+                      page={previewResolved}
+                      nameOf={(id) => { const x = previewResolved.sections.find((y) => y.sectionId === id); return x ? sectionLabel(x) || t(`sectionType_${x.type}`, { defaultValue: x.type }) : ''; }}
+                      onOpen={workspaceMode === 'edit' ? (device, id) => { setSizeDevice(device); selectSection(id); } : undefined}
+                      renderFrame={pageFrame}
+                    />
+                  ) : (
+                    <div className="cms-preview-stage">
+                      <div className="cms-preview-device" style={DEVICE_MAXW[oneDevice] ? { maxWidth: DEVICE_MAXW[oneDevice] } : undefined}>
+                        {pageFrame(oneDevice, true)}
+                      </div>
                     </div>
-                  </div>
+                  )
                 )}
               </div>
             )}
             </TabPanel>
+            </div>
+            {assistantHere && assistantOpen ? (
+              <PageAssistant
+                key={selected.pageId}
+                agentId={CMS_CONTENT_EDITOR_AGENT}
+                orgId={orgId}
+                page={selected}
+                sections={selected.sections}
+                selected={chosenPart}
+                unsavedLive={selected.status === 'published' && hasUnsavedEdits(selected, savedPage)}
+                save={async () => (hasUnsavedEdits(selected, savedPage) ? save({ silent: true }) : true)}
+                onPage={adoptAccepted}
+                onClose={() => { setAssistantOpen(false); assistantBtnRef.current?.focus(); }}
+                errorMessage={(e) => apiErrMsg(e, t('saveFailed'))}
+              />
+            ) : null}
+            </div>
           </div>
         )}
         </>
       )}
       </OrgSelectionState>
 
+      {commentsOn && commentsAt !== null && selected && savedPage ? (
+        <PageComments
+          orgId={orgId}
+          pageId={selected.pageId}
+          version={savedPage.version}
+          sections={commentSections}
+          thread={pageComments.thread}
+          openAt={commentsAt}
+          onThread={pageComments.setThread}
+          onClose={closeComments}
+        />
+      ) : null}
+
       {/* PAG-06 — start a page from a template; mounted (and read) only when opened. */}
+      {releaseDialog && selected && livePageId ? (
+        <AddToReleaseDialog orgId={orgId} pageId={livePageId} live={selected.status === 'published'} state={pageRelease} onClose={() => setReleaseDialog(false)}
+          onAdded={() => { setReleaseDialog(false); pageRelease.reload(); toast.success(t('releaseAdded')); }} />
+      ) : null}
+      {importOpen && orgId ? <PageImportDialog orgId={orgId} errorMessage={apiErrMsg} onCreated={importCreated} onClose={() => setImportOpen(false)} /> : null}
       {templatesOpen && orgId ? <PageTemplatePicker orgId={orgId} busy={busy} onUse={(tpl) => void createFromTemplate(tpl)} onClose={() => setTemplatesOpen(false)} /> : null}
       {/* Add a section at an insertion point on the Edit tab. */}
       {insertAt !== null ? (
-        <SectionPicker
-          sharedSections={sharedSections}
-          onPick={(section) => insertSection(insertAt, section)}
-          onClose={() => setInsertAt(null)}
-        />
+        <Components.Provider value={components}>
+          <SectionPicker
+            sharedSections={sharedSections}
+            onPick={(section) => insertSection(insertAt, section)}
+            onClose={() => setInsertAt(null)}
+          />
+        </Components.Provider>
       ) : null}
 
       {/* Review before Publish / Approve / Submit (ADR 0828 phase 3). */}
@@ -2303,7 +2934,7 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
 
       {/* Field-level version diff (ADR 0206 B1) — snapshot vs the CURRENT editor content. */}
       {diffVersion && selected ? (
-        <Modal onClose={closeDiff} label={t('diffTitle', { version: diffVersion.version })} className="hire-modal cms-diff" showClose>
+        <Modal onClose={closeDiff} label={t('diffTitle', { version: diffVersion.version })} className="surface-card hire-modal cms-diff" showClose>
           <VersionDiff
             from={diffVersion}
             to={selected}
@@ -2370,6 +3001,7 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
         </Modal>
       ) : null}
     </div>
+    </PreviewDeviceContext.Provider>
   );
 }
 
@@ -2380,7 +3012,9 @@ function VersionDiff({ from, to, onTake, onUseWhole }: {
   onTake: (entry: SectionDiffEntry) => void;
   onUseWhole: () => void;
 }): JSX.Element {
-  const { t } = useTranslation('cms');
+  const { t } = useTranslation(['cms', 'cms-fields']);
+  // `heading`, or `pt-BR · heading` for a translation.
+  const fieldLabel = (key: string): string => { const at = key.lastIndexOf(' · '); return at < 0 ? fieldName(t, key) : `${key.slice(0, at)} · ${fieldName(t, key.slice(at + 3))}`; };
   // A seeded update's sections carry freshly minted ids: pair them by position.
   const entries = diffSections(from.snapshot.sections, to.sections, { pairByPosition: from.origin === 'seed' });
   const titleChanged = from.snapshot.title !== to.title;
@@ -2429,7 +3063,7 @@ function VersionDiff({ from, to, onTake, onUseWhole }: {
           {e.kind === 'removed' ? <span className="u-label-sm">{t('diffOnlyInVersion')}</span> : null}
           {e.fields.map((f) => (
             <div key={f.key} className="u-grid u-gap-1">
-              <span className="u-label-sm">{f.key}</span>
+              <span className="u-label-sm">{fieldLabel(f.key)}</span>
               <div className="cms-diff-cols">
                 <div className="cms-diff-col" data-side="version"><span className="u-label-sm">{t('diffVersionCol')}</span><span className="cms-diff-text">{f.from || t('diffEmptyValue')}</span></div>
                 <div className="cms-diff-col" data-side="draft"><span className="u-label-sm">{t('diffDraftCol')}</span><span className="cms-diff-text">{f.to || t('diffEmptyValue')}</span></div>

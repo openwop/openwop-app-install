@@ -191,10 +191,12 @@ describe('GEN-10 — angles by hook format', () => {
 // current kernel; an empty count is sent as anything but 0, or a count over the cap
 // is sent; a shortfall or its reasons are not shown; lines land in the wrong format
 // group; the panel does not re-read while a run works, or does not tell the hook
-// bank that new lines landed.
+// bank that new lines landed; the form shows before the lines when there are lines
+// (the board leads with them), a format filter shows the wrong lines or count, or a
+// rejected line hides why.
 describe('GEN-01 P2 — the copy bank panel', () => {
   type State = { lines: Hook[]; lastRun: unknown; kernel: { approved: boolean; stale: boolean }; maxPerFormat: number };
-  const line = (id: string, format: string, text: string, status: Hook['status'] = 'candidate'): Hook => ({ id, orgId: 'org-a', text, format, status, briefId: 'b1', createdBy: 'u', createdAt: '2026-12-19T00:00:00Z', updatedAt: '2026-12-19T00:00:00Z' });
+  const line = (id: string, format: string, text: string, status: Hook['status'] = 'candidate', verdict?: Hook['verdict']): Hook => ({ id, orgId: 'org-a', text, format, status, briefId: 'b1', createdBy: 'u', createdAt: '2026-12-19T00:00:00Z', updatedAt: '2026-12-19T00:00:00Z', ...(verdict ? { verdict } : {}) });
   const stub = (reads: State[], posts: unknown[]): void => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const json = (b: unknown, status = 200): Response => new Response(JSON.stringify(b), { status, headers: { 'content-type': 'application/json' } });
@@ -244,6 +246,8 @@ describe('GEN-01 P2 — the copy bank panel', () => {
     expect(item.textContent).not.toContain(t('campaign-brief:copyBankDrop_empty', { count: 0 }));
     expect(screen.getByRole('link', { name: t('campaign-brief:copyBankOpenRun') }).getAttribute('href')).toBe('/runs/run-1');
 
+    expect(screen.queryByLabelText(t('campaign-brief:copyBankFormat_headline')), 'with lines, the form waits behind Write more').toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(t('campaign-brief:copyBankWriteMore')) }));
     const count = (format: string): HTMLInputElement => screen.getByLabelText(t(`campaign-brief:copyBankFormat_${format}`)) as HTMLInputElement;
     fireEvent.change(count('headline'), { target: { value: '51' } });
     expect(write().disabled, 'over the cap').toBe(true);
@@ -253,6 +257,28 @@ describe('GEN-01 P2 — the copy bank panel', () => {
     fireEvent.click(write());
     await waitFor(() => expect(posts).toEqual([{ headlines: 7, subheads: 0, ctas: 5 }]));
     await screen.findByText(t('campaign-brief:copyBankStarted'));
+  });
+
+  it('filters by format with counts, and says why a line was rejected', async () => {
+    stub([{
+      lines: [
+        line('h1', 'headline', 'Pick in half the time'),
+        line('h2', 'headline', 'Fewer mis-picks', 'rejected', { reasonCode: 'sounds_generic', note: 'Every vendor says it.', decidedAt: '2026-12-20T00:00:00Z' }),
+        line('c1', 'cta', 'Book a demo', 'tested'),
+      ],
+      lastRun: null, kernel: { approved: true, stale: false }, maxPerFormat: 50,
+    }], []);
+    show();
+    const all = await screen.findByRole('button', { name: t('campaign-brief:copyBankFilterAll', { n: 3 }) });
+    expect(all.getAttribute('aria-pressed')).toBe('true');
+    const why = screen.getByText((_, el) => el?.tagName === 'SPAN' && (el.textContent ?? '').startsWith(t('campaign-brief:copyBankRejectedBecause', { reason: t('campaign-brief:copyBankReason_sounds_generic') })));
+    expect(why.textContent).toContain('Every vendor says it.');
+    const ctaChip = screen.getByRole('button', { name: t('campaign-brief:copyBankFilterFormat', { label: t('campaign-brief:copyBankFormat_cta'), n: 1 }) });
+    fireEvent.click(ctaChip);
+    expect(ctaChip.getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByText('Book a demo')).toBeTruthy();
+    expect(screen.queryByText('Pick in half the time'), 'another format is hidden').toBeNull();
+    expect(screen.queryByRole('button', { name: new RegExp(t('campaign-brief:copyBankFormat_subhead')) }), 'an empty format has no filter').toBeNull();
   });
 
   it('re-reads while the run works and tells the hook bank when lines land', async () => {
@@ -270,4 +296,26 @@ describe('GEN-01 P2 — the copy bank panel', () => {
     expect(screen.getByText(t('campaign-brief:copyBankComplete'))).toBeTruthy();
     expect(changed).toHaveBeenCalledTimes(1);
   });
+});
+
+it('the Personas tab shows each persona as a card: who they are, then the first line of each list', async () => {
+  api.personas.mockResolvedValue([{ ...OLD, role: 'Runs the night shift', painPoints: ['', 'A line stopping'], objections: ['We have our own team'], proofNeeds: ['A named engineer'], language: ['It went again on Sunday'] }]);
+  render(<MemoryRouter initialEntries={['/?tab=personas']}><CampaignBriefPage /></MemoryRouter>);
+  const card = (await screen.findByRole('button', { name: /Ops Director/ })).closest('li')!;
+  expect(within(card).getByText('Runs the night shift')).toBeTruthy();
+  expect(within(card).getByText(t('campaign-brief:personaWorries'))).toBeTruthy();
+  expect(within(card).getByText('A line stopping')).toBeTruthy(); // the first line with text, not the blank one
+  expect(within(card).getByText('“We have our own team”')).toBeTruthy();
+  expect(within(card).getByText('A named engineer')).toBeTruthy();
+  expect(within(card).getByText('“It went again on Sunday”')).toBeTruthy();
+  fireEvent.click(within(card).getByRole('button', { name: t('campaign-brief:personaEdit') }));
+  expect(await screen.findByRole('dialog')).toBeTruthy();
+});
+
+it('a persona with nothing written says so instead of an empty card', async () => {
+  api.personas.mockResolvedValue([OLD]);
+  render(<MemoryRouter initialEntries={['/?tab=personas']}><CampaignBriefPage /></MemoryRouter>);
+  const card = (await screen.findByRole('button', { name: /Ops Director/ })).closest('li')!;
+  expect(within(card).getByText(t('campaign-brief:personaNothingYet'))).toBeTruthy();
+  expect(within(card).queryByText(t('campaign-brief:personaWorries'))).toBeNull();
 });

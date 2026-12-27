@@ -35,6 +35,7 @@ import {
 import { createContact, __resetCrmStore } from '../src/features/crm/contactsService.js';
 import { __resetConsentStore } from '../src/features/consent/consentService.js';
 import { createGroup, listMembers } from '../src/host/accessControlService.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 let BASE = '';
 let closeApp: () => Promise<void>;
@@ -297,7 +298,7 @@ describe('ADR 0905 D3 — review lifecycle through the inbox', () => {
     const decide = getEmailSendApprovalHandler();
     if (!decide) throw new Error('email handler missing');
     let finished = false;
-    const request = decide(t.tenantId, id, 'approved', { decidedByUserId: t.adminId, expectedContentHash: row.emailSend.reviewHash })
+    const request = decide(t.tenantId, id, 'approved', { decider: actor(t.adminId), expectedContentHash: row.emailSend.reviewHash })
       .then((result) => { finished = true; return { result, error: undefined }; }, (error: unknown) => { finished = true; return { result: undefined, error }; });
     await atCompensation;
     try {
@@ -502,6 +503,30 @@ describe('ADR 0905 D3 — review lifecycle through the inbox', () => {
     const t2 = await team();
     const id2 = await submit(t2.admin, t2.orgId, t2.campaignId);
     expect((await approve(t2.admin, id2)).status).toBe(200);
+  });
+
+  it('ADR 1355: a delegate of the submitter is not a second person; a delegate of another approver is', async () => {
+    await enableToggle('email-approval-gate', 'on');
+    try {
+      const t = await team();
+      const member = (await listMembers(t.tenantId, t.orgId)).find((m) => m.subject === t.clientId)!;
+      const group = await createGroup({ tenantId: t.tenantId, orgId: t.orgId, name: 'Client approvers', memberIds: [member.memberId] });
+      expect((await t.owner.put(E(t.orgId, '/settings/approvers'), { groupRefs: [group.groupId] })).status).toBe(200);
+      const cover = await t.clientUser.post('/host/openwop-app/approval-delegations', {
+        toSubject: t.editorId, startsAt: new Date(Date.now() - 60_000).toISOString(), endsAt: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+      expect(cover.status, JSON.stringify(cover.body)).toBe(201);
+
+      const own = await submit(t.clientUser, t.orgId, t.campaignId);
+      const refused = await approve(t.editor, own);
+      expect(refused.status, JSON.stringify(refused.body)).toBe(403);
+      expect(refused.body.details?.reason).toBe('separation-of-duties');
+      expect((await t.clientUser.post(E(t.orgId, `/campaigns/${t.campaignId}/withdraw-review`))).status).toBe(200);
+
+      const others = await submit(t.admin, t.orgId, t.campaignId);
+      const ok = await approve(t.editor, others);
+      expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+    } finally { await enableToggle('email-approval-gate', 'off'); }
   });
 
   it('another tenant cannot decide the row (uniform 404)', async () => {

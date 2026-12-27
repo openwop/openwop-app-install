@@ -197,7 +197,7 @@ describe('creative-video — replay/idempotency + budget', () => {
     };
     const gen = await generateVideo(deps('t11', 'o1'), { tenantId: 't11', orgId: 'o1', script: 'Long', avatarId: 'av1', createdBy: 'u1', likenessConsent: CONSENT }, adapter);
     expect(gen.status).toBe('pending'); // inline poll not ready → pending, job stays processing
-    const resolved = await resolveVideoJob(deps('t11', 'o1'), 't11', 'o1', gen.jobId, adapter);
+    const resolved = await resolveVideoJob(deps('t11', 'o1'), 't11', 'o1', gen.jobId, 'u1', adapter);
     expect(resolved?.status).toBe('completed'); // resolve's poll finds it done + stores the asset
     expect(resolved?.assetId).toBeTruthy();
     expect(adapter.submitCalls).toBe(1); // resolve polls; it never re-submits

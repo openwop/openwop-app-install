@@ -10,6 +10,12 @@
  *             `ok`.
  *   Failure.  A check that throws is a `warn` with `read_failed`, never passed.
  *   Steps.    Every built-in item names the step it is set in.
+ *
+ * ADR 1278 (Campaign Studio PLT-01) — the client guided setup, the same seam keyed by
+ * client: five areas in a fixed order, each checked by its owner; nothing set up is
+ * five `missing` with `next: 'domain'`; set up is five `ok`; partial setups are
+ * named warnings; a feature that is off reads `off` and is not counted; a check that
+ * throws or hangs is a `read_failed` warning, never passed.
  */
 import { beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
@@ -20,6 +26,15 @@ import { runPreflight } from '../src/features/campaign-orchestration/preflight.j
 import { createCap } from '../src/features/campaign-intel/spendCaps.js';
 import { getUtmPolicy, setUtmPolicy } from '../src/features/campaign-intel/utmGovernance.js';
 import { campaignPreflightCheckIds, registerCampaignPreflightCheck } from '../src/host/campaignPreflight.js';
+import { CLIENT_SETUP_AREAS, clientSetupCheckAreas, registerClientSetupCheck, runClientSetup } from '../src/host/clientSetup.js';
+import { addDomain, verifyDomain } from '../src/host/customDomains.js';
+import { createBrand } from '../src/features/brand/brandService.js';
+import { recordEvent } from '../src/features/analytics/analyticsService.js';
+import { setEmailSender } from '../src/features/email/emailService.js';
+import { __setConnectionStatusForTests, createSecretConnection } from '../src/features/connections/connectionsService.js';
+import { registerBrandClientSetupCheck } from '../src/features/brand/clientSetupCheck.js';
+import { registerAnalyticsClientSetupCheck } from '../src/features/analytics/clientSetupCheck.js';
+import { probedStatus } from '../src/features/connections/clientSetupCheck.js';
 
 let n = 0;
 const T = (): string => `tenant-1246p2-${++n}`;
@@ -100,5 +115,119 @@ describe('ADR 1246 D5 — advisory launch checks', () => {
     registerCampaignPreflightCheck('test-boom', { featureId: 'campaign-intel', source: 'launch', run: async () => { throw new Error('down'); } });
     const out = await runPreflight(t, await campaign(t, ['email_sequence']), allOn);
     expect(out.checks!.find((x) => x.id === 'test-boom')).toMatchObject({ status: 'warn', missing: ['read_failed'], blocking: false });
+  });
+});
+
+describe('ADR 1278 (PLT-01) — the client guided setup', () => {
+  const read = (t: string, orgId: string, isEnabled: (featureId: string) => Promise<boolean> = allOn) => runClientSetup({ tenantId: t, orgId, live: false }, isEnabled);
+  const byArea = (r: Awaited<ReturnType<typeof read>>) => Object.fromEntries(r.items.map((i) => [i.area, i]));
+
+  it('every area has its owner registered, in the fixed order', () => {
+    expect(clientSetupCheckAreas()).toEqual([...CLIENT_SETUP_AREAS]);
+    expect(CLIENT_SETUP_AREAS).toEqual(['domain', 'brand', 'tracking', 'sender', 'integrations']);
+  });
+
+  it('a client with nothing set up: five missing, nothing done, the first step is the domain', async () => {
+    const t = T();
+    const out = await read(t, `org-${t}`);
+    expect(out.items.map((i) => [i.area, i.status, i.codes])).toEqual([
+      ['domain', 'missing', ['no_domain']],
+      ['brand', 'missing', ['no_brand']],
+      ['tracking', 'missing', ['no_pageview']],
+      ['sender', 'missing', ['no_sender']],
+      ['integrations', 'missing', ['no_connection']],
+    ]);
+    expect([out.done, out.total, out.next, out.live]).toEqual([0, 5, 'domain', false]);
+    expect(byArea(out).domain!.fixPath).toBe('/domains');
+  });
+
+  it('a client set up in all five areas is done, with the facts the screen shows', async () => {
+    const t = T(); const orgId = `org-${t}`;
+    const d = await addDomain({ tenantId: t, orgId, createdBy: 'u1', hostname: `www.${t}.example` });
+    await verifyDomain(t, orgId, d.hostname, async () => [[d.verificationToken]], null);
+    await createBrand(t, orgId, 'u1', { name: 'Acme', voiceProfile: { voice: 'warm and plain' }, positioning: { tagline: 'Fix it once' } });
+    await recordEvent({ tenantId: t, orgId, raw: { type: 'pageview', path: '/' } });
+    await setEmailSender(t, orgId, { senderAddress: 'hello@acme.example', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u1');
+    await createSecretConnection({ tenantId: t, provider: 'zoom', kind: 'bearer', secret: 'zoom-token-1278', scope: 'org', orgId });
+    const out = await read(t, orgId);
+    expect(out.items.map((i) => [i.area, i.status])).toEqual(CLIENT_SETUP_AREAS.map((a) => [a, 'ok']));
+    expect([out.done, out.total, out.next]).toEqual([5, 5, null]);
+    const a = byArea(out);
+    expect(a.domain!.facts).toEqual({ hostname: `www.${t}.example`, domains: 1 });
+    expect(a.brand!.facts).toEqual({ brand: 'Acme' });
+    expect(a.sender!.facts).toEqual({ sender: 'hello@acme.example' });
+    expect(a.integrations!.facts).toEqual({ connections: 1, active: 1 });
+    expect(typeof a.tracking!.facts!.lastPageviewAt).toBe('string');
+    expect(JSON.stringify(out), 'no secret ever reaches the result').not.toContain('zoom-token-1278');
+    // Another client of the same tenant sees none of it.
+    expect((await read(t, `other-${t}`)).done).toBe(0);
+  });
+
+  it('partial setups are named: a pending domain, a brand with no voice, no postal address, a connection needing attention', async () => {
+    const t = T(); const orgId = `org-${t}`;
+    await addDomain({ tenantId: t, orgId, createdBy: 'u1', hostname: `go.${t}.example` });
+    await createBrand(t, orgId, 'u1', { name: 'Acme', positioning: { elevatorPitch: 'We fix it.' } });
+    await setEmailSender(t, orgId, { senderAddress: 'hello@acme.example' }, 'u1');
+    const ok = await createSecretConnection({ tenantId: t, provider: 'zoom', kind: 'bearer', secret: 'tok-a', scope: 'org', orgId });
+    const bad = await createSecretConnection({ tenantId: t, provider: 'zoom', kind: 'bearer', secret: 'tok-b', scope: 'org', orgId });
+    await __setConnectionStatusForTests(bad.connectionId, 'needs-reconsent');
+    // A person's own connection is not the client's.
+    await createSecretConnection({ tenantId: t, provider: 'zoom', kind: 'bearer', secret: 'tok-c', scope: 'user', userId: 'u1' });
+    // Nor is another client's.
+    await createSecretConnection({ tenantId: t, provider: 'zoom', kind: 'bearer', secret: 'tok-d', scope: 'org', orgId: `${orgId}-other` });
+    const first = await read(t, orgId);
+    // The next step is the first area not done, a warning included (domain), not the first missing one (tracking).
+    expect(first.next).toBe('domain');
+    let a = byArea(first);
+    expect([a.domain!.status, a.domain!.codes]).toEqual(['warn', ['domain_pending']]);
+    expect([a.brand!.status, a.brand!.codes]).toEqual(['warn', ['no_voice']]);
+    expect([a.sender!.status, a.sender!.codes]).toEqual(['warn', ['no_postal_address']]);
+    expect([a.integrations!.status, a.integrations!.codes, a.integrations!.facts]).toEqual(['warn', ['attention:zoom'], { connections: 2, active: 1 }]);
+    await __setConnectionStatusForTests(ok.connectionId, 'expired');
+    a = byArea(await read(t, orgId));
+    expect([a.integrations!.status, a.integrations!.codes]).toEqual(['missing', ['no_active_connection', 'attention:zoom', 'attention:zoom']]);
+  });
+
+  it('a live probe that finds no usable credential is never read as active', () => {
+    expect(probedStatus('active', { ok: true, status: 'active' })).toBe('active');
+    expect(probedStatus('active', { ok: false, status: 'active' })).toBe('no_credential');
+    expect(probedStatus('active', { ok: false, status: 'needs-reconsent' })).toBe('needs-reconsent');
+    expect(probedStatus('active', { ok: false, status: 'active', providerUnavailable: true })).toBe('unreachable');
+    expect(probedStatus('expired', null)).toBe('expired');
+  });
+
+  it('tracking seen more than 7 days ago is a warning, not done', async () => {
+    const t = T(); const orgId = `org-${t}`;
+    await recordEvent({ tenantId: t, orgId, raw: { type: 'pageview', path: '/' } });
+    registerAnalyticsClientSetupCheck(() => Date.now() + 8 * 86_400_000);
+    try {
+      const a = byArea(await read(t, orgId));
+      expect([a.tracking!.status, a.tracking!.codes]).toEqual(['warn', ['pageview_stale']]);
+    } finally { registerAnalyticsClientSetupCheck(); }
+  });
+
+  it('a feature that is off reads off and is not counted; all off is nothing to do', async () => {
+    const t = T();
+    const someOff = await read(t, `org-${t}`, async (f: string) => f !== 'custom-domains' && f !== 'connections');
+    expect(byArea(someOff).domain!.status).toBe('off');
+    expect(byArea(someOff).domain).not.toHaveProperty('fixPath');
+    expect([someOff.done, someOff.total, someOff.next]).toEqual([0, 3, 'brand']);
+    const none = await read(t, `org-${t}`, allOff);
+    expect(none.items.every((i) => i.status === 'off')).toBe(true);
+    expect([none.done, none.total, none.next]).toEqual([0, 0, null]);
+  });
+
+  it('a check that throws or hangs is a read_failed warning, never passed', async () => {
+    const t = T();
+    registerClientSetupCheck('brand', { featureId: 'brand', run: async () => { throw new Error('down'); } });
+    try {
+      expect(byArea(await read(t, `org-${t}`)).brand).toMatchObject({ status: 'warn', codes: ['read_failed'] });
+      registerClientSetupCheck('brand', { featureId: 'brand', run: () => new Promise(() => undefined) });
+      const slow = await runClientSetup({ tenantId: t, orgId: `org-${t}`, live: false }, allOn, { timeoutMs: 20 });
+      expect(byArea(slow).brand).toMatchObject({ status: 'warn', codes: ['read_failed'] });
+      expect(slow.next).toBe('domain');
+      const failingToggle = await runClientSetup({ tenantId: t, orgId: `org-${t}`, live: false }, async () => { throw new Error('toggles down'); });
+      expect(failingToggle.items.every((i) => i.status === 'warn' && i.codes?.[0] === 'read_failed')).toBe(true);
+    } finally { registerBrandClientSetupCheck(); }
   });
 });

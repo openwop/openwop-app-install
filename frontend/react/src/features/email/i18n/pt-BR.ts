@@ -332,6 +332,7 @@ export const messages = {
   bounceNone: "Nenhum webhook está conectado. Devoluções e reclamações não chegam a este cliente, então ninguém é suprimido por elas e a saúde de envio não mostra nenhuma.",
   bounceLoading: "Carregando…",
   bounceLoadFailed: "Não foi possível ler a configuração do webhook.",
+  bounceAdminOnly: "Somente um administrador do espaço de trabalho pode ver ou alterar este webhook. Peça a um administrador para configurá-lo.",
   bounceOn: "Ativo",
   bounceOff: "Inativo",
   bounceCopy: "Copiar endereço",

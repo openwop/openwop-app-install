@@ -30,6 +30,7 @@ import { scoreComplianceDeterministic } from './scoring.js';
 import {
   listBrands, getBrand, createBrand, updateBrand, deleteBrand, listBrandAudit, sanitizeGovernance, sanitizeCreativeLocks, resolveEffectiveBrandRules,
 } from './brandService.js';
+import { decideRuleProposal, importBrandRules, listRuleProposals, type ImportSourceInput } from './ruleImport.js';
 
 /** Campaign Studio BRD-05 — the longest text the brand check reads in one request. */
 export const BRAND_CHECK_MAX_CHARS = 20_000;
@@ -74,7 +75,7 @@ async function loadBrandScoped(req: Request, scope: Scope): Promise<Brand> {
 
 /** ADR 0155 §governance — the elevated write bar a brand's lockLevel imposes,
  *  resolved against accessControl. Called after the base workspace:write gate. */
-async function requireGovernanceAuthority(req: Request, brand: Brand): Promise<void> {
+export async function requireGovernanceAuthority(req: Request, brand: Brand): Promise<void> {
   const actor = actingUserOf(req);
   const isOrgAdmin = await hasOrgScope(req, brand.orgId, 'host:org:manage');
   switch (brand.governance.lockLevel) {
@@ -229,6 +230,38 @@ export function registerBrandRoutes(deps: RouteDeps): void {
       res.json({ brand: updated });
     } catch (err) { next(err); }
   });
+
+  // Campaign Studio BRD-02 (ADR 1291) — read a brand guide file or a website and
+  // propose rules, each quoting the passage it came from, for a person to accept or
+  // reject. Importing, accepting and rejecting take the brand's edit authority
+  // (workspace:write plus its lock level), as the PATCH does: an accepted rule is
+  // a brand edit, and an import spends AI on the brand's behalf. Listing is a read.
+  app.post(`${BASE}/brands/:brandId/import`, async (req, res, next) => {
+    try {
+      const brand = await loadBrandScoped(req, 'workspace:write');
+      await requireGovernanceAuthority(req, brand);
+      const body = (req.body ?? {}) as ImportSourceInput;
+      res.status(201).json(await importBrandRules({ tenantId: tenantOf(req), brand, source: body, actor: actingUserOf(req) ?? 'editor' }));
+    } catch (err) { next(err); }
+  });
+
+  app.get(`${BASE}/brands/:brandId/proposals`, async (req, res, next) => {
+    try {
+      const brand = await loadBrandScoped(req, 'workspace:read');
+      const status = req.query.status === 'pending' || req.query.status === 'accepted' || req.query.status === 'rejected' ? req.query.status : undefined;
+      res.json({ proposals: await listRuleProposals(tenantOf(req), brand.id, status) });
+    } catch (err) { next(err); }
+  });
+
+  for (const decision of ['accept', 'reject'] as const) {
+    app.post(`${BASE}/brands/:brandId/proposals/:proposalId/${decision}`, async (req, res, next) => {
+      try {
+        const brand = await loadBrandScoped(req, 'workspace:write');
+        await requireGovernanceAuthority(req, brand);
+        res.json(await decideRuleProposal({ tenantId: tenantOf(req), brandId: brand.id, proposalId: req.params.proposalId, decision, actor: actingUserOf(req) ?? 'editor' }));
+      } catch (err) { next(err); }
+    });
+  }
 
   // Campaign Studio BRD-05 — check a piece of text against this brand: the score, each
   // rule it breaks, and where in the text. The same scorer, over the same effective

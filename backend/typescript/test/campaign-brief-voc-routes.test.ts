@@ -84,6 +84,19 @@ describe('campaign-brief VOC routes', () => {
     expect((await owner.get(`${B}/${briefId}/voc?sentiment=bogus`)).body.evidence).toHaveLength(2);
   });
 
+  it('returns customer quotes only unless `subject` asks for findings; an unknown subject is a 400 (ADR-1306)', async () => {
+    const { owner, orgId, briefId } = await ownerWithBrief();
+    await persistVocEvidence(TENANT, orgId, briefId, 'test', [
+      { quote: 'I waste two hours every morning', sourceRef: REF, theme: 'time waste', sentiment: 'pain' },
+      { quote: 'Plans start at $19 a month', sourceRef: { ...REF, documentId: 'https://rival.example/pricing', sourceKind: 'web' }, theme: 'pricing', subject: { kind: 'competitor', name: 'Rival' }, observedAt: '2026-03-03T09:00:00.000Z' },
+    ]);
+    const quotes = async (q: string): Promise<string[]> => (await owner.get(`${B}/${briefId}/voc${q}`)).body.evidence!.map((e) => e.quote);
+    expect(await quotes('')).toEqual(['I waste two hours every morning']);
+    expect(await quotes('?subject=competitor')).toEqual(['Plans start at $19 a month']);
+    expect(await quotes('?subject=all')).toHaveLength(2);
+    expect((await owner.get(`${B}/${briefId}/voc?subject=rivals`)).status).toBe(400);
+  });
+
   it('deletes one evidence item; a second delete is a 404', async () => {
     const { owner, orgId, briefId } = await ownerWithBrief();
     const [row] = await persistVocEvidence(TENANT, orgId, briefId, 'test', [

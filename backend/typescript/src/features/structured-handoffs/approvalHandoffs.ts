@@ -28,6 +28,7 @@ import { ERASED, subjectKeyForms, mentionsSubject, freeTextMentionForms } from '
 import { requireProtocolScope } from '../../host/protocolAuthorization.js';
 import { getReview, type ReviewAuthCtx } from '../../host/reviewProjection.js';
 import { resolveEffectiveAccess } from '../../host/accessControlService.js';
+import { requestRunReviewAccess } from '../../host/runClientAccess.js';
 import { getNotificationEmitter } from '../../notifications/emitter.js';
 import { normalizeHandoffRecord, type HandoffRecordV1 } from '../../host/handoff/handoffRecord.js';
 import { callerHoldsTenantScope, requireFeatureEnabled } from '../featureRoute.js';
@@ -39,7 +40,7 @@ const log = createLogger('feature.structured-handoffs.approvals');
 export interface ApprovalHandoff { key: string; tenantId: string; reviewId: string; to: string; by: string; at: string; note: HandoffRecordV1 }
 const rows = new DurableCollection<ApprovalHandoff>('structured-handoffs:approval-handoffs', (h) => h.key, undefined, (h) => h.tenantId);
 declareCollection('structured-handoffs:approval-handoffs', { // ADR 1169 P2
-  owner: 'structured-handoffs', description: 'The active handoff of one pending review to another person: the review, the target and handing users, when, and the handing note', tenantKey: 'indexed', pii: ['to', 'by', 'note'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no delete path: a handoff row stays after its review is decided; a new handoff replaces it' },
+  owner: 'structured-handoffs', description: 'The active handoff of one pending review to another person: the review, the target and handing users, when, and the handing note', tenantKey: 'indexed', pii: ['to', 'by', 'note'], erasure: 'eraser', eraser: 'eraseApprovalHandoffSubject', retention: { kind: 'permanent', reason: 'no delete path: a handoff row stays after its review is decided; a new handoff replaces it' },
   references: [{ field: 'reviewId', target: 'approval', onDelete: 'keep' }],
 });
 const keyOf = (tenantId: string, reviewId: string): string => `${tenantId}:${reviewId}`;
@@ -74,7 +75,7 @@ export function registerApprovalHandoffRoutes(deps: RouteDeps): void {
     const reviewer = await reviewerOf(req);
     const holdsRespond = await callerHoldsTenantScope(req, tenantId, 'approvals:respond');
     const me = callerOf(req);
-    const ctx: ReviewAuthCtx = { tenantId, ...(me ? { subjectRef: me } : {}), decider: { holdsRespond, ...('subjectRef' in reviewer ? { reviewerRef: reviewer.subjectRef } : {}) } };
+    const ctx: ReviewAuthCtx = { tenantId, ...(me ? { subjectRef: me } : {}), runAccess: requestRunReviewAccess(req, tenantId), decider: { holdsRespond, ...('subjectRef' in reviewer ? { reviewerRef: reviewer.subjectRef } : {}) } };
     return { review: await getReview(deps.storage, ctx, reviewId), holdsRespond, me };
   };
 

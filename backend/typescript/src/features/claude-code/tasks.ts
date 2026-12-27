@@ -76,7 +76,7 @@ export interface TaskRecord {
 
 const tasks = new DurableCollection<TaskRecord>('claude-code:task', (t) => t.taskId, undefined, (t) => t.tenantId);
 declareCollection('claude-code:task', { // ADR 1169 P2
-  owner: 'claude-code', description: 'One workflow task dispatched to a paired device: the run user, device, run and node, status, deadline and the returned summary', tenantKey: 'indexed', pii: ['subject', 'result'], erasure: 'eraser', retention: { kind: 'operational', days: 90 }, references: [{ field: 'runId', target: 'run', onDelete: 'cascade' }],
+  owner: 'claude-code', description: 'One workflow task dispatched to a paired device: the run user, device, run and node, status, deadline and the returned summary', tenantKey: 'indexed', pii: ['subject', 'result'], erasure: 'eraser', eraser: 'eraseClaudeCodeSubjectKey', retention: { kind: 'operational', days: 90 }, references: [{ field: 'runId', target: 'run', onDelete: 'cascade' }],
 });
 
 /** ADR 1169 RI-9 — a FINISHED task is kept this long after it was created. */
@@ -252,8 +252,19 @@ let sweepTimer: NodeJS.Timeout | null = null;
 function ensureSweep(): void {
   if (sweepTimer || !sweepDeps) return;
   // ADR 0650 — a storage-touching worker enters the event seat under the named contract.
-  sweepTimer = setInterval(() => { void runUnderWorkerContract(() => sweepExpiredTasks(), { job: 'claude-code-task-expiry' }); }, SWEEP_MS);
+  sweepTimer = setInterval(() => { void runTaskSweepTick(); }, SWEEP_MS);
   sweepTimer.unref();
+}
+
+/** One timer tick. It never rejects: `index.ts` turns an unhandled rejection into a
+ *  shutdown, so one failed read (a database restart) stopped the whole server. The
+ *  overdue tasks stay `dispatched` and the next tick takes them. */
+export async function runTaskSweepTick(): Promise<void> {
+  try {
+    await runUnderWorkerContract(() => sweepExpiredTasks(), { job: 'claude-code-task-expiry' });
+  } catch (err) {
+    log.warn('claude_code_task_sweep_failed', { error: err instanceof Error ? err.message : String(err) });
+  }
 }
 
 /** Expire overdue dispatched tasks (the deadline an external-event suspend lacks). */

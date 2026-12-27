@@ -23,14 +23,25 @@
 import { visitorApiBase } from './visitorApi.js';
 import { consentTokenFor, decisionFor } from './visitorConsent.js';
 import { sectionAnchorId } from '../../lib/sectionAnchorId.js';
+import { visitSource } from './visitorSignal.js';
+import type { FormEvent } from './formCapture.js';
 
 const FLUSH_MS = 10_000;
 const BATCH_MAX = 50;
 const ID_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 
-type HeatEvent = { t: 'click'; x: number; y: number; sel?: string } | { t: 'scroll'; depth: number; fold?: number } | { t: 'attn'; section: string; ms: number };
+type HeatEvent = { t: 'click'; x: number; y: number; sel?: string } | { t: 'scroll'; depth: number; fold?: number } | { t: 'attn'; section: string; ms: number } | FormEvent;
 
-export interface HeatCaptureOptions { orgId: string; visitorKey: string; page: string; experimentId?: string }
+/** `version` (ADR 1279, BEH-09) — the page version whose sections are on screen, as
+ *  the server told this page; the map is then drawn on that version's layout. */
+export interface HeatCaptureOptions { orgId: string; visitorKey: string; page: string; experimentId?: string; version?: number }
+
+/** The page version a server-rendered page names in its head, or undefined. */
+export function layoutVersionFromHead(doc: Document = document): number | undefined {
+  const raw = doc.querySelector('meta[name="owp-layout-version"]')?.getAttribute('content') ?? '';
+  const n = /^\d{1,7}$/.test(raw) ? Number(raw) : NaN;
+  return Number.isInteger(n) && n > 0 ? n : undefined;
+}
 
 function deviceClass(): 'mobile' | 'tablet' | 'desktop' {
   const w = window.innerWidth;
@@ -40,7 +51,31 @@ function deviceClass(): 'mobile' | 'tablet' | 'desktop' {
 /** An element around the whole page, or around its sections, says nothing about
  *  where a click landed (the app shell's `<main id="site-main">` holds them all). */
 const PAGE_WRAPPER = 'html, body, main, [role="main"]';
-const isPageWrapper = (el: Element): boolean => el.matches(PAGE_WRAPPER) || el.querySelector(`${PAGE_WRAPPER}, [data-owx-section]`) !== null;
+/** BEH-01 (ADR 1288) — nor does one that covers most of the page: a blog, pricing or
+ *  store page has no sections, and its outer `<div id="…">` would otherwise name every
+ *  click on it. Most = three quarters of the page's height and nine tenths of the
+ *  window's width. */
+function coversPage(el: Element): boolean {
+  const pageH = document.documentElement.scrollHeight;
+  if (pageH <= 0 || window.innerWidth <= 0) return false;
+  const r = el.getBoundingClientRect();
+  return r.height >= 0.75 * pageH && r.width >= 0.9 * window.innerWidth;
+}
+const isPageWrapper = (el: Element): boolean => el.matches(PAGE_WRAPPER) || el.querySelector(`${PAGE_WRAPPER}, [data-owx-section]`) !== null || coversPage(el);
+
+/** BEH-01 — where this visit came from, for the server to sort into one source word:
+ *  the campaign source and medium and the referring site's host. Never its path or
+ *  query, never the other campaign tags. */
+function sourceFor(orgId: string): { utmSource?: string; utmMedium?: string; referrerHost?: string } {
+  const v = visitSource(orgId);
+  let referrerHost: string | undefined;
+  try { referrerHost = v.referrer ? new URL(v.referrer).hostname || undefined : undefined; } catch { referrerHost = undefined; }
+  return {
+    ...(v.utm?.source ? { utmSource: v.utm.source.slice(0, 200) } : {}),
+    ...(v.utm?.medium ? { utmMedium: v.utm.medium.slice(0, 200) } : {}),
+    ...(referrerHost ? { referrerHost } : {}),
+  };
+}
 
 /** The nearest named element at or above the click, then its section. An id that is
  *  not a stable name (React's `:r1:`) is passed over, not taken as the answer. */
@@ -98,6 +133,11 @@ export async function startHeatCapture(opts: HeatCaptureOptions): Promise<() => 
   const visibleSince = new Map<Element, number>();
   const attentionMs = new Map<string, number>();
   const sectionOf = (el: Element): string | null => sectionAnchorId(el.getAttribute('data-owx-section') ?? el.id);
+  // Read once: the visit's source does not change while the page is open.
+  const source = sourceFor(opts.orgId);
+  // ADR 1322 D1 — form analysis rides this consent decision and batch, loaded on demand.
+  let forms: { end(): void; stop(): void } | null = null;
+  void import('./formCapture.js').then((m) => { if (!stopped) forms = m.startFormCapture((e) => { queue.push(e); }); }).catch(() => undefined);
 
   const send = (events: HeatEvent[]): void => {
     if (events.length === 0) return;
@@ -112,7 +152,9 @@ export async function startHeatCapture(opts: HeatCaptureOptions): Promise<() => 
           ...(token ? { consentToken: token } : {}),
           page: opts.page,
           device: deviceClass(),
+          source,
           ...(opts.experimentId ? { experiment: { id: opts.experimentId } } : {}),
+          ...(opts.version !== undefined ? { version: opts.version } : {}),
           ...(navigator.webdriver ? { automation: true } : {}),
           events: events.slice(i, i + BATCH_MAX),
         }),
@@ -148,6 +190,7 @@ export async function startHeatCapture(opts: HeatCaptureOptions): Promise<() => 
     accrueVisible(performance.now());
     queue.push({ t: 'scroll', depth: clamp01(maxDepth), ...(fold > 0 ? { fold } : {}) });
     for (const [section, ms] of attentionMs) if (ms > 0) queue.push({ t: 'attn', section, ms: Math.round(ms) });
+    forms?.end();
     flush();
   };
 
@@ -203,6 +246,7 @@ export async function startHeatCapture(opts: HeatCaptureOptions): Promise<() => 
     if (stopped) return;
     stopped = true;
     queue.length = 0;
+    forms?.stop();
     io?.disconnect();
     added?.disconnect();
     document.removeEventListener('click', onClick, { capture: true });

@@ -45,6 +45,7 @@ import {
   type DataCatalogEntry,
 } from '../src/host/dataCatalog.js';
 import { DurableCollection, registeredTenantPurgeHookIds } from '../src/host/hostExtPersistence.js';
+import { registeredCrmRecordHookKeys } from '../src/host/crmRecordLifecycle.js';
 
 const CATALOG_PATH = join(import.meta.dirname, '..', '..', '..', 'docs', 'data-catalog.json');
 
@@ -102,6 +103,45 @@ describe('ADR 1169 — the data catalog of a booted app (shipped, ADR 1217 D4)',
     expect(catalog.summary.namespaces).toBe(catalog.entries.length);
     const names = catalog.entries.map((e) => e.namespace);
     expect(names).toEqual([...names].sort());
+  });
+
+  it('2d. every store a CRM delete or merge handler touches declares its reference to the contact or company (ADR 1222 D9)', () => {
+    // Each registered handler key: the `[store, field, target]` edges it changes, or
+    // why it has none a reference can say. A new handler is red here until classified.
+    type Edge = readonly [store: string, field: string, target: 'crm:contact' | 'crm:company'];
+    const LEAD: Edge[] = [['crm:lead-profile', 'contactId', 'crm:contact'], ['crm:lead-profile-of', 'contactId', 'crm:contact'], ['crm:lead-grade', 'contactId', 'crm:contact']];
+    const HANDLERS: Record<string, Edge[] | { none: string }> = {
+      'activities-crm-unlink': [['crm:activity', 'contactId', 'crm:contact'], ['crm:activity', 'companyId', 'crm:company']],
+      'campaign-journeys-enrollments': [['campaign-journeys:enrollment', 'contactId', 'crm:contact']],
+      'commerce-saved-pm': [['commerce:saved-pm', 'contactId', 'crm:contact'], ['commerce:order', 'contactId', 'crm:contact']],
+      // Both also write `consent:erasure-tombstone`, keyed by a hash: no id field to declare.
+      'crm-lead-intel': LEAD,
+      'crm-lead-intelligence': LEAD,
+      csm: [['csm:account', 'crmRef.companyId', 'crm:company']],
+      dealers: [['dealers:dealer', 'companyId', 'crm:company']],
+      'deals-crm-unlink': { none: 'the deal\'s links are on its `entity:record` row, a store every kernel type shares; a reference there needs a per-type scope the catalog does not have' },
+      'email-sendlog-relink': [['email:sendlog', 'contactId', 'crm:contact']],
+      'forms-submission-contact-unlink': [['forms:submission', 'contactId', 'crm:contact']],
+      'job-search-lifecycle': { none: 'it acts on deal deletes only' },
+      'tasks-crm-unlink': [['crm:task', 'contactId', 'crm:contact'], ['crm:task', 'companyId', 'crm:company']],
+      territories: { none: '`crm:territory-assignment.recordId` holds a company OR a deal id by `target`; it needs the D7 `when` condition (ADR 1222 P5)' },
+      'webinars-activity-unlink': [['crm:activity', 'contactId', 'crm:contact']],
+      'consent-crm-merge': { none: '`consent:record.subjectKey` holds a contact id or another subject key, so a single-target reference would be false' },
+      'consent-topic-optout-merge': { none: '`consent:topic-optout.subjectKey` holds a contact id or another subject key' },
+      'consent-client-channel-merge': { none: '`consent:client-channel.subjectKey` holds a contact id or another subject key' },
+    };
+    const keys = registeredCrmRecordHookKeys();
+    const registered = [...new Set([...keys.deleted, ...keys.merged, ...keys.unmerged])].sort();
+    expect(registered, 'registered CRM lifecycle handlers').toEqual(Object.keys(HANDLERS).sort());
+    const missing: string[] = [];
+    for (const [hook, edges] of Object.entries(HANDLERS)) {
+      if (!Array.isArray(edges)) { expect(edges.none.length, `${hook}: a reason`).toBeGreaterThan(10); continue; }
+      for (const [store, field, target] of edges) {
+        const refs = catalog.entries.find((e) => e.namespace === store)?.declaration?.references ?? [];
+        if (!refs.some((r) => r.field === field && r.target === target)) missing.push(`${hook}: ${store}.${field} -> ${target}`);
+      }
+    }
+    expect(missing).toEqual([]);
   });
 
   it('2c. every registered tenant purge hook declares what it deletes, and each cover is declared (grade ENV-N4)', () => {

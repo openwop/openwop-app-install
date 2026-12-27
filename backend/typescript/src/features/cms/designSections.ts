@@ -253,7 +253,8 @@ const required = (type: string, what: string): OpenwopError =>
   new OpenwopError('validation_error', `${type}.${what} is required.`, 400, {});
 const opt = (v: unknown, max: number, field: string): string | undefined => optionalCleanContent(v, max, field);
 /** Every section's head fields, validated by the caller (cmsService) before the body. */
-const HEAD_KEYS: readonly string[] = ['eyebrow', 'heading', 'lede', 'tone', 'head', 'headSize'];
+/** What every section type takes: `buildSectionData` cleans the last two. */
+const HEAD_KEYS: readonly string[] = ['eyebrow', 'heading', 'lede', 'tone', 'head', 'headSize', 'motion', 'responsive'];
 /**
  * ADR 1243 review — a base save answers a value it cannot keep with a 400; only an
  * overlay (or a system re-validation of a stored row) drops it. This refuses keys the

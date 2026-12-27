@@ -31,7 +31,10 @@ import { generateVideo, textToVideo } from '../src/features/creative-video/video
 import { claimJob, putJob, listJobs, requestHashFor, __clearVideoJobs } from '../src/features/creative-video/entities/videoJob.js';
 import { LIKENESS_CONSENT_TEXT_VERSION, consentCovers } from '../src/features/creative-video/likenessConsent.js';
 import { CREATIVE_VIDEO_SURFACE_METHODS, CREATIVE_VIDEO_SURFACE_POLICY, buildCreativeVideoSurface } from '../src/features/creative-video/surface.js';
-import { getAsset } from '../src/features/media/mediaService.js';
+import { createAsset, getAsset } from '../src/features/media/mediaService.js';
+import * as mediaStorage from '../src/features/media/mediaStorage.js';
+import { MAX_READS, WINDOW_BYTES, bufferSource, probeMp4, type ByteSource } from '../src/host/mp4Probe.js';
+import { FTYP, TURNED, box, header, largeBox, mp4, track } from './helpers/mp4Fixture.js';
 import type { VideoAdapter } from '../src/features/creative-video/host/videoProviderAdapter.js';
 
 const TINY = Buffer.from('fake-mp4-bytes').toString('base64');
@@ -171,5 +174,115 @@ describe('pack 1.4.0 — a host refusal keeps its code through the node', () => 
     expect(await nodes.textToVideo(ctx('textToVideo', refuse('forbidden_scope'), { orgId: 'o', prompt: 'p' }))).toMatchObject({ status: 'failed', error: { code: 'forbidden_scope' } });
     expect(await nodes.imageToVideo(ctx('imageToVideo', refuse('validation_error'), { orgId: 'o', prompt: 'p', sourceAssetId: 'x' }))).toMatchObject({ status: 'failed', error: { code: 'validation_error' } });
     await expect(nodes.textToVideo(ctx('textToVideo', async () => { throw new Error('boom'); }, { orgId: 'o', prompt: 'p' }))).rejects.toThrow('boom');
+  });
+});
+
+describe('ADR-1313 D1 — a video is measured from its own bytes', () => {
+  const measure = (b: Buffer) => probeMp4(bufferSource(b));
+  const picture = { width: 1920, height: 1080, timescale: 30_000, duration: 126_126 }; // 4.2042 s
+  /** Counts what the parser asks for; the size is the claim a store would make. */
+  function counted(b: Buffer, size = b.length): ByteSource & { reads: number; most: number } {
+    const src = { size, reads: 0, most: 0, read: async (start: number, length: number) => { src.reads += 1; src.most = Math.max(src.most, length); return Buffer.concat([b.subarray(start, start + length)], length); } };
+    return src;
+  }
+
+  it('reads length, displayed size and tracks exactly, wherever the index is', async () => {
+    const want = { durationSec: 4.204, width: 1920, height: 1080, hasAudioTrack: true, hasTextTrack: false };
+    const tracks = [track({ handler: 'soun', duration: 60_000 }), track(picture)]; // a longer sound track does not set the length
+    expect(await measure(mp4(tracks))).toEqual(want);
+    expect(await measure(mp4(tracks, { indexFirst: true }))).toEqual(want);
+    expect(await measure(mp4([track({ ...picture, version: 1 })], { movie: header('mvhd', 600, 6000, 1), mdat: largeBox('mdat', Buffer.alloc(32)) }))).toEqual({ ...want, hasAudioTrack: false });
+    expect(await measure(mp4([track(picture), track({ handler: 'sbtl' })]))).toMatchObject({ hasTextTrack: true });
+  });
+
+  it('applies rotation, trims and picks the picture that plays', async () => {
+    for (const [turn, w, h] of [[0, 1920, 1080], [90, 1080, 1920], [180, 1920, 1080], [270, 1080, 1920]] as const) {
+      expect(await measure(mp4([track({ ...picture, matrix: TURNED[turn] })])), `${turn}`).toMatchObject({ width: w, height: h });
+    }
+    const slanted = await measure(mp4([track({ ...picture, matrix: [1, 1, -1, 1] })]));
+    expect([slanted.durationSec, slanted.width], 'no size rather than a wrong one').toEqual([4.204, undefined]);
+    expect(await measure(mp4([track({ ...picture, edited: 1200 })])), 'trimmed to 1200/600 s').toMatchObject({ durationSec: 2 });
+    expect(await measure(mp4([track({ width: 160, height: 90, enabled: false }), track(picture)]))).toMatchObject({ width: 1920 });
+  });
+
+  it('says what it cannot measure, never 0 and never a guess', async () => {
+    const cases: Array<[string, Buffer, string]> = [
+      ['WebM', Buffer.from('1a45dfa39f4286810142f7810142f2810442f381', 'hex'), 'not_mp4'],
+      ['text', Buffer.from('fake-mp4-bytes'), 'not_mp4'],
+      ['empty', Buffer.alloc(0), 'not_mp4'],
+      ['fragmented', mp4([track(picture)], { extra: [box('mvex', box('trex', Buffer.alloc(24)))] }), 'fragmented'],
+      ['fragments only', Buffer.concat([FTYP, box('moof', Buffer.alloc(8))]), 'fragmented'],
+      ['no index', Buffer.concat([FTYP, box('mdat', Buffer.alloc(8))]), 'malformed'],
+      ['two indexes', Buffer.concat([mp4([track(picture)]), mp4([track(picture)]).subarray(FTYP.length)]), 'malformed'],
+      ['zero length', mp4([track({ ...picture, duration: 0 })]), 'malformed'],
+      ['unknown length', mp4([track({ ...picture, duration: 0xffff_ffff })]), 'malformed'],
+      ['no clock', mp4([track({ ...picture, timescale: 0 })]), 'malformed'],
+      ['sound only', mp4([track({ handler: 'soun' })]), 'malformed'],
+      ['cut short', mp4([track(picture)]).subarray(0, -20), 'malformed'],
+    ];
+    for (const [name, bytes, reason] of cases) expect(await measure(bytes), name).toEqual({ unmeasured: reason });
+  });
+
+  it('a hostile size, count or nesting ends quickly and never asks for more than a window', async () => {
+    const liar = (type: string, size: number): Buffer => { const b = box(type, Buffer.alloc(8)); b.writeUInt32BE(size, 0); return b; };
+    const hostile: Array<[string, Buffer]> = [
+      ['4 GB box', Buffer.concat([FTYP, liar('moov', 0xffff_ffff)])],
+      ['2^63 box', Buffer.concat([FTYP, largeBox('mdat', Buffer.alloc(8), 2n ** 63n)])],
+      ['size below its header', Buffer.concat([FTYP, liar('moov', 4)])],
+      ['64-bit size below its header', Buffer.concat([FTYP, largeBox('mdat', Buffer.alloc(8), 8n)])],
+      ['endless child', mp4([box('trak', Buffer.alloc(8))])],
+      ['child past its parent', mp4([box('trak', liar('mdia', 5000))])],
+      ['200,000 boxes', Buffer.concat([FTYP, ...Array.from({ length: 200_000 }, () => box('free'))])],
+    ];
+    for (const [name, bytes] of hostile) {
+      const src = counted(bytes);
+      expect(await probeMp4(src), name).toEqual({ unmeasured: 'malformed' });
+      expect(src.reads, name).toBeLessThanOrEqual(3);
+      expect(src.most, name).toBeLessThanOrEqual(WINDOW_BYTES);
+    }
+    // Boxes far apart: each one costs a read, and the reads run out.
+    const far = box('free', Buffer.alloc(WINDOW_BYTES));
+    const src = counted(Buffer.concat([FTYP, ...Array.from({ length: 200 }, () => far)]));
+    expect(await probeMp4(src)).toEqual({ unmeasured: 'malformed' });
+    expect(src.reads).toBe(MAX_READS);
+    // A big picture and a big sample table are stepped over, not read.
+    const big = counted(mp4([track({ ...picture, media: Buffer.alloc(3_000_000) })], { mdat: box('mdat', Buffer.alloc(5_000_000)) }));
+    expect(await probeMp4(big)).toMatchObject({ durationSec: 4.204 });
+    expect(big.reads).toBeLessThanOrEqual(5);
+  });
+
+  it('damaged files always give an answer', async () => {
+    const good = mp4([track({ handler: 'soun' }), track(picture)]);
+    for (let i = 0; i < good.length; i += 1) {
+      const bad = Buffer.from(good);
+      bad[i] = bad[i]! ^ 0xff;
+      for (const b of [bad, good.subarray(0, i)]) {
+        const r = await measure(b);
+        expect(r.unmeasured !== undefined || (r.durationSec ?? 0) > 0, `byte ${i}`).toBe(true);
+      }
+    }
+  });
+
+  it('a generated clip records what came back, not the length that was asked for', async () => {
+    const t = `t-c-${seq}`;
+    const file = mp4([track({ ...picture, matrix: TURNED[90] })]);
+    const a: VideoAdapter = { ...stub(), async downloadResult() { return { ok: true as const, value: { base64: file.toString('base64'), bytes: file.length, contentType: 'video/mp4' } }; } };
+    const out = await textToVideo(deps(t), { tenantId: t, orgId: 'o1', prompt: 'A lighthouse', createdBy: 'user:alice' }, a);
+    if (out.status !== 'completed') throw new Error(JSON.stringify(out));
+    const [job] = await listJobs(t, 'o1');
+    const asset = await getAsset(t, 'o1', out.assetId);
+    expect(job?.requested?.durationSec).toBeGreaterThan(4.204);
+    expect(asset?.videoFacts).toEqual({ probeVersion: 'mp4-1', contentHash: asset?.contentHash, durationSec: 4.204, width: 1080, height: 1920, hasAudioTrack: false, hasTextTrack: false });
+  });
+
+  it('a lane that holds no bytes, or only a slice, is measured from the store; another tenant\'s bytes are not', async () => {
+    const t = `t-c-${seq}`;
+    const file = mp4([track(picture)], { mdat: box('mdat', Buffer.alloc(100_000)) });
+    const s = await mediaStorage.put(t, { contentBase64: file.toString('base64'), contentType: 'video/mp4', owner: { orgId: 'o1' } });
+    const base = { tenantId: t, orgId: 'o1', name: 'v.mp4', contentType: 'video/mp4', sizeBytes: s.sizeBytes, storageRef: s.storageRef, serveToken: s.serveToken, uploadedBy: 'u' };
+    expect((await createAsset(base)).videoFacts).toMatchObject({ durationSec: 4.204, width: 1920 });
+    expect((await createAsset({ ...base, bytes: file.subarray(0, 500) })).videoFacts).toMatchObject({ durationSec: 4.204 });
+    expect(await createAsset({ ...base, tenantId: `${t}-other` }), 'not measured is absent').not.toHaveProperty('videoFacts');
+    expect(await createAsset({ ...base, contentType: 'application/pdf' })).not.toHaveProperty('videoFacts');
   });
 });

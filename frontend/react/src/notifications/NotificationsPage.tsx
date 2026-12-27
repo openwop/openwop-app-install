@@ -13,6 +13,7 @@ import { Button } from '../ui/Button.js';
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type Ref } from 'react';
 import { useTranslation } from 'react-i18next';
 import { confirm } from '../ui/confirm.js';
+import { neighbourOf } from './inboxFocus.js';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../auth/useAuth.js';
 import { useBackendSession } from '../auth/backendSession.js';
@@ -86,6 +87,11 @@ const DECISION_STATES: ReadonlySet<RequestResolutionState> = new Set<RequestReso
 
 /** Tab → i18n key. Resolved via the page's `t()` so the strip stays localized. */
 
+function focusCard(id: string): void {
+  requestAnimationFrame(() => {
+    (document.querySelector(`[data-notification-id="${escAttr(id)}"]`) as HTMLElement | null)?.focus();
+  });
+}
 /** Attribute-selector escape that survives environments without `CSS.escape`
  *  (jsdom). Inside a double-quoted attribute selector only `"` and `\` need
  *  escaping. */
@@ -511,23 +517,21 @@ export function NotificationsPage(): JSX.Element {
                   // R2 IB-SP-10 — the DASH-1 lesson: the card under the clicked
                   // button unmounts, dropping focus to <body>. Hand focus to the
                   // neighbouring card (which is about to shift into this slot).
-                  const i = visible.findIndex((x) => x.notificationId === n.notificationId);
-                  const neighbour = visible[i + 1] ?? visible[i - 1];
+                  const neighbour = neighbourOf(visible, n.notificationId);
                   void archive(n.notificationId);
-                  if (neighbour) {
-                    requestAnimationFrame(() => {
-                      (document.querySelector(`[data-notification-id="${escAttr(neighbour.notificationId)}"]`) as HTMLElement | null)?.focus();
-                    });
-                  }
+                  if (neighbour) focusCard(neighbour.notificationId);
                 }}
                 onDelete={() => { void confirm({ title: t('deleteConfirm'), danger: true, confirmLabel: t('common:delete') }).then((ok) => { if (ok) void deleteN(n.notificationId); }); }}
                 onResolved={() => {
                   // After an interrupt is resolved, archive the notification
                   // and re-fetch — the BE may have emitted a follow-up event
                   // (e.g., next interrupt opens) we'd otherwise miss until
-                  // the next SSE frame.
+                  // the next SSE frame. The card leaves the list, so focus goes to its
+                  // neighbour, as Archive does (WCAG 2.4.3; focus fell to <body>).
+                  const neighbour = neighbourOf(visible, n.notificationId);
                   void archive(n.notificationId);
                   void refresh();
+                  if (neighbour) focusCard(neighbour.notificationId);
                 }}
               />
             ))}

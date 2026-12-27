@@ -21,8 +21,11 @@
  */
 export class KbRequestError extends Error {
   readonly status: number;
-  constructor(message: string, status: number) {
+  /** The server's typed `details` (a `reason`, a `count`), when it sent any. */
+  readonly details: Record<string, unknown> | undefined;
+  constructor(message: string, status: number, details?: Record<string, unknown>) {
     super(message);
+    this.details = details;
     this.name = 'KbRequestError';
     this.status = status;
   }

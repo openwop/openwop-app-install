@@ -22,6 +22,8 @@ export const OWNED_REF_PREFIXES = {
   pmPeer: 'pm-peer:',
   emailWebhook: 'email-webhook:',
   managed: 'managed:',
+  // ADR 1375 — an org's own keys (byok/orgKeys.ts), written only by the org's key routes.
+  orgKey: 'org-key:',
 } as const;
 
 /** The owning lifecycle, named for the refusal message (never a value). */
@@ -33,6 +35,7 @@ const OWNERS: Record<keyof typeof OWNED_REF_PREFIXES, string> = {
   pmPeer: 'priority-matrix federation',
   emailWebhook: 'email bounce webhooks',
   managed: 'the managed AI tier',
+  orgKey: "an organization's own keys",
 };
 
 /** The lifecycle that owns `ref`, or null when the Keys lane may write it.
@@ -69,6 +72,8 @@ const USER_NAMEABLE: Record<keyof typeof OWNED_REF_PREFIXES, boolean> = {
   pmPeer: false,
   emailWebhook: false,
   managed: true,
+  // ADR 1375 — never: a workflow naming `org-key:…` could read another org's key.
+  orgKey: false,
 };
 
 /** The owning lifecycle when a USER may not name `ref`, else null. */

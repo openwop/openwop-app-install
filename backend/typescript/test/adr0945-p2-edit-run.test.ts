@@ -31,6 +31,7 @@ import { registerWorkflow } from '../src/host/workflowsRegistry.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { createProduct } from '../src/features/commerce/commerceService.js';
+import { createProject } from '../src/features/projects/projectsService.js';
 import { setGroundingSettings } from '../src/features/creative-briefs/groundingSettings.js';
 import { getAsset, listAssets } from '../src/features/media/mediaService.js';
 import { getVerdict, FIDELITY_ATTRIBUTES } from '../src/host/creativeFidelity/index.js';
@@ -139,6 +140,21 @@ describe('edit-product-scene through a run', () => {
     await completed(forkId);
     expect((await listAssets(TENANT, orgId)).length).toBe(before);
     expect((await nodeDone(forkId, 'e1'))?.payload?.outputs?.mediaAssetId).toBe(out.mediaAssetId);
+  }, 60_000);
+
+  it('a photo in a project keeps the cut-out and the edited scene in that project (ADR 1211 D5.1)', async () => {
+    judgeImpl = null;
+    const project = { kind: 'project', id: (await createProject(TENANT, orgId, { name: 'Teapot' }, 'u')).id };
+    const teapot = png('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><rect x="40" y="30" width="110" height="140" fill="#4527a0"/></svg>');
+    const up = await call('POST', `/host/openwop-app/media/orgs/${encodeURIComponent(orgId)}/assets`, { contentBase64: teapot, contentType: 'image/png', name: 'teapot.png', ownerSubject: project });
+    expect(up.status, JSON.stringify(up.body)).toBe(201);
+    const product = (await createProduct({ tenantId: TENANT, orgId, createdBy: 'u', type: 'physical', name: 'Teapot', price: 12, imageAssetTokens: [String(up.body.serveUrl).split('/').pop()!] })).productId;
+    const workflowId = `g945p2.edit-project.${Date.now()}`;
+    registerWorkflow({ workflowId, nodes: [{ nodeId: 'e1', typeId: 'feature.creative-briefs.nodes.edit-product-scene', inputs: { orgId, productId: product, prompt: 'A garden table.', provider: 'mock' } }], edges: [] });
+    const runId = await runOf(workflowId);
+    await completed(runId);
+    const out = (await nodeDone(runId, 'e1'))?.payload?.outputs ?? {};
+    for (const id of [out.cutoutAssetId, out.mediaAssetId]) expect((await getAsset(TENANT, orgId, String(id)))?.ownerSubject).toEqual(project);
   }, 60_000);
 
   it('with no vision provider the edit is needs_review, never pass', async () => {

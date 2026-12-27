@@ -13,6 +13,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createApp } from '../src/index.js';
+import type { Storage } from '../src/storage/storage.js';
+import { bareRunId } from './support/bareRunId.js';
 
 let server: http.Server; let base = '';
 /** Test lever: delay the executor's `status: 'paused'` write, the way production
@@ -21,6 +23,9 @@ let pausedWriteDelayMs = 0;
 /** Same lever for the `run.resumed` append: prod latency made the `:resume` 202
  *  land before it (the certification floor row read the log and missed it). */
 let resumedAppendDelayMs = 0;
+/** Runs once, right before the next execution claim reaches the store: what happens between a read and its claim. */
+let beforeClaim: (() => Promise<void>) | null = null;
+let store: Storage;
 beforeAll(async () => {
   process.env.OPENWOP_STORAGE_DSN = 'memory://'; process.env.OPENWOP_AUTH_DISABLE_COOKIES = 'true'; process.env.OPENWOP_TEST_SEAM_ENABLED = 'true';
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
@@ -29,6 +34,14 @@ beforeAll(async () => {
   storage.updateRun = async (id, patch) => {
     if (patch?.status === 'paused' && pausedWriteDelayMs > 0) await new Promise((r) => setTimeout(r, pausedWriteDelayMs));
     return realUpdate(id, patch);
+  };
+  store = app.locals.storage as Storage;
+  const realClaim = store.claimRunExecution.bind(store);
+  store.claimRunExecution = async (...args) => {
+    const first = beforeClaim;
+    beforeClaim = null;
+    if (first) await first();
+    return realClaim(...args);
   };
   const events = app.locals.storage as { appendEvent: (e: { type?: string }) => Promise<unknown> };
   const realAppend = events.appendEvent.bind(events);
@@ -202,6 +215,54 @@ describe('resume — the 202 is true when answered', () => {
       expect(p >= 0 && q > p, `run.paused then run.resumed at 202 time — got ${types.join(', ')}`).toBe(true);
       await cancel(id);
     } finally { resumedAppendDelayMs = 0; }
+  });
+});
+
+describe('resume and an answer at the same moment (ADR 0740)', () => {
+  /** A paused run whose approval is still open. */
+  async function pausedAtGate(): Promise<string> {
+    const id = await create('conformance-approval');
+    await waitFor(id, (s) => s.status === 'waiting-approval');
+    await store.updateRun(bareRunId(id), { status: 'paused' });
+    return id;
+  }
+  const answer = (id: string) => req('POST', `/runs/${enc(id)}/interrupts/gate`, { resumeValue: { action: 'accept' } });
+  const count = async (id: string, type: string) => (await events(id)).filter((e) => e.type === type).length;
+
+  it('the answer is first: :resume answers 409 and starts nothing', async () => {
+    const id = await pausedAtGate();
+    beforeClaim = async () => {
+      expect((await answer(id)).status).toBeLessThan(300);
+      expect((await waitFor(id, (s) => s.status === 'completed')).status).toBe('completed');
+    };
+    const r = await req('POST', `/runs/${enc(id)}:resume`, {});
+    expect(r.status, r.text.slice(0, 160)).toBe(409);
+    expect(r.json?.error).toBe('run_terminal');
+    expect(await count(id, 'run.resumed')).toBe(1);
+    expect(await count(id, 'node.completed')).toBe(1);
+    expect(await count(id, 'run.completed')).toBe(1);
+  });
+
+  it(':resume is first: the answer waits and is applied once', async () => {
+    const id = await pausedAtGate();
+    let resumed = 0;
+    beforeClaim = async () => { resumed = (await req('POST', `/runs/${enc(id)}:resume`, {})).status; };
+    expect((await answer(id)).status).toBeLessThan(300);
+    expect((await waitFor(id, (s) => s.status === 'completed')).status).toBe('completed');
+    expect(resumed).toBe(202);
+    expect(await count(id, 'node.completed')).toBe(1);
+    expect(await count(id, 'run.completed')).toBe(1);
+  });
+
+  it('the run changed but did not end: 409 run_state_conflict with its status', async () => {
+    const id = await pausedAtGate();
+    beforeClaim = () => store.updateRun(bareRunId(id), { status: 'waiting-approval' });
+    const r = await req('POST', `/runs/${enc(id)}:resume`, {});
+    expect(r.status, r.text.slice(0, 160)).toBe(409);
+    expect(r.json?.error).toBe('run_state_conflict');
+    expect(r.json?.details?.runStatus).toBe('waiting-approval');
+    expect(await count(id, 'run.resumed')).toBe(0);
+    await cancel(id);
   });
 });
 

@@ -158,4 +158,9 @@ export const messages = {
   unsavedLeaveTitle: 'Leave without saving?',
   unsavedLeaveBody: 'Your unsaved changes on this page will be discarded. Save first to keep them.',
   unsavedLeaveConfirm: 'Discard changes',
+  // ADR-1346: a plan limit was reached (Refusal)
+  planLimitClients: 'Client limit reached: this workspace uses {{used}} of the {{limit}} in your plan. Change your plan to add another.',
+  planLimitCampaigns: 'Active campaign limit reached: this workspace uses {{used}} of the {{limit}} in your plan. Complete or archive a campaign, or change your plan.',
+  planLimitOther: 'Plan limit reached: this workspace uses {{used}} of the {{limit}} in your plan. Change your plan to add more.',
+  planLimitLink: 'See your plan',
 } as const;

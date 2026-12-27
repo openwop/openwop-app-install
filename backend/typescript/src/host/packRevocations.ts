@@ -53,7 +53,7 @@
  * loads, in the same boot slot as `loadPackTombstones()`. Get that wrong and
  * revocation fails OPEN on every cold start — a revoked pack executes once per
  * instance and then starts refusing, which is both a real bypass and almost
- * impossible to reproduce from a bug report. `pack-trust-boot-order.test.ts`
+ * impossible to reproduce from a bug report. `pack-trust-enforcement.test.ts`
  * pins it by asserting refusal on the FIRST dispatch after a cold boot.
  */
 

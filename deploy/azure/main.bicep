@@ -84,6 +84,13 @@ param alertEmail string = ''
 @secure()
 param alertsToken string = ''
 
+@description('OPENWOP_BYOK_ENCRYPTION_KEY: 64 hex characters (openssl rand -hex 32). Key Vault wraps signed-in tenants\' secrets, but host-wide secrets (billing keys, OAuth client secrets) are sealed by this local key, and the app never generates one in production. Keep a copy outside Azure. Empty leaves it unset (ADR 1217 D1).')
+@secure()
+param byokEncryptionKey string = ''
+
+@description('ADR 1219 D8 — create a storage account and a private container for media and file bytes, and point the app at it (OPENWOP_SURFACE_BLOB=azure). Off by default: a storage account is spend. Versioning and a lifecycle rule are not set here (ADR 1218 D3); see README.')
+param enableBlobStorage bool = false
+
 var dbName = 'openwop'
 
 // ── Observability ────────────────────────────────────────────────────────────
@@ -94,6 +101,60 @@ resource logs 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
     sku: { name: 'PerGB2018' }
     retentionInDays: 30
   }
+}
+
+// ── Blob storage for media and file bytes (ADR 1219 D8), off by default ─────
+// The app's Azure adapter signs with the account's shared key
+// (OPENWOP_BLOB_AZURE_KEY), handed to the container app as a secret. Public
+// access is off, and only HTTPS and TLS 1.2+ are accepted.
+var blobAccountName = take('${toLower(replace(namePrefix, '-', ''))}${uniqueString(resourceGroup().id)}', 24)
+var blobContainerName = 'media'
+
+resource blobAccount 'Microsoft.Storage/storageAccounts@2023-05-01' = if (enableBlobStorage) {
+  name: blobAccountName
+  location: location
+  sku: { name: 'Standard_LRS' }
+  kind: 'StorageV2'
+  properties: {
+    allowBlobPublicAccess: false
+    minimumTlsVersion: 'TLS1_2'
+    supportsHttpsTrafficOnly: true
+  }
+}
+
+resource blobService 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' = if (enableBlobStorage) {
+  parent: blobAccount
+  name: 'default'
+  // ADR 1218 D3 (P6) — keep overwritten and deleted blobs as versions...
+  properties: { isVersioningEnabled: true }
+}
+
+// ...for as long as the database keeps backups, so a restore from the oldest
+// backup still finds the files its rows point at. One number for both.
+resource blobVersionPolicy 'Microsoft.Storage/storageAccounts/managementPolicies@2023-05-01' = if (enableBlobStorage) {
+  parent: blobAccount
+  name: 'default'
+  properties: {
+    policy: {
+      rules: [
+        {
+          enabled: true
+          name: 'noncurrent-versions-follow-backup-retention'
+          type: 'Lifecycle'
+          definition: {
+            actions: { version: { delete: { daysAfterCreationGreaterThan: effectiveBackupRetentionDays } } }
+            filters: { blobTypes: [ 'blockBlob' ] }
+          }
+        }
+      ]
+    }
+  }
+}
+
+resource blobContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = if (enableBlobStorage) {
+  parent: blobService
+  name: blobContainerName
+  properties: { publicAccess: 'None' }
 }
 
 // ── Managed identity for the container app (Key Vault crypto) ────────────────
@@ -229,7 +290,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
       secrets: concat([
         { name: 'session-secret', value: sessionSecret }
         { name: 'storage-dsn', value: storageDsn }
-      ], enableAlerts ? [{ name: 'alerts-token', value: alertsToken }] : [])
+      ], enableAlerts ? [{ name: 'alerts-token', value: alertsToken }] : [], empty(byokEncryptionKey) ? [] : [{ name: 'byok-encryption-key', value: byokEncryptionKey }], enableBlobStorage ? [{ name: 'blob-account-key', value: blobAccount.listKeys().keys[0].value }] : [])
     }
     template: {
       containers: [
@@ -257,6 +318,15 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
             // ADR 1242 — declared only when alerts.bicep creates the delivery.
             { name: 'OPENWOP_ALERTS_TOKEN', secretRef: 'alerts-token' }
             { name: 'OPENWOP_ALERT_DELIVERY', value: 'azure-monitor' }
+          ] : [], empty(byokEncryptionKey) ? [] : [
+            // ADR 1217 D1 — seals host-wide secrets; Key Vault wraps tenant secrets.
+            { name: 'OPENWOP_BYOK_ENCRYPTION_KEY', secretRef: 'byok-encryption-key' }
+          ], enableBlobStorage ? [
+            // ADR 1219 D8 — declared only when this template creates the account.
+            { name: 'OPENWOP_SURFACE_BLOB', value: 'azure' }
+            { name: 'OPENWOP_BLOB_AZURE_ACCOUNT', value: blobAccountName }
+            { name: 'OPENWOP_BLOB_AZURE_CONTAINER', value: blobContainerName }
+            { name: 'OPENWOP_BLOB_AZURE_KEY', secretRef: 'blob-account-key' }
           ] : [])
         }
       ]
@@ -281,3 +351,4 @@ module alerts 'alerts.bicep' = if (enableAlerts) {
 
 output backendUrl string = 'https://${app.properties.configuration.ingress.fqdn}'
 output byokKeyUri string = byokKey.properties.keyUriWithVersion
+output blobAccount string = enableBlobStorage ? blobAccountName : ''

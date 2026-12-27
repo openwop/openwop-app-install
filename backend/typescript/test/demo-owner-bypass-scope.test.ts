@@ -24,12 +24,16 @@
  *
  * TST-CUE-8. Red when the bypass drops its `isSinglePrincipalTenant` narrowing
  * (cases 1–2), when the demo bypass is disabled outright (case 3), or when the
- * allowlist becomes a `ws:` denylist (case 4).
+ * allowlist becomes a `ws:` denylist (case 4). The SAML case: red when `default` is
+ * single-principal whatever SAML says, or when `assertRunOrgScope` lets demo mode
+ * alone open the root org.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { openStorage } from '../src/storage/index.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import {
+  assertRunOrgScope,
+  delegationIssuerScopes,
   resolveEffectiveAccess,
   isSinglePrincipalTenant,
   createOrg,
@@ -44,6 +48,7 @@ beforeAll(async () => {
   process.env.OPENWOP_DEMO_MODE = 'true'; // as the live demo deploy runs
   initHostExtPersistence(await openStorage('memory://'));
 });
+afterEach(() => vi.unstubAllEnvs());
 afterAll(() => {
   if (PRIOR_DSN === undefined) delete process.env.OPENWOP_STORAGE_DSN;
   else process.env.OPENWOP_STORAGE_DSN = PRIOR_DSN;
@@ -106,5 +111,34 @@ describe('GC-6 — the demo owner bypass is scoped to single-principal tenants',
     expect(isSinglePrincipalTenant('org:abc')).toBe(false);
     expect(isSinglePrincipalTenant('team:abc')).toBe(false);
     expect(isSinglePrincipalTenant('')).toBe(false);
+  });
+
+  it('`default` stops being single-principal exactly while SAML puts people in it', async () => {
+    const none = { roles: [], scopes: [], basis: 'none' };
+    const ask = () => resolveEffectiveAccess('default', { subject: 'user:gc6-saml-visitor' });
+    const rootRun = () => assertRunOrgScope('default', 'user:gc6-saml-visitor', 'default', 'workspace:write');
+    const keyIssuer = () => delegationIssuerScopes('default', 'user:gc6-saml-visitor');
+
+    vi.stubEnv('OPENWOP_SAML_IDP_SSO_URL', 'https://idp.gc6.test/sso');
+    vi.stubEnv('OPENWOP_SAML_IDP_CERT', 'MIIBdummy');
+    vi.stubEnv('OPENWOP_SAML_SP_ENTITY_ID', 'https://sp.gc6.test/saml');
+    vi.stubEnv('OPENWOP_SAML_TENANT', undefined);
+    // Three of the four values: SAML is off, so nothing changes.
+    expect(isSinglePrincipalTenant('default')).toBe(true);
+    expect((await ask()).roles).toEqual(['owner']);
+    await expect(rootRun()).resolves.toBeUndefined();
+    expect(await keyIssuer()).toContain('host:members:manage');
+
+    vi.stubEnv('OPENWOP_SAML_ACS_URL', 'https://sp.gc6.test/acs');
+    expect(isSinglePrincipalTenant('default')).toBe(false);
+    expect(await ask()).toEqual(none);
+    await expect(rootRun()).rejects.toThrow();
+    expect(await keyIssuer(), 'a key made by someone with no role carries no authority').toEqual([]);
+    expect(isSinglePrincipalTenant('user:abc') && isSinglePrincipalTenant('anon:abc')).toBe(true);
+
+    // SAML users live somewhere else: `default` is as it was.
+    vi.stubEnv('OPENWOP_SAML_TENANT', 'acme');
+    expect(isSinglePrincipalTenant('default')).toBe(true);
+    expect((await ask()).roles).toEqual(['owner']);
   });
 });

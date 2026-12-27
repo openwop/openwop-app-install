@@ -8,14 +8,19 @@
  */
 import { resolveProductMedia } from './productMedia.js';
 import { serveUrl as assetServeUrl } from '../media/mediaStorage.js';
+import { assertReadablePicks, parseServeToken } from '../media/mediaService.js';
+import { callerSubject } from '../../host/requestSubject.js';
 import type { Request, Response } from 'express';
 import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { authorizeOrgScope, requireOrgScope, requireString, optionalString, publicBaseUrl } from '../featureRoute.js';
 import type { Scope } from '../../host/accessControlService.js';
 import type { User } from '../users/usersService.js';
-import { getContact, ensureContact } from '../crm/contactsService.js';
+import { ensureContact } from '../crm/contactsService.js';
+import { contactViewerForRequest } from '../crm/contactVisibility.js';
+import { assertOrderContact, assertPriceListBuyers } from './orderContact.js';
 import { getOrg } from '../../host/accessControlService.js';
+import { isSuperadmin, requireSuperadmin, superadminNeedsMfa } from '../../host/superadmin.js';
 import { resolveSecret } from '../../byok/secretResolver.js';
 import { verifyStripeSignature, STRIPE_KEY_REF } from '../billing/billingService.js';
 import { createStripeOrderCheckoutSession, createStripeCustomer, createStripeOffSessionPaymentIntent, toStripeMinorUnits } from '../../host/stripe/stripeApi.js';
@@ -29,16 +34,16 @@ import {
   listStockMovements, commerceSummary, partialRefundOrder, listOrderRefunds, orderChargeTotal,
   ORDER_STATUSES, FULFILLMENT_STATUSES, type OrderStatus, type FulfillmentStatus, type Order,
   getSavedPaymentMethodForOrder, captureSavedPmFromPaidIntent, liveStripeKeyFor, MAX_LINE_QUANTITY, listChildOrders, extendReservationForSca,
-  type ProductPageQuery,
+  type Product, type ProductPageQuery,
 } from './commerceService.js';
 import { recordCommerceAction } from './telemetry.js';
 import { checkoutSourceOf } from './orderSource.js';
-import { listPriceLists, createPriceList, updatePriceList, deletePriceList, resolvePrice, resolveSellable } from './pricing.js';
+import { getPriceList, listPriceLists, createPriceList, updatePriceList, deletePriceList, resolvePrice, resolveSellable } from './pricing.js';
 import { listQuotes, getQuote, createQuote, reviseQuote, sendQuote, declineQuote, acceptQuote, listQuoteRevisions, projectQuotePublic, QUOTE_STATUSES, type QuoteStatus, type QuoteLineInput } from './quotes.js';
 import { assertLiveLinkFor } from '../sharing/sharingService.js';
 import { listAffiliates, createAffiliate, recordPayout, redactAffiliate, listPayouts, affiliateCodeExists, payoutExportRows } from './affiliate.js';
 import { listProductFieldDefs, createProductFieldDef, deleteProductFieldDef } from './productFields.js';
-import { subscribeToProduct, listProductSubscriptions, cancelSubscription, runSubscriptionCycle } from './subscriptions.js';
+import { subscribeToProduct, listProductSubscriptions, cancelSubscription, runSubscriptionCycle, confirmSubscriptionEnded, END_CONFIRMATION_WARNING } from './subscriptions.js';
 import { sendError } from '../../middleware/errorEnvelope.js';
 import { mintOneClickToken, verifyOneClickToken, ONE_CLICK_WINDOW_MS } from './oneClickToken.js';
 import { resolveStorefrontSettlement, settlementStamp } from '../commerce-connect/storefrontSettlement.js';
@@ -55,6 +60,15 @@ const offSessionEnabled = (): boolean => process.env.OPENWOP_COMMERCE_OFFSESSION
 const ONE_CLICK_MAX_QUANTITY = 10;
 const BASE = '/host/openwop-app/commerce/orgs/:orgId';
 const log = createLogger('commerce');
+/** ADR 1211 D5.1 — a listed product's images are public and its downloads go to every buyer,
+ *  so the person adding a file must be able to open it. What a list already has is kept, in
+ *  that list only: a download moved to the images would become public. */
+async function assertProductFiles(req: Request, ctx: { tenantId: string; orgId: string }, body: Record<string, unknown>, product: Product | null): Promise<void> {
+  const tokens = (raw: unknown): string[] => (Array.isArray(raw) ? raw.flatMap((t) => (typeof t === 'string' ? parseServeToken(t) ?? [] : [])) : []);
+  for (const list of ['imageAssetTokens', 'downloadAssetTokens'] as const) {
+    await assertReadablePicks(ctx.tenantId, ctx.orgId, tokens(body[list]), tokens(product?.[list]), callerSubject(req));
+  }
+}
 /** GEN-2d — the client order-idempotency key: the standard `Idempotency-Key` header,
  *  or a body `idempotencyKey` fallback. Bounded so a hostile client can't bloat the
  *  claim key. Absent → keyless (a fresh order per call, unchanged). */
@@ -157,6 +171,7 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
     try {
       const ctx = await authz(req, 'workspace:write');
       const b = (req.body ?? {}) as Record<string, unknown>;
+      await assertProductFiles(req, ctx, b, null);
       const p = await createProduct({ tenantId: ctx.tenantId, orgId: ctx.orgId, createdBy: ctx.user.userId, type: b.type, name: requireString(b.name, 'name'), description: b.description, price: b.price, currency: b.currency, imageAssetTokens: b.imageAssetTokens, downloadAssetTokens: b.downloadAssetTokens, inventory: b.inventory, lowStockThreshold: b.lowStockThreshold, variants: b.variants, categories: b.categories, tags: b.tags, attributes: b.attributes, weightGrams: b.weightGrams, dims: b.dims, customFields: b.customFields, cost: b.cost, kind: b.kind, components: b.components, subscription: b.subscription, unlisted: b.unlisted });
       res.status(201).json(p);
     } catch (err) { next(err); }
@@ -173,6 +188,7 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
       if ('description' in b) patch.description = b.description === null ? null : optionalString(b.description) ?? null;
       if (typeof b.price === 'number') patch.price = b.price;
       if (typeof b.currency === 'string') patch.currency = b.currency;
+      if ('imageAssetTokens' in b || 'downloadAssetTokens' in b) await assertProductFiles(req, ctx, b, await getProduct(ctx.tenantId, ctx.orgId, req.params.productId));
       if ('imageAssetTokens' in b) patch.imageAssetTokens = b.imageAssetTokens;
       if ('downloadAssetTokens' in b) patch.downloadAssetTokens = b.downloadAssetTokens;
       if ('inventory' in b) patch.inventory = b.inventory === null ? null : (typeof b.inventory === 'number' ? b.inventory : null);
@@ -235,7 +251,7 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
       // Customer = a CRM Contact in the SAME tenant (IDOR-safe); optional.
       let contactId: string | undefined;
       const cid = optionalString(b.contactId);
-      if (cid) { const c = await getContact(cid); if (!c || c.tenantId !== ctx.tenantId) throw new OpenwopError('validation_error', 'contactId does not reference a contact in this tenant.', 400, { field: 'contactId' }); contactId = cid; }
+      if (cid) { await assertOrderContact(() => contactViewerForRequest(req), ctx.tenantId, ctx.orgId, cid); contactId = cid; }
       const lines = Array.isArray(b.lines) ? b.lines.map((l) => ({ productId: String((l as { productId?: unknown })?.productId ?? ''), quantity: Number((l as { quantity?: unknown })?.quantity ?? 0) })) : [];
       const coupon = optionalString(b.couponCode);
       const affiliate = optionalString((b as { affiliateCode?: unknown }).affiliateCode);
@@ -322,13 +338,17 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
     try {
       const ctx = await authz(req, 'workspace:write');
       const b = (req.body ?? {}) as Record<string, unknown>;
+      await assertPriceListBuyers(() => contactViewerForRequest(req), ctx.tenantId, ctx.orgId, b);
       res.status(201).json(await createPriceList({ tenantId: ctx.tenantId, orgId: ctx.orgId, createdBy: ctx.user.userId, name: b.name, currency: b.currency, entries: b.entries, contactIds: b.contactIds, companyIds: b.companyIds, priority: b.priority, exclusiveAssortment: b.exclusiveAssortment }));
     } catch (err) { next(err); }
   });
   app.patch(`${BASE}/price-lists/:priceListId`, async (req, res, next) => {
     try {
       const ctx = await authz(req, 'workspace:write');
-      const p = await updatePriceList(ctx.tenantId, ctx.orgId, req.params.priceListId, (req.body ?? {}) as Record<string, unknown>, { actor: ctx.user.userId });
+      const patch = (req.body ?? {}) as Record<string, unknown>;
+      const current = await getPriceList(ctx.tenantId, ctx.orgId, req.params.priceListId);
+      if (current) await assertPriceListBuyers(() => contactViewerForRequest(req), ctx.tenantId, ctx.orgId, patch, current.assignment);
+      const p = await updatePriceList(ctx.tenantId, ctx.orgId, req.params.priceListId, patch, { actor: ctx.user.userId });
       if (!p) throw new OpenwopError('not_found', 'Price list not found.', 404, { priceListId: req.params.priceListId });
       res.json(p);
     } catch (err) { next(err); }
@@ -391,11 +411,9 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
     try {
       const ctx = await authz(req, 'workspace:write');
       const b = (req.body ?? {}) as Record<string, unknown>;
-      let contactId: string | undefined;
-      const cid = optionalString(b.contactId);
-      if (cid) { const cc = await getContact(cid); if (!cc || cc.tenantId !== ctx.tenantId) throw new OpenwopError('validation_error', 'contactId does not reference a contact in this tenant.', 400, { field: 'contactId' }); contactId = cid; }
+      const contactId = optionalString(b.contactId); // checked in the service, for every caller
       const q = await createQuote({
-        tenantId: ctx.tenantId, orgId: ctx.orgId, createdBy: ctx.user.userId,
+        tenantId: ctx.tenantId, orgId: ctx.orgId, createdBy: ctx.user.userId, viewer: () => contactViewerForRequest(req),
         lines: quoteLines(b.lines),
         ...(contactId ? { contactId } : {}),
         ...(optionalString(b.companyId) ? { companyId: optionalString(b.companyId)! } : {}),
@@ -528,7 +546,7 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
       // ADR 0875 D9 — the same contact check every order route makes (a foreign
       // tenant's contact email must never reach a Stripe subscription).
       const cid = optionalString(b.contactId);
-      if (cid) { const c = await getContact(cid); if (!c || c.tenantId !== ctx.tenantId) throw new OpenwopError('validation_error', 'contactId does not reference a contact in this tenant.', 400, { field: 'contactId' }); }
+      if (cid) { await assertOrderContact(() => contactViewerForRequest(req), ctx.tenantId, ctx.orgId, cid); }
       const out = await subscribeToProduct({ tenantId: ctx.tenantId, orgId: ctx.orgId, createdBy: ctx.user.userId, productId: String(b.productId ?? ''), interval: b.interval, ...(cid ? { contactId: cid } : {}), ...(idempotencyKey ? { idempotencyKey } : {}), charge });
       res.status(201).json(out);
     } catch (err) { next(err); }
@@ -556,6 +574,31 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
   app.delete(`${BASE}/subscriptions/:subscriptionId`, async (req, res, next) => {
     try { const ctx = await authz(req, 'workspace:write'); const sub = await cancelSubscription(ctx.tenantId, ctx.orgId, req.params.subscriptionId, { stripeKey: await resolveSecret(STRIPE_KEY_REF).catch(() => null) }); if (!sub) throw new OpenwopError('not_found', 'Subscription not found.', 404, {}); res.json({ subscription: sub }); }
     catch (err) { next(err); }
+  });
+
+  // ADR-1328 D7 — "I confirmed in Stripe that this subscription has ended". The host's
+  // OPERATOR only, for any workspace: every subscription lives in the Stripe account behind
+  // the host's own key, so a workspace administrator cannot look there. Works with the
+  // commerce toggle off, as erasure does.
+  app.post(`${BASE}/subscriptions/:subscriptionId/confirm-ended`, async (req, res, next) => {
+    try {
+      if (!isSuperadmin(req)) {
+        if (superadminNeedsMfa(req)) requireSuperadmin(req, 'Confirming that a subscription has ended');
+        await requireOrgScope(req, 'workspace:read'); // a stranger gets the uniform 404
+        throw new OpenwopError('forbidden', 'Only the operator of this host can confirm this, because the subscription is in the host\'s Stripe account. Ask the operator to check there whether it has ended.', 403, { code: 'operator_required' });
+      }
+      const org = await getOrg(req.params.orgId);
+      if (!org) throw new OpenwopError('not_found', 'Subscription not found.', 404, {});
+      const b = (req.body ?? {}) as Record<string, unknown>;
+      const reason = requireString(b.reason, 'reason').trim();
+      if (reason.length > 500) throw new OpenwopError('validation_error', 'Field `reason` can have at most 500 characters.', 400, { field: 'reason' });
+      if (b.endedInStripe !== true) {
+        throw new OpenwopError('validation_error', `Send \`endedInStripe: true\` only after you saw in Stripe that this subscription has ended. ${END_CONFIRMATION_WARNING}`, 400, { field: 'endedInStripe' });
+      }
+      const done = await confirmSubscriptionEnded(org.tenantId, req.params.orgId, req.params.subscriptionId, { actor: req.principal?.principalId ?? 'superadmin', reason });
+      if (!done) throw new OpenwopError('not_found', 'Subscription not found.', 404, {});
+      res.json({ subscriptionId: req.params.subscriptionId, outcome: done.outcome, warning: END_CONFIRMATION_WARNING });
+    } catch (err) { next(err); }
   });
 
   // ── Public storefront (Phase 3) — unauthenticated, published (active) products only,
@@ -765,7 +808,7 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
       const b = (req.body ?? {}) as { contactId?: unknown; couponCode?: unknown };
       let contactId: string | undefined;
       const cid = optionalString(b.contactId);
-      if (cid) { const c = await getContact(cid); if (!c || c.tenantId !== ctx.tenantId) throw new OpenwopError('validation_error', 'contactId does not reference a contact in this tenant.', 400, { field: 'contactId' }); contactId = cid; }
+      if (cid) { await assertOrderContact(() => contactViewerForRequest(req), ctx.tenantId, ctx.orgId, cid); contactId = cid; }
       const idempotencyKey = idempotencyKeyOf(req, b);
       const order = await checkoutCart(ctx.tenantId, ctx.orgId, ctx.user.userId, { ...(contactId ? { contactId } : {}), ...(optionalString(b.couponCode) ? { couponCode: optionalString(b.couponCode)! } : {}), ...(idempotencyKey ? { idempotencyKey } : {}) });
       res.status(201).json(order);

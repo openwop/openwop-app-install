@@ -8,6 +8,7 @@
  */
 
 import type { Request } from 'express';
+import { HEAT_SOURCES, type HeatSource } from './heatSource.js';
 import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { authorizeOrgScope, requireTenantScope } from '../featureRoute.js';
@@ -15,6 +16,8 @@ import { checkEntitlement } from '../../host/entitlementSeam.js';
 import { resolveOne, resolveToggle } from '../../host/featureToggles/service.js';
 import { getOrg } from '../../host/accessControlService.js';
 import { visitorConsentContextOf, analyticsConsentAllows } from './consentGate.js';
+import { BUILT_IN_DEFINITIONS, EVENT_CATEGORIES, LIMITS as EVENT_DEFINITION_LIMITS, checkEvent, countProblem, customerDataEventTypes, definitionVersions, getSettings as getEventDefinitionSettings, listDefinitions, problemSummary, retireDefinition, saveDefinition, setStrict, type EventCheck } from './eventDefinitions.js';
+import { eventNameKey } from '../../host/eventNameKey.js';
 
 /** AN-G1 — the reporting window from `?days=`. Bounded and fail-open-to-all-time:
  *  an absent or unparseable value keeps the previous behaviour exactly, so an
@@ -27,7 +30,7 @@ function windowDaysFor(req: Request): number | undefined {
 function windowFor(req: Request): string | undefined {
   return sinceIsoForDays(windowDaysFor(req));
 }
-import { isServerRecordedEvent, recordEvent, listEvents, summarizeForReport, sinceIsoForDays, trendForDays, toEventView, trackingCheck } from './analyticsService.js';
+import { FORM_SUBMITTED_EVENT, isServerRecordedEvent, recordEvent, listEvents, summarizeForReport, sinceIsoForDays, trendForDays, toEventView, trackingCheck, pageBreakdown } from './analyticsService.js';
 import { recordNav, navReport } from './navTelemetryService.js';
 import { notePaywallEvent, isValidPaywallEvent, type PaywallEventInput } from '../../host/paywallFunnel.js';
 import { visitorHashFor } from './visitorIdentity.js';
@@ -40,8 +43,11 @@ import {
 import { decodeReplayEventsGzip, ReplayEventFormatError } from './replayEvents.js';
 import { recordHeat, countBotBatch, listHeatPages, readHeatmap, withholdSmallMap, DEVICE_CLASSES, type DeviceClass } from './heatStore.js';
 import { parseHeatBatch, normalizePageKey, heatmapsEnabled } from './heatIngest.js';
-import { resolveHeatSections } from '../../host/heatSectionResolver.js';
-import { isAutomatedTraffic } from './botTraffic.js';
+import { recordFormBehavior, readFormBehavior } from './formBehavior.js';
+import { readCountableFormFields } from '../../host/formFieldReader.js';
+import { heatPageVersions, heatVersionKnown, resolveHeatSections } from '../../host/heatSectionResolver.js';
+import { deviceClassOf, isAutomatedTraffic } from './botTraffic.js';
+import { visitorRegionOf } from '../consent/visitorRegion.js';
 import { countExcludedAutomated, excludedAutomatedSince } from './excludedTraffic.js';
 import { liveVisitors } from './liveVisitors.js';
 import { offeredVisitorChoices } from '../consent/consentService.js';
@@ -140,8 +146,33 @@ export function registerAnalyticsRoutes(deps: RouteDeps): void {
       // ADR 0569 — SERVER-computed cookieless visitor hash (daily-rotating
       // salt; raw IP/UA never persisted). Undefined when the tenant's
       // `analytics-visitor-identity` toggle is off ⇒ counts only.
+      // ADR 1282 (ANL-01) — a named event is checked against the site's event list.
+      // Unlisted, retired or mismatched events are counted for the list's screen; a
+      // workspace in strict mode refuses them. A check that cannot read the list never
+      // blocks an event (an outage must not lose visitor data).
+      if (typeof body.name === 'string' && body.name.trim()) {
+        let check: EventCheck = { outcome: 'ok', strict: false };
+        try {
+          const props = body.props && typeof body.props === 'object' && !Array.isArray(body.props) ? body.props as Record<string, unknown> : undefined;
+          check = await checkEvent(tenantId, req.params.orgId, body.name, props);
+        } catch { /* fail open: recorded as before */ }
+        if (check.outcome !== 'ok') {
+          await countProblem(tenantId, req.params.orgId, body.name, check, check.strict);
+          if (check.strict) {
+            throw new OpenwopError('validation_error', check.outcome === 'mismatch'
+              ? 'This event does not match its definition in the site\'s event list.'
+              : check.outcome === 'retired' ? 'This event is retired in the site\'s event list.' : 'This event is not in the site\'s event list.', 400, {
+              field: 'name', reason: `event_${check.outcome}`, ...(check.missing ? { missing: check.missing } : {}), ...(check.wrongType ? { wrongType: check.wrongType } : {}),
+            });
+          }
+        }
+      }
       const visitorHash = await visitorHashFor(tenantId, req.params.orgId, req);
-      const e = await recordEvent({ tenantId, orgId: req.params.orgId, raw: body, ...(visitorHash ? { visitorHash } : {}) });
+      // ADR 1276 D1 (ANL-03) — the device class and country, read by the server here
+      // (never from the body) and stored as the class and the code only.
+      const device = deviceClassOf(typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined);
+      const country = visitorRegionOf(req)?.country;
+      const e = await recordEvent({ tenantId, orgId: req.params.orgId, raw: body, ...(visitorHash ? { visitorHash } : {}), ...(device ? { device } : {}), ...(country ? { country } : {}) });
       res.status(201).json({ recorded: true, eventId: e.eventId });
     } catch (err) { next(err); }
   });
@@ -185,11 +216,21 @@ export function registerAnalyticsRoutes(deps: RouteDeps): void {
         const outcome = await resolveExperimentStamp(tenantId, orgId, batch.experimentId, sessionKey);
         if (outcome.ok) arm = `${outcome.id}/${outcome.variant}`;
       }
-      const target = { tenantId, orgId, pageKey: batch.pageKey, arm, device: batch.device, now: new Date() };
+      // ADR 1279 — a version is kept only when the page has stored it: a stale or
+      // forged number is recorded as no version, never under a layout nobody saw.
+      const version = batch.version !== undefined && (await heatVersionKnown(tenantId, orgId, batch.pageKey, batch.version)) ? batch.version : undefined;
+      const target = { tenantId, orgId, pageKey: batch.pageKey, arm, ...(batch.source ? { source: batch.source } : {}), device: batch.device, now: new Date(), ...(version !== undefined ? { version } : {}) };
       if (isAutomatedTraffic(typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined, batch.automation)) {
         await countBotBatch(target);
       } else {
         await recordHeat(target, batch.events);
+        // ADR 1322 D1 — each form's counts, kept only for the form's countable keys.
+        if (batch.forms.length > 0) {
+          await recordFormBehavior({ tenantId, orgId, device: batch.device, now: target.now }, batch.forms, async (formId) => {
+            const fields = await readCountableFormFields(tenantId, orgId, formId);
+            return fields ? { formId, fieldKeys: new Set(fields.map((f) => f.key)) } : null;
+          });
+        }
       }
       res.status(204).end();
     } catch (err) { next(err); }
@@ -308,6 +349,21 @@ export function registerAnalyticsRoutes(deps: RouteDeps): void {
     catch (err) { next(err); }
   });
 
+  // ADR 1276 D3 (Campaign Studio ANL-03) — one page's views broken down by source,
+  // device, location, variant and new or returning visitor. Same access as the
+  // summary (workspace:read in the org); the path is a pathname, as ingest stores it.
+  app.get(`${ORG}/pages/breakdown`, async (req, res, next) => {
+    try {
+      const { orgId, tenantId } = await authz(req, 'workspace:read');
+      const raw = typeof req.query.path === 'string' ? req.query.path : '';
+      const path = raw.split(/[?#]/)[0] ?? '';
+      if (!path.startsWith('/') || path.length > 512) {
+        throw new OpenwopError('validation_error', 'path must be a page address starting with "/".', 400, { field: 'path' });
+      }
+      res.json(await pageBreakdown(tenantId, orgId, path, windowDaysFor(req)));
+    } catch (err) { next(err); }
+  });
+
   // ADR 0951 P0 — behavior-capture status for the settings section. Read-only and
   // workspace:read: it reports whether each capability is on and, for session
   // replay, whether storage is configured ("not configured" fails closed — the
@@ -317,6 +373,31 @@ export function registerAnalyticsRoutes(deps: RouteDeps): void {
   const requireHeatmaps = async (tenantId: string): Promise<void> => {
     if (!(await heatmapsEnabled(tenantId))) throw new OpenwopError('not_found', 'Heat maps are not enabled for this workspace.', 404, {});
   };
+  // ADR 1322 D1 (BEH-06) — where a form loses people: counts and timing per field,
+  // never content. Rides the heat-map toggle (same purpose and data class). Under 30
+  // starts it returns the counts and the shortfall, and no field figures.
+  app.get(`${ORG}/forms/:formId/behavior`, async (req, res, next) => {
+    try {
+      const { orgId, tenantId } = await authz(req, 'workspace:read');
+      await requireHeatmaps(tenantId);
+      const formId = req.params.formId ?? '';
+      const fields = /^[A-Za-z0-9_:-]{1,80}$/.test(formId) ? await readCountableFormFields(tenantId, orgId, formId) : null;
+      if (!fields) throw new OpenwopError('not_found', 'Form not found.', 404, {});
+      const deviceQ = typeof req.query.device === 'string' ? req.query.device : 'all';
+      if (deviceQ !== 'all' && !(DEVICE_CLASSES as readonly string[]).includes(deviceQ)) {
+        throw new OpenwopError('validation_error', `Query \`device\` must be one of: all, ${DEVICE_CLASSES.join(', ')}.`, 400, { field: 'device' });
+      }
+      const days = windowDaysFor(req) ?? 30;
+      const view = await readFormBehavior({ tenantId, orgId, formId, days, device: deviceQ as DeviceClass | 'all', order: fields.map((f) => f.key) });
+      // The server's own count of stored sends for the same days, shown beside the
+      // browser's and never divided by it (the two are counted differently).
+      const serverSubmitted = (await listEvents(tenantId, orgId, Number.MAX_SAFE_INTEGER, sinceIsoForDays(days)))
+        .filter((e) => e.name === FORM_SUBMITTED_EVENT && e.props?.formId === formId).length;
+      const labels = new Map(fields.map((f) => [f.key, f.label]));
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.json({ ...view, serverSubmitted, fields: view.fields.map((f) => ({ ...f, label: labels.get(f.key) ?? f.key })) });
+    } catch (err) { next(err); }
+  });
   app.get(`${ORG}/heatmap/pages`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await authz(req, 'workspace:read');
@@ -336,14 +417,41 @@ export function registerAnalyticsRoutes(deps: RouteDeps): void {
       }
       const days = windowDaysFor(req) ?? 30;
       const arm = typeof req.query.arm === 'string' && req.query.arm ? req.query.arm.slice(0, 200) : undefined;
+      // BEH-01 — where the visits came from; 'all' (or absent) is every source.
+      const sourceQ = typeof req.query.source === 'string' && req.query.source !== 'all' ? req.query.source : undefined;
+      if (sourceQ !== undefined && !(HEAT_SOURCES as readonly string[]).includes(sourceQ)) {
+        throw new OpenwopError('validation_error', `Query \`source\` must be one of: all, ${HEAT_SOURCES.join(', ')}.`, 400, { field: 'source' });
+      }
+      // ADR 1279 (BEH-09) — one page version's visits, drawn on that version's layout.
+      const versionQ = typeof req.query.version === 'string' && req.query.version ? req.query.version : undefined;
+      const version = versionQ === undefined ? undefined : Number(versionQ);
+      if (version !== undefined && (!/^\d{1,7}$/.test(versionQ!) || !Number.isInteger(version) || version < 1)) {
+        throw new OpenwopError('validation_error', 'Query `version` must be a page version number from `versions`.', 400, { field: 'version' });
+      }
       res.setHeader('Cache-Control', 'private, no-store');
       // BEH-18 — under the minimum, the counts are returned and the shapes are not.
-      const view = withholdSmallMap(await readHeatmap({ tenantId, orgId, pageKey, device: deviceQ as DeviceClass | 'all', days, ...(arm ? { arm } : {}) }));
+      const [raw, stored] = await Promise.all([
+        readHeatmap({ tenantId, orgId, pageKey, device: deviceQ as DeviceClass | 'all', days, ...(arm ? { arm } : {}), ...(sourceQ ? { source: sourceQ as HeatSource } : {}), ...(version !== undefined ? { version } : {}) }),
+        heatPageVersions(tenantId, orgId, pageKey),
+      ]);
+      const view = withholdSmallMap(raw);
+      // Each measured version with where its layout is kept; `versionId` is absent when
+      // the page no longer stores that version (only the newest 50 are kept).
+      const layouts = new Map((stored?.versions ?? []).map((v) => [v.version, v]));
+      const versions = view.versions.map((v) => {
+        const l = layouts.get(v.version);
+        return { ...v, ...(l ? { versionId: l.versionId, ...(l.publishedAt ? { publishedAt: l.publishedAt } : {}) } : {}) };
+      });
       const ids = new Set([...view.attention.map((a) => a.section), ...view.clicks.flatMap((c) => (c.cell.startsWith('s:') ? [c.cell.slice(2)] : []))]);
       // Every section now on the page comes back too (BEH-03), so a section with no
       // time recorded can be shown as such. With nothing measured there is nothing
       // to compare it with, and no names are read.
-      res.json({ ...view, sections: await resolveHeatSections(tenantId, orgId, pageKey, [...ids]) });
+      res.json({
+        ...view,
+        versions,
+        ...(stored ? { cmsPageId: stored.pageId } : {}),
+        sections: await resolveHeatSections(tenantId, orgId, pageKey, [...ids], version),
+      });
     } catch (err) { next(err); }
   });
 
@@ -443,6 +551,73 @@ export function registerAnalyticsRoutes(deps: RouteDeps): void {
       const { orgId, tenantId } = await authz(req, 'workspace:read');
       res.setHeader('Cache-Control', 'private, no-store');
       res.json(await trackingCheck(tenantId, orgId));
+    } catch (err) { next(err); }
+  });
+
+  // ADR 1282 (Campaign Studio ANL-01) — the event list: built-in, the workspace's own
+  // (versioned), customer-data types (read-only), the strict setting and what the
+  // site sent that the list did not cover. Editing needs write access; strict mode,
+  // which makes the public intake refuse events, needs an admin.
+  const EVENT_DEFS = `${ORG}/event-definitions`;
+  app.get(EVENT_DEFS, async (req, res, next) => {
+    try {
+      const { orgId, tenantId } = await authz(req, 'workspace:read');
+      const [definitions, settings, problems, customerData] = await Promise.all([
+        listDefinitions(tenantId, orgId), getEventDefinitionSettings(tenantId, orgId), problemSummary(tenantId, orgId), customerDataEventTypes(tenantId),
+      ]);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.json({
+        definitions, builtIn: BUILT_IN_DEFINITIONS, categories: EVENT_CATEGORIES, limits: EVENT_DEFINITION_LIMITS,
+        customerData: customerData ?? [], customerDataUnavailable: customerData === null,
+        strict: settings.strict, problems,
+      });
+    } catch (err) { next(err); }
+  });
+  app.get(`${EVENT_DEFS}/:nameKey/versions`, async (req, res, next) => {
+    try {
+      const { orgId, tenantId } = await authz(req, 'workspace:read');
+      const versions = await definitionVersions(tenantId, orgId, eventNameKey(req.params.nameKey));
+      if (!versions.length) throw new OpenwopError('not_found', 'No such event definition.', 404, {});
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.json({ versions });
+    } catch (err) { next(err); }
+  });
+  const writeDefs = async (req: Request) => {
+    const ctx = await authorizeOrgScope(req, FEATURE, 'workspace:write');
+    await checkEntitlement(req, FEATURE.toggleId);
+    return ctx;
+  };
+  app.post(EVENT_DEFS, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await writeDefs(req);
+      const b = (req.body ?? {}) as Record<string, unknown>;
+      const def = await saveDefinition(tenantId, orgId, { name: b.name, category: b.category, description: b.description, props: b.props, expectedVersion: b.expectedVersion ?? 0 }, user.userId);
+      res.status(201).json({ definition: def });
+    } catch (err) { next(err); }
+  });
+  app.put(`${EVENT_DEFS}/:nameKey`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await writeDefs(req);
+      const b = (req.body ?? {}) as Record<string, unknown>;
+      const def = await saveDefinition(tenantId, orgId, { name: b.name, category: b.category, description: b.description, props: b.props, expectedVersion: b.expectedVersion }, user.userId, eventNameKey(req.params.nameKey));
+      res.json({ definition: def });
+    } catch (err) { next(err); }
+  });
+  app.post(`${EVENT_DEFS}/:nameKey/retire`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await writeDefs(req);
+      const b = (req.body ?? {}) as Record<string, unknown>;
+      const def = await retireDefinition(tenantId, orgId, eventNameKey(req.params.nameKey), b.expectedVersion, user.userId);
+      res.json({ definition: def });
+    } catch (err) { next(err); }
+  });
+  app.put(`${ORG}/event-definition-settings`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await authorizeOrgScope(req, FEATURE, 'host:members:manage');
+      await checkEntitlement(req, FEATURE.toggleId);
+      const b = (req.body ?? {}) as Record<string, unknown>;
+      if (typeof b.strict !== 'boolean') throw new OpenwopError('validation_error', '`strict` must be true or false.', 400, { field: 'strict' });
+      res.json(await setStrict(tenantId, orgId, b.strict, user.userId));
     } catch (err) { next(err); }
   });
 

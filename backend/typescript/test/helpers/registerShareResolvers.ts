@@ -7,6 +7,7 @@
 import { registerAppBuilderShareResolvers } from '../../src/features/app-builder/shareResolver.js';
 import { registerCampaignOpsShareResolvers } from '../../src/features/campaign-ops/shareResolver.js';
 import { registerCmsShareResolvers } from '../../src/features/cms/shareResolver.js';
+import { registerReleaseShareResolver } from '../../src/features/cms/releasePreview.js';
 import { registerCommerceShareResolvers } from '../../src/features/commerce/shareResolver.js';
 import { registerCreativeBriefsShareResolvers } from '../../src/features/creative-briefs/shareResolver.js';
 import { registerCrmShareResolvers } from '../../src/features/crm/shareResolver.js';
@@ -22,6 +23,7 @@ export function registerDefaultShareResolvers(): void {
   registerAppBuilderShareResolvers();
   registerCampaignOpsShareResolvers();
   registerCmsShareResolvers();
+  registerReleaseShareResolver();
   registerCommerceShareResolvers();
   registerCreativeBriefsShareResolvers();
   registerCrmShareResolvers();

@@ -25,7 +25,7 @@ import { OpenwopError } from '../../types.js';
 import { createLogger } from '../../observability/logger.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { getOrg, type Scope } from '../../host/accessControlService.js';
-import { requireFeatureEnabled, requireString } from '../featureRoute.js';
+import { deciderIdentityOf, requireFeatureEnabled, requireString } from '../featureRoute.js';
 import { getProject } from '../projects/projectsService.js';
 import { getList, listRankedIdeas, moveIdeaStatus, resolveIdeaCompletionLane } from '../priority-matrix/priorityMatrixService.js';
 import { assertNotPromoted, markPromoted } from '../priority-matrix/intake.js';
@@ -664,7 +664,7 @@ export function registerStrategyRoutes(deps: RouteDeps): void {
         const appr = await findApprovalForCheckIn(tenantOf(req), checkInId);
         if (!appr) throw new OpenwopError('not_found', 'Check-in not found.', 404, { checkInId });
         const dctx = { storage: deps.storage, hostSuite: deps.hostSuite };
-        const ctx = { tenantId: tenantOf(req), ...(actingUserOf(req) ? { decidedBy: actingUserOf(req)! } : {}) };
+        const ctx = { tenantId: tenantOf(req), decider: await deciderIdentityOf(req) };
         if (outcome === 'confirmed') await claimApproval(dctx, ctx, appr.approvalId);
         else await rejectApproval(dctx, ctx, appr.approvalId);
         const row = await getCheckIn(tenantOf(req), s.id, checkInId);

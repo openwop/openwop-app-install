@@ -11,6 +11,10 @@
  * 404 (probes w5g2-rt-*). The html/svg 415 is a DOUBLE guard — the route's
  * allowlist check AND `storableContentType` (which re-checks the allowlist) —
  * so removing either alone stays green by design.
+ *
+ * ADR 0352 D7 (Campaign Studio MED-01): an MP4 and a WebM upload, single and bulk; an
+ * `.mp4` or `.webm` holding HTML is refused 415 `type_mismatch`. Red when the video
+ * signatures leave the shared table (`MIME_SIGNATURES`).
  */
 
 import http from 'node:http';
@@ -19,6 +23,7 @@ import { getSetCookies } from './headerCookies.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
+import { mp4, track } from './helpers/mp4Fixture.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 
 let BASE: string;
@@ -124,6 +129,23 @@ describe('media library — always-on (ADR 0027)', () => {
   });
 });
 
+describe('media library — a video is measured on upload (ADR-1313 D1)', () => {
+  it('answers the file\'s own length and size, and ignores facts the client sends', async () => {
+    const { owner, orgId } = await ownerWithViewer();
+    type Video = AssetView & { videoFacts?: Record<string, unknown> };
+    const forged = { probeVersion: 'mp4-1', durationSec: 1, width: 1, height: 1 };
+    const file = mp4([track({ width: 1280, height: 720, duration: 2500 }), track({ handler: 'soun' })]);
+    const up = await owner.post<Video>(m(orgId, '/assets'), { name: 'v.mp4', contentType: 'video/mp4', contentBase64: file.toString('base64'), videoFacts: forged });
+    expect(up.status, JSON.stringify(up.body)).toBe(201);
+    const measured = { probeVersion: 'mp4-1', contentHash: expect.any(String), durationSec: 2.5, width: 1280, height: 720, hasAudioTrack: true, hasTextTrack: false };
+    expect(up.body.videoFacts).toEqual(measured);
+    const patched = await owner.patch<Video>(m(orgId, `/assets/${encodeURIComponent(up.body.assetId)}`), { tags: ['t'], videoFacts: forged });
+    expect(patched.body.videoFacts).toEqual(measured);
+    const webm = await owner.post<Video>(m(orgId, '/assets'), { name: 'v.webm', contentType: 'video/webm', contentBase64: Buffer.from('1a45dfa39f42868101', 'hex').toString('base64') });
+    expect([webm.status, webm.body.videoFacts?.unmeasured, webm.body.videoFacts?.durationSec]).toEqual([201, 'not_mp4', undefined]);
+  });
+});
+
 describe('media library — collections + assets (owner = workspace:write)', () => {
   it('full lifecycle: collection, upload, serve, search, move, usage, delete', async () => {
     const { owner, orgId } = await ownerWithViewer();
@@ -222,6 +244,25 @@ describe('media library — followup hardening', () => {
     expect(svg.status).toBe(415);
     const bad = await owner.post(m(orgId, '/assets'), { contentBase64: 'not valid base64 @@@', contentType: 'image/png', name: 'x.png' });
     expect(bad.status).toBe(400);
+  });
+
+  it('ADR 0352 D7: real MP4 and WebM video upload; an .mp4 or .webm holding HTML is refused', async () => {
+    const { owner, orgId } = await ownerWithViewer();
+    // ISO base media: a box size, then `ftyp`. WebM: the EBML magic.
+    const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from('ftypisom'), Buffer.alloc(32)]);
+    const webm = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), Buffer.alloc(32)]);
+    const okMp4 = await owner.post<AssetView & { contentType?: string }>(m(orgId, '/assets'), { contentBase64: mp4.toString('base64'), contentType: 'video/mp4', name: 'clip.mp4' });
+    expect(okMp4.status, JSON.stringify(okMp4.body)).toBe(201);
+    expect(okMp4.body.contentType).toBe('video/mp4');
+    const bulk = await owner.post<{ results: Array<{ status: string }> }>(m(orgId, '/assets/bulk'), { items: [{ contentBase64: webm.toString('base64'), contentType: 'video/webm', name: 'clip.webm' }] });
+    expect(bulk.status, JSON.stringify(bulk.body)).toBeLessThan(300);
+    expect(bulk.body.results[0]).toMatchObject({ status: 'created' });
+    const html = Buffer.from('<html><script>alert(1)</script></html>');
+    for (const [type, name] of [['video/mp4', 'x.mp4'], ['video/webm', 'x.webm']] as const) {
+      const r = await owner.post<ApiErr & { details?: { reason?: string } }>(m(orgId, '/assets'), { contentBase64: html.toString('base64'), contentType: type, name });
+      expect(r.status, `${type}: ${JSON.stringify(r.body)}`).toBe(415);
+      expect(r.body.details?.reason).toBe('type_mismatch');
+    }
   });
 
   it('an EDITOR (non-owner) can write; a same-tenant member of ANOTHER org is denied (403)', async () => {

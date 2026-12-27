@@ -12,6 +12,9 @@
  *    (ADR 0052 §D4 — one SSoT, propagated);
  *  - `releases.json` validates (`scripts/upgrade-plan.mjs`, ADR 0052 §D2a), and
  *    `releases.next.json` is valid and not stale (ADR 1215 D3);
+ *  - the `latest` release, from 0.26.2 on, has a CHANGELOG "Upgrading from" block
+ *    holding every conversion id and `operatorActions` sentence verbatim when it
+ *    needs one (ADR 1217 D6, `upgradingNotesProblems`);
  *  - the two ladders are in step: LATEST(sqlite) − LATEST(postgres) == 2
  *    (ADR 1215 D9). A schema change adds a step to both; a backend that needs
  *    nothing adds a commented no-op.
@@ -37,7 +40,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { validateReleases, validateNextFragment, fragmentMergeProblems, ladderProblem } from './upgrade-plan.mjs';
+import { validateReleases, validateNextFragment, fragmentMergeProblems, ladderProblem, upgradingNotesProblems } from './upgrade-plan.mjs';
 
 const rootArg = process.argv.indexOf('--root');
 const ROOT = rootArg !== -1 && process.argv[rootArg + 1] ? process.argv[rootArg + 1] : join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -114,6 +117,8 @@ const manifest = JSON.parse(read('releases.json'));
 for (const e of validateReleases(manifest)) fail.push(`releases.json: ${e}`);
 // ADR 1215 D3 — the unreleased release's fields; stale after a cut that did not merge them.
 for (const e of validateNextFragment(manifest, JSON.parse(read('releases.next.json')))) fail.push(e);
+// ADR 1217 D6 — the latest release's "Upgrading from" block holds its conversion ids and operator actions.
+for (const e of upgradingNotesProblems(manifest, read('CHANGELOG.md'))) fail.push(e);
 // A cut copies the fragment into the new entry and resets it in the same commit,
 // so the check above never sees the old fragment. Read it from before the change.
 const beforeArg = process.argv.indexOf('--before-fragment');

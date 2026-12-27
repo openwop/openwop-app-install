@@ -540,6 +540,19 @@ describe.skipIf(!dsn)('ADR 1185 — enforcement on real Postgres', () => {
     // Called inside tenant A, it still sees tenant B's run: a host job never narrows to the caller.
     expect(walkAsA).toContainEqual({ runId: 'walk-b-1', live: true });
     expect(await count(su, 'events', `run_id IN (${walkAsA.map((w) => `'${w.runId.replace(/'/g, "''")}'`).join(',')})`)).toBe(await count(su, 'events'));
+    // ADR 1222 P7c — the orphan cleanup's count and delete are a host job too:
+    // from inside A's request it counts B's orphan exactly as the worker does,
+    // and the worker's delete removes only the orphan, never a live run's rows.
+    const goneRun = `gone-b-${SUFFIX}`;
+    await su.query(`INSERT INTO events (event_id, run_id, sequence, type, payload, timestamp, tenant_id) VALUES ($1, $2, 1, 'run.started', '{}', now(), $3)`, [`ev-${goneRun}`, goneRun, B]);
+    const liveBefore = await count(su, 'events', `run_id = 'walk-b-1'`);
+    const cleanAsA = await asTenant(A, () => s.cleanRunChildOrphans!('events', [goneRun, 'walk-b-1'], { heldTenants: [], dryRun: true }));
+    const cleanAsWorker = await runUnderWorkerContract(() => s.cleanRunChildOrphans!('events', [goneRun, 'walk-b-1'], { heldTenants: [], dryRun: true }), { job: 'orphan-cleanup' });
+    expect(cleanAsA).toEqual({ rows: 1, held: 0 });
+    expect(cleanAsWorker).toEqual(cleanAsA);
+    expect(await runUnderWorkerContract(() => s.cleanRunChildOrphans!('events', [goneRun, 'walk-b-1'], { heldTenants: [], dryRun: false }), { job: 'orphan-cleanup' })).toEqual({ rows: 1, held: 0 });
+    expect(await count(su, 'events', `run_id = '${goneRun}'`)).toBe(0);
+    expect(await count(su, 'events', `run_id = 'walk-b-1'`)).toBe(liveBefore);
     // Retention: old terminal runs of BOTH tenants go.
     expect(await count(su, 'runs', `run_id LIKE '%-old%'`)).toBe(6);
     const pruned = await runUnderWorkerContract(() => s.pruneTerminalRuns(new Date(Date.now() - 365 * 86_400_000).toISOString(), 100), { job: 'retention-sweep' });

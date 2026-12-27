@@ -84,6 +84,10 @@ export function DealsTab({ orgId }: Props): JSX.Element {
   const [currency, setCurrency] = useState('');
   const [companyId, setCompanyId] = useState('');
   const [busy, setBusy] = useState(false);
+  // The board leads with the deals; the add form opens from "New deal", and is
+  // open from the start when there is nothing to list or a read failed (so the
+  // reason it cannot file a deal stays beside it).
+  const [formOpen, setFormOpen] = useState(false);
   // CRM-UX-15 — a validation failure ATTACHES to its field (`ui/Field` wires
   // aria-invalid + aria-describedby to the message) and moves focus there, so
   // the user learns WHICH field, not just that "something" failed. The toast
@@ -231,7 +235,7 @@ export function DealsTab({ orgId }: Props): JSX.Element {
         toast.error(t('currencyNeedsAmount')); setBusy(false); return;
       }
       await createDeal(orgId, { title: title.trim(), ...(amt !== undefined ? { amount: amt } : {}), ...(amt !== undefined && cur ? { currency: cur } : {}), ...(companyId ? { companyId } : {}), ...(pipelineId ? { pipelineId } : {}) });
-      setTitle(''); setAmount(''); setCurrency(''); setCompanyId(''); load(); toast.success(t('dealAdded'));
+      setTitle(''); setAmount(''); setCurrency(''); setCompanyId(''); setFormOpen(false); load(); toast.success(t('dealAdded'));
     } catch (e) { toast.error(crmActionError(e, 'addFailed')); } finally { setBusy(false); }
   }, [orgId, title, amount, currency, companyId, pipelineId, load, t]);
 
@@ -247,9 +251,17 @@ export function DealsTab({ orgId }: Props): JSX.Element {
     // Rule 12 — delete moved OFF the collection cell to the deal's detail page.
   ], [orgId, pipeline, load, t]);
 
+  const showForm = formOpen || (rows !== null ? rows.length === 0 : error !== null || pipelinesFailed);
+
   return (
     <div className="u-grid u-gap-4">
-      <form className="surface-card u-p-4 surface-form" onSubmit={(e) => { e.preventDefault(); void add(); }}>
+      {!showForm ? (
+        <div className="action-bar">
+          <Button variant="primary" onClick={() => setFormOpen(true)} aria-expanded={false}>{t('newDeal')}</Button>
+          <CrmExportButton entity="deals" orgId={orgId} />
+        </div>
+      ) : null}
+      {showForm ? <form className="surface-card u-p-4 surface-form" onSubmit={(e) => { e.preventDefault(); void add(); }}>
         <label className="u-grid u-gap-1"><span className="u-label-sm">{t('fieldTitle')}</span><input value={title} onChange={(e) => setTitle(e.target.value)} placeholder={t('dealTitlePlaceholder')} /></label>
         <TextField ref={amountRef} label={t('fieldAmount')} error={amountError} value={amount} onChange={(e: React.ChangeEvent<HTMLInputElement>) => { setAmount(e.target.value); setAmountError(null); }} inputMode="numeric" placeholder={t('dealAmountPlaceholder')} />
         {/* "Currency needs an amount" attaches to the AMOUNT field (where the fix
@@ -264,8 +276,9 @@ export function DealsTab({ orgId }: Props): JSX.Element {
             post without a `pipelineId`. */}
         {pipelinesFailed ? <p className="muted u-fs-12 u-m-0">{t('addDealBlockedNoPipelines')}</p> : null}
         <Button variant="primary" type="submit" disabled={busy || !title.trim() || pipelinesFailed}>{t('addDeal')}</Button>
+        {formOpen && (rows?.length ?? 0) > 0 ? <Button variant="quiet" type="button" onClick={() => setFormOpen(false)}>{t('common:cancel')}</Button> : null}
         <CrmExportButton entity="deals" orgId={orgId} />
-      </form>
+      </form> : null}
       {/* One filterbar row (§4.5 rules 5+11+13): pipeline scope + gated search +
           status facet, with the SHARED view control (never a hand-rolled pair —
           Board is this collection's grid view). */}

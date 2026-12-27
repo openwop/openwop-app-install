@@ -52,6 +52,9 @@ interface Props {
    *  gesture, handled inside the rail. */
   onSelectTab: (tab: LeftRailTab | null) => void;
   isMobile: boolean;
+  /** 840–1199px (ADR 1267 CHAT-7 amendment): the rail overlays the thread as a
+   *  drawer instead of docking beside it. Ignored under 840, where it covers it. */
+  overlay?: boolean;
 
   /** Omit to drop the Conversations panel entirely (the multi-tab deck owns
    *  conversations via its tab strip + library picker, so its rail is Runs + Reviews
@@ -71,6 +74,7 @@ export function LeftRail({
   activeTab,
   onSelectTab,
   isMobile,
+  overlay = false,
   conversationsProps,
   progressProps,
   reviewsProps,
@@ -92,7 +96,7 @@ export function LeftRail({
   return (
     <aside
       aria-label={t('chatToolsAside')}
-      className={`leftrail-aside${isMobile ? ' leftrail-aside--mobile' : ''}`}
+      className={`leftrail-aside${isMobile ? ' leftrail-aside--mobile' : overlay ? ' leftrail-aside--overlay' : ''}`}
     >
       <TabStrip
         tabs={tabs}

@@ -52,4 +52,5 @@ export const messages = {
   noMatchTitle: 'Sem correspondências',
   noMatchBody: 'Nada corresponde à busca atual.',
   clearFilters: 'Limpar filtros',
+  workspaceOnlyNotice: 'Você entrou pelo login próprio deste espaço de trabalho, então não pode criar um cliente de agente de compras. Peça a um proprietário ou administrador que entre diretamente.',
 } as const;

@@ -134,7 +134,7 @@ function refreshAllowedNow(c: Pick<Connection, 'lastRefreshFailure'>, nowMs: num
 
 const store = new DurableCollection<Connection>('connections:connection', (c) => c.connectionId, undefined, (c) => c.tenantId);
 declareCollection('connections:connection', { // ADR 1169 P2
-  owner: 'connections', description: 'A credential connection of a tenant: provider, kind, label, scopes, status, the consenting user or the org, the provider account it was granted by, expiry, generation and data-source base URL; the secret itself is held in the secret store', tenantKey: 'indexed', pii: ['userId', 'displayName', 'externalSubject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the connection is revoked or deleted' },
+  owner: 'connections', description: 'A credential connection of a tenant: provider, kind, label, scopes, status, the consenting user or the org, the provider account it was granted by, expiry, generation and data-source base URL; the secret itself is held in the secret store', tenantKey: 'indexed', pii: ['userId', 'displayName', 'externalSubject'], erasure: 'eraser', eraser: 'eraseSubjectConnections', retention: { kind: 'permanent', reason: 'kept until the connection is revoked or deleted' },
 });
 // ADR 0866 — the tenant index is trusted only once the hourly reconcile has verified
 // it, so a row written by a pre-index revision during a deploy is never invisible.
@@ -172,7 +172,7 @@ const TOMBSTONE_LIVE_ROW_GRACE_MS = 60 * 60_000;
 // tenantOf: tenant teardown reaches a tombstone the way it reaches the tenant's secrets.
 const tombstones = new DurableCollection<SecretTombstone>('connections:secret-tombstone', (t) => t.connectionId, undefined, (t) => t.tenantId);
 declareCollection('connections:secret-tombstone', { // ADR 1169 P2
-  owner: 'connections', description: 'A marker for a connection secret whose removal has not yet succeeded, with the owning user', tenantKey: 'indexed', pii: ['userId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window; deleted once the secret removal succeeds, or an hour after write when its connection still exists' },
+  owner: 'connections', description: 'A marker for a connection secret whose removal has not yet succeeded, with the owning user', tenantKey: 'indexed', pii: ['userId'], erasure: 'eraser', eraser: 'eraseSubjectConnections', retention: { kind: 'permanent', reason: 'no fixed window; deleted once the secret removal succeeds, or an hour after write when its connection still exists' },
 });
 
 /** In-flight token refreshes, keyed by connectionId, so concurrent resolves of

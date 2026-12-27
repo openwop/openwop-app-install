@@ -95,7 +95,7 @@ const secretRef = (webhookId: string): string => `${OWNED_REF_PREFIXES.emailWebh
 interface SoftBounceCount { key: string; tenantId: string; email: string; consecutive: number; updatedAt: string }
 const softCounts = new DurableCollection<SoftBounceCount>('email:soft-bounce-count', (c) => c.key, undefined, (c) => c.tenantId);
 declareCollection('email:soft-bounce-count', { // ADR 1169 P2
-  owner: 'email', description: 'The consecutive soft-bounce streak for one recipient address, keyed by tenant and address', tenantKey: 'indexed', pii: ['key', 'email'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it; any success signal or hard suppression resets the streak' },
+  owner: 'email', description: 'The consecutive soft-bounce streak for one recipient address, keyed by tenant and address', tenantKey: 'indexed', pii: ['key', 'email'], erasure: 'eraser', eraser: 'emailEraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it; any success signal or hard suppression resets the streak' },
 });
 declarePiiFields('email.soft-bounce-count', ['email'], { maskGloballyByFieldName: false }); // ADR 0655 D9 (EM-18)
 // ADR 0655 D9 (EM-17) — a soft-bounce streak is only meaningful while recent; age it out.

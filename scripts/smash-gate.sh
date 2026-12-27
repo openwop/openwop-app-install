@@ -10,7 +10,7 @@ export PATH="$HOME/.nvm/versions/node/v22.13.1/bin:$PATH:/usr/sbin:/sbin" PYTHON
 say() { printf '%s %s: %s\n' "$(date -u +%H:%M:%SZ)" "$name" "$*" | tee -a "$S/$name.log"; }
 inner=$(cat <<'INNER'
 set -uo pipefail
-dir="$1"; wt="$2"
+dir="$1"; wt="$2"; name="$3"
 git -C "$dir" fetch -q origin || exit 1
 base=$(git -C "$dir" rev-parse --abbrev-ref origin/HEAD | sed 's#^origin/##')
 # Its own worktree: a smash build recreates <repo>-smash, and doing that under a
@@ -25,11 +25,16 @@ for ws in . backend/typescript frontend/react; do
     ( cd "$wt/$ws" && $npm_cmd ci --no-audit --no-fund ) || exit 1
   fi
 done
-cd "$wt" && env -u GOOGLE_API_KEY -u GOOGLE_APPLICATION_CREDENTIALS OPENWOP_CI_NO_WAIT=1 npm run ci
+# An adopter with its own distribution gate (<name>/scripts/ci.sh, e.g. casavoga/scripts/ci.sh)
+# is gated with it: plain `npm run ci` builds the generic distribution, which refuses an
+# adopter's tree in minutes, so its smash hold never lifted (casavoga, 2026-12-20..24).
+gate=(npm run ci); [ -f "$wt/$name/scripts/ci.sh" ] && gate=(bash "$name/scripts/ci.sh")
+echo "GATE ${gate[*]}"
+cd "$wt" && env -u GOOGLE_API_KEY -u GOOGLE_APPLICATION_CREDENTIALS OPENWOP_CI_NO_WAIT=1 "${gate[@]}"
 INNER
 )
 say "full gate queued in the heavy slot"
-bash "$ROOT/scripts/heavy.sh" --max-wait 0 "smash-gate:$name" -- bash -c "$inner" _ "$dir" "$wt" > "$LOG" 2>&1
+bash "$ROOT/scripts/heavy.sh" --max-wait 0 "smash-gate:$name" -- bash -c "$inner" _ "$dir" "$wt" "$name" > "$LOG" 2>&1
 rc=$?
 sha=$(sed -n 's/^GATING //p' "$LOG" | head -1)
 tipnow=$(git -C "$dir" fetch -q origin 2>/dev/null; git -C "$dir" rev-parse "origin/$(git -C "$dir" rev-parse --abbrev-ref origin/HEAD | sed 's#^origin/##')")

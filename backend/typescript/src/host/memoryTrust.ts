@@ -44,8 +44,7 @@ export const MEMORY_UNTRUSTED_TAG = 'derived-from-untrusted';
  * could DESTROY the signal: it joins source contents, and a legacy row that is
  * not first leaves an archive that no longer *starts with* the prefix, written
  * untagged. Fenced row in, permanently trusted row out. See
- * `assertLegacyPrefixSurvivesCompaction` coverage in
- * `test/memory-trust-compaction.test.ts`.
+ * the legacy-prefix case in `test/memory-compaction.test.ts`.
  */
 export const LEGACY_AUTO_EXTRACTED_PREFIX = '[auto-extracted] ';
 

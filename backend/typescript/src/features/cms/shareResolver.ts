@@ -9,6 +9,7 @@
  */
 import { registerShareResolver, shareResourceNotFound, ORG_SCOPED_ENTITLEMENT, SHARE_DESCR_MAX, type ShareCard } from '../sharing/shareResolverRegistry.js';
 import { designSectionMarkdown, heroQueueMarkdown } from './designSections.js';
+import { componentMarkdown } from './componentText.js';
 import { pricingPlans } from './pricingPlans.js';
 import { getPage, resolveSharedRefs, type Section } from './cmsService.js';
 
@@ -119,6 +120,11 @@ function cmsSectionsToMarkdown(sections: Section[]): string {
       case 'statusTable': case 'dateCalc': case 'conversation': case 'featureIndex': case 'decisionTree': case 'scheduleSim': case 'films': case 'marginCalc': case 'allowanceGap': case 'partyViews': case 'stageChart': case 'downtimeCalc': case 'embed': {
         // ADR 1080 (+ ADR 1082 `films`) — the design section types, through the same markdown projection.
         const md = designSectionMarkdown(s.type, d, head().join('\n'));
+        if (md) parts.push(md);
+        break;
+      }
+      case 'component': { // ADR 1365 — its words. Pictures have no address here.
+        const md = [...head(), componentMarkdown(d)].filter(Boolean).join('\n').trim();
         if (md) parts.push(md);
         break;
       }

@@ -900,6 +900,83 @@ async function main(): Promise<void> {
     })).token;
   }
 
+  // ADR 1009 P2b (RFC 0256 §C, suites 2.51.2 / 2.51.3) — the trust-approver legs.
+  // The held write is decided only by the run's creator, in a signed-in session
+  // (an API key, the creator's own included, is refused). So the suite needs:
+  //  - OPENWOP_TEST_BOUND_CREATOR_API_KEY — one person's `owk_` key; every
+  //    trust-approver leg creates and reads its run with it, so the run's creator
+  //    (`runCreatorApprover`: the key's issuer) is that person. The suite's own
+  //    OPENWOP_API_KEY is an env key, which no person stands behind, so a run it
+  //    starts has no approver and the held call is refused.
+  //  - OPENWOP_TEST_BOUND_APPROVER_HEADERS — THAT person's signed-in session.
+  //  - OPENWOP_TEST_SECOND_PRINCIPAL_HEADERS — another person's session, or
+  //    OPENWOP_TEST_SECOND_PRINCIPAL_API_KEY — another person's key.
+  // CORRECTED (RFC 0256 phase 2c): the 2b version of this block sat behind
+  // `OPENWOP_AUTH_DISABLE_COOKIES !== 'true'`, which this boot sets above, so it
+  // never ran. This boot is bearer-only: a session cookie is not read at all
+  // (`middleware/auth.ts` `cookiesDisabled`), so it cannot present a session.
+  // It supplies the two keys always and the session headers only when cookies
+  // are on. Without them the bound-person leg cannot pass here.
+  // RFC 0256 phase 2d (suite 2.51.4): with cookies off, the bound person is an
+  // OIDC subject instead. The suite mints that person's ID token on its OWN
+  // harness issuer at OPENWOP_TEST_OIDC_ISSUER_URL (the issuer this boot trusts
+  // and the oidc lane's `issuers[]` lists) when OPENWOP_TEST_BOUND_OIDC_SUB names
+  // the subject. The harness runs no issuer: two suite scenarios serve one on that
+  // port, and the host trusts one issuer URL with one key cache. What it does:
+  //  - resolves the canonical user the host derives from that subject (the same
+  //    `resolveCanonicalUserForTenant` call the bearer lane makes, home tenant
+  //    `user:<sha256(iss:sub)[0:32]>`), and issues the creator key in `default`
+  //    with `createdBy` = that user, so the run's approver IS the bearer;
+  //  - makes the person a member of `default`, under both subject forms the
+  //    bearer lane's membership check can key on, and puts a host-signed
+  //    workspace selection for `default` in OPENWOP_TEST_BOUND_APPROVER_HEADERS
+  //    (the suite merges its `Authorization` over it). The run must live in
+  //    `default`: the suite reads the token seam with its own key, which lands
+  //    there (MEASURED: in the person's own tenant the seam answered 404).
+  //    A selection token lives 10 minutes from mint; it is minted with its
+  //    clock set ahead so it outlives the whole lane (two hours).
+  // In-process only; an external target supplies its own.
+  {
+    const { upsertFromPrincipal, sessionEpochOf, resolveCanonicalUserForTenant } = await import('../src/features/users/usersService.js');
+    const { COOKIE_NAME, mintUserSessionCookieValue } = await import('../src/middleware/cookieSession.js');
+    const { issueApiKey } = await import('../src/features/developer-keys/apiKeyService.js');
+    const cookiesOn = process.env.OPENWOP_AUTH_DISABLE_COOKIES !== 'true';
+    const person = async (who: string): Promise<{ userId: string; headers: string; key: string }> => {
+      const user = await upsertFromPrincipal({ tenantId: 'default', principalId: `oidc:conformance-${who}`, source: 'oidc' });
+      const cookie = mintUserSessionCookieValue({ userId: user.userId, tenantId: 'default', epoch: sessionEpochOf(user), freshAuth: true });
+      const key = (await issueApiKey({ tenantId: 'default', name: `conformance ${who} (RFC 0256 trust-approver)`, createdBy: user.userId, scopes: ['*'] })).token;
+      return { userId: user.userId, headers: JSON.stringify({ Cookie: `${COOKIE_NAME}=${cookie}` }), key };
+    };
+    const issuer = process.env.OPENWOP_OIDC_ISSUER;
+    if (!process.env.OPENWOP_TEST_BOUND_APPROVER_HEADERS && !process.env.OPENWOP_TEST_BOUND_CREATOR_API_KEY && !process.env.OPENWOP_TEST_BOUND_OIDC_SUB) {
+      if (cookiesOn || !issuer) {
+        const bound = await person('bound-approver');
+        process.env.OPENWOP_TEST_BOUND_CREATOR_API_KEY = bound.key;
+        if (cookiesOn) process.env.OPENWOP_TEST_BOUND_APPROVER_HEADERS = bound.headers;
+      } else {
+        const { createHash } = await import('node:crypto');
+        const { createMember } = await import('../src/host/accessControlService.js');
+        const { mintWorkspaceSelection, WORKSPACE_SELECTION_HEADER } = await import('../src/host/workspaceSelectionToken.js');
+        const sub = 'conformance-bound-approver';
+        const homeTenant = `user:${createHash('sha256').update(`${issuer}:${sub}`).digest('hex').slice(0, 32)}`;
+        const user = await resolveCanonicalUserForTenant({ homeTenant, principalId: `oidc:${sub}`, source: 'oidc' });
+        for (const subject of [user.userId, `oidc:${sub}`]) {
+          await createMember({ tenantId: 'default', orgId: 'default', subject, displayName: 'conformance bound approver', roles: ['owner'] });
+        }
+        const LANE_MS = 2 * 60 * 60 * 1000;
+        const selection = mintWorkspaceSelection(homeTenant, 'default', Date.now() + LANE_MS - 10 * 60 * 1000);
+        process.env.OPENWOP_TEST_BOUND_OIDC_SUB = sub;
+        process.env.OPENWOP_TEST_BOUND_APPROVER_HEADERS = JSON.stringify({ [WORKSPACE_SELECTION_HEADER]: selection });
+        process.env.OPENWOP_TEST_BOUND_CREATOR_API_KEY = (await issueApiKey({ tenantId: 'default', name: 'conformance bound-approver (RFC 0256 trust-approver, OIDC)', createdBy: user.userId, scopes: ['*'] })).token;
+      }
+    }
+    if (!process.env.OPENWOP_TEST_SECOND_PRINCIPAL_HEADERS && !process.env.OPENWOP_TEST_SECOND_PRINCIPAL_API_KEY) {
+      const second = await person('second-principal');
+      if (cookiesOn) process.env.OPENWOP_TEST_SECOND_PRINCIPAL_HEADERS = second.headers;
+      else process.env.OPENWOP_TEST_SECOND_PRINCIPAL_API_KEY = second.key;
+    }
+  }
+
   await new Promise<void>((res) => {
     // H41: bind the address the suite dials (see conformance/port.ts) — never
     // the wildcard, which can "succeed" on a port a loopback-only occupant holds.
@@ -984,6 +1061,24 @@ async function main(): Promise<void> {
     });
   }, 100);
   if (typeof webhookDrain.unref === 'function') webhookDrain.unref();
+
+  // RFC 0256 §D (ADR 1011 P2g) — the run-dispatch daemon's ORPHAN lane, which
+  // main() starts (`startRunDispatchSweeper`, index.ts) and createApp does not.
+  // Without it nothing in this lane ever reclaims a run whose owner stopped, so
+  // `v2-tool-turn-recovery` (the fixture's `crashAfterDispatch` leaves the run's
+  // lease expired, as a crashed owner's runs out) could never recover. The same
+  // function the daemon calls, at the daemon's cadence (every 6th 5 s tick): the
+  // ordinary lease-reclaim route, not a seam. Only the orphan lane: the outbox
+  // and dispatch-wait lanes are not simulated, as before. Fail-contained, unref'd.
+  const { sweepOrphanedRuns, POLL_INTERVAL_MS, ORPHAN_SWEEP_EVERY_N_TICKS } = await import('../src/host/runDispatchSweeper.js');
+  const { getInstanceId } = await import('../src/host/instanceId.js');
+  const sweepDeps = { storage: webhookStorage, hostSuite: app.locals.hostSuite as import('../src/host/index.js').HostAdapterSuite };
+  const orphanSweep = setInterval(() => {
+    void sweepOrphanedRuns(sweepDeps, getInstanceId()).catch(() => {
+      /* fail-contained, as above */
+    });
+  }, POLL_INTERVAL_MS * ORPHAN_SWEEP_EVERY_N_TICKS);
+  if (typeof orphanSweep.unref === 'function') orphanSweep.unref();
 
   await runSuite(BASE_URL);
 }

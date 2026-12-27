@@ -70,6 +70,9 @@ export function isSuperadmin(req: Request): boolean {
 }
 
 function isSuperadminIgnoringMfa(req: Request): boolean {
+  // ADR-1345 D3 — before every branch, dev-open included: a workspace's own
+  // provider never names a host administrator.
+  if (req.workspaceSsoConnectionId) return false;
   // Wildcard bearer (conformance harness / admin tooling / curl).
   if (req.principal?.tenants?.includes('*')) return true;
   // ADR 0795 D1 — superadmin is keyed on the TENANT below, so a key minted in a
@@ -143,6 +146,7 @@ export function listedSuperadminTenants(): string[] {
  * key that narrowed itself does not inherit it (ADR 0795 D1).
  */
 export function isListedSuperadmin(req: Request): boolean {
+  if (req.workspaceSsoConnectionId) return false; // ADR-1345 D3
   const auth = req.principal?.auth;
   if (auth?.kind === 'api-key' && isNarrowingDeclaration(auth.scopes)
     && keyAuthorityRefuses('superadmin', (req.principal?.principalId ?? '').replace(/^apikey:/, ''))) {

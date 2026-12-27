@@ -28,6 +28,7 @@ import type { BundleScope } from '../inMemorySurfaces.js';
 import type { FeatureSurface } from '../featureSurfaces.js';
 import { hostExtStorage } from '../hostExtPersistence.js';
 import { cancelRunAndCascade } from '../runCancel.js';
+import { runUserReader } from '../runClientAccess.js';
 import { agentEvalsToolGate } from './access.js';
 import { createAgentEvalRunOnce } from './createEvalRun.js';
 import { isAgentEvalRun } from './agentEvalRun.js';
@@ -42,11 +43,13 @@ async function gate(scope: BundleScope, needed: 'workspace:read' | 'workspace:wr
   return scope.actingUserId;
 }
 
-/** The tenant's own eval run, or a uniform 404 (another tenant's is indistinguishable). */
-async function loadEvalRun(scope: BundleScope, runId: string) {
+/** The tenant's own eval run, or a uniform 404: another tenant's, and one for a client
+ *  or private project this person may not act on with `needed` (the run routes' rule,
+ *  ADR 1121 / 1133), are indistinguishable from an absent one. */
+async function loadEvalRun(scope: BundleScope, actingUserId: string, runId: string, needed: 'runs:read' | 'runs:cancel') {
   const id = storedRunId(runId, scope.tenantId);
   const run = id ? await hostExtStorage().getRun(id) : null;
-  if (!run || run.tenantId !== scope.tenantId || !isAgentEvalRun(run)) throw new OpenwopError('not_found', 'Eval run not found.', 404);
+  if (!run || run.tenantId !== scope.tenantId || !isAgentEvalRun(run) || !(await runUserReader(run, needed)(actingUserId))) throw new OpenwopError('not_found', 'Eval run not found.', 404);
   return run;
 }
 
@@ -73,17 +76,17 @@ export function buildAgentEvalsSurface(scope: BundleScope): FeatureSurface {
 
     /** The run's status and, once terminal, its content-free scorecard. */
     getRun: async (raw) => {
-      await gate(scope, 'workspace:read');
+      const actingUserId = await gate(scope, 'workspace:read');
       const { runId } = (raw ?? {}) as Record<string, unknown>;
-      const run = await loadEvalRun(scope, str(runId));
+      const run = await loadEvalRun(scope, actingUserId, str(runId), 'runs:read');
       return { runId: run.runId, status: run.status, summary: run.metadata?.evalSummary ?? null, error: run.error ?? null };
     },
 
     /** Cancel the run (the ONE cancel recipe). A terminal run is left as it is. */
     cancelRun: async (raw) => {
-      await gate(scope, 'workspace:write');
+      const actingUserId = await gate(scope, 'workspace:write');
       const { runId } = (raw ?? {}) as Record<string, unknown>;
-      const run = await loadEvalRun(scope, str(runId));
+      const run = await loadEvalRun(scope, actingUserId, str(runId), 'runs:cancel');
       const outcome = await cancelRunAndCascade(hostExtStorage(), run, 'cancelled by the workflow that started it');
       return { runId: run.runId, outcome };
     },

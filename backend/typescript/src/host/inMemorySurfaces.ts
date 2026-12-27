@@ -32,6 +32,7 @@ import { randomUUID, randomBytes } from 'node:crypto';
 import { assertEffectAllowed } from './runEffectContext.js';
 import Database from 'better-sqlite3';
 import { createLogger } from '../observability/logger.js';
+import type { Storage } from '../storage/storage.js';
 import { registerHostSurface } from '../bootstrap/hostSurfaceRegistry.js';
 import {
   resolveSurface,
@@ -50,7 +51,7 @@ import { getRunSecrets } from '../byok/ephemeralRunSecrets.js';
 import type { TurnRunDispatchSink } from './turnRunDispatch.js';
 import { budgetByChars } from './memoryBudget.js';
 import { MEMORY_UNTRUSTED_TAG, isUntrustedMemoryRow } from './memoryTrust.js';
-import { DurableCollection, registerTenantPurgeHook } from './hostExtPersistence.js';
+import { DurableCollection, __hostExtStorage, registerExpiresOf, registerRowExpiryHandler, registerTenantPurgeHook } from './hostExtPersistence.js';
 import { createA2aSurface, type A2aSurface } from './a2aSurface.js';
 import type { TraceContext } from './traceContext.js';
 import { createKanbanSurface, type KanbanSurface } from './kanbanSurface.js';
@@ -319,6 +320,10 @@ export interface BundleScope {
    *  that grants (credentials, twin recall, toggles, the chat-tool gates, the
    *  KB subject filter) ever does. `actingUserId` wins when both are set. */
   orgScopeSubject?: string;
+  /** ADR 1211 D5.1 — `orgScopeSubject` started this run in person, from the reserved
+   *  `run.metadata.orgScopeSubjectStartedRun`. This field is read only by `runFileReader`;
+   *  `actingPersonBehind` reads the stamp off the run row (ADR 1256 D2). */
+  orgScopeSubjectStartedRun?: boolean;
   /** ADR 1108 — the reserved `run.metadata.planExempt` stamp: the run was
    *  created by this host's listed operator acting in person
    *  (`isListedSuperadmin(req)`). Honoured only through
@@ -1465,6 +1470,15 @@ let _fsRoot: string | null = null;
 let _initialized = false;
 
 
+/** Test-only (ADR 1237 P2): forget the first `initInMemorySurfaces`, so the next one
+ *  takes effect. The latch keeps the FIRST caller's data dir for the life of the
+ *  process, which in a warm worker is an earlier test file's temp dir. Stored rows are
+ *  not touched. */
+export function __resetInMemorySurfacesInit(): void {
+  _fsRoot = null;
+  _initialized = false;
+}
+
 /** Initialize the surfaces module + advertise each surface. Idempotent. */
 export function initInMemorySurfaces(deps: { dataDir: string }): void {
   if (_initialized) return;
@@ -2046,8 +2060,10 @@ interface MediaAssetEntry {
   /** ADR 1168 — where the bytes live. Absent = inline in this row (every row
    *  written before ADR 1168, and every row on a host with no object storage).
    *  `'blob'` = the object at `blobKey` (or, on a row written before ADR 1219,
-   *  at `mediaBlobKey(tenantId, token)`). */
-  bytesAt?: 'blob';
+   *  at `mediaBlobKey(tenantId, token)`). `'table'` (ADR 1219 D3) = the
+   *  storage's `media_bytes` row for (tenantId, token): installs with no object
+   *  store. This release READS `'table'` rows; no write path makes one yet. */
+  bytesAt?: 'blob' | 'table';
   /** ADR 1219 D7 — the object key the bytes were WRITTEN under. Stored, never
    *  re-derived: the tenant fold rewrites `tenantId` in this row but cannot move
    *  the object, so a key recomputed from `tenantId` after a fold names an
@@ -2064,6 +2080,11 @@ interface MediaAssetEntry {
    *  bytes: the host's own record that they are model output, so a node that
    *  promotes the token to the library cannot drop or forge AI provenance. */
   aiOrigin?: MediaAiOrigin;
+  /** ADR 1370 D2 — smaller copies of this image, each a byte row of its own. They are
+   *  served through THIS row's token (`?w=`) and removed with it. */
+  copies?: Array<{ width: number; token: string }>;
+  /** Set on a copy: the token it was made from. A copy is never served by its own. */
+  copyOf?: string;
   /** ADR 1211 D1 — the org that owns these bytes. Equals tenantId for bytes owned by
    *  the workspace root. Absent only on rows written before ADR 1211 that the
    *  backfill has not reached, and on `system:` rows. */
@@ -2143,7 +2164,7 @@ declareCollection('media:bytes', {
   retention: { kind: 'permanent', reason: 'per-row expiresAtMs decides; library files are kept until the owner deletes them' },
   // ADR 1211 D8 — the owning project. `keep`: a deleted project's bytes stay, and
   // are read by session only through a re-pointed library owner (OQ-2).
-  references: [{ field: 'ownerSubject.id', target: 'projects:project', onDelete: 'keep' }],
+  references: [{ field: 'ownerSubject.id', target: 'projects:project', onDelete: 'keep', when: { field: 'ownerSubject.kind', in: ['project'] } }],
 });
 /** LEGACY byte-store location (pre-#2) — read-fallback + drain only. A `.get(token)` here
  *  matches only a byte-store row (token-keyed); the assetId-keyed metadata rows that also
@@ -2244,7 +2265,20 @@ function storedBlobKey(e: Pick<MediaAssetEntry, 'tenantId' | 'token' | 'blobKey'
   return e.blobKey ?? mediaBlobKey(e.tenantId, e.token);
 }
 
+/** ADR 1219 D3 — the storage that holds `'table'` rows, or null before boot. */
+function mediaTable(): Storage | null {
+  return __hostExtStorage();
+}
+
 async function deleteMediaBlob(e: Pick<MediaAssetEntry, 'tenantId' | 'token' | 'bytesAt' | 'blobKey'>): Promise<void> {
+  if (e.bytesAt === 'table') {
+    // Best effort, as below: an orphan table row is removed with its tenant
+    // (teardown deletes every table with a tenant_id column).
+    await mediaTable()?.mediaBytesDelete?.(e.tenantId, e.token).catch((err: unknown) => {
+      log.warn('media_table_delete_failed', { token: e.token.slice(0, 8), error: err instanceof Error ? err.message : String(err) });
+    });
+    return;
+  }
   if (e.bytesAt !== 'blob') return;
   // Best effort, and never thrown: a failed delete leaves an orphan object that
   // the tenant-prefix purge or a bucket lifecycle rule removes; a throw here
@@ -2256,10 +2290,36 @@ async function deleteMediaBlob(e: Pick<MediaAssetEntry, 'tenantId' | 'token' | '
 
 /** Remove a media row AND its object. The one delete path for both locations. */
 async function removeMediaEntry(e: MediaAssetEntry): Promise<void> {
+  // ADR 1370 D2 — the copies first, so a failure in between leaves a row that still names them.
+  for (const c of e.copies ?? []) {
+    const copy = await _mediaAssets.get(c.token);
+    if (copy?.copyOf === e.token) await removeMediaEntry(copy);
+  }
   await deleteMediaBlob(e);
   await _mediaAssets.delete(e.token).catch(() => undefined);
   await _legacyMediaBytes.delete(e.token).catch(() => undefined);
 }
+// ADR 1219 D4 / P6 — media's expiry is per row. Every put stamps `expires_at`
+// from `expiresAtMs` (extend, cap and promote are puts, so they restamp), and
+// the `kv-expiry-stamp` conversion stamps the rows written before this. The
+// hourly row-expiry sweep finds the expired rows by that index and removes each
+// through `removeMediaEntry`, so the object goes with its row. Default-on
+// behaviour, not behind ADR 1221's confirmation. The list sweep below stays for
+// one release, until the indexed sweep has run on every install (D4 step 3).
+const MEDIA_BYTES_KEY_PREFIX = 'hostext:media:bytes:';
+registerExpiresOf<MediaAssetEntry>('media:bytes', (e) =>
+  typeof e?.expiresAtMs === 'number' && Number.isFinite(e.expiresAtMs) ? new Date(e.expiresAtMs).toISOString() : null);
+registerRowExpiryHandler('media:bytes', async (key, nowMs, held) => {
+  if (!key.startsWith(MEDIA_BYTES_KEY_PREFIX)) return false;
+  const e = await _mediaAssets.get(key.slice(MEDIA_BYTES_KEY_PREFIX.length));
+  if (!e || e.expiresAtMs > nowMs) return false;
+  // Media rows carry no tenant column, so the sweep cannot skip a held tenant's
+  // row for us: the row's own tenantId decides (ADR 1219 P6a).
+  if (held.has(e.tenantId)) return false;
+  await removeMediaEntry(e);
+  return true;
+});
+
 /** LLM-emitted media (RFC 0055) is ephemeral — a short TTL keeps the store
  *  small. User-uploaded chat attachments override this with a longer TTL
  *  (see UPLOADED_ASSET_TTL_MS in routes/mediaAssets.ts) so a fork/replay of
@@ -2302,14 +2362,17 @@ function maybeSweepExpiredMediaAssets(): void {
  *  carry storedAtMs; legacy rows without it report null and the sweep treats
  *  them as OLD — a pre-0579 orphan has waited long enough). */
 export async function listMediaAssetTokens(tenantId: string): Promise<Array<{ token: string; bytes: number; storedAtMs: number | null }>> {
-  return (await _mediaAssets.list())
-    .filter((e) => e.tenantId === tenantId)
+  const rows = (await _mediaAssets.list()).filter((e) => e.tenantId === tenantId);
+  // ADR 1370 D2 — a copy its original names lives and dies with it, so it is no orphan.
+  const held = new Set(rows.flatMap((e) => (e.copies ?? []).map((c) => c.token)));
+  return rows
+    .filter((e) => !held.has(e.token))
     .map((e) => ({ token: e.token, bytes: e.bytes, storedAtMs: e.storedAtMs ?? null }));
 }
 
 export async function storeMediaAsset(
   tenantId: string,
-  input: { contentBase64: string; contentType: string; ttlSeconds?: number; aiOrigin?: MediaAiOrigin; owner: MediaOwner },
+  input: { contentBase64: string; contentType: string; ttlSeconds?: number; aiOrigin?: MediaAiOrigin; owner: MediaOwner; copyOf?: string },
 ): Promise<{ token: string; url: string; bytes: number; expiresAt: string }> {
   const token = randomBytes(32).toString('base64url');
   const bytes = Buffer.byteLength(input.contentBase64, 'base64');
@@ -2318,7 +2381,7 @@ export async function storeMediaAsset(
       ? input.ttlSeconds * 1000
       : MEDIA_ASSET_DEFAULT_TTL_MS;
   const expiresAtMs = Date.now() + ttlMs;
-  const meta = { token, tenantId, contentType: input.contentType, bytes, expiresAtMs, storedAtMs: Date.now(), ...(input.aiOrigin ? { aiOrigin: input.aiOrigin } : {}), ...ownerFields(input.owner) };
+  const meta = { token, tenantId, contentType: input.contentType, bytes, expiresAtMs, storedAtMs: Date.now(), ...(input.aiOrigin ? { aiOrigin: input.aiOrigin } : {}), ...(input.copyOf ? { copyOf: input.copyOf } : {}), ...ownerFields(input.owner) };
   // ADR 1168 — bytes to the blob backend FIRST, then the row that points at
   // them. In that order a crash between the two leaves an orphan object (which
   // nothing references and a prefix purge removes), never a row with no bytes.
@@ -2351,6 +2414,21 @@ export async function storeMediaAsset(
 export async function resolveMediaAsset(token: string): Promise<MediaAssetEntry | null> {
   const e = await resolveMediaRow(token);
   if (!e) return null;
+  if (e.bytesAt === 'table') {
+    // ADR 1219 D3 — the same rule as a missing object: unservable, logged, kept.
+    let got: Buffer | null | undefined;
+    try {
+      got = await mediaTable()?.mediaBytesGet?.(e.tenantId, e.token);
+    } catch (err) {
+      log.error('media_table_get_failed', { token: token.slice(0, 8), error: err instanceof Error ? err.message : String(err) });
+      return null;
+    }
+    if (!got) {
+      log.error('media_table_missing', { token: token.slice(0, 8), note: 'the row points at a media_bytes row that is not there' });
+      return null;
+    }
+    return { ...e, contentBase64: got.toString('base64') };
+  }
   if (e.bytesAt !== 'blob') return e;
   // ADR 1168 — the row points at an object: fetch it. A row whose object is
   // gone resolves to null (the asset is unservable) and is logged loudly; it is
@@ -2386,6 +2464,17 @@ export async function readMediaAssetHead(tenantId: string, token: string, maxByt
   const e = await resolveMediaRow(token);
   if (!e || e.tenantId !== tenantId) return null;
   const quanta = Math.ceil(maxBytes / 3) * 4;
+  if (e.bytesAt === 'table') {
+    try {
+      const got = await mediaTable()?.mediaBytesGetRange?.(e.tenantId, e.token, 0, maxBytes);
+      if (got) return got;
+    } catch (err) {
+      log.error('media_table_get_failed', { token: token.slice(0, 8), error: err instanceof Error ? err.message : String(err) });
+      return null;
+    }
+    log.error('media_table_missing', { token: token.slice(0, 8), note: 'the row points at a media_bytes row that is not there' });
+    return null;
+  }
   if (e.bytesAt !== 'blob') return Buffer.from(e.contentBase64.slice(0, quanta), 'base64');
   const blob = mediaBlob();
   const key = storedBlobKey(e);
@@ -2403,6 +2492,48 @@ export async function readMediaAssetHead(tenantId: string, token: string, maxByt
   }
   log.error('media_blob_missing', { token: token.slice(0, 8), note: 'the row points at an object that is not there' });
   return null;
+}
+
+/**
+ * ADR-1313 D1 — random access to an asset's bytes, or null when the token is unknown,
+ * expired or another tenant's (checked BEFORE any object read). The row is read once.
+ * `read` returns exactly the bytes asked for and throws when the store cannot give
+ * them. An adapter with no ranged read is fetched whole, once.
+ */
+export async function openMediaAssetBytes(tenantId: string, token: string): Promise<{ size: number; read(start: number, length: number): Promise<Buffer> } | null> {
+  const e = await resolveMediaRow(token);
+  if (!e || e.tenantId !== tenantId) return null;
+  const fromBase64 = (b64: string, start: number, length: number): Buffer => {
+    const skip = start % 3; // decode whole quanta, then drop the lead-in
+    return Buffer.from(b64.slice(((start - skip) / 3) * 4, Math.ceil((start + length) / 3) * 4), 'base64').subarray(skip, skip + length);
+  };
+  let whole: string | undefined = e.bytesAt === 'blob' || e.bytesAt === 'table' ? undefined : e.contentBase64;
+  const get = async (start: number, length: number): Promise<Buffer | undefined> => {
+    if (e.bytesAt === 'table') {
+      const got = await mediaTable()?.mediaBytesGetRange?.(e.tenantId, e.token, start, length);
+      return got ?? undefined;
+    }
+    if (whole === undefined) {
+      const blob = mediaBlob();
+      const key = storedBlobKey(e);
+      if (typeof blob.getRange === 'function') {
+        const got = await blob.getRange({ key, start, length });
+        return got.found ? got.bytes : undefined;
+      }
+      const got = (await blob.get({ key })) as { found?: boolean; contentBase64?: unknown };
+      if (!got?.found || typeof got.contentBase64 !== 'string') return undefined;
+      whole = got.contentBase64;
+    }
+    return fromBase64(whole, start, length);
+  };
+  return {
+    size: e.bytes,
+    read: async (start, length) => {
+      const got = await get(start, length);
+      if (got?.length !== length) throw new Error(`media bytes unreadable: wanted ${length} at ${start}, got ${got?.length ?? 'nothing'}`);
+      return got;
+    },
+  };
 }
 
 /** The STORED row for a token (bytes not hydrated) after the legacy-prefix
@@ -2497,6 +2628,48 @@ export async function capMediaAssetExpiry(tenantId: string, token: string, expir
   return true;
 }
 
+/**
+ * ADR 1370 D2 — give the image at `token` these smaller copies, in place of any it had.
+ * Bytes first, then the row that names them; copies nothing names are removed here.
+ * Returns false when the image is gone or another tenant's.
+ */
+export async function setMediaAssetCopies(tenantId: string, token: string, copies: ReadonlyArray<{ width: number; contentBase64: string; contentType: string }>): Promise<boolean> {
+  const at = await resolveMediaRow(token);
+  if (!at || at.tenantId !== tenantId || at.copyOf) return false;
+  const made: Array<{ width: number; token: string }> = [];
+  const drop = async (list: ReadonlyArray<{ token: string }>): Promise<void> => { for (const c of list) await deleteMediaAsset(tenantId, c.token); };
+  try {
+    for (const c of copies) {
+      const stored = await storeMediaAsset(tenantId, {
+        contentBase64: c.contentBase64, contentType: c.contentType, copyOf: token,
+        ttlSeconds: Math.max(1, Math.round((at.expiresAtMs - Date.now()) / 1000)), owner: { orgId: at.orgId ?? tenantId },
+      });
+      made.push({ width: c.width, token: stored.token });
+    }
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const cur = await _mediaAssets.get(token);
+      if (!cur || cur.tenantId !== tenantId) break;
+      const { copies: before, ...rest } = cur;
+      if (!(await _mediaAssets.compareAndSwap(cur, { ...rest, ...(made.length > 0 ? { copies: made } : {}) }))) continue;
+      await drop(before ?? []);
+      return true;
+    }
+  } catch (err) {
+    await drop(made);
+    throw err;
+  }
+  await drop(made);
+  return false;
+}
+
+/** ADR 1370 D2 — the copy of `entry` that is `width` px wide, when it has one. The caller
+ *  has already decided that `entry` may be read; a copy has no decision of its own. */
+export async function mediaCopyOf(entry: MediaAssetEntry, width: number): Promise<MediaAssetEntry | null> {
+  const token = entry.copies?.find((c) => c.width === width)?.token;
+  const copy = token ? await resolveMediaAsset(token) : null;
+  return copy?.copyOf === entry.token && copy.tenantId === entry.tenantId ? copy : null;
+}
+
 /** Explicitly free a stored asset's bytes (the media library deletes durable
  *  assets on demand rather than waiting for TTL expiry). Tenant-checked: a token
  *  is only removable by its owning tenant. No-op for an unknown/foreign token. */
@@ -2563,6 +2736,9 @@ export async function moveInlineMediaBytesPage(afterToken: string | null, limit:
   const now = Date.now();
   for (const e of page.items) {
     if (e.bytesAt === 'blob') continue;
+    // ADR 1219 D3 — a `'table'` row holds no inline bytes; moving it to object
+    // storage is P5's job, which copies from the table first.
+    if (e.bytesAt === 'table') continue;
     if (e.expiresAtMs <= now) { await removeMediaEntry(e); continue; }
     if (!e.contentBase64) { skipped += 1; continue; } // nothing to move
     try {
@@ -2586,15 +2762,20 @@ export async function moveInlineMediaBytesPage(afterToken: string | null, limit:
 
 /** ADR 1168 — how many media rows still hold their bytes inline, and how many
  *  bytes. For the Data Health page; a full namespace read, so call it sparingly. */
-export async function countInlineMediaBytes(): Promise<{ rows: number; bytes: number; external: number }> {
+export async function countInlineMediaBytes(): Promise<{ rows: number; bytes: number; external: number; inTable: number; inTableBytes: number }> {
   let rows = 0;
   let bytes = 0;
   let external = 0;
+  let inTable = 0;
+  let inTableBytes = 0;
   for (const e of await _mediaAssets.list()) {
     if (e.bytesAt === 'blob') external += 1;
+    // ADR 1219 D3 — counted from the pointer rows, which carry each file's size:
+    // no cross-tenant read of the bytes table.
+    else if (e.bytesAt === 'table') { inTable += 1; inTableBytes += e.bytes; }
     else if (e.contentBase64) { rows += 1; bytes += e.bytes; }
   }
-  return { rows, bytes, external };
+  return { rows, bytes, external, inTable, inTableBytes };
 }
 
 /** ADR 1168 — delete every media object under a tenant's prefix. Registered as a

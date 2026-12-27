@@ -6,7 +6,8 @@
  */
 
 import { declareCollection } from '../../host/dataCatalog.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { canonicalize } from '../../host/canonicalJson.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { cleanString } from '../../host/boundedStrings.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
@@ -94,6 +95,10 @@ export interface Contact {
   /** Opaque owning-subject id (RFC 0048) — an assignment reference, NOT person
    *  PII, so deliberately absent from declarePiiFields. (ADR 0008 amendment.) */
   owner?: string;
+  /** ADR 0954 P6 — the lead-routing round that last set `owner` (an opaque hash),
+   *  written with it. It outlives the owner: a round sets a contact's owner once,
+   *  even when a person clears it afterwards. */
+  ownerRoutingRound?: string;
   /** Denormalized last-triage stamp written by the triage route at dispatch
    *  time. The run (run.metadata) stays the provenance SSoT; this is a list-
    *  sortable projection. Score/priority land here once the real triage chain
@@ -124,6 +129,9 @@ export interface Contact {
    *  `getContact`/`listContacts` derive it on read, and a `phone` write-input upserts the
    *  identifier. Absent from the stored row, so write round-trips can't persist it. */
   phone?: string;
+  /** The workflow run that created this row, so its own retry gets the row back
+   *  (`mayReturnExisting`). Internal: reads leave it out. */
+  createdByRun?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -132,12 +140,19 @@ export interface Contact {
  *  `crmEntitiesService.projectDeal`'s pre-amendment `status` backfill). */
 const projectContact = (c: Contact): Contact => (c.customFields ? c : { ...c, customFields: {} });
 
+/** A row as it may leave the host: without `createdByRun`. Every answer and export of a
+ *  stored contact goes through here (`deriveContactRead` does); a write never does. */
+export function contactWithoutRun(c: Contact): Contact {
+  const { createdByRun: _run, ...rest } = c;
+  return rest;
+}
+
 /** CRM-2 (ADR 0383) PUBLIC read projection — `projectContact` + the DERIVED read-only `phone`
  *  (from the phone identifier). Applied ONLY at the public read boundary (`getContact` /
  *  `listContacts`), NEVER on the write round-trip (which uses `store.get` + `projectContact`),
  *  so `phone` can never leak into the stored row. */
 function deriveContactRead(c: Contact): Contact {
-  const base = projectContact(c);
+  const base = contactWithoutRun(projectContact(c));
   const phone = (base.identifiers ?? []).find((i) => i.type === 'phone')?.value;
   return phone ? { ...base, phone } : base;
 }
@@ -154,7 +169,7 @@ function optContactStr(v: unknown, field: string, max: number): string | undefin
 // this tenant's slice (`listForTenantIndexed`) instead of the whole collection.
 const store = new DurableCollection<Contact>('crm:contact', (c) => c.contactId, undefined, (c) => c.tenantId);
 declareCollection('crm:contact', { // ADR 1169 P2
-  owner: 'crm', description: 'A CRM contact: name, email, identifiers, address, title, stage, owner and custom fields', tenantKey: 'indexed', pii: ['name', 'email', 'identifiers', 'address', 'title'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant retention policy, when set, purges contacts untouched past it, and an erasure anonymizes the row' },
+  owner: 'crm', description: 'A CRM contact: name, email, identifiers, address, title, stage, owner and custom fields', tenantKey: 'indexed', pii: ['name', 'email', 'identifiers', 'address', 'title'], erasure: 'eraser', eraser: 'eraseCrmSubject', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant retention policy, when set, purges contacts untouched past it, and an erasure anonymizes the row' },
 });
 
 /**
@@ -230,7 +245,7 @@ export interface ContactKeyClaim {
 export const CLAIM_INFLIGHT_GRACE_MS = 60_000;
 const contactKeyClaims = new DurableCollection<ContactKeyClaim>('crm:contactkeyclaim', (c) => c.claimId, undefined, (c) => c.tenantId);
 declareCollection('crm:contactkeyclaim', { // ADR 1169 P2
-  owner: 'crm', description: 'The primary-email uniqueness claim for one contact, keyed by tenant, normalized address and client (none for a not-assigned contact)', tenantKey: 'indexed', pii: ['claimId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'follows the contact holding the address; released on delete or merge, deleted on erasure' },
+  owner: 'crm', description: 'The primary-email uniqueness claim for one contact, keyed by tenant, normalized address and client (none for a not-assigned contact)', tenantKey: 'indexed', pii: ['claimId'], erasure: 'eraser', eraser: 'eraseCrmSubject', retention: { kind: 'permanent', reason: 'follows the contact holding the address; released on delete or merge, deleted on erasure' },
   references: [{ field: 'contactId', target: 'crm:contact', onDelete: 'cascade' }],
 });
 
@@ -656,14 +671,19 @@ export async function createContact(input: {
    *  written (`completeContactIndex`); a row at this id in a
    *  DIFFERENT tenant 404s rather than leaking or being silently overwritten. */
   contactId?: string;
+  createdByRun?: string;
+  /** ADR 1256 D2 — for a caller that chose `contactId`: may it have the row already
+   *  there? No gives the 404 an id of another workspace gets, and nothing is written. */
+  mayReturnExisting?: (existing: Contact) => Promise<boolean>;
 } & CrmEmitOptions): Promise<Contact> {
+  const mayReturn = input.mayReturnExisting ?? (async () => true);
   if (input.contactId !== undefined) {
     if (!input.contactId.startsWith('crm:')) {
       throw new OpenwopError('validation_error', 'contactId must be `crm:`-prefixed.', 400, { contactId: input.contactId });
     }
     const existing = await store.get(input.contactId);
     if (existing) {
-      if (existing.tenantId === input.tenantId) {
+      if (existing.tenantId === input.tenantId && (await mayReturn(existing))) {
         await completeContactIndex(existing);
         return deriveContactRead(existing);
       }
@@ -696,6 +716,7 @@ export async function createContact(input: {
     ...(address !== undefined ? { address } : {}),
     ...(leadSource !== undefined ? { leadSource } : {}),
     ...(identifiers && identifiers.length ? { identifiers } : {}),
+    ...(input.createdByRun ? { createdByRun: input.createdByRun } : {}),
   };
   // ADR 0627 D6 (`CRM-22`) — claim the primary email BEFORE the row lands
   // (insert-only CAS + the ident-index check, see `ContactKeyClaim`). A
@@ -729,6 +750,7 @@ export async function createContact(input: {
     throw err;
   }
   if (landed) { // outside the `try`: its cleanup is for a row THIS attempt wrote
+    if (!(await mayReturn(landed))) throw new OpenwopError('not_found', 'Contact not found.', 404, { contactId: landed.contactId });
     await completeContactIndex(landed);
     return deriveContactRead(landed);
   }
@@ -738,13 +760,26 @@ export async function createContact(input: {
   return deriveContactRead(contact);
 }
 
+/** A fingerprint of a contact as `getContact` returns it, for a write that must not
+ *  cross an edit made since its caller read the contact. Content, not `updatedAt`:
+ *  two edits in one millisecond would share a timestamp. */
+export function contactVersion(read: Contact): string {
+  return createHash('sha256').update(canonicalize(read)).digest('base64url').slice(0, 22);
+}
+
 export async function updateContact(
   contactId: string,
   patch: { name?: string; email?: string | null; company?: string | null; stage?: ContactStage; owner?: string | null; customFields?: Record<string, string | number | boolean>; title?: unknown; address?: unknown; leadSource?: unknown; phone?: unknown },
   opts: CrmEmitOptions = {},
+  /** `ifVersion` (`contactVersion`): write only over that version of the row, as one compare-and-swap,
+   *  so an edit that landed since the caller read it is refused (409 `contact_changed`),
+   *  never overwritten. Every custom field is covered, since the patch replaces them all. */
+  guard: { ifVersion?: string } = {},
 ): Promise<Contact | null> {
   const existing = await store.get(contactId);
   if (!existing) return null;
+  const changedSince = (): OpenwopError => new OpenwopError('conflict', 'The contact changed since it was read.', 409, { reason: 'contact_changed', contactId });
+  if (guard.ifVersion !== undefined && contactVersion(deriveContactRead(existing)) !== guard.ifVersion) throw changedSince();
   const prev = projectContact(existing);
   const next: Contact = { ...prev, updatedAt: new Date().toISOString() };
   if (patch.name !== undefined) next.name = patch.name;
@@ -781,7 +816,8 @@ export async function updateContact(
   const emailChanged = prevNorm !== nextNorm;
   if (emailChanged && nextNorm) await claimPrimaryEmailOrThrow(next.tenantId, next.email!, contactId, next.orgId);
   try {
-    await store.put(next);
+    if (guard.ifVersion === undefined) await store.put(next);
+    else if (!(await store.compareAndSwap(existing, next))) throw changedSince();
     await reindexContact(prev, next); // ADR 0263 — an email/phone change re-points the index
   } catch (err) {
     if (emailChanged && nextNorm) await releaseContactKey(next.tenantId, next.email!, contactId, next.orgId).catch(() => undefined);
@@ -817,7 +853,7 @@ export async function addContactIdentifier(
   await store.put(next);
   await reindexContact(prev, next);
   crmMutated({ entity: 'contact', verb: 'updated', tenantId, entityId: contactId, changed: ['identifiers'], ...opts });
-  return next;
+  return contactWithoutRun(next);
 }
 
 /** Remove a non-email identifier from a contact + reindex. Tenant-guarded. (ADR 0263) */
@@ -837,7 +873,7 @@ export async function removeContactIdentifier(
   await store.put(next);
   await reindexContact(prev, next);
   crmMutated({ entity: 'contact', verb: 'updated', tenantId, entityId: contactId, changed: ['identifiers'], ...opts });
-  return next;
+  return contactWithoutRun(next);
 }
 
 /** Raw stored row (CRMGAP-8) — deliberately NOT `projectContact`-ed. A CAS
@@ -863,10 +899,38 @@ export async function casUpdateContact(
   expected: Contact,
   patch: { email?: string; company?: string; owner?: string; identifiers?: ContactIdentifier[] },
 ): Promise<Contact | null> {
-  if (Object.keys(patch).length === 0) return projectContact(expected);
+  if (Object.keys(patch).length === 0) return contactWithoutRun(projectContact(expected));
   const next: Contact = { ...expected, ...patch, updatedAt: new Date().toISOString() };
   const swapped = await store.compareAndSwap(expected, next);
-  return swapped ? projectContact(next) : null;
+  return swapped ? contactWithoutRun(projectContact(next)) : null;
+}
+
+/**
+ * ADR 0954 P6 — give a contact an owner only when it has none. The check and the
+ * write are one CAS on a fresh read, so an owner a person picks at the same moment
+ * always wins. `updatedAt` is left alone on purpose: `propensityService` reads it as
+ * engagement, and a machine assignment must not raise (or make stale) the grade that
+ * caused it.
+ *
+ * `orgId` is the lead's client: a contact since moved to another client is left
+ * alone. `round` is stored in the same write, so a round acts once. Returns whether
+ * this round set the owner, now or before (the caller then owes the history entry).
+ */
+export async function setContactOwnerIfNone(input: { tenantId: string; orgId: string; contactId: string; owner: string; round: string }, opts: CrmEmitOptions = {}): Promise<boolean> {
+  const { tenantId, orgId, contactId, owner, round } = input;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const existing = await store.get(contactId);
+    if (!existing || existing.tenantId !== tenantId || existing.mergedInto) return false;
+    if (existing.orgId && existing.orgId !== orgId) return false;
+    if (existing.ownerRoutingRound === round) return true;
+    if (existing.owner) return false;
+    if (await store.compareAndSwap(existing, { ...existing, owner, ownerRoutingRound: round })) {
+      crmMutated({ entity: 'contact', verb: 'updated', tenantId, entityId: contactId, changed: ['owner'], ...opts });
+      return true;
+    }
+  }
+  log.warn('crm_contact_owner_lost_race', { contactId });
+  return false;
 }
 
 /** Stamp the last-triage projection onto a contact (tenant-guarded — the

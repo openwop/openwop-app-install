@@ -34,6 +34,8 @@ import { createS3Blob, type S3Config } from '../src/host/blob/s3Blob.js';
 import { createGcsBlob, type GcsConfig } from '../src/host/blob/gcsBlob.js';
 import { checkRange } from '../src/host/blob/blobRange.js';
 import { readHead } from '../src/features/media/mediaStorage.js';
+import { measureVideo } from '../src/features/media/videoFacts.js';
+import { box, mp4, track } from './helpers/mp4Fixture.js';
 import { IMAGE_HEADER_PREFIX_BYTES } from '../src/host/imageDimensions.js';
 
 const PREFIX = IMAGE_HEADER_PREFIX_BYTES; // 512 KiB
@@ -128,6 +130,24 @@ beforeEach(async () => {
 afterEach(() => {
   delete process.env.OPENWOP_MEDIA_BYTES;
   delete process.env.OPENWOP_SURFACE_BLOB;
+});
+
+describe('ADR-1313 D1 — a stored video is measured with ranged reads', () => {
+  it('a 4 MB file with its index last costs a few windows, not 4 MB; a missing object is not recorded as a fact', async () => {
+    for (const opts of [{}, { withoutGetRange: true }]) {
+      const s3 = useS3(opts);
+      const file = mp4([track({ width: 640, height: 360, duration: 3000 })], { mdat: box('mdat', asset(FOUR_MB)) });
+      const r = await storeMediaAsset(TENANT, { owner: { orgId: TENANT }, contentBase64: file.toString('base64'), contentType: 'video/mp4' });
+      s3.stats.bytesSent = 0; s3.stats.gets = 0;
+      const input = { tenantId: TENANT, contentType: 'video/mp4', storageRef: r.token, sizeBytes: file.length };
+      expect(await measureVideo(input)).toMatchObject({ durationSec: 3, width: 640, height: 360 });
+      if (opts.withoutGetRange) expect(s3.stats.gets, 'fetched whole, once').toBe(1);
+      else expect(s3.stats.bytesSent).toBeLessThan(256 * 1024);
+      expect(await measureVideo({ ...input, tenantId: 'tenant-other' })).toBeUndefined();
+      s3.objects.clear();
+      expect(await measureVideo(input)).toBeUndefined();
+    }
+  });
 });
 
 describe('ADR 1219 D5 — readHead of a blob-backed asset is a ranged read', () => {

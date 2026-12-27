@@ -21,16 +21,18 @@
 import { createLogger } from '../../observability/logger.js';
 import { resolveRecoveryTier, type RecoveryTier } from '../../host/recoveryTier.js';
 import { hostExtSchemaSnapshot } from '../../host/hostExtSchema.js';
+import { hostExtValueCapSnapshot } from '../../host/hostExtPersistence.js';
 import { evaluateAlerts, parseAlertOverrides, type AlertInputCheck } from './alertCatalog.js';
 import { alertIntervalMs, heldSignals, stepAlertEdges, type AlertTransition } from './alertState.js';
 import { dataAlertsOff, emitAlertTransition, inGate } from './alertPass.js';
 import { getInstanceAlertState, setInstanceAlertState } from './instanceAlertState.js';
-import { collectionSchemaCheck, lastReadIsolationPosture, rlsShadowCheck, storageKindOf, tenantContextCheck } from './service.js';
+import { collectionSchemaCheck, lastReadIsolationPosture, rlsShadowCheck, storageKindOf, tenantContextCheck, valueCapCheck } from './service.js';
+import { alertLogCount } from '../../observability/alertSignalWindow.js';
 
 const log = createLogger('data-health.alerts');
 
 /** The check ids whose signals are instance-scoped and check-sourced (D5). */
-export const INSTANCE_CHECK_IDS = ['tenant-context', 'rls-shadow', 'collection-schemas'] as const;
+export const INSTANCE_CHECK_IDS = ['tenant-context', 'rls-shadow', 'collection-schemas', 'value-cap'] as const;
 
 export interface InstanceTickDeps {
   env?: NodeJS.ProcessEnv;
@@ -38,6 +40,8 @@ export interface InstanceTickDeps {
   checks?: () => AlertInputCheck[];
   /** A test may substitute the emitter. */
   emit?: (t: AlertTransition, tier: RecoveryTier) => void;
+  /** ADR 1242 P4 — the log counts (default: this process's `alertLogCount`). */
+  logCount?: (msg: string, window: '15m' | '1h') => number;
 }
 
 export type InstanceTickResult =
@@ -51,6 +55,7 @@ export function instanceChecks(env: NodeJS.ProcessEnv): AlertInputCheck[] {
     tenantContextCheck(kind, env),
     rlsShadowCheck(kind, { env, posture: lastReadIsolationPosture() }),
     collectionSchemaCheck(hostExtSchemaSnapshot()),
+    valueCapCheck(hostExtValueCapSnapshot()),
   ];
 }
 
@@ -75,6 +80,7 @@ export function instanceAlertTick(now: number, deps: InstanceTickDeps = {}): Ins
   const evaluation = evaluateAlerts({ checks }, tier, now, {
     since: prev.since,
     overrides: parseAlertOverrides(env),
+    logCount: deps.logCount ?? ((msg, window) => alertLogCount(msg, window, now)),
   }, { scope: 'instance' });
   const { edges, transitions } = stepAlertEdges(prev.edges, evaluation.firing, heldSignals(evaluation), now);
 

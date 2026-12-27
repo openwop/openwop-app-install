@@ -7,11 +7,11 @@
  * `{ type:'event', name:'web-vital', props:{ metric, value } }` — no new event
  * type, no backend schema change; `summarize()` computes the p75 + rating.
  */
-import { visitorApiBase } from './visitorApi.js';
+import { visitorApiBase, visitorPath } from './visitorApi.js';
 import { measureWebVitals, type VitalSample } from '../../platform/measureWebVitals.js';
 import { consentTokenFor, repairConsentTokenFrom } from './visitorConsent.js';
 
-function sendVital(orgId: string, sessionKey: string, sample: VitalSample): void {
+function sendVital(orgId: string, sessionKey: string, path: string, sample: VitalSample): void {
   try {
     // Round to a sane precision: CLS is a small unitless float, the rest are ms.
     const value = sample.metric === 'CLS' ? Math.round(sample.value * 1000) / 1000 : Math.round(sample.value);
@@ -20,7 +20,7 @@ function sendVital(orgId: string, sessionKey: string, sample: VitalSample): void
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       keepalive: true,
-      body: JSON.stringify({ type: 'event', name: 'web-vital', sessionKey, ...(consentTokenFor(orgId) ? { consentToken: consentTokenFor(orgId) } : {}), props: { metric: sample.metric, value } }), // ADR 0860 D5
+      body: JSON.stringify({ type: 'event', name: 'web-vital', path, sessionKey, ...(consentTokenFor(orgId) ? { consentToken: consentTokenFor(orgId) } : {}), props: { metric: sample.metric, value } }), // ADR 0860 D5
     }).then((res) => repairConsentTokenFrom(orgId, res)).catch(() => undefined); // grade-code M4
   } catch { /* never break the page for measurement */ }
 }
@@ -37,7 +37,8 @@ let reported = false;
 export function reportWebVitals(orgId: string, sessionKey: string): void {
   if (!orgId || !sessionKey || reported) return;
   reported = true;
+  const path = visitorPath(); // ADR 1370 D4 — the page that loaded, for the by-page view
   measureWebVitals((samples) => {
-    for (const s of samples) sendVital(orgId, sessionKey, s);
+    for (const s of samples) sendVital(orgId, sessionKey, path, s);
   });
 }

@@ -143,7 +143,7 @@ export function registerWorkSelectionAgentTools(): void {
     // an attacker-choosable string reaching the model, so it must be FENCED.
     // "The caller could already see the title" is an access argument; content
     // trust is an injection argument, and they are not the same question.
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: WORK_SELECTION_PREVIEW_TOOL_ID,

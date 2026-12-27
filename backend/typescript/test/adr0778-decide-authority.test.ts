@@ -42,22 +42,40 @@
  *    cancel always closes the gate, so the projection filter alone cannot be
  *    reached here.
  *
+ * ADR 0068 correction (2026-12-23), red when: a kind's row in `DECIDE_SCOPE` becomes
+ * `'owner'`; the item's client is not read; a decide route drops
+ * `requireApprovalRespond`; `requireInterruptDecider` or the token projection skips a
+ * refinement; the entry ask refuses a clarification with enforcement on.
+ *
  * @see docs/adr/0778-interrupts-inbox-decide-integrity.md
+ * @see docs/adr/0068-unified-review-projection.md
  */
 
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createSign, generateKeyPairSync, createHash, type KeyObject } from 'node:crypto';
 import express from 'express';
 import { createApp } from '../src/index.js';
 import { _resetOidcVerifier } from '../src/middleware/auth.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
-import { listMembers } from '../src/host/accessControlService.js';
+import { createCustomRole, createMember, createOrg, listMembers, updateMember } from '../src/host/accessControlService.js';
+import {
+  createApproval, createCampaignSpendApproval, createCommerceSpendApproval, createCompensationApproval,
+  createCommerceListingApproval, createContactMergeApproval, createContentApproval, createStrategyCheckInApproval, getApproval, type PendingApproval,
+} from '../src/host/approvalService.js';
+import { claimApproval } from '../src/host/approvalDecision.js';
+import { actor } from './helpers/deciderIdentity.js';
+import { createHostAdapterSuite } from '../src/host/index.js';
+import { recordOwnership } from '../src/host/workflowOwnership.js';
+import { createContact } from '../src/features/crm/contactsService.js';
+import { createStrategy } from '../src/features/strategy/strategyService.js';
+import type { Storage } from '../src/storage/storage.js';
 import { issueApiKey } from '../src/features/developer-keys/apiKeyService.js';
 import { bareRunId } from './support/bareRunId.js';
 
+// proofline-kit: asserts who may decide, over HTTP and through claimApproval; a host adapter suite here is only that call's input, and no registry fact is read.
 function b64url(buf: Buffer | string): string {
   return Buffer.from(buf).toString('base64').replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
 }
@@ -68,6 +86,7 @@ let server: http.Server;
 let issuerServer: http.Server;
 let issuer: string;
 let privateKey: KeyObject;
+let storage: Storage;
 
 function mint(sub: string): string {
   const now = Math.floor(Date.now() / 1000);
@@ -102,6 +121,7 @@ beforeAll(async () => {
   _resetOidcVerifier();
 
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
+  storage = app.locals.storage as Storage;
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
   const def = getToggleDefault('users');
   if (def) await saveConfig({ ...def, status: 'on' }, 'test');
@@ -401,4 +421,385 @@ describe('ADR 0778 D3 — a cancelled run\'s gate is gone from every surface', (
     expect(node.body.error).toBe('interrupt_already_resolved');
     expect((await owner.get(`/interrupts/${encodeURIComponent(token!)}`)).status).toBe(409);
   });
+});
+
+/** Run `body` with RFC 0049 enforcement on or off; read per request, so no reboot. */
+async function withEnforcement(on: boolean, body: () => Promise<void>): Promise<void> {
+  const prev = process.env.OPENWOP_AUTHORIZATION_ENFORCEMENT;
+  if (on) process.env.OPENWOP_AUTHORIZATION_ENFORCEMENT = 'true'; else delete process.env.OPENWOP_AUTHORIZATION_ENFORCEMENT;
+  try { await body(); } finally {
+    if (prev === undefined) delete process.env.OPENWOP_AUTHORIZATION_ENFORCEMENT; else process.env.OPENWOP_AUTHORIZATION_ENFORCEMENT = prev;
+  }
+}
+const POSTURES = [false, true] as const;
+
+/** Another person in `ws`: a workspace role, and optionally a role in one client. */
+async function joined(ws: string, tag: string, role: string, client_?: { orgId: string; role: string }): Promise<{ c: Client; subject: string; canonical: string; personal: string }> {
+  const sub = `ad-${tag}-${role}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const { c, canonical, personal } = await oidcCaller(sub);
+  const subject = `oidc:${sub}`;
+  await createMember({ tenantId: ws, orgId: ws, subject, displayName: tag, roles: [role] });
+  if (client_) await createMember({ tenantId: ws, orgId: client_.orgId, subject, displayName: tag, roles: [client_.role] });
+  expect((await c.post(`${WS}/${encodeURIComponent(ws)}/switch`)).status).toBe(200);
+  return { c, subject, canonical, personal };
+}
+
+const ROUTES = {
+  approvals: (id: string, outcome: 'approve' | 'reject') => `${H}/approvals/${encodeURIComponent(id)}/${outcome === 'approve' ? 'claim' : 'reject'}`,
+  reviews: (id: string, outcome: 'approve' | 'reject') => `${H}/reviews/approval:${id}/actions/${outcome}`,
+} as const;
+const LANES = [['approvals', 'approve'], ['approvals', 'reject'], ['reviews', 'approve'], ['reviews', 'reject']] as const;
+
+let rowSeq = 0;
+const spendKey = (): string => `ad-row-${++rowSeq}`;
+/** One pending row per kind. `runId` is a real run of the workspace. */
+const ROWS: Array<{ kind: string; scope: string; make: (ws: string, runId: string) => Promise<PendingApproval> }> = [
+  { kind: 'run-proposal', scope: 'approvals:respond', make: (ws) => createApproval({ tenantId: ws, rosterId: 'roster:gone', persona: 'Scout', workflowId: 'wf.unowned', proposal: 'Run it' }) },
+  { kind: 'campaign-spend', scope: 'approvals:respond', make: (ws) => createCampaignSpendApproval({ tenantId: ws, spendKind: 'budget', platform: 'google', adAccountId: 'a', dailyBudgetMinor: 1, spendIdemKey: spendKey(), proposal: 'Set the budget' }) },
+  { kind: 'commerce-spend', scope: 'approvals:respond', make: (ws) => createCommerceSpendApproval({ tenantId: ws, orgId: ws, spendKind: 'order', amountMinor: 100, amountCurrency: 'USD', spendIdemKey: spendKey(), proposal: 'Buy it' }) },
+  { kind: 'compensation-action', scope: 'approvals:respond', make: (ws, runId) => createCompensationApproval({ tenantId: ws, runId, workflowId: 'wf.pay', compensationId: spendKey(), compensationNodeTypeId: 'test.undo', requestedBy: 'user:someone-else', proposal: 'Undo it' }) },
+  { kind: 'contact-merge', scope: 'workspace:write', make: async (ws) => {
+    const survivor = await createContact({ tenantId: ws, name: 'Survivor' });
+    const source = await createContact({ tenantId: ws, name: 'Source' });
+    return createContactMergeApproval({ tenantId: ws, survivorContactId: survivor.contactId, sourceContactId: source.contactId, proposal: 'Merge' });
+  } },
+];
+
+describe('ADR 0068 correction — a decision needs its kind\'s role on both routes', () => {
+  let ws: string; let owner: Client; let viewer: Client; let editor: Client; let runId: string;
+  beforeAll(async () => {
+    ({ ws, owner, viewer } = await sharedWorkspace('role'));
+    editor = (await joined(ws, 'role', 'editor')).c;
+    runId = bareRunId((await gateRun(owner, APPROVAL)).runId);
+  });
+
+  for (const on of POSTURES) {
+    for (const row of ROWS) {
+      it(`${row.kind}: refused to a Viewer, decided by an Editor (enforcement ${on ? 'on' : 'off'})`, async () => {
+        await withEnforcement(on, async () => {
+          for (const [route, outcome] of LANES) {
+            const label = `${route} ${outcome}`;
+            const { approvalId } = await row.make(ws, runId);
+            const refused = await viewer.post(ROUTES[route](approvalId, outcome), {});
+            expect(refused.status, `${label}: ${JSON.stringify(refused.body)}`).toBe(403);
+            // Off, the decision step answers with the kind's own scope; on, the entry ask is first.
+            expect(refused.body, label).toMatchObject(on
+              ? { error: 'forbidden', message: 'Missing required scope: approvals:respond' }
+              : { error: 'forbidden_scope', message: `Missing required scope: ${row.scope}` });
+            expect((await getApproval(approvalId))?.status, label).toBe('pending');
+
+            const decided = await editor.post(ROUTES[route](approvalId, outcome), {});
+            if (row.kind === 'run-proposal' && outcome === 'approve') {
+              // Past the role check: the fixture's proposing agent does not exist.
+              expect(decided.status, label).toBe(404);
+              expect(decided.body.message, label).toBe('Proposing agent no longer exists.');
+            } else {
+              expect(decided.status, `${label}: ${JSON.stringify(decided.body)}`).toBe(200);
+              expect((await getApproval(approvalId))?.status, label).toBe(outcome === 'approve' ? 'approved' : 'rejected');
+            }
+          }
+        });
+      });
+    }
+
+    it(`an item of one client is decided by that client's people and workspace admins (enforcement ${on ? 'on' : 'off'})`, async () => {
+      const orgId = (await createOrg({ tenantId: ws, createdBy: 'seed', name: `Client ${on}` })).orgId;
+      const clientEditor = (await joined(ws, 'client', 'viewer', { orgId, role: 'editor' })).c;
+      await recordOwnership(ws, `wf.client.${on}`, { nodeCount: 1, clientOrgId: orgId });
+      const forClient = [
+        () => createCommerceSpendApproval({ tenantId: ws, orgId, spendKind: 'order', amountMinor: 100, amountCurrency: 'USD', spendIdemKey: spendKey(), proposal: 'Buy it' }),
+        () => createApproval({ tenantId: ws, rosterId: 'roster:gone', persona: 'Scout', workflowId: `wf.client.${on}`, proposal: 'Run it' }),
+      ];
+      await withEnforcement(on, async () => {
+        for (const make of forClient) {
+          for (const route of ['approvals', 'reviews'] as const) {
+            const first = await make();
+            // An Editor of the workspace with no role in this client.
+            const other = await editor.post(ROUTES[route](first.approvalId, 'reject'), {});
+            expect(other.status, `${route} ${first.kind}`).toBe(403);
+            expect(other.body.error).toBe('forbidden_scope');
+            const mine = await clientEditor.post(ROUTES[route](first.approvalId, 'reject'), {});
+            expect(mine.status, `${route} ${first.kind}: ${JSON.stringify(mine.body)}`).toBe(200);
+            const second = await make();
+            expect((await owner.post(ROUTES[route](second.approvalId, 'reject'), {})).status, `${route} ${second.kind}`).toBe(200);
+          }
+        }
+        // The client role does not reach a workspace item.
+        const { approvalId } = await ROWS[1]!.make(ws, runId);
+        expect((await clientEditor.post(ROUTES.approvals(approvalId, 'reject'), {})).status).toBe(403);
+      });
+    });
+
+    it(`a merge needs write on both contacts, and the scope in the key (enforcement ${on ? 'on' : 'off'})`, async () => {
+      const orgId = (await createOrg({ tenantId: ws, createdBy: 'seed', name: `Merge client ${on}` })).orgId;
+      const both = (await joined(ws, 'merge', 'editor', { orgId, role: 'editor' })).c;
+      const issuer = (await listMembers(ws, ws)).find((m) => m.roles.includes('owner'))!.subject!;
+      const narrow = client((await issueApiKey({ tenantId: ws, name: `ad-merge-${on}`, createdBy: issuer, scopes: ['runs:read', 'approvals:respond'] })).token);
+      await withEnforcement(on, async () => {
+        for (const route of ['approvals', 'reviews'] as const) {
+          // Either contact may be the one in the client.
+          for (const side of ['survivor', 'source'] as const) {
+            const survivor = await createContact({ tenantId: ws, name: 'Survivor', ...(side === 'survivor' ? { orgId } : {}) });
+            const source = await createContact({ tenantId: ws, name: 'Source', ...(side === 'source' ? { orgId } : {}) });
+            const { approvalId } = await createContactMergeApproval({ tenantId: ws, survivorContactId: survivor.contactId, sourceContactId: source.contactId, proposal: 'Merge' });
+            for (const outcome of ['approve', 'reject'] as const) {
+              const refused = await editor.post(ROUTES[route](approvalId, outcome), {});
+              expect(refused.status, `${route} ${side} ${outcome}`).toBe(403);
+              expect(refused.body.error).toBe('forbidden_scope');
+            }
+            expect((await getApproval(approvalId))?.status).toBe('pending');
+            expect((await both.post(ROUTES[route](approvalId, 'reject'), {})).status, `${route} ${side}`).toBe(200);
+          }
+        }
+        // The issuer may write both contacts; the key did not declare that it may.
+        const { approvalId } = await ROWS.find((x) => x.kind === 'contact-merge')!.make(ws, runId);
+        const undeclared = await narrow.post(ROUTES.reviews(approvalId, 'reject'), {});
+        expect(undeclared.status, JSON.stringify(undeclared.body)).toBe(403);
+        expect(undeclared.body.message).toBe('Missing required scope: workspace:write');
+      });
+    });
+
+    it(`the platform operator decides a marketplace listing whatever their role, and nobody else does (enforcement ${on ? 'on' : 'off'})`, async () => {
+      const prev = process.env.OPENWOP_SUPERADMIN_TENANTS;
+      const operator = await joined(ws, 'operator', 'viewer');
+      const listing = () => createCommerceListingApproval({ sellerTenantId: ws, packName: 'vendor.acme.gone', lane: 'external-link', version: 'v1', proposal: 'List it' });
+      try {
+        await withEnforcement(on, async () => {
+          // `/approvals`: the operator is known by their own personal workspace.
+          process.env.OPENWOP_SUPERADMIN_TENANTS = operator.personal;
+          const first = await listing();
+          expect((await viewer.post(ROUTES.approvals(first.approvalId, 'reject'), {})).status).toBe(403);
+          expect((await editor.post(ROUTES.approvals(first.approvalId, 'reject'), {})).status).toBe(403);
+          expect((await getApproval(first.approvalId))?.status).toBe('pending');
+          // Past the role: approving a listing that no longer exists is a 404.
+          const gone = await operator.c.post(ROUTES.approvals(first.approvalId, 'approve'), {});
+          expect(gone.status, JSON.stringify(gone.body)).toBe(404);
+          // `/reviews` shows a listing only in a superadmin workspace.
+          process.env.OPENWOP_SUPERADMIN_TENANTS = ws;
+          const second = await listing();
+          const shown = await operator.c.post(ROUTES.reviews(second.approvalId, 'approve'), {});
+          expect(shown.status, JSON.stringify(shown.body)).toBe(404);
+          expect(shown.body.message, 'refused by the listing handler, not by visibility').toBe('Approval not found.');
+        });
+      } finally {
+        if (prev === undefined) delete process.env.OPENWOP_SUPERADMIN_TENANTS; else process.env.OPENWOP_SUPERADMIN_TENANTS = prev;
+      }
+    });
+
+    it(`a role that carries only a kind's own right decides that kind and no other (enforcement ${on ? 'on' : 'off'})`, async () => {
+      // `runs:read` is what every `/reviews` read and decision asks for; it decides nothing.
+      const role = await createCustomRole({ orgId: ws, tenantId: ws, name: `Publisher ${on}`, scopes: ['workspace:read', 'runs:read', 'host:content:publish'] });
+      const publisher = await joined(ws, 'publisher', role.roleId);
+      // The page handler reads one spelling of the decider; seat both.
+      await createMember({ tenantId: ws, orgId: ws, subject: publisher.canonical, displayName: 'publisher', roles: [role.roleId] });
+      await withEnforcement(on, async () => {
+        for (const route of ['approvals', 'reviews'] as const) {
+          const { approvalId } = await createContentApproval({ tenantId: ws, orgId: ws, pageId: `gone-${spendKey()}`, pageTitle: 'Page', proposal: 'Publish it' });
+          // `/reviews` hides a page review from people who cannot decide it.
+          expect((await viewer.post(ROUTES[route](approvalId, 'approve'), {})).status, route).toBe(route === 'reviews' ? 404 : 403);
+          expect((await getApproval(approvalId))?.status).toBe('pending');
+          // Past every authority check: the handler closes a review whose page is gone.
+          const r = await publisher.c.post(ROUTES[route](approvalId, 'approve'), {});
+          expect(r.status, `${route}: ${JSON.stringify(r.body)}`).toBe(409);
+          expect(r.body.details).toMatchObject({ reason: 'review_closed' });
+          const spend = await ROWS.find((x) => x.kind === 'campaign-spend')!.make(ws, runId);
+          expect((await publisher.c.post(ROUTES[route](spend.approvalId, 'reject'), {})).status, `${route} other kind`).toBe(403);
+        }
+      });
+    });
+
+    it(`a key decides with its issuer's role and the scopes it declares (enforcement ${on ? 'on' : 'off'})`, async () => {
+      const members = await listMembers(ws, ws);
+      const subjectOf = (role: string): string => members.find((m) => m.roles.includes(role))!.subject!;
+      const key = async (role: string, scopes: string[]): Promise<Client> =>
+        client((await issueApiKey({ tenantId: ws, name: `ad-${role}-${scopes.length}`, createdBy: subjectOf(role), scopes })).token);
+      const full = ['runs:read', 'workspace:write', 'approvals:respond'];
+      await withEnforcement(on, async () => {
+        for (const route of ['approvals', 'reviews'] as const) {
+          for (const row of ROWS) {
+            const { approvalId } = await row.make(ws, runId);
+            expect((await (await key('viewer', full)).post(ROUTES[route](approvalId, 'reject'), {})).status, `${route} ${row.kind} viewer key`).toBe(403);
+            const undeclared = await (await key('owner', ['runs:read', 'workspace:write'])).post(ROUTES[route](approvalId, 'reject'), {});
+            expect(undeclared.status, `${route} ${row.kind} undeclared`).toBe(403);
+            expect(undeclared.body).toMatchObject({ error: 'forbidden', message: 'Missing required scope: approvals:respond' });
+            expect((await (await key('owner', full)).post(ROUTES[route](approvalId, 'reject'), {})).status, `${route} ${row.kind} owner key`).toBe(200);
+          }
+        }
+      });
+    });
+
+    it(`the people a row or a personal strategy names still decide it (enforcement ${on ? 'on' : 'off'})`, async () => {
+      const named = await joined(ws, 'named', 'viewer');
+      await withEnforcement(on, async () => {
+        for (const route of ['approvals', 'reviews'] as const) {
+          const { approvalId } = await createApproval({ tenantId: ws, rosterId: 'roster:gone', persona: 'Scout', workflowId: 'wf.unowned', proposal: 'Run it', policy: { requiredApprovals: 1, approverRefs: [named.subject, named.canonical] } });
+          expect((await viewer.post(ROUTES[route](approvalId, 'reject'), {})).status, `${route} not named`).toBe(403);
+          const r = await named.c.post(ROUTES[route](approvalId, 'reject'), {});
+          expect(r.status, `${route} named: ${JSON.stringify(r.body)}`).toBe(200);
+        }
+        // The owner is stored in the spelling the decide route passes, so try both.
+        const owned: number[] = [];
+        for (const createdBy of [named.subject, named.canonical]) {
+          const strategy = await createStrategy(ws, ws, createdBy, { title: 'Mine', scope: 'user' });
+          const checkIn = await createStrategyCheckInApproval({ tenantId: ws, orgId: ws, strategyId: strategy.id, checkInId: 'ci-gone', krId: 'kr', proposal: 'Record it' });
+          expect((await viewer.post(ROUTES.approvals(checkIn.approvalId, 'reject'), {})).status).toBe(403);
+          owned.push((await named.c.post(ROUTES.approvals(checkIn.approvalId, 'reject'), {})).status);
+        }
+        // 404 is past every authority check: the fixture's check-in does not exist.
+        expect(owned.sort()).toEqual([403, 404]);
+      });
+    });
+  }
+
+  it('a personal workspace with no member row, and the wildcard operator, keep deciding', async () => {
+    const deps = { storage, hostSuite: createHostAdapterSuite({ storage }) };
+    const personal = `user:no-member-${Date.now()}`;
+    for (const exit of [{ decidedByPersonalOwner: true }, { decidedByWildcardOperator: true }]) {
+      for (const row of ROWS.filter((x) => x.kind !== 'run-proposal')) {
+        const { approvalId } = await row.make(personal, runId);
+        await expect(claimApproval(deps, { tenantId: personal, decider: actor('user:solo') }, approvalId), row.kind).rejects.toMatchObject({ code: 'forbidden_scope' });
+        expect((await claimApproval(deps, { tenantId: personal, decider: actor('user:solo'), ...exit }, approvalId)).status, row.kind).toBe('approved');
+      }
+    }
+  });
+});
+
+describe('ADR 0778 D2 correction — answering a run\'s open question', () => {
+  type RunControl = 'refinement' | 'cancellation';
+  async function questionRun(c: Client, reader: Client, kind: RunControl | 'clarification'): Promise<{ runId: string; interruptId: string }> {
+    const workflowId = `wf.adr0778.q.${Date.now()}.${++wfSeq}`;
+    expect((await c.post(`${H}/workflows`, { workflowId, nodes: [{ nodeId: 'gate', typeId: 'core.interrupt', config: { kind, data: { question: 'Which?', current: 'v1', reason: 'Budget' } } }], edges: [] })).status).toBeLessThan(300);
+    const runId = (await c.post<{ runId: string }>('/runs', { workflowId, inputs: {} })).body.runId;
+    for (let i = 0; i < 100; i++) {
+      await new Promise((res) => setTimeout(res, 20));
+      const hit = (await reader.get<InterruptList | undefined>(`${H}/runs/${bareRunId(runId)}/interrupts`)).body?.interrupts?.find((x) => x.nodeId === 'gate');
+      if (hit) return { runId, interruptId: hit.interruptId };
+    }
+    throw new Error(`no open ${kind} on ${runId}`);
+  }
+  const VALUE = { answer: 'the blue one' };
+  const onNode = (c: Client, q: { runId: string }) => c.post(`/runs/${q.runId}/interrupts/gate`, { resumeValue: VALUE });
+  const onReviews = (c: Client, q: { interruptId: string }) => c.post(`${H}/reviews/interrupt:${q.interruptId}/actions/resolve`, { value: VALUE });
+
+  for (const on of POSTURES) {
+    it(`a Viewer answers a clarification on both lanes (enforcement ${on ? 'on' : 'off'})`, async () => {
+      const { owner, viewer } = await sharedWorkspace(`q-${on}`);
+      await withEnforcement(on, async () => {
+        for (const answer of [onNode, onReviews]) {
+          const r = await answer(viewer, await questionRun(owner, owner, 'clarification'));
+          expect(r.status, JSON.stringify(r.body)).toBe(200);
+        }
+      });
+    });
+
+    if (on) it('a clarification on a client run is answered through /reviews by a Viewer in that client only', async () => {
+      const { ws, owner, viewer } = await sharedWorkspace('q-client');
+      const orgId = (await createOrg({ tenantId: ws, createdBy: 'seed', name: 'Question client' })).orgId;
+      const inside = (await joined(ws, 'q-client', 'viewer', { orgId, role: 'viewer' })).c;
+      const q = await questionRun(owner, owner, 'clarification');
+      const run = (await storage.getRun(bareRunId(q.runId)))!;
+      await storage.updateRun(run.runId, { metadata: { ...run.metadata, 'openwop-app.campaignOps': { orgId } } });
+      await withEnforcement(on, async () => {
+        const refused = await onReviews(viewer, q);
+        // ADR 1121 — a review of a run this person cannot open does not exist for them.
+        expect(refused.status, JSON.stringify(refused.body)).toBe(404);
+        expect((await storage.getInterrupt(q.interruptId))?.resolvedAt, 'still open').toBeUndefined();
+        const answered = await onReviews(inside, q);
+        expect(answered.status, JSON.stringify(answered.body)).toBe(200);
+      });
+    });
+
+    if (on) it('an answer is checked against the run as it is when the answer is taken', async () => {
+      const { ws, owner, viewer } = await sharedWorkspace('q-moved');
+      const orgId = (await createOrg({ tenantId: ws, createdBy: 'seed', name: 'Moved client' })).orgId;
+      const q = await questionRun(owner, owner, 'clarification');
+      const run = (await storage.getRun(bareRunId(q.runId)))!;
+      await withEnforcement(on, async () => {
+        // The run gets its client after the review was read and before the answer is.
+        const [getRun, getInterrupt] = [storage.getRun.bind(storage), storage.getInterrupt.bind(storage)];
+        let reviewRead = false;
+        const runSpy = vi.spyOn(storage, 'getRun').mockImplementation(async (id) => { if (id === run.runId) reviewRead = true; return getRun(id); });
+        const rowSpy = vi.spyOn(storage, 'getInterrupt').mockImplementation(async (id) => {
+          if (reviewRead && id === q.interruptId) await storage.updateRun(run.runId, { metadata: { ...run.metadata, 'openwop-app.campaignOps': { orgId } } });
+          return getInterrupt(id);
+        });
+        try {
+          const refused = await onReviews(viewer, q);
+          // Not the 404 of a review they cannot see: the review was read.
+          expect(refused.status, JSON.stringify(refused.body)).toBe(403);
+        } finally {
+          runSpy.mockRestore();
+          rowSpy.mockRestore();
+        }
+        expect((await storage.getInterrupt(q.interruptId))?.resolvedAt, 'still open').toBeUndefined();
+      });
+    });
+
+    if (on) it.each(['refinement', 'cancellation'] as const)('a %s on a client\'s run takes its scope in that client, not only in the workspace', async (kind) => {
+      const { ws, owner } = await sharedWorkspace('rc-client');
+      const orgId = (await createOrg({ tenantId: ws, createdBy: 'seed', name: 'Steered client' })).orgId;
+      const reads = (await joined(ws, 'rc-reads', 'editor', { orgId, role: 'viewer' })).c;
+      const edits = (await joined(ws, 'rc-edits', 'viewer', { orgId, role: 'editor' })).c;
+      const q = await questionRun(owner, owner, kind);
+      const run = (await storage.getRun(bareRunId(q.runId)))!;
+      await storage.updateRun(run.runId, { metadata: { ...run.metadata, 'openwop-app.campaignOps': { orgId } } });
+      await withEnforcement(on, async () => {
+        const canDecide = async (c: Client) => (await c.get<Review>(`${H}/reviews/interrupt:${q.interruptId}`)).body.canDecide;
+        expect([await canDecide(reads), await canDecide(edits)]).toEqual([false, true]);
+        const refused = await onReviews(reads, q);
+        expect(refused.status, JSON.stringify(refused.body)).toBe(403);
+        expect((await storage.getInterrupt(q.interruptId))?.resolvedAt, 'still open').toBeUndefined();
+        expect((await reads.post(`/runs/${q.runId}/cancel`, {})).status).toBe(404);
+        const answered = await onReviews(edits, q);
+        expect(answered.status, JSON.stringify(answered.body)).toBe(200);
+      });
+    });
+
+    if (on) it('answering a cancellation takes runs:cancel, and a refinement runs:create', async () => {
+      const { ws, owner } = await sharedWorkspace('rc-scope');
+      const only = async (scope: 'runs:cancel' | 'runs:create'): Promise<Client> => {
+        const role = await createCustomRole({ orgId: ws, tenantId: ws, name: `Only ${scope}`, scopes: ['workspace:read', 'runs:read', scope] });
+        return (await joined(ws, scope.replace(':', '-'), role.roleId)).c;
+      };
+      const [stops, starts] = [await only('runs:cancel'), await only('runs:create')];
+      await withEnforcement(on, async () => {
+        for (const [who, kind, may] of [[stops, 'cancellation', true], [starts, 'cancellation', false], [stops, 'refinement', false], [starts, 'refinement', true]] as const) {
+          for (const answer of [onNode, onReviews]) {
+            const q = await questionRun(owner, owner, kind);
+            expect((await who.get<Review>(`${H}/reviews/interrupt:${q.interruptId}`)).body.canDecide, kind).toBe(may);
+            const r = await answer(who, q);
+            expect(r.status, `${kind}: ${JSON.stringify(r.body)}`).toBe(may ? 200 : 403);
+          }
+        }
+        const direct = await questionRun(owner, owner, 'cancellation');
+        expect((await starts.post(`/runs/${direct.runId}/cancel`, {})).status).toBe(403);
+        expect((await stops.post(`/runs/${direct.runId}/cancel`, {})).status).toBe(200);
+      });
+    });
+
+    it.each(['refinement', 'cancellation'] as const)(`a %s takes its scope or being the run's own actor (enforcement ${on ? 'on' : 'off'})`, async (kind) => {
+      const { ws, owner, viewer } = await sharedWorkspace(`rc-${kind}-${on}`);
+      const editor = (await joined(ws, 'rc', 'editor')).c;
+      const starter = await joined(ws, 'rc-starter', 'editor');
+      const own = [await questionRun(starter.c, owner, kind), await questionRun(starter.c, owner, kind)] as const;
+      const row = (await listMembers(ws, ws)).find((m) => m.subject === starter.subject)!;
+      await updateMember(row.memberId, { roles: ['viewer'] });
+      await withEnforcement(on, async () => {
+        for (const [i, answer] of [onNode, onReviews].entries()) {
+          const q = await questionRun(owner, owner, kind);
+          const refused = await answer(viewer, q);
+          expect(refused.status, JSON.stringify(refused.body)).toBe(403);
+          const seen = (await viewer.get<InterruptList>(`${H}/runs/${bareRunId(q.runId)}/interrupts`)).body.interrupts ?? [];
+          expect(seen.find((x) => x.interruptId === q.interruptId), 'the Viewer reads the run').toBeTruthy();
+          expect(seen.find((x) => x.interruptId === q.interruptId)?.token, 'the token is the answer').toBeUndefined();
+          expect((await viewer.get<Review>(`${H}/reviews/interrupt:${q.interruptId}`)).body.canDecide).toBe(false);
+          expect((await editor.get<Review>(`${H}/reviews/interrupt:${q.interruptId}`)).body.canDecide).toBe(true);
+          expect((await answer(editor, q)).status).toBe(200);
+          // A Viewer now, but the run is theirs.
+          const mine = await answer(starter.c, own[i]!);
+          expect(mine.status, JSON.stringify(mine.body)).toBe(200);
+        }
+      });
+    });
+  }
 });

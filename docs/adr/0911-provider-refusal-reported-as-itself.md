@@ -51,12 +51,30 @@ same way.
   - The NL-to-format fallback is skipped when the last failure was a refusal.
     Its text would be from an earlier attempt, and the call would hit the same
     refusing provider.
+  > **CORRECTED 2026-12-23: `provider_timed_out` is now fatal at this layer (D1), not
+  > retried.** A timed-out attempt has already used the whole per-call limit (120 s), and
+  > the retry sent the same request with the same limit. Campaign-brief "Read and propose"
+  > took 4 minutes to fail that way, three runs out of three. The cost: a stall that a
+  > second request would have got past now fails the step after one limit, and the person
+  > or the workflow's own node retry starts it again. A 5xx and a cut stream are still
+  > retried, but attempts lost to the provider in a row now share ONE call limit, counted
+  > from the start of the first of them: a 5xx between two silent calls could otherwise
+  > still take over 4 minutes. An answer, even an invalid or cut-off one, ends the row, and
+  > the attempt after it has the full limit.
 - **D3 — exhaustion names the refusal.** If the loop ends on a transient
   refusal, that `AiProviderError` is thrown, so `run.failed` carries
   `provider_unavailable` / `provider_timed_out`, and the existing classifier
   arms give the "try again" copy. If the last attempt was a parse or schema
   failure, the run still ends `envelope_invalid`, because that is what happened
   last. `envelope.retry.exhausted` is still emitted before the throw.
+  > **CORRECTED 2026-12-23:** exhaustion now only ever carries `provider_unavailable`. A
+  > `provider_timed_out` is thrown at once (D2 correction), without
+  > `envelope.retry.exhausted`. A 5xx that leaves no time for another attempt ends the loop
+  > early, and the event then carries the attempts really made. A 400 to the larger budget
+  > asked after a cut-off reply is not thrown as `invalid_request`: the catalog has no
+  > output cap to stay under, and the step's failure is still the cut-off
+  > (`envelope_truncation_unrecoverable`). The refusal's own text is in the event's last
+  > failure and in the error's `refusedAfterCutOff`, because a 400 can have another cause.
 - **D4 — the legacy loop follows D1–D3** (rethrow fatal, back off on transient,
   throw the last transient refusal).
 

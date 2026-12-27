@@ -45,6 +45,17 @@ export function labelActionError(e: unknown): string {
   return kbActionError(e, 'labelsSaveFailed');
 }
 
+/** A refused delete of a whole collection. Two of its 409s are not a reindex, and each
+ *  says what to do instead. */
+export function deleteCollectionError(e: unknown): string {
+  const details = e instanceof KbRequestError && e.status === 409 ? e.details : undefined;
+  if (details?.reason === 'restricted_documents' && typeof details.count === 'number') {
+    return i18n.t('kb:deleteCollectionRestricted', { count: details.count });
+  }
+  if (details?.reason === 'sync_source_exists') return i18n.t('kb:deleteCollectionSynced');
+  return kbActionError(e, 'deleteFailed');
+}
+
 /** The status-mapped sentence, or `null` when the status says nothing the user
  *  can act on (a network drop, a 401 the auth layer already owns, a non-transport
  *  error). Exported so a caller that needs to prefix or suffix it can. */

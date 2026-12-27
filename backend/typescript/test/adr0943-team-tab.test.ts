@@ -1,6 +1,15 @@
 /**
  * ADR 0943 P4 — the Team tab's one read, `GET …/campaign-ops/clients/:orgId/team`.
  *
+ * ADR 1278 (PLT-01) — the client setup routes on the same client fixtures: any reader
+ * reads it, only a writer runs the live check, a live check is spaced 30 s per client,
+ * and a live probe of a connection runs only for a caller the connections page would
+ * let test it (an editor gets the stored status and `probeSkipped`).
+ *
+ * ADR 0955 D12 (LIF-07): the live "sender" check asks the marketing lane's provider for DKIM
+ * through `readDomainAuth`, the Email page panel's read. Sabotage: drop that read from
+ * `email/clientSetupCheck.ts` → "the sender check reports DKIM" goes red.
+ *
  *   - the team is DATA: every suite-carrying agent of the team packs is a row,
  *     read from the real packs (no role id in this file's assertions beyond the
  *     pack data itself);
@@ -36,7 +45,7 @@ import http from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createApp } from '../src/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import type { RunRecord } from '../src/types.js';
@@ -50,6 +59,27 @@ import { loadAgentsFromManifest } from '../src/packs/agentLoader.js';
 import { packSuiteFor } from '../src/host/evals/packSuites.js';
 import { evalWorkflowId, suiteRef } from '../src/host/evals/suiteStore.js';
 import { TEAM_PACKS, type TeamView } from '../src/features/campaign-ops/teamService.js';
+import { __resetSetupCooldownForTest } from '../src/features/campaign-ops/routes.js';
+import { createSecretConnection } from '../src/features/connections/connectionsService.js';
+import type { ClientSetupResult } from '../src/host/clientSetup.js';
+import { configureKmsClient, createLocalAesKmsClient, _resetKmsForTesting } from '../src/byok/kmsEncryption.js';
+import { setEmailSender } from '../src/features/email/emailService.js';
+import { __setSenderAuthResolverForTests } from '../src/features/email/senderAuth.js';
+import { __resetDomainAuthForTests } from '../src/features/email/domainAuth.js';
+
+// ADR 0955 D12 — SendGrid's domain read, answered here (the broker pins api.sendgrid.com).
+// Only when `sgDomains.answer` is set; every other request goes through the real broker.
+const sgDomains = vi.hoisted(() => ({ answer: null as null | unknown[] }));
+vi.mock('../src/host/brokeredEgress.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/host/brokeredEgress.js')>();
+  return {
+    ...actual,
+    brokeredFetch: async (deps: Parameters<typeof actual.brokeredFetch>[0], opts: Parameters<typeof actual.brokeredFetch>[1]) =>
+      sgDomains.answer && opts.provider === 'sendgrid'
+        ? { outcome: 'sent', res: new Response(JSON.stringify(sgDomains.answer), { status: 200 }), provenance: {} }
+        : actual.brokeredFetch(deps, opts),
+  };
+});
 
 const PACKS = join(dirname(fileURLToPath(import.meta.url)), '../../../packs');
 let BASE: string;
@@ -58,6 +88,9 @@ let storage: Storage;
 let TENANT: string;
 let adminCookie: string;
 let readerCookie: string;
+let editorCookie: string;
+let editorId: string;
+let adminId: string;
 let orgA: string;
 let orgB: string;
 
@@ -138,6 +171,11 @@ beforeAll(async () => {
   orgA = (await createOrg({ tenantId: TENANT, createdBy: 'seed', name: 'Client A' })).orgId;
   orgB = (await createOrg({ tenantId: TENANT, createdBy: 'seed', name: 'Client B' })).orgId;
   await createMember({ tenantId: TENANT, orgId: orgA, subject: reader.userId, displayName: 'Reader', roles: ['viewer'] });
+  const editor = await upsertFromPrincipal({ tenantId: TENANT, principalId: 'oidc:team-editor', source: 'oidc' });
+  await createMember({ tenantId: TENANT, orgId: TENANT, subject: editor.userId, displayName: 'Editor', roles: ['editor'] });
+  editorCookie = cookieFor(editor.userId, 'ws:home-team-editor');
+  editorId = editor.userId;
+  adminId = admin.userId;
   adminCookie = cookieFor(admin.userId, 'ws:home-team-admin');
   readerCookie = cookieFor(reader.userId, 'ws:home-team-reader');
   for (const [orgId, name] of [[orgA, 'Client A'], [orgB, 'Client B']] as const) {
@@ -234,5 +272,95 @@ describe('ADR 0943 P4 — the Team read', () => {
     } finally {
       await restoreToggle('evals');
     }
+  });
+});
+
+describe('ADR 1278 (PLT-01) — the client setup routes', () => {
+  const setupOf = (r: { body: unknown; raw: string }): ClientSetupResult => {
+    const b = r.body as { setup?: ClientSetupResult } | undefined;
+    if (!b?.setup) throw new Error(`no setup: ${r.raw}`);
+    return b.setup;
+  };
+
+  it('any reader of the client reads it; only a writer runs the live check; another org is a 404', async () => {
+    const orgId = await freshClient('Setup Co');
+    const read = await call(adminCookie, 'GET', `/clients/${orgId}/setup`);
+    expect(read.status, read.raw).toBe(200);
+    const s = setupOf(read);
+    expect(s.items.map((i) => i.area)).toEqual(['domain', 'brand', 'tracking', 'sender', 'integrations']);
+    expect([s.live, s.orgId]).toEqual([false, orgId]);
+    expect((await call(readerCookie, 'GET', `/clients/${orgA}/setup`)).status).toBe(200);
+    expect((await call(readerCookie, 'POST', `/clients/${orgA}/setup/check`)).status).toBe(403);
+    // The reader has no membership in this client at all.
+    expect((await call(readerCookie, 'GET', `/clients/${orgId}/setup`)).status).toBe(404);
+    expect((await call(adminCookie, 'GET', `/clients/no-such-org/setup`)).status).toBe(404);
+  });
+
+  it('a live check is spaced 30 s per client, and says when to come back', async () => {
+    __resetSetupCooldownForTest();
+    const orgId = await freshClient('Cooldown Co');
+    const first = await call(adminCookie, 'POST', `/clients/${orgId}/setup/check`);
+    expect(first.status, first.raw).toBe(200);
+    expect(setupOf(first).live).toBe(true);
+    const again = await call(adminCookie, 'POST', `/clients/${orgId}/setup/check`);
+    expect(again.status).toBe(429);
+    expect(again.raw).toContain('setup_check_cooldown');
+    // Another client is not held by this one's check.
+    expect((await call(adminCookie, 'POST', `/clients/${await freshClient('Other Co')}/setup/check`)).status).toBe(200);
+  });
+
+  it('a connection is probed live only for a caller who may test it on the connections page', async () => {
+    const orgId = await freshClient('Probe Co');
+    await createMember({ tenantId: TENANT, orgId, subject: editorId, displayName: 'Editor', roles: ['editor'] });
+    // The connections page judges `host:connections:manage` AT the client's org, so
+    // the admin who may test it is an admin of the client itself.
+    await createMember({ tenantId: TENANT, orgId, subject: adminId, displayName: 'Admin', roles: ['admin'] });
+    // A signed-in workspace stores secrets only through KMS; a local AES key stands in.
+    configureKmsClient(createLocalAesKmsClient(randomBytes(32), 'test/local-aes'));
+    onTestFinished(() => _resetKmsForTesting());
+    await createSecretConnection({ tenantId: TENANT, provider: 'zoom', kind: 'bearer', secret: 'zoom-1278-probe', scope: 'org', orgId });
+    __resetSetupCooldownForTest();
+    const byEditor = await call(editorCookie, 'POST', `/clients/${orgId}/setup/check`);
+    expect(byEditor.status, byEditor.raw).toBe(200);
+    const ed = setupOf(byEditor).items.find((i) => i.area === 'integrations')!;
+    expect([ed.status, ed.facts]).toEqual(['ok', { connections: 1, active: 1, probeSkipped: 1 }]);
+    __resetSetupCooldownForTest();
+    const byAdmin = await call(adminCookie, 'POST', `/clients/${orgId}/setup/check`);
+    const ad = setupOf(byAdmin).items.find((i) => i.area === 'integrations')!;
+    expect([ad.status, ad.facts]).toEqual(['ok', { connections: 1, active: 1 }]);
+    expect(byAdmin.raw).not.toContain('zoom-1278-probe');
+  });
+
+  it('the sender check reports DKIM from the provider the marketing lane would use', async () => {
+    const orgId = await freshClient('Dkim Co');
+    await setToggle('email', true);
+    onTestFinished(() => restoreToggle('email'));
+    configureKmsClient(createLocalAesKmsClient(randomBytes(32), 'test/local-aes'));
+    onTestFinished(() => _resetKmsForTesting());
+    __setSenderAuthResolverForTests(async (name) => {
+      if (name === 'dkim.test') return [['v=spf1 -all']];
+      if (name === '_dmarc.dkim.test') return [['v=DMARC1; p=none']];
+      throw Object.assign(new Error('nx'), { code: 'ENODATA' });
+    });
+    onTestFinished(() => { __setSenderAuthResolverForTests(null); __resetDomainAuthForTests(); sgDomains.answer = null; });
+    await setEmailSender(TENANT, orgId, { senderAddress: 'news@dkim.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'seed');
+    await createSecretConnection({ tenantId: TENANT, provider: 'sendgrid', kind: 'api_key', secret: 'SG.d12-probe', scope: 'user', userId: adminId });
+    const sender = async (domains: unknown[]): Promise<{ status: string; codes?: string[] }> => {
+      __resetDomainAuthForTests(); __resetSetupCooldownForTest(); sgDomains.answer = domains;
+      const r = await call(adminCookie, 'POST', `/clients/${orgId}/setup/check`);
+      expect(r.status, r.raw).toBe(200);
+      return setupOf(r).items.find((i) => i.area === 'sender')!;
+    };
+    // Not a member of the client: the DKIM step is skipped, never a verdict.
+    const skipped = await sender([]);
+    expect([skipped.status, skipped.codes]).toEqual(['ok', undefined]);
+    // The Email page reads at the client's org, so its reader is a member there.
+    await createMember({ tenantId: TENANT, orgId, subject: adminId, displayName: 'Admin', roles: ['admin'] });
+    // SendGrid does not know the domain: its mail would be signed for sendgrid.net.
+    expect(await sender([])).toMatchObject({ status: 'warn', codes: ['dkim_failed'] });
+    expect(await sender([{ domain: 'dkim.test', valid: false, dns: {} }])).toMatchObject({ status: 'warn', codes: ['dkim_pending'] });
+    const ok = await sender([{ domain: 'dkim.test', valid: true, dns: {} }]);
+    expect(ok.status).toBe('ok');
+    expect(ok.codes).toBeUndefined();
   });
 });

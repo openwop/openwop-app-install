@@ -1,6 +1,6 @@
 {
   "name": "feature.campaign-intel.nodes",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "kind": "node",
   "description": "Campaign Intelligence node pack \u2014 `budget-optimize` (heuristic marginal-ROAS reallocation over the performance store, plus an optional ctx.callAI scenario narrative) and `forecast` (creative-fatigue detection + outcome projection). `enforce-caps` (ADR 0952 D2) is the spend-cap watchdog that pauses ad delivery on a breach. Over ctx.features['campaign-intel']. The natural-language analysis the Campaign Intelligence Analyst calls.",
   "author": "OpenWOP App",
@@ -88,9 +88,9 @@
     },
     {
       "typeId": "feature.campaign-intel.nodes.plan-budget",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "label": "Intel: Plan Budget from a Goal",
-      "description": "Deterministic '$X budget \u2192 N conversions' feasibility + efficiency-weighted allocation + pacing over the performance store; optional AI narration of the computed numbers (ADR 0357 P1). Inputs: { orgId, totalBudgetMinor, targetConversions, horizonDays?, platforms?, narrate? }. A requested narrative that fails is reported as `narrativeError` (ADR 1022).",
+      "description": "Deterministic '$X budget \u2192 N conversions' feasibility + efficiency-weighted allocation + pacing over the performance store; optional AI narration of the computed numbers (ADR 0357 P1). Inputs: { orgId, totalBudgetMinor, targetConversions, horizonDays?, platforms?, limits?: [{ platform, minMinor?, maxMinor? }], narrate? }. Limits are honoured and money they leave over is returned as unallocatedMinor; each platform says whether falling returns were measured (ADR 1305). A requested narrative that fails is reported as `narrativeError` (ADR 1022).",
       "category": "integration",
       "role": "action",
       "capabilities": []

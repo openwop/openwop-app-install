@@ -28,17 +28,21 @@ import { CLAUDE_CODE_OPERATOR_ENV, consentHash } from '../src/features/claude-co
 import { __resetPairingRateLimitForTest } from '../src/features/claude-code/routes.js';
 import { __runTerminalHeartbeatForTest } from '../src/features/claude-code/terminalSockets.js';
 import { resetIssuerLiveCacheForTests } from '../src/middleware/auth.js';
+import { __resetHostExtPersistence, initHostExtPersistence } from '../src/host/hostExtPersistence.js';
+import type { Storage } from '../src/storage/storage.js';
 import { setUserStatus } from '../src/features/users/usersService.js';
 
 const BASE_PATH = '/host/openwop-app/claude-code';
 let BASE: string; let WS: string; let server: http.Server;
 
+let storage: Storage;
 beforeAll(async () => {
   process.env.OPENWOP_STORAGE_DSN = 'memory://';
   process.env.OPENWOP_SESSION_SECRET = 'test-session-secret-at-least-32-characters-long';
   process.env.OPENWOP_TEST_AUTH_ENABLED = 'true';
   delete process.env.OPENWOP_AUTH_DISABLE_COOKIES;
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
+  storage = app.locals.storage as Storage;
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { const port = (server.address() as AddressInfo).port; BASE = `http://127.0.0.1:${port}`; WS = `ws://127.0.0.1:${port}`; res(); }); });
   attachRegisteredUpgradeHandlers(server);
   const users = getToggleDefault('users'); if (users) await saveConfig({ ...users, status: 'on' }, 'test');
@@ -184,6 +188,18 @@ describe('ADR 0785 P2 — terminal over real sockets', () => {
     resetIssuerLiveCacheForTests();
     await __runTerminalHeartbeatForTest();
     expect(await device.closed).toBe(4001);
+  });
+
+  it('a heartbeat whose storage read fails is contained, and the device stays connected', async () => {
+    const { token } = await pairDevice(await person());
+    const device = open(`${WS}/host/openwop-app/claude-code/device`, { authorization: `Bearer ${token}` });
+    await device.opened;
+    await device.next((m) => m.type === 'hello');
+    resetIssuerLiveCacheForTests();
+    __resetHostExtPersistence();
+    try { await expect(__runTerminalHeartbeatForTest()).resolves.toBeUndefined(); } finally { initHostExtPersistence(storage); }
+    expect(device.ws.readyState).toBe(1); // OPEN: the next heartbeat asks again
+    device.ws.close();
   });
 
   it('a device may not speak for a session that is not its own', async () => {

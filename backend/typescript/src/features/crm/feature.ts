@@ -28,6 +28,8 @@
 import { registerSignTransactionalTemplates } from './signTemplates.js';
 import { registerBookingTransactionalTemplates } from './bookingTemplates.js';
 import type { BackendFeature } from '../types.js';
+import { registerContactLinkCheck } from '../../host/contactLinkCheck.js';
+import { canLinkContact, contactViewerForRequest } from './contactVisibility.js';
 import { registerCrmRoutes } from './routes.js';
 import { registerCrmOrgRoutes } from './orgRoutes.js';
 import { registerCrmBookingRoutes } from './bookingRoutes.js';
@@ -39,7 +41,7 @@ import { registerCrmApprovalHandlers } from './contactMergeApproval.js';
 import { registerCrmFormsSink } from './formsSubmissionSink.js';
 import { registerCrmAgentTools } from './agentTools.js';
 import { onConnectionRevoked, onConnectionStatusChanged } from '../../host/connectionLifecycle.js';
-import { markGmailSyncsNeedsReconsent, pauseGmailSyncsForRevokedConnection, registerGmailSyncWorkflowFeature, resumeGmailSyncsForReconsentedConnection } from './gmailSyncService.js';
+import { gmailSyncFireRefusal, markGmailSyncsNeedsReconsent, ownsGmailSyncJob, pauseGmailSyncsForRevokedConnection, registerGmailSyncWorkflowFeature, resumeGmailSyncsForReconsentedConnection } from './gmailSyncService.js';
 import { registerCrmErasure } from './erasure.js';
 import { registerLeadIntelErasure } from './leadIntel/erasure.js';
 import { registerSmsSenderRoutes } from './smsSenderRoutes.js';
@@ -47,6 +49,7 @@ import { dropSmsSendersForConnection } from './smsSenders.js';
 import { applyInboundSmsKeyword } from './smsInbound.js';
 import { registerInboundObserver, type VerifiedInboundEvent } from '../connections/inboundWebhooks.js';
 
+import { registerScheduledJobFireGate } from '../../host/scheduledJobFireGates.js';
 import { registerChainBackedWorkflow } from '../../host/chainBackedWorkflows.js';
 import { CRM_TRIAGE_WORKFLOW_ID } from './triageDispatch.js';
 import { registerLeadIntelRoutes } from './leadIntel/routes.js';
@@ -91,8 +94,12 @@ export const crmFeature: BackendFeature = {
   registerRoutes: (deps) => {
     registerCrmShareResolvers(); // core-shrink S2 — this feature owns its share-link resolver(s)
     registerGmailSyncWorkflowFeature(); // ADR 0820 §7 / G6
+    // A Gmail sync job fires only the definition this feature registered for it. No
+    // reserved prefix: its owner still manages the job on the scheduler page.
+    registerScheduledJobFireGate('crm-gmail-sync', { owns: ownsGmailSyncJob, gate: gmailSyncFireRefusal, refusal: 'dispatch-error' });
     registerSignTransactionalTemplates(); // ADR 0905 D6 — the e-sign emails' kinds
     registerBookingTransactionalTemplates(); // ADR 0905 D6 — the booking emails' kinds
+    registerContactLinkCheck((req, tenantId, orgId, id) => canLinkContact(() => contactViewerForRequest(req), tenantId, orgId, id)); // ADR 1256 D2 — for features that must not import crm
     registerCrmRoutes(deps); // preserved tenant-scoped contacts + triage (ADR 0001 §4)
     registerCrmOrgRoutes(deps); // org-scoped companies/deals/pipelines + RBAC (ADR 0008)
     registerCrmBookingRoutes(deps); // public booking links + slot claim (ADR 0402 §a)

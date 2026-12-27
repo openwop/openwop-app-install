@@ -37,6 +37,9 @@ import { useRunningConversations } from './conversations/useRunningConversations
 import { collectSources } from './workbench/sources.js';
 import { WorkbenchActionsContext } from './workbench/workbenchActions.js';
 import { DEFAULT_ASSISTANT_ID } from './activeAgents/constants.js';
+import { useCompactWindow } from './lib/useCompactWindow.js';
+import { chatLayoutForWidth, useChatPanesOverlay } from './lib/chatPaneLayout.js';
+import { useConversationSubjectName } from './lib/useConversationSubjectName.js';
 import { useScopeToAgent } from './activeAgents/useScopeToAgent.js';
 import { useDefaultChatAgent, useWorkspaceChatAgent } from './useWorkspaceChatAgent.js';
 import { SparklesIcon } from '../ui/icons/index.js';
@@ -78,7 +81,6 @@ import { useClarificationAnswer } from './hooks/useClarificationAnswer.js';
 // each other's state leak into their UI.
 const LS_RAIL_TAB_PREFIX = 'openwop-app.chat.leftRail.activeTab';
 const LS_PROGRESS_FOCUSED_PREFIX = 'openwop-app.chat.progressPanel.focusedRunMsgId';
-const MOBILE_BREAKPOINT_PX = 720;
 
 function railTabKey(tenantId: string): string {
   return `${LS_RAIL_TAB_PREFIX}:${tenantId}`;
@@ -232,9 +234,9 @@ export function ChatSidebar({ config, byokStored, onOpenSettings, onRemoveKey, t
     try { return localStorage.getItem(progressFocusedKey(tenantId)); } catch { return null; }
   });
   // Track viewport width so the panel switches between right-side
-  // drawer and full-screen overlay below the mobile breakpoint.
+  // drawer and full-screen overlay under 840px (ADR 1267 CHAT-7, chatPaneLayout).
   const [isMobile, setIsMobile] = useState(() =>
-    typeof window !== 'undefined' && window.innerWidth < MOBILE_BREAKPOINT_PX,
+    typeof window !== 'undefined' && chatLayoutForWidth(window.innerWidth) === 'full-screen',
   );
   useEffect(() => {
     // Resize listener — skip the state-set when the boolean wouldn't
@@ -242,12 +244,16 @@ export function ChatSidebar({ config, byokStored, onOpenSettings, onRemoveKey, t
     // resize event (~60Hz). Cheap guard, frees up the render pipeline
     // for the chat thread while the panel is open.
     const onResize = () => {
-      const next = window.innerWidth < MOBILE_BREAKPOINT_PX;
+      const next = chatLayoutForWidth(window.innerWidth) === 'full-screen';
       setIsMobile((prev) => (prev === next ? prev : next));
     };
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
+  // 840–1199 (ADR 1267 CHAT-7 amendment) → the rail and the Workbench overlay the
+  // thread instead of docking, so the thread keeps its width. Under 840 they cover it.
+  const panesOverlayExpanded = useChatPanesOverlay();
+  const overlayPanes = isMobile || panesOverlayExpanded;
 
   // One-time prune of panel-state keys belonging to other tenants on
   // this browser. Keeps localStorage bounded across identity switches
@@ -380,7 +386,7 @@ export function ChatSidebar({ config, byokStored, onOpenSettings, onRemoveKey, t
     if (tab !== null) setLastRailTab(tab);
   }, []);
   const closeRail = useCallback(() => setActiveRailTab(null), []);
-  useMobilePaneArbitration(isMobile, activeRailTab !== null, workbench.tab !== null, closeRail, workbench.close);
+  useMobilePaneArbitration(overlayPanes, activeRailTab !== null, workbench.tab !== null, closeRail, workbench.close);
 
   // ADR 0458 residue — the `?rail=` deep-link, a sibling of `?agent=` above:
   // read ONCE per value, apply only if it names a real rail tab, strip
@@ -486,7 +492,7 @@ export function ChatSidebar({ config, byokStored, onOpenSettings, onRemoveKey, t
   // thread identical send options. `getSubmitExtras` is the `baseSendOptions` below.
   const approvalContinueRef = useRef<((text: string) => void) | null>(null);
   const { composerModifiers, modelSwitcher, getSubmitExtras, selectedModel } = useComposerModifiers({
-    sessionId: session.id, supportsWebSearch, supportsTools, activeProvider: config.provider,
+    sessionId: session.id, supportsWebSearch, supportsTools, activeProvider: config.provider, activeModel: config.model,
     // ADR 0834 D6 — re-read pending tool approvals after each turn; the approvals
     // dialog's Continue sends through this surface's own submit (bound below).
     // FW2-UX-1 — the hook re-reads when the turn SETTLES (both are needed for that).
@@ -517,6 +523,11 @@ export function ChatSidebar({ config, byokStored, onOpenSettings, onRemoveKey, t
   // (the manage dialog reads `viewerIsOwner` from GET /:id); nothing here needs
   // to know the caller identity.
   const isChannelActive = activeConversation?.type === 'channel';
+  // ADR 1284 — the compact (phone) header's title and second line: the agent
+  // answering, and what the conversation is about (read only while compact).
+  const compactHeader = useCompactWindow();
+  const currentAgentName = activeAgents.lineup.find((a) => a.agentId === (activeAgents.currentAgentId ?? DEFAULT_ASSISTANT_ID))?.persona;
+  const subjectName = useConversationSubjectName(activeConversation?.ownerSubject, activeConversation?.client, compactHeader);
   // ADR 0195 D3b — multi-party surfaces carry public reactions; the PRIVATE
   // feedback thumbs are suppressed there (they stay the 1:1 affordance).
   const isMultiPartyActive = isChannelActive || activeConversation?.type === 'group';
@@ -729,13 +740,15 @@ export function ChatSidebar({ config, byokStored, onOpenSettings, onRemoveKey, t
         activeTab={activeRailTab}
         onSelectTab={selectRailTab}
         isMobile={isMobile}
+        overlay={overlayPanes}
         conversationsProps={{
           conversations: visibleConversations,
           isLoading: sessionsCollection.isLoading,
           error: sessionsCollection.error,
           activeSessionId: session.id,
           onRefresh: sessionsCollection.refresh,
-          onSelect: (id) => { void selectConversation(id); },
+          // An overlaid rail steps aside once a conversation is picked.
+          onSelect: (id) => { void selectConversation(id); if (overlayPanes) selectRailTab(null); },
           onRename: sessionsCollection.rename,
           onDelete: async (id) => {
             await sessionsCollection.remove(id);
@@ -832,6 +845,8 @@ export function ChatSidebar({ config, byokStored, onOpenSettings, onRemoveKey, t
           memberCount={memberCount}
           {...(showRoster ? { onToggleMembers: () => setMembersOpen((o) => !o) } : {})}
           {...(isChannelActive ? { onOpenChannelDetails: () => setShowChannelDetails(true) } : {})}
+          agentName={currentAgentName}
+          subjectName={subjectName}
           {...(isChannelActive && activeConversation && channelRoster.detail ? {
             channelContext: {
               name: channelRoster.detail.channel?.name ?? activeConversation.title,
@@ -948,6 +963,7 @@ export function ChatSidebar({ config, byokStored, onOpenSettings, onRemoveKey, t
         onSelectTab={workbench.select}
         onClose={workbench.close}
         isMobile={isMobile}
+        overlay={overlayPanes}
         sources={conversationSources}
         runProps={{
           workflowRunMessages,

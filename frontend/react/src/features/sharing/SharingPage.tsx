@@ -70,7 +70,7 @@ const ADOPT_REFUSAL_KEY: Record<AdoptRefusal, string> = {
   unknown: 'adoptFailed',
 };
 
-const TYPE_LABEL_KEY: Record<ResourceType, string> = { cms_page: 'typeCmsPage', kb_collection: 'typeKbCollection', document: 'typeDocument', conversation: 'typeConversation', prompt: 'typePrompt', commerce_quote: 'typeCommerceQuote', commerce_order: 'typeCommerceOrder', app_builder_canvas: 'typeAppBuilderCanvas', slides_canvas: 'typeSlidesCanvas', creative_brief: 'typeCreativeBrief', booking_manage: 'typeBookingManage', sign_request: 'typeSignRequest', campaign_approval: 'typeCampaignApproval', client_report: 'typeClientReport', collab_invite: 'typeCollabInvite' };
+const TYPE_LABEL_KEY: Record<ResourceType, string> = { cms_page: 'typeCmsPage', cms_release: 'typeCmsRelease', kb_collection: 'typeKbCollection', document: 'typeDocument', conversation: 'typeConversation', prompt: 'typePrompt', commerce_quote: 'typeCommerceQuote', commerce_order: 'typeCommerceOrder', app_builder_canvas: 'typeAppBuilderCanvas', slides_canvas: 'typeSlidesCanvas', creative_brief: 'typeCreativeBrief', booking_manage: 'typeBookingManage', sign_request: 'typeSignRequest', campaign_approval: 'typeCampaignApproval', client_report: 'typeClientReport', collab_invite: 'typeCollabInvite' };
 
 /** R2 SR-5 — links the APP mints in feature flows (booking confirmations, sign
  *  invites, order-status emails), as opposed to links a person minted here.

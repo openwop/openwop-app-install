@@ -23,7 +23,7 @@ const changeSets = new DurableCollection<ChangeSet>(
   (c) => c.tenantId,
 );
 declareCollection('campaign-ops:changeset', { // ADR 1169 P2
-  owner: 'campaign-ops', description: 'A proposed change set for a change request: per asset constrained edits with source and target hashes, status, model, idempotency key and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'never deleted outside the demo seed; a losing duplicate deletes its own row' },
+  owner: 'campaign-ops', description: 'A proposed change set for a change request: per asset constrained edits with source and target hashes, status, model, idempotency key and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseCampaignOpsSubject', retention: { kind: 'permanent', reason: 'never deleted outside the demo seed; a losing duplicate deletes its own row' },
 });
 /** One change set per idempotency key: a fork or a retried node returns the first. */
 interface KeyClaim { tenantId: string; key: string; changeSetId: string }

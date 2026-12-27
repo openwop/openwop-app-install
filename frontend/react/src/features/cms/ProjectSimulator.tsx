@@ -493,7 +493,7 @@ export function ProjectSimulator({ d, sx }: { d: Raw; sx: string }): JSX.Element
   // A list of decisions: the first LIST_FIRST, then "Show all".
   const decisionList = (id: string, rows: PDecision[]): JSX.Element => (
     <>
-      <ul className="fp-psim__decisions" data-list={id}>{(showAll[id] ? rows : rows.slice(0, LIST_FIRST)).map((x) => decisionRow(x, id.startsWith('cell:')))}</ul>
+      <ul role="list" className="fp-psim__decisions" data-list={id}>{(showAll[id] ? rows : rows.slice(0, LIST_FIRST)).map((x) => decisionRow(x, id.startsWith('cell:')))}</ul>
       {rows.length > LIST_FIRST && !showAll[id] ? (
         <Button variant="quiet" className="fp-psim__ctl fp-psim__more" onClick={() => { revealed.current = id; setShowAll((v) => ({ ...v, [id]: true })); }}>{t('simShowAll', { count: rows.length })}</Button>
       ) : null}
@@ -591,7 +591,7 @@ export function ProjectSimulator({ d, sx }: { d: Raw; sx: string }): JSX.Element
           <div className="fp-psim__side">
             <h3 className="fp-psim__title">{t('simMissedTitle')}</h3>
             {missed.length === 0 ? <p className="fp-psim__muted">{t('simMissedNone')}</p> : (
-              <ul className="fp-psim__missed">
+              <ul role="list" className="fp-psim__missed">
                 {missed.map((r) => (
                   <li key={r.milestone.id} className="fp-psim__card fp-psim__card--late">
                     <div className="fp-psim__cardhead">
@@ -615,7 +615,7 @@ export function ProjectSimulator({ d, sx }: { d: Raw; sx: string }): JSX.Element
               </span>
               <span />
             </div>
-            <ol className="fp-psim__gantt" aria-label={t('simTimeline')}>
+            <ol role="list" className="fp-psim__gantt" aria-label={t('simTimeline')}>
               {result.rows.map((r) => {
                 const state = r.slip > 0 ? 'late' : r.late > 0 ? 'absorbed' : 'ok';
                 const past = clock > 0 && shown >= r.end;

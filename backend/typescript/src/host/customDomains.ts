@@ -232,6 +232,12 @@ export async function addDomain(input: { tenantId: string; orgId: string; create
   if (PLATFORM_SUFFIXES.some((sfx) => hostname.endsWith(sfx))) {
     throw new OpenwopError('validation_error', `"${hostname}" is under a hosting provider's own domain and cannot be used as a custom domain.`, 400, { field: 'hostname' });
   }
+  // ADR 1349 — the pages host (and anything under it) serves every workspace's
+  // pages; no tenant may bind it, or one workspace would own all of them.
+  const pagesHost = (await import('./pagesHost.js')).configuredPagesHost();
+  if (pagesHost && (hostname === pagesHost || hostname.endsWith(`.${pagesHost}`))) {
+    throw new OpenwopError('validation_error', `"${hostname}" is this deployment's pages host and cannot be used as a custom domain.`, 400, { field: 'hostname' });
+  }
   // ADR 0906 D2 (architect C4) — an anonymous trial tenant cannot claim a
   // hostname, and a tenant's unverified claims are capped.
   if (input.tenantId.startsWith('anon:')) {

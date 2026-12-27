@@ -26,6 +26,7 @@ import {
   readBackfillState,
   reportBackfills,
   assertBackfillsDone,
+  assertShapeRetired,
   isBackfillDone,
   setBackfillPaused,
   leaseKey,
@@ -170,6 +171,28 @@ describe('ADR 1164 — backfill runner (real SQLite adapter)', () => {
     expect((named as Error).message).toMatch(/Run release 0\.25\.0 until its Data Health page shows every conversion complete, then upgrade\./);
     expect((named as Error).message).not.toMatch(/previous release/);
     await expect(assertBackfillsDone(storage, ['gate-done'], { finishOn: '0.25.0' })).resolves.toBeUndefined();
+  });
+
+  it('8b. assertShapeRetired (ADR 1216 D2): the live count decides; an unregistered conversion passes only on zero', async () => {
+    const converted = new Set<number>();
+    await runBackfillSlice(storage, rowsJob('shape-done', 3, converted), noSleep);
+    const count = (n: number) => async (): Promise<number> => n;
+    // done + zero passes.
+    await expect(assertShapeRetired(storage, { ids: ['shape-done'], countOldShape: count(0) })).resolves.toBeUndefined();
+    // done + non-zero refuses: the marker is stale, so every id is named.
+    const stale = await assertShapeRetired(storage, { ids: ['shape-done'], countOldShape: count(2), finishOn: '0.25.0' }).catch((e: unknown) => e);
+    expect(stale).toBeInstanceOf(BackfillIncompleteError);
+    expect((stale as BackfillIncompleteError).pending).toEqual(['shape-done']);
+    expect((stale as BackfillIncompleteError).finishOn).toBe('0.25.0');
+    // never registered here + zero passes (the install that never had the shape).
+    await expect(assertShapeRetired(storage, { ids: ['shape-never'], countOldShape: count(0) })).resolves.toBeUndefined();
+    // never registered + non-zero refuses.
+    await expect(assertShapeRetired(storage, { ids: ['shape-never'], countOldShape: count(1) })).rejects.toBeInstanceOf(BackfillIncompleteError);
+    // registered and still running + zero refuses, naming only the running one.
+    let t = 0;
+    expect((await runBackfillSlice(storage, rowsJob('shape-running', 10, new Set<number>()), { ...noSleep, batchSize: 2, sliceMs: 0, now: () => (t += 1) })).outcome).toBe('yielded');
+    const running = await assertShapeRetired(storage, { ids: ['shape-done', 'shape-running'], countOldShape: count(0) }).catch((e: unknown) => e);
+    expect((running as BackfillIncompleteError).pending).toEqual(['shape-running']);
   });
 
   it('9b. rows written during a pass are caught by one re-check before the job is marked done (review M2)', async () => {

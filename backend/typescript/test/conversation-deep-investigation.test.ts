@@ -262,7 +262,12 @@ describe('agentRunnerNode — enters the GATED dispatch owner (no second path)',
       expect(req.agentId).toBe('test.runner-agent');
       expect(req.task).toBe('go deep');
       expect(deps.callAI).toBe(callAI);
-      expect(deps.callAIWithTools).toBe(callAIWithTools);
+      // RFC 0256 §D (ADR 1011 phase 2f): the replay guard now wraps the model round on
+      // the live lane too (a failed tool record stops the next round), so the dep is
+      // a pass-through to the run's adapter rather than the same function object.
+      const probe = { provider: 'anthropic', model: 'claude-x', messages: [], tools: [] };
+      await deps.callAIWithTools?.(probe as never);
+      expect(callAIWithTools).toHaveBeenCalledWith(probe);
       expect(typeof deps.resolveTool).toBe('function');
       expect(typeof deps.executeTool).toBe('function');
       expect(deps.tenantId).toBe(TENANT);

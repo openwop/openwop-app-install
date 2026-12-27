@@ -47,7 +47,7 @@ export interface AdAngle {
 const angleKey = (a: AdAngle): string => `${a.tenantId}::${a.briefId}::${a.id}`;
 const angles = new DurableCollection<AdAngle>('campaign-brief:ad-angle', (a) => `${a.tenantId}::${a.briefId}::${a.id}`);
 declareCollection('campaign-brief:ad-angle', { // ADR 1169 P2
-  owner: 'campaign-brief', description: 'A generated ad angle for a brief: claim, positioning lens, proof refs, hook variants and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the angle or its brief' }, references: [{ field: 'briefId', target: 'campaign-brief:brief', onDelete: 'cascade' }],
+  owner: 'campaign-brief', description: 'A generated ad angle for a brief: claim, positioning lens, proof refs, hook variants and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseCampaignBriefSubject', retention: { kind: 'permanent', reason: 'kept until a user deletes the angle or its brief' }, references: [{ field: 'briefId', target: 'campaign-brief:brief', onDelete: 'cascade' }],
 });
 
 /** Census wave F — subject erasure keeps the angle and tombstones its author. */

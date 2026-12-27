@@ -73,6 +73,14 @@ describe('GEN-02 — a draft page keeps its generated search description', () =>
     expect((await getSeo(t, ORG, 'page:two'))?.metaDescription).toBeUndefined();
   });
 
+  it('2b. two writers at once: one sets it, the other keeps what is there', async () => {
+    const t = tenant();
+    await make(t, { pageId: 'page:race' });
+    const said = await Promise.all(['First.', 'Second.'].map((d) => seedDraftPageDescription(t, ORG, 'page:race', 'run', d)));
+    expect([...said].sort()).toEqual(['kept', 'set']);
+    expect((await getSeo(t, ORG, 'page:race'))?.metaDescription).toBe(said[0] === 'set' ? 'First.' : 'Second.');
+  });
+
   it('3. a page past draft is never touched', async () => {
     const t = tenant();
     await make(t, { pageId: 'page:three' });

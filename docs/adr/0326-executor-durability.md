@@ -43,6 +43,17 @@ existing spec vocabulary. **No RFC is needed for any phase here.**
    original — visible to the divergence detector). Result-determinism holds
    (same final outputs); attempt-count fidelity on replay requires failure
    recording, folded into Phase 3's scope alongside fork re-execution.
+   **Correction (2026-12-23):** the list of non-retryable classes above is the first
+   one, not the current one. Within the attempt budget, `NON_RETRYABLE_NODE_ERRORS`
+   in `executor.ts` alone decides: a node's own `retryable: false` is not read. So a code
+   whose failure says "do not run this again" must be in that set when a second attempt
+   could repeat an outside effect. Six codes were missing and are in it now (ADR 1011):
+   `tool_outcome_unknown`, `tool_result_record_failed`, `cap_breached`,
+   `clarification_ask_invalid`, `trust_hold_unavailable` and `conversation_write_refused`.
+   Codes for a refusal before any effect, or for an effect a send ledger or claim already
+   protects, stay out: a retry of those only fails again.
+   The set decides live runs and branch forks only. A replay repeats the attempts its
+   source made (ADR 0772 D2, corrected the same day).
 
 2. **Phase 2 — cross-instance SSE fan-out (CS-WF-4, implemented).**
    `host/runEventBus.ts`: every durable event append publishes a coalesced

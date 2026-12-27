@@ -1,6 +1,6 @@
 # ADR 0297 — Funnel D: adjacent monetization surfaces — explicit in/out rulings
 
-**Status:** implemented (2026-07-06) — the three IN builds shipped: **D1** pixel configs (campaign-connectors growth) with a marketing-consent-gated public read (unconsented = empty list, indistinguishable from none-configured) + the conversions relay (server-side SHA-256 of the email identifier — the raw address never persists; eventId dedup; rows stay honestly QUEUED — platform delivery is an injectable transport, none wired v1: the connector-transport wiring is the recorded follow-on, so no fake 'sent' state exists); **D2** affiliate ref capture at the public checkout (only a REAL code attributes — junk silently dropped, no validation oracle) + accrual-at-paid (existing ledger) + the payout CSV export (advisory — no money movement); **D3** explainable compute-on-read lead scoring (identity-linked funnel events + paid orders; fixed visible weights view=1/completion=5/order=20; no stored score, no hidden model). The six OUT rows stand as recorded non-goals with their revisit triggers. Follow-ons closed 2026-07-06 eve: the retention purger (FM-D1-RET, #1433) AND the delivery transport — `AdsAdapter.sendConversion` (Meta CAPI + TikTok Events through the Connections broker, hardcoded hosts, hashed identifiers only, provenance-stamped; no approval gate BY DESIGN: the visitor consented at collection, unlike syncAudience's operator-pushed lists) + the user-triggered `POST …/conversions/dispatch` route with the platform filter (google pixels stay client-side-only and can never wedge the queue). Remaining platform residue: google/linkedin conversions APIs (documented `unsupported`).
+**Status:** implemented (2026-07-06) — the three IN builds shipped: **D1** pixel configs (campaign-connectors growth) with a marketing-consent-gated public read (unconsented = empty list, indistinguishable from none-configured) + the conversions relay (server-side SHA-256 of the email identifier — the raw address never persists; eventId dedup; rows stay honestly QUEUED — platform delivery is an injectable transport, none wired v1: the connector-transport wiring is the recorded follow-on, so no fake 'sent' state exists); **D2** affiliate ref capture at the public checkout (only a REAL code attributes — junk silently dropped, no validation oracle) + accrual-at-paid (existing ledger) + the payout CSV export (advisory — no money movement); **D3** explainable compute-on-read lead scoring (identity-linked funnel events + paid orders; fixed visible weights view=1/completion=5/order=20; no stored score, no hidden model). The six OUT rows stand as recorded non-goals with their revisit triggers. Follow-ons closed 2026-07-06 eve: the retention purger (FM-D1-RET, #1433) AND the delivery transport — `AdsAdapter.sendConversion` (Meta CAPI + TikTok Events through the Connections broker, hardcoded hosts, hashed identifiers only, provenance-stamped; no approval gate BY DESIGN: the visitor consented at collection, unlike syncAudience's operator-pushed lists) + the user-triggered `POST …/conversions/dispatch` route with the platform filter (google pixels stay client-side-only and can never wedge the queue). Remaining platform residue: google/linkedin conversions APIs (documented `unsupported`). · **Addition 2026-12-22: accepted, phases open** (partner programme)
 **Date:** 2026-07-06 · **Program:** [ADR 0293](0293-funnel-program.md) · **Closes:**
 FM-6, FM-7, FM-8, FM-9, FM-10 (each as a build or a recorded non-goal)
 
@@ -45,3 +45,94 @@ revisit trigger.**
 | D1 | FM-6 pixels + CAPI relay (consent-gated, connectors growth) | consent-off path verified; ad-platform sandbox |
 | D2 | FM-7 ref capture + attribution window + payout export | attribution tests incl. window expiry |
 | D3 | FM-10 scoring model + CRM surfacing | score explainability (which signals, which weights) |
+
+---
+
+## Addition (2026-12-22) — partners who refer: screen, tiers, fairness (D2 continued)
+
+Status: Accepted (2026-12-22, user direction: build all planned work). Campaign Studio
+**COM-10**: affiliates.
+
+### What exists
+
+D2 and ADR 0447 shipped the ledger: codes, percentage or fixed commission at paid, payout
+records, a CSV and redaction (`features/commerce/affiliate.ts`; routes in
+`commerce/routes.ts:812-843`). Money never moves; a payout is a record of what the owner paid
+elsewhere. **That stays the rule.**
+
+Open on `origin/main` at `f3d6e28813`:
+
+| Gap | Evidence |
+|---|---|
+| No screen | `CommercePage.tsx:50` has five tabs, none for partners; the client has no affiliate calls |
+| Funnel sales credit nobody | The storefront sends `ref` (`StorefrontPage.tsx:240`); `FunnelOfferPanel.tsx` does not |
+| Self-referral | D2-P2 sets the rule |
+| Partial refunds | The commission follows the refunded share; see the decision below |
+| No tiers | One flat rate per affiliate |
+
+### Decision
+
+**D2a — Partners tab.** A sixth tab on `/commerce`: partners, link, sales, owed, paid, the
+payout record and CSV. Existing routes; `workspace:write` for changes. `PATCH` for an
+affiliate (name, active, tiers) joins the family. An inactive code attributes nothing new and
+keeps what it earned.
+
+**D2b — the funnel carries the code.** The viewer keeps `?ref=` for the visit in memory, as
+the storefront does, and sends it at checkout. The server's check of a real code is
+unchanged. No cookie. An upsell child inherits the parent's code. The buyer sees "Referred by
+a partner" only if the owner turns it on.
+
+**D2c — fraud guards, in core.** Commerce registers one guard at boot. It refuses a commission
+when the buyer is the partner. `Affiliate` gains an optional `contactId`, and the guard follows
+merged contacts. It also **holds** a commission for review when one partner's code produces
+more than 5 paid orders for one contact in 30 days, or when more than 30 % of at least 10
+orders in 30 days were refunded. For these
+guards an error means **held**, never paid and never lost.
+
+A held commission is a normal ledger row with `meta.hold`, left out of payout runs. The owner
+releases or rejects it with a reason; both are audited. Rejecting writes the usual reversal.
+
+**D2d — partial refunds claw back their share.** The ledger gains
+`reversePart(tenantId, sourceId, refundKey, basisMinor)`. It writes one reversal per refund
+key, in proportion to the original basis with integer rounding, and never more than the
+accrual in total. The full reversal then writes only what is left. The row key for a part is
+`…::reversal::<refundKey>`; existing rows keep their keys. A fixed commission is reversed in
+proportion too. If the commission was already paid out, the balance goes negative and comes
+off the next payout. We never ask the partner for money.
+
+A **won** dispute restores nothing here, because the commission was not removed. A **lost**
+one counts as a full refund. Both arrive through ADR-1296 P2's order state.
+
+**D2e — tiers.** `tiers?: Array<{ fromPaidOrders, ratePercent }>`, at most 5, rising. The rate
+is chosen when the order is paid, from the partner's paid, unrefunded orders in that calendar
+quarter, and is stamped on the row. It never changes later, matching the ledger's
+forward-only rule. No bonus for recruiting other partners: one level only.
+
+### Boundaries, privacy and RFC
+
+Extends `features/commerce` and the shared ledger in `host/obligationLedger.ts`; the ledger's
+other users see no change. No new package, store, toggle, webhook or agent tool. Reads for
+the assistant: the existing report tools. A partner's name and contact link are personal
+data: redaction clears both, and they join the subject export through the contact. A partner
+never sees buyers. Matrix rows that change: admin UI, public surface (one field), RBAC (one
+route), frontend (four locales). A fork cannot pay or accrue. RFC verdict: none.
+
+**Payments review required** for D2c, D2d and D2e. No money moves, but these numbers tell an
+owner what to pay.
+
+### Phases
+
+| Phase | One PR | Done when | Tests to extend, and the sabotage |
+|---|---|---|---|
+| D2-P1 | Partial-refund reversal | Half refunded leaves half; three thirds leave zero; replay changes nothing | `obligation-ledger.test.ts`, `commerce-affiliate-ledger.test.ts`. Sabotage: key parts without the refund key; the two-refund case goes red |
+| D2-P2 | Guards, holds, funnel code | A self-referral earns nothing; a guard error holds | `commerce-affiliate-ledger.test.ts`, `src/features/commerce/__tests__/affiliatePayoutRace.test.ts`, `funnelMoneySteps.test.tsx`. Sabotage: let the error through; the guard-error case goes red |
+| D2-P3 | Partners tab | Owed equals the ledger; two payout clicks make one record | `chan-f19-commerce-affiliate-redact.test.ts`, `commerce-route.test.ts`, `reloadHonesty.test.tsx`. Sabotage: include held rows; the owed case goes red |
+| D2-P4 | Tiers | The order that reaches a tier and older orders keep their stamped rate | `commerce-affiliate-ledger.test.ts`. Sabotage: recompute old rows; the forward-only case goes red |
+
+Do D2-P1 first: it corrects what owners are told today. It shares `commerceService.ts` with
+ADR-1296 P2; land after it.
+
+Open questions, with defaults: partner sign-in? **No**; the owner shares the CSV. Pay through
+Stripe? **No**, by this ADR's no-new-rails rule. Tax forms? **Outside this work.** Must
+partners disclose they are paid? **Yes**, in the terms text the owner sends; wording needs
+outside legal review.

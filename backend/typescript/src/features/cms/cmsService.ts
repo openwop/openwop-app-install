@@ -9,9 +9,12 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
+import { acceptedAnyOf, agentRunChanges, changedPaths, cleanAgentEdits, eraseAcceptedBy, stampAgentEdits, type AgentEdit, type AgentRunChange, type AgentWriter } from './agentEdits.js';
+import { cleanResponsive } from './sectionDevices.js';
 import { DurableCollection, hostExtStorage } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { registerTenantIndexAdoption } from '../../host/tenantIndexAdoption.js';
+import type { EntityFieldUse } from '../../host/entityUsagePort.js';
 import { OpenwopError } from '../../types.js';
 import { isValidUploadDate } from '../../host/videoUploadDate.js';
 // Same-feature sibling (cms/). Used only inside `deletePage` (call-time), so the
@@ -39,15 +42,25 @@ import { emitHostEvent } from '../../host/hostEventDispatcher.js';
 // ADR 0593 D2 — the pending-review cascade. Direction is feature → core (core
 // never imports back), the same edge `contentApproval.ts` already uses.
 import { deleteResolvedContentApprovalsForPage, rejectPendingApprovalForPage } from '../../host/approvalService.js';
+import type { PageChecks } from '../../host/pageCheckPort.js';
 import { fireCmsPageLifecycle, type CmsContentCollection } from '../../host/cmsPageLifecycle.js';
+import { bumpSiteContent } from '../../host/siteState.js';
 import { publicAssetGrantsActive, schedulePublicAssetResync } from '../../host/assetGrants.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import type { SubjectEraseReport } from '../../host/subjectErasure.js';
 import type { SubjectExportSections } from '../../host/subjectExport.js';
+import { readDesignPolicy, type MayDesign } from '../../host/designPolicy.js';
+import { assertDesignKept } from './designLock.js';
+import { withoutDesign } from './cmsSectionFields.js';
+import { COMPONENT_MAX } from './componentDesign.js';
+import { assertComponentsExist, componentDesignOf, componentsOfSubject, eraseComponentSubject } from './componentStore.js';
+import { deleteProposalsWhere, proposalsOfSubject } from './proposalStore.js';
+import { assertNotInRelease, assertNotSwitching, committedReleases, eraseReleaseSubject, frozenOf, pageAfter, pagesForVisitors, releasesOfSubject, versionAfter, type FrozenItem, type PageContent } from './releaseStore.js';
 import { contentLanguageSettingsUpdatedBy, eraseContentLanguageSettingsSubject } from '../../host/contentLocales.js';
 import { createLogger } from '../../observability/logger.js';
 import { isFragmentHref, isInternalHref } from '../../host/internalHref.js';
 import { stripSourceMarkersDeep } from '../../host/contentRules/sourceMarkers.js';
+import { eraseRedirectSubject, followPageRename, isPathRedirect, isSlugRedirect, listRedirectsForSubjectExport, orgRedirects, redirects } from './redirectStore.js';
 import { cleanAllHeroArt, ITEM_BASE_KEYS } from './heroArt.js';
 import { alignDowntimeOverlay, alignSimOverlay, assertSimSectionBytes, buildDesignSectionData, cleanHeroQueue, cleanRichTextCard, DESIGN_SECTION_TYPES, SECTION_ITEM_BASE_KEYS, VIDEO_LENGTH_RE, youtubeVideoId, type DesignSectionType } from './designSections.js';
 export { VIDEO_LENGTH_RE };
@@ -117,11 +130,13 @@ const MAX = {
   planName: 80,     // a plan's name, e.g. "Pilot"
   planBlurb: 600,   // a plan's one-paragraph description
 } as const;
+/** The same limits, for the section contract a model is given (ADR-1292 D2). */
+export const CMS_FIELD_LIMITS: Readonly<typeof MAX> = MAX;
 
 /** Section layout for `columns` — how the public renderer lays the items out. */
 const COLUMN_LAYOUTS = ['cards', 'steps', 'stats', 'showcase', 'rows', 'prompts', 'dives', 'ruled', 'progress', 'list', 'tiles', 'panels', 'timeline', 'bento', 'marquee', 'features', 'flow', 'incidents', 'board', 'gallery', 'split', 'logos'] as const; // ADR 1063 D3 — incidents; P2d — board; P2e — gallery; ADR 1150 D1 — split
 /** Optional hero art direction. Absent preserves the original workflow motif. */
-const HERO_VISUALS = ['workflow', 'journey', 'run', 'film', 'image', 'video', 'none', 'plan', 'activity', 'hub', 'flow', 'receipt', 'apps', 'versus', 'fanout', 'phone', 'wall', 'tally', 'log', 'queue', 'form'] as const; // ADR 1080 D7 — queue; ADR 1150 D3 — video
+export const HERO_VISUALS = ['workflow', 'journey', 'run', 'film', 'image', 'video', 'none', 'plan', 'activity', 'hub', 'flow', 'receipt', 'apps', 'versus', 'fanout', 'phone', 'wall', 'tally', 'log', 'queue', 'form'] as const; // ADR 1080 D7 — queue; ADR 1150 D3 — video
 /** ADR 1047 — a feature card pill's state. Presentation of authored text: the
  *  pill's `label` is the words; the state's legend words render beside it. */
 const FEATURE_TAG_STATES = ['now', 'soon'] as const;
@@ -190,7 +205,10 @@ function buildSectionData(type: SectionType, d: Record<string, unknown>, partial
   // layout has figures, so a leftover flag on another layout is dropped.
   const count = type === 'columns' && data.layout === 'stats' && d.count === true ? true : undefined;
   const loop = type === 'hero' && data.visual === 'run' && d.loop === true ? true : undefined;
-  return defined({ ...data, motion, play, emphasis, count, loop });
+  // PAG-04 (ADR 1287) — the section's settings per kind of screen. Presentation, so on
+  // the base layer only (an overlay never carries it, and it never moves a digest).
+  const responsive = cleanResponsive(d.responsive);
+  return defined({ ...data, motion, play, emphasis, count, loop, responsive });
 }
 /** ADR 0920 D4 — a small drawing in place of a card icon (`panels`). */
 const COLUMN_ART = ['full-week', 'feed', 'solo'] as const;
@@ -387,9 +405,10 @@ function cleanChat(v: unknown): Record<string, unknown> | undefined {
 export type PageStatus = 'draft' | 'in_review' | 'published' | 'archived';
 export const PAGE_STATUSES: PageStatus[] = ['draft', 'in_review', 'published', 'archived'];
 
-export type SectionType = 'hero' | 'richText' | 'image' | 'cta' | 'columns' | 'productGrid' | 'form' | 'pricing' | 'entityList' | 'entityDetail' | 'comparison' | 'faq' | 'quotes' | 'fields' | 'video' | DesignSectionType;
+export type SectionType = 'hero' | 'richText' | 'image' | 'cta' | 'columns' | 'productGrid' | 'form' | 'pricing' | 'entityList' | 'entityDetail' | 'comparison' | 'faq' | 'quotes' | 'fields' | 'video' | 'component' | DesignSectionType;
 // ADR 1080 — statusTable, dateCalc, conversation and featureIndex (features/cms/designSections.ts).
-export const SECTION_TYPES: SectionType[] = ['hero', 'richText', 'image', 'cta', 'columns', 'productGrid', 'form', 'pricing', 'entityList', 'entityDetail', 'comparison', 'faq', 'quotes', 'fields', 'video', ...DESIGN_SECTION_TYPES];
+const LIST_LAYOUTS = ['cards', 'rows', 'table'] as const;
+export const SECTION_TYPES: SectionType[] = ['hero', 'richText', 'image', 'cta', 'columns', 'productGrid', 'form', 'pricing', 'entityList', 'entityDetail', 'comparison', 'faq', 'quotes', 'fields', 'video', 'component', ...DESIGN_SECTION_TYPES];
 
 /** ADR 0748 — a `fields` section's key grammar and ceiling (the protocol's open
  *  section body, held as flat named text fields). */
@@ -430,6 +449,8 @@ export interface Section {
    * the overlay it describes exists (validate drops orphaned keys).
    */
   aiDrafted?: Record<string, string>;
+  /** ADR 1368 D4 — the fields a run or an agent wrote last. SERVER-OWNED (`agentEdits.ts`). */
+  agentEdits?: AgentEdit[];
   /**
    * ADR 0861 D6 (CMSL2WF-6) — translation status: locale → a 16-hex digest of the
    * BASE values at the keys that locale's overlay overrides, taken when the overlay
@@ -460,6 +481,8 @@ export interface PagePromotionGuard {
   to: PagePromotionReceipt['phase'];
   pendingApproval?: boolean;
 }
+
+export interface PageImportSource { url: string; confirmedBy: string; at: string }
 
 export interface Page {
   pageId: string;
@@ -532,7 +555,21 @@ export interface Page {
    *  Product slugs, every other page under Pages). Base-locale display text,
    *  like `title` in the nav list. Validated by {@link cleanSiteNav}. */
   siteNav?: PageSiteNav;
+  /** ADR-1320 D1 — the page was brought in from this address (no query, no fragment)
+   *  by a person who confirmed the right to copy it. Server-written, never delivered. */
+  importedFrom?: PageImportSource;
+  /** ADR 1356 (PAG-07) — set on a draft of changes to a LIVE page: that page's id.
+   *  Such a draft is never published at its own address; publishing it writes its
+   *  title and sections into the live page (`publishLiveDraft`). */
+  draftOf?: string;
+  /** ADR 1356 correction (2026-12-23) — what the live page said when this draft was
+   *  opened (or when its author last chose to keep the draft over newer live
+   *  content). Absent on drafts opened before the field existed: those publish as
+   *  they always did. */
+  draftBase?: LiveDraftBase;
   version: number;
+  /** ADR-1316 D3 — the last pre-publish check result; it names the version it checked. */
+  checks?: PageChecks;
   publishedVersion?: number;
   /** ADR 0859 D2 — which submission this is: bumped ONLY by `submit` from `draft`,
    *  the one edge the page CAS serialises, so two racing submits agree on it and
@@ -546,6 +583,8 @@ export interface Page {
    *  page (an `updatePage` that bumps `updatedAt`) does NOT re-float the post in
    *  the blog list or reset its RSS `<pubDate>`. */
   publishedAt?: string;
+  /** ADR 1366 — the release this page goes live with. `locked`: it is going live now. */
+  release?: { releaseId: string; locked?: true };
   createdBy: string;
   updatedBy: string;
   createdAt: string;
@@ -679,9 +718,17 @@ const pages = makeKernelAdapter<Page>({
  * A miss is a typed 409 (or a 404 when the row is gone) — the honest outcome of a
  * race `put` used to hide.
  */
-async function casPage(expected: Page, next: Page): Promise<void> {
+async function casPage(expected: Page, next: Page, opts?: { throughLock?: boolean }): Promise<void> {
+  if (!opts?.throughLock) await assertNotSwitching(expected);
   if (await pages.cas(expected, next)) return;
-  const cur = await pages.get(expected.tenantId, expected.pageId);
+  let cur = await pages.get(expected.tenantId, expected.pageId);
+  // ADR-1316 D3 — a check result kept in between is not a change to the page, so it
+  // must not refuse this one: swap against the row that has it, keeping it. Any other
+  // difference is a real change and falls through to the 409. Bounded, like every retry here.
+  for (let i = 0; i < 3 && cur && samePageButChecks(cur, expected); i += 1) {
+    if (await pages.cas(cur, { ...next, ...(cur.checks ? { checks: cur.checks } : {}) })) return;
+    cur = await pages.get(expected.tenantId, expected.pageId);
+  }
   if (!cur || cur.orgId !== expected.orgId) {
     throw new OpenwopError('not_found', 'Page not found.', 404, { pageId: expected.pageId });
   }
@@ -691,6 +738,18 @@ async function casPage(expected: Page, next: Page): Promise<void> {
     409,
     { pageId: expected.pageId, currentVersion: cur.version },
   );
+}
+
+function samePageButChecks(a: Page, b: Page): boolean {
+  const { checks: _a, ...restA } = a;
+  const { checks: _b, ...restB } = b;
+  return JSON.stringify(restA) === JSON.stringify(restB);
+}
+
+/** ADR-1316 D3 — keep a check result on the page it was run on. No version bump, and
+ *  dropped (false) when the page changed while the checks ran. */
+export async function recordPageChecks(checked: Page, checks: PageChecks): Promise<boolean> {
+  return pages.cas(checked, { ...checked, checks });
 }
 
 /**
@@ -1169,6 +1228,13 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
       const titleField = optionalCleanString(d.titleField, 80);
       if (!partial && !titleField) throw new OpenwopError('validation_error', 'entityList.titleField is required (which field titles each card).', 400, {});
       const limitRaw = typeof d.limit === 'number' && Number.isFinite(d.limit) ? Math.floor(d.limit) : undefined;
+      const metaFields = (Array.isArray(d.metaFields) ? d.metaFields : []).slice(0, 3).flatMap((k) => optionalCleanString(k, 80) ?? []);
+      const filters = (Array.isArray(d.filters) ? d.filters : []).slice(0, 3).flatMap((f) => {
+        const { key, value } = (f ?? {}) as { key?: unknown; value?: unknown };
+        const k = optionalCleanString(key, 80);
+        const v = optionalCleanString(value, 200);
+        return k && v ? [{ key: k, value: v }] : [];
+      });
       const sortDir = d.sortDir === 'asc' || d.sortDir === 'desc' ? d.sortDir : undefined;
       return {
         ...opt('eyebrow', MAX.eyebrow),
@@ -1189,6 +1255,16 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
         ...(optionalCleanString(d.filterKey, 80) && optionalCleanString(d.filterValue, 200)
           ? { filterKey: optionalCleanString(d.filterKey, 80), filterValue: optionalCleanString(d.filterValue, 200) }
           : {}),
+        // ADR 1367 D3 — how the list looks, up to three "and" filters, pages, and what an
+        // empty list shows. Without them the section is drawn as before.
+        ...(pickEnum(LIST_LAYOUTS, d.layout) ? { layout: pickEnum(LIST_LAYOUTS, d.layout) } : {}),
+        ...(optionalCleanString(d.imageField, 80) ? { imageField: optionalCleanString(d.imageField, 80) } : {}),
+        ...(optionalCleanString(d.linkField, 80) ? { linkField: optionalCleanString(d.linkField, 80) } : {}),
+        ...(metaFields.length > 0 ? { metaFields } : {}),
+        ...(filters.length > 0 ? { filters } : {}),
+        ...(d.paged === true ? { paged: true } : {}),
+        ...(optionalCleanContent(d.emptyText, 200, 'emptyText') ? { emptyText: optionalCleanContent(d.emptyText, 200, 'emptyText') } : {}),
+        ...(d.hideEmpty === true ? { hideEmpty: true } : {}),
       };
     }
     case 'entityDetail': {
@@ -1201,6 +1277,7 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
       if (!partial && !entityId) throw new OpenwopError('validation_error', 'entityDetail.entityId is required (which entity to render).', 400, {});
       const titleField = optionalCleanString(d.titleField, 80);
       if (!partial && !titleField) throw new OpenwopError('validation_error', 'entityDetail.titleField is required.', 400, {});
+      const metaFields = (Array.isArray(d.metaFields) ? d.metaFields : []).slice(0, 3).flatMap((k) => optionalCleanString(k, 80) ?? []);
       return {
         ...opt('eyebrow', MAX.eyebrow),
         ...opt('heading', MAX.heading),
@@ -1209,6 +1286,8 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
         ...(entityId ? { entityId } : {}),
         ...(titleField ? { titleField } : {}),
         ...(optionalCleanString(d.bodyField, 80) ? { bodyField: optionalCleanString(d.bodyField, 80) } : {}),
+        ...(optionalCleanString(d.imageField, 80) ? { imageField: optionalCleanString(d.imageField, 80) } : {}),
+        ...(metaFields.length > 0 ? { metaFields } : {}),
       };
     }
     case 'richText': {
@@ -1598,6 +1677,50 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
         ...headStyle(),
       };
     }
+    case 'component': {
+      // ADR 1365 D2 — one design, used up to twelve times. Whether it exists is checked by
+      // the write (`assertComponentsExist`); what it draws, by the design itself.
+      const componentRef = cleanOpaqueToken(d.ref, 120);
+      const version = Number.isInteger(d.version) && (d.version as number) >= 1 && (d.version as number) <= 9999 ? d.version : undefined;
+      if (!partial && (!componentRef || version === undefined)) throw new OpenwopError('validation_error', 'component.ref and component.version are required (which component to draw).', 400, { field: 'ref' });
+      const each = <T>(raw: unknown, max: number, make: (key: string, o: Record<string, unknown>) => T | null): T[] => (Array.isArray(raw) ? raw : []).slice(0, max).flatMap((x) => {
+        const o = asObject(x) ?? {};
+        const key = cleanOpaqueToken(o.key, 40);
+        const made = key ? make(key, o) : null;
+        return made ? [made] : [];
+      });
+      const words = (raw: unknown, max: number): { key: string; text: string }[] => each(raw, max, (key, o) => {
+        const text = cleanContent(typeof o.text === 'string' ? o.text : '', MAX.text, 'text');
+        return text ? { key, text } : null;
+      });
+      const items = (Array.isArray(d.items) ? d.items : []).slice(0, 12).map((raw) => {
+        const it = asObject(raw) ?? {};
+        const variant = cleanOpaqueToken(it.variant, 40);
+        const lists = {
+          texts: words(it.texts, COMPONENT_MAX.texts),
+          prose: words(it.prose, COMPONENT_MAX.prose),
+          links: each(it.links, COMPONENT_MAX.links, (key, o) => {
+            const label = optionalCleanContent(o.label, MAX.label, 'label');
+            const href = safeLink(o.href, MAX.url);
+            return href ? { key, ...(label ? { label } : {}), href } : null;
+          }),
+          images: each(it.images, COMPONENT_MAX.images, (key, o) => {
+            const imageToken = cleanOpaqueToken(o.imageToken, MAX.token);
+            const alt = imageToken ? cleanContent(typeof o.alt === 'string' ? o.alt : '', MAX.alt, 'alt') : '';
+            if (imageToken && !alt) throw new OpenwopError('validation_error', 'A component picture needs a description (alt).', 400, { field: 'alt' });
+            return imageToken ? { key, imageToken, alt } : null;
+          }),
+        };
+        return { ...(variant ? { variant } : {}), ...Object.fromEntries(Object.entries(lists).filter(([, l]) => l.length > 0)) };
+      });
+      if (!partial && items.length === 0) throw new OpenwopError('validation_error', 'component.items needs at least one item.', 400, { field: 'items' });
+      const columns = Number.isInteger(d.columns) && (d.columns as number) >= 1 && (d.columns as number) <= 4 ? d.columns : undefined;
+      return {
+        ...opt('eyebrow', MAX.eyebrow), ...opt('heading', MAX.heading), ...opt('lede', MAX.lede), ...tone(), ...headStyle(),
+        ...(componentRef ? { ref: componentRef } : {}), ...(version !== undefined ? { version } : {}), ...(columns !== undefined ? { columns } : {}),
+        ...(!partial || has('items') ? { items } : {}),
+      };
+    }
     case 'statusTable': case 'dateCalc': case 'conversation': case 'featureIndex': case 'decisionTree': case 'scheduleSim': case 'films': case 'marginCalc': case 'allowanceGap': case 'partyViews': case 'stageChart': case 'downtimeCalc': case 'embed':
       // ADR 1080 D1–D4, D15, D16; ADR 1082 `films` (held to the `video` URL rule).
       return { ...opt('eyebrow', MAX.eyebrow), ...opt('heading', MAX.heading), ...opt('lede', MAX.lede), ...tone(), ...headStyle(),
@@ -1900,11 +2023,15 @@ export function validateSection(raw: unknown, baseLocale = 'en', pageTenantId?: 
   if (type === 'scheduleSim' && baseLocale !== '' && localizations === undefined) assertSimSectionBytes(data, localizations);
   const aiDrafted = cleanAiDrafted(r.aiDrafted, hasLoc ? localizations : undefined);
   const sourceDigest = cleanSourceDigest(r.sourceDigest, hasLoc ? localizations : undefined);
+  // ADR 1368 D4 — kept only by the kernel's check of a row this service already stamped.
+  // On a request the marks are the server's to write, so what the client sent is dropped.
+  const agentEdits = baseLocale === '' ? cleanAgentEdits(r.agentEdits) : undefined;
   return {
     sectionId, type, data,
     ...(hasLoc ? { localizations } : {}),
     ...(aiDrafted ? { aiDrafted } : {}),
     ...(sourceDigest ? { sourceDigest } : {}),
+    ...(agentEdits ? { agentEdits } : {}),
   };
 }
 
@@ -1924,7 +2051,7 @@ function cleanSourceDigest(
 }
 
 /** Key-sorted canonical JSON — a digest must not move when only key ORDER does. */
-function canonicalJson(v: unknown): string {
+export function canonicalJson(v: unknown): string {
   if (Array.isArray(v)) return `[${v.map(canonicalJson).join(',')}]`;
   if (v && typeof v === 'object') {
     return `{${Object.keys(v as Record<string, unknown>).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson((v as Record<string, unknown>)[k])}`).join(',')}}`;
@@ -2054,7 +2181,7 @@ export function validateSections(raw: unknown, baseLocale = 'en', pageTenantId?:
   return sections;
 }
 /** Room under the 1 MB request body for the rest of a page write (title, SEO, settings). */
-const PAGE_SECTIONS_MAX_BYTES = 975_000;
+export const PAGE_SECTIONS_MAX_BYTES = 975_000;
 
 /**
  * ADR 0593 §C9 (`CMSA-12` cross-tenant half) — an entity-reference section may
@@ -2132,6 +2259,12 @@ export async function listPages(tenantId: string, orgId: string, filter?: PageLi
   return out;
 }
 
+/** ADR 1366 — the live pages of a site as a visitor sees them, also in the seconds while a
+ *  release goes live. Every public list reads this, never `listPages`. */
+export async function listLivePages(tenantId: string, orgId: string, filter?: Omit<PageListFilter, 'status'>): Promise<Page[]> {
+  return (await pagesForVisitors(orgId, await listPages(tenantId, orgId, filter))).filter((p) => p.status === 'published');
+}
+
 /** Clean an incoming `tags` value like the media library does (shared cleaner):
  *  lowercased, bounded, deduped, capped. */
 export function cleanPageTags(raw: unknown): string[] {
@@ -2178,6 +2311,9 @@ export interface PageSiteNav {
    *  page). Each one is a full nav entry in its OWN `group`, so a site with
    *  two published pages can still fill four columns. At most 12 per page. */
   links?: SiteNavLink[];
+  /** ADR 1362 D1 — `none` draws this page on a customer's address without the site
+   *  menu and footer (a campaign landing page). Absent = shown. */
+  frame?: 'none';
 }
 
 /** ADR 1113 — one authored nav entry. `href` is a safe internal path or a
@@ -2332,6 +2468,10 @@ export function cleanSiteNav(raw: unknown): PageSiteNav | undefined {
   }
   const links = cleanSiteNavLinks(r.links); // ADR 1113
   if (links) out.links = links;
+  if (r.frame !== undefined && r.frame !== null && r.frame !== '') { // ADR 1362 D1
+    if (r.frame !== 'none') throw new OpenwopError('validation_error', "`siteNav.frame` must be 'none' or absent.", 400, { field: 'siteNav.frame', allowed: ['none'] });
+    out.frame = 'none';
+  }
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
@@ -2357,6 +2497,12 @@ export function cleanPostFacets(raw: { kind?: unknown; authorId?: unknown; categ
   return out;
 }
 
+/** The organisation a page belongs to, for a caller that holds only the page's id. */
+export async function orgOfPage(tenantId: string, pageId: string): Promise<string | null> {
+  const p = await pages.get(tenantId, pageId);
+  return p && p.tenantId === tenantId ? p.orgId : null;
+}
+
 export async function getPage(tenantId: string, orgId: string, pageId: string): Promise<Page | null> {
   const p = await pages.get(tenantId, pageId);
   return p && p.tenantId === tenantId && p.orgId === orgId ? p : null;
@@ -2367,7 +2513,23 @@ async function slugSet(tenantId: string, orgId: string, exceptPageId?: string): 
   return new Set(all.filter((p) => p.pageId !== exceptPageId).map((p) => p.slug));
 }
 
-export async function createPage(input: { tenantId: string; orgId: string; title: string; slug?: string; sections?: unknown; tags?: unknown; createdBy: string; pageId?: string; baseLocale?: string; kind?: unknown; authorId?: unknown; category?: unknown; collection?: 'docs'; docsNav?: string; siteNav?: unknown; createOnly?: boolean }): Promise<Page> {
+/** ADR 1365 D5 — the design lock, on every stored write of sections. `mayDesign` absent
+ *  means the writer is a run, an agent or a seed, and none of those holds the right. */
+async function keepDesign(tenantId: string, orgId: string, before: readonly Section[], after: readonly Section[], mayDesign: MayDesign | undefined): Promise<void> {
+  await assertComponentsExist(tenantId, orgId, before, after); // ADR 1365 D2 — on the same writes
+  const policy = await readDesignPolicy(tenantId, orgId);
+  if (!policy || (mayDesign && (await mayDesign()))) return;
+  await assertDesignKept({
+    policy, before, after,
+    plain: (type, data) => buildSectionData(type, withoutDesign(type, data), true),
+    siteSections: async () => [
+      ...(await listPages(tenantId, orgId)).flatMap((p) => p.sections),
+      ...(await listSharedSections(tenantId, orgId)),
+    ],
+  });
+}
+
+export async function createPage(input: { tenantId: string; orgId: string; title: string; slug?: string; sections?: unknown; tags?: unknown; createdBy: string; pageId?: string; baseLocale?: string; kind?: unknown; authorId?: unknown; category?: unknown; collection?: 'docs'; docsNav?: string; siteNav?: unknown; createOnly?: boolean; agent?: AgentWriter; mayDesign?: MayDesign; importedFrom?: PageImportSource }): Promise<Page> {
   // A FIXED pageId (host-level seeds, ADR 0027) makes creation idempotent: if the
   // row already exists, return it — so a concurrent cross-instance first-boot seed
   // converges on ONE page instead of a `home` + `home-2` duplicate.
@@ -2406,18 +2568,20 @@ export async function createPage(input: { tenantId: string; orgId: string; title
     title,
     slug,
     status: 'draft',
-    sections: stampSourceDigests(undefined, validateSections(input.sections, input.baseLocale ?? 'en', input.tenantId)),
+    sections: stampAgentEdits(undefined, stampSourceDigests(undefined, validateSections(input.sections, input.baseLocale ?? 'en', input.tenantId)), input.agent),
     ...(tags.length > 0 ? { tags } : {}),
     ...facets,
     ...(input.collection === 'docs' ? { collection: 'docs' as const } : {}),
     ...(input.collection === 'docs' && typeof input.docsNav === 'string' && input.docsNav ? { docsNav: cleanString(input.docsNav, MAX.slug, '') } : {}),
     ...(siteNav ? { siteNav } : {}),
+    ...(input.importedFrom ? { importedFrom: input.importedFrom } : {}),
     version: 1,
     createdBy: input.createdBy,
     updatedBy: input.createdBy,
     createdAt: ts,
     updatedAt: ts,
   };
+  if (page.sections.length > 0) await keepDesign(input.tenantId, input.orgId, [], page.sections, input.mayDesign);
   // ADR 0754 — the protocol lane creates, never overwrites: a row that appeared
   // under this id after the caller's checks is a 409 here, not a silent update.
   // ADR 0859 D1 — and so does every other lane: a create never overwrites. A row
@@ -2432,6 +2596,7 @@ export async function createPage(input: { tenantId: string; orgId: string; title
     return ownedOrConflict(raced);
   }
   await syncPageUsage(page);
+  auditCms('page-created', page, page.pageId, input.createdBy);
   return page;
 }
 
@@ -2459,7 +2624,7 @@ export async function updatePage(
   // schedule, so the common (unscheduled) save pays no extra authority read.
   // `confirmSource` (ADR 0861 D6) — re-stamp one overlay's source digest ("still
   // accurate") in the same validated, version-bumping write.
-  opts?: { expectedVersion?: number; authorize?: (current: Page) => Promise<void>; keepSchedule?: boolean | ((current: Page) => Promise<boolean>); confirmSource?: { sectionId: string; locale: string } },
+  opts?: { expectedVersion?: number; authorize?: (current: Page) => Promise<void>; keepSchedule?: boolean | ((current: Page) => Promise<boolean>); confirmSource?: { sectionId: string; locale: string }; agent?: AgentWriter; mayDesign?: MayDesign },
 ): Promise<Page | null> {
   const p = await getPage(tenantId, orgId, pageId);
   if (!p) return null;
@@ -2486,7 +2651,9 @@ export async function updatePage(
     const taken = await slugSet(tenantId, orgId, pageId);
     next.slug = uniqueSlug(desired, taken, 'page');
   }
-  if (patch.sections !== undefined) next.sections = stampSourceDigests(p.sections, validateSections(patch.sections, patch.baseLocale ?? 'en', tenantId), opts?.confirmSource);
+  // ADR 1368 D4 — `agent` marks what a run changed; any other save clears the mark of what it changed.
+  if (patch.sections !== undefined) next.sections = stampAgentEdits(p.sections, stampSourceDigests(p.sections, validateSections(patch.sections, patch.baseLocale ?? 'en', tenantId), opts?.confirmSource), opts?.agent);
+  if (patch.sections !== undefined) await keepDesign(tenantId, orgId, p.sections, next.sections, opts?.mayDesign);
   if (patch.tags !== undefined) {
     const tags = cleanPageTags(patch.tags);
     if (tags.length > 0) next.tags = tags;
@@ -2522,7 +2689,14 @@ export async function updatePage(
   if (pairedUnpublishCleared) delete next.scheduledUnpublishAt;
   // ADR 0836 D9 — an in-place edit of a PUBLISHED page is a publish of the new
   // content without a transition, so it meets the same blockers.
-  if (p.status === 'published') { assertNoPublishBlockers(next); await assertResolvedPageFits(next); }
+  if (p.status === 'published') {
+    assertNoPublishBlockers(next); await assertResolvedPageFits(next);
+    // ADR 1280 D1 (PAG-07) — these sections are what readers get from now on, so
+    // this version IS the published one (a heat map or a rollback names it).
+    next.publishedVersion = next.version;
+  }
+  // ADR 1368 D5 — before the write, so no run's change can land without a way back.
+  if (opts?.agent?.runId) await keepBeforeAgentRun(p, next, opts.agent.runId);
   await casPage(p, next);
   // ADR 0836 D1 — side effects only after the write landed: a lost race used to
   // leave a redirect to a slug the page never got. The write is committed, so a
@@ -2531,22 +2705,24 @@ export async function updatePage(
   // COLLAPSE CHAINS (code-review #4): repoint any redirect that pointed at the
   // OLD slug to the new one (so a multi-rename A→B→C still resolves A in one
   // hop), and drop a stale redirect whose fromSlug now equals the new slug.
-  if (next.slug !== p.slug && p.status === 'published') {
+  // The path redirects (ADR-1315) follow the page the same way (`followPageRename`).
+  if (next.slug !== p.slug) {
     try {
-      const all = await redirects.list();
-      for (const r of all) {
-        if (r.tenantId !== tenantId || r.orgId !== orgId) continue;
-        if (r.toSlug === p.slug) await redirects.put({ ...r, toSlug: next.slug });
-        if (r.fromSlug === next.slug) await redirects.delete(r.redirectId);
+      if (p.status === 'published') {
+        for (const r of (await orgRedirects(tenantId, orgId)).filter(isSlugRedirect)) {
+          if (r.toSlug === p.slug) await redirects.put({ ...r, toSlug: next.slug });
+          if (r.fromSlug === next.slug) await redirects.delete(r.redirectId);
+        }
+        await redirects.put({
+          redirectId: `redir:${randomUUID()}`,
+          tenantId,
+          orgId,
+          fromSlug: p.slug,
+          toSlug: next.slug,
+          createdAt: nowIso(),
+        });
       }
-      await redirects.put({
-        redirectId: `redir:${randomUUID()}`,
-        tenantId,
-        orgId,
-        fromSlug: p.slug,
-        toSlug: next.slug,
-        createdAt: nowIso(),
-      });
+      await followPageRename({ tenantId, orgId, pageId, fromSlug: p.slug, toSlug: next.slug, live: p.status === 'published' });
     } catch (err) {
       log.error('cms_redirect_failed_after_commit', { tenantId, pageId, error: err instanceof Error ? err.message : String(err) });
     }
@@ -2569,8 +2745,15 @@ export async function updatePage(
       title: next.title, ...(next.collection ? { collection: next.collection } : {}), event: 'published',
     });
     schedulePublicAssetResync('cms-page', next.tenantId, next.pageId); // ADR 1122 P1 — live content changed
+    // ADR 1280 D1 (PAG-07) — every version readers were served is kept, so a live
+    // edit can be compared, rolled back to, and drawn under its heat map. Derived
+    // state after the commit point: logged, never thrown (the transitionPage rule).
+    try { await snapshotPage(next, updatedBy, 'publish'); } catch (err) {
+      log.error('cms_snapshot_failed_after_commit', { tenantId, pageId, action: 'live-edit', error: err instanceof Error ? err.message : String(err) });
+    }
   }
   await syncPageUsage(next);
+  auditCms('page-edited', next, pageId, updatedBy, { version: next.version, live: next.status === 'published', fields: changedFields(p, next) });
   return next;
 }
 
@@ -2695,6 +2878,7 @@ export async function upsertProtocolSection(input: {
   tenantId: string; orgId: string; pageId: string; sectionId: string; locale: string;
   data: Record<string, unknown>; baseLocale: string; actor: string;
   authorize: (page: Page) => Promise<void>;
+  mayDesign?: MayDesign;
 }): Promise<{ page: Page; section: Section } | null> {
   if (!isProtocolSectionId(input.sectionId)) {
     throw new OpenwopError('validation_error', '`sectionId` must be 1–128 characters of letters, digits and `._:-`, not starting with `sec:`.', 400, { field: 'sectionId' });
@@ -2738,6 +2922,7 @@ export async function upsertProtocolSection(input: {
         // `transitionPage` does not bump `version`, so the pin above cannot see a
         // draft published between this loop's read and the write.
         authorize: input.authorize,
+        ...(input.mayDesign ? { mayDesign: input.mayDesign } : {}),
       });
       if (!saved) return null;
       const section = saved.sections.find((s) => s.sectionId === cmsId);
@@ -2760,12 +2945,26 @@ export async function deletePage(
   // no conditional delete, so this is the narrowest window available: the
   // decision runs on THIS read, immediately before `pages.delete`. A throw aborts
   // the delete.
-  opts?: { authorize?: (page: Page) => Promise<void> },
+  // `moveCommentsTo` — this page is a draft that was published into that one: a comment
+  // posted since its threads were moved goes there too instead of being deleted below.
+  opts?: { authorize?: (page: Page) => Promise<void>; actor?: string; moveCommentsTo?: Page },
 ): Promise<boolean> {
   const p = await getPage(tenantId, orgId, pageId);
   if (!p) return false;
   if (opts?.authorize) await opts.authorize(p);
+  await assertNotSwitching(p);
   await pages.delete(tenantId, pageId);
+  auditCms('page-deleted', p, pageId, opts?.actor ?? 'system:cms', { status: p.status });
+  // ADR 1356 — a live page's draft of changes goes with it (a draft of a page that
+  // no longer exists could never be published). Best-effort, never silent.
+  if (!p.draftOf) {
+    try {
+      const draft = await pages.get(tenantId, liveDraftIdFor(pageId));
+      if (draft && draft.orgId === orgId && draft.draftOf === pageId) await deletePage(tenantId, orgId, draft.pageId);
+    } catch (err) {
+      log.warn('cms_live_draft_cascade_failed', { pageId, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
   // WF-SHARE-4 — cascade the public share links that referenced this page.
   // Dynamic import: sharing imports THIS module for its resolver, so a static
   // edge back would cycle (the crm/signService precedent). Best-effort — a
@@ -2784,7 +2983,9 @@ export async function deletePage(
   // imports THIS module for its resolver registry, so a static edge would cycle.
   // Best-effort (the delete already succeeded) but never SILENT — CMSGAP-2.
   try {
-    const { pruneThreadsForResourceAndComposites } = await import('../comments/commentsService.js');
+    const { moveThreads, pruneThreadsForResourceAndComposites } = await import('../comments/commentsService.js');
+    // The page row is gone, so no new comment can start. When this fails the prune is skipped.
+    if (opts?.moveCommentsTo) await moveThreads(tenantId, orgId, 'cms_page', pageId, opts.moveCommentsTo.pageId, String(opts.moveCommentsTo.version));
     await pruneThreadsForResourceAndComposites(tenantId, 'cms_page', pageId);
   } catch (err) {
     log.warn('comment_thread_cascade_failed', { resourceType: 'cms_page', pageId, error: err instanceof Error ? err.message : String(err) });
@@ -2803,6 +3004,10 @@ export async function deletePage(
     // Best-effort — the delete already succeeded — but never silent (CMSGAP-2).
     log.warn('cms usage cleanup failed', { pageId, error: err instanceof Error ? err.message : String(err) });
   }
+  // ADR 1368 D3 — what the assistant suggested for it. Best-effort: they expire anyway.
+  await deleteProposalsWhere(tenantId, (p) => p.pageId === pageId).catch((err: unknown) => {
+    log.warn('cms_proposal_cascade_failed', { pageId, error: err instanceof Error ? err.message : String(err) });
+  });
   // RI/content-scout — cascade the page's own CMS children (page FIRST so a mid-cascade
   // failure leaves inert orphans, never a live page with half its versions). Best-effort
   // + logged, like the usage clear above. All three live in the cms feature (intra-feature).
@@ -2815,7 +3020,8 @@ export async function deletePage(
     // Redirects are slug-keyed: a redirect FROM this page's slug is dead, and an inbound
     // redirect TO it now dead-ends — delete both (also prevents a stale redirect resurrecting
     // against a future page that reclaims the freed slug).
-    for (const r of (await redirects.list()).filter((r) => r.tenantId === tenantId && r.orgId === orgId && (r.fromSlug === p.slug || r.toSlug === p.slug))) {
+    // A path redirect to this page (ADR-1315) names it by id and dead-ends the same way.
+    for (const r of (await orgRedirects(tenantId, orgId)).filter((r) => (isPathRedirect(r) ? 'page' in r.target && r.target.page === pageId : r.fromSlug === p.slug || r.toSlug === p.slug))) {
       await redirects.delete(r.redirectId);
     }
     for (const e of await listExperiments(tenantId, orgId, pageId)) {
@@ -2866,6 +3072,9 @@ export function collectMediaTokens(sections: readonly Section[]): string[] {
     const hub = typeof d.hub === 'object' && d.hub !== null ? (d.hub as { center?: unknown }).center : undefined;
     const hubToken = typeof hub === 'object' && hub !== null ? (hub as { imageToken?: unknown }).imageToken : undefined;
     if (typeof hubToken === 'string' && hubToken.length > 0) tokens.add(hubToken);
+    for (const it of Array.isArray(d.items) ? (d.items as { images?: unknown }[]) : []) { // ADR 1365
+      for (const img of Array.isArray(it?.images) ? (it.images as { imageToken?: unknown }[]) : []) if (typeof img?.imageToken === 'string' && img.imageToken) tokens.add(img.imageToken);
+    }
   };
   for (const s of sections) {
     grab(s.data);
@@ -2926,20 +3135,19 @@ export interface PageVersion {
    * distinct-content dedupe skips it, and the experiment gate refuses it like
    * any unreviewed row. A person adopts it with Restore, which lands in draft.
    */
-  origin?: 'publish' | 'submit' | 'seed';
+  origin?: 'publish' | 'submit' | 'seed' | 'variant' | 'agent';
+  /** ADR 1368 D5 — an `'agent'` row is the page as it stood before one run first wrote
+   *  to it. `writes` are the fields that run has written since. */
+  agentRun?: { runId: string; writes: { sectionId: string; path: string }[] };
+  /** ADR 1290 (EXP-02) — a `'variant'` row is the live version it copied with one
+   *  section's fields changed, made to be a test arm. It never went live by itself,
+   *  so the experiment gate treats it like a `'submit'` capture. */
+  variantOf?: { baseVersion: number; sectionId: string; fields: string[] };
   /** Internal original-content capture. No approval/publish claim; hidden from editor history. */
   promotionBaseline?: { experimentId: string; wasPublished: boolean };
   /** Monotonic snapshot sequence — a stable newest-first tiebreaker for snapshots
    *  taken in the same millisecond. */
   seq: number;
-}
-export interface Redirect {
-  redirectId: string;
-  tenantId: string;
-  orgId: string;
-  fromSlug: string;
-  toSlug: string;
-  createdAt: string;
 }
 
 /** DG-1112-11 — what the version list sorts and filters on, without the snapshot. A
@@ -2949,18 +3157,21 @@ type VersionMeta = {
   versionId: string; tenantId: string; orgId: string; pageId: string; version: number; origin?: PageVersion['origin']; publishedAt: string; seq: number; baseline: boolean;
   /** UXG-1112-14 — what the history list shows. A marker written before these existed lacks them. */
   title?: string; slug?: string; publishedBy?: string;
+  /** ADR 1290 — what a one-change version changed, so pickers can name it. */
+  variantOf?: PageVersion['variantOf'];
 };
 const versionMeta = (v: PageVersion): VersionMeta => ({
   versionId: v.versionId, tenantId: v.tenantId, orgId: v.orgId, pageId: v.pageId, version: v.version,
   ...(v.origin ? { origin: v.origin } : {}), publishedAt: v.publishedAt, seq: v.seq, baseline: !!v.promotionBaseline,
   title: v.snapshot.title, slug: v.snapshot.slug, publishedBy: v.publishedBy,
+  ...(v.variantOf ? { variantOf: v.variantOf } : {}),
 });
 const isVersionMeta = (m: Record<string, unknown>): m is Record<string, unknown> & VersionMeta =>
   typeof m.versionId === 'string' && typeof m.tenantId === 'string' && typeof m.orgId === 'string' && typeof m.pageId === 'string'
   && typeof m.version === 'number' && typeof m.publishedAt === 'string' && typeof m.baseline === 'boolean';
 const versions = new DurableCollection<PageVersion>('cms:pageversion', (v) => v.versionId, undefined, (v) => v.tenantId, versionMeta);
 declareCollection('cms:pageversion', { // ADR 1169 P2
-  owner: 'cms', description: 'One published snapshot of a CMS page: title, slug, sections, origin, publisher and time', tenantKey: 'indexed', pii: ['publishedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest 50 non-baseline versions per page are kept; every version of a deleted page is deleted' }, references: [{ field: 'pageId', target: 'entity:record', onDelete: 'cascade' }],
+  owner: 'cms', description: 'One published snapshot of a CMS page: title, slug, sections, origin, publisher and time', tenantKey: 'indexed', pii: ['publishedBy'], erasure: 'eraser', eraser: 'eraseCmsSubject', retention: { kind: 'permanent', reason: 'the newest 50 non-baseline versions per page are kept; every version of a deleted page is deleted' }, references: [{ field: 'pageId', target: 'entity:record', onDelete: 'cascade' }],
 });
 // ADR 0866 — the index gains `tenantOf` in a deploy, so reads stay on the full scan
 // until the hourly reconcile has verified it.
@@ -3000,21 +3211,23 @@ async function firstRow(metas: readonly VersionMeta[]): Promise<PageVersion | un
  *  projection only says whether the page is over the cap; what to delete is decided on
  *  the rows, so a marker with no row can never push out a real snapshot. */
 async function capPageVersions(tenantId: string, orgId: string, pageId: string): Promise<void> {
-  const metas = (await pageVersionMetas(tenantId, orgId, pageId)).filter((m) => !m.baseline);
+  // ADR 1290 — one-change test versions have their own limit (`captureOneChangeVersion`):
+  // a run of publishes must never delete the version a running test serves.
+  const metas = (await pageVersionMetas(tenantId, orgId, pageId)).filter((m) => !m.baseline && m.origin !== 'variant');
   if (metas.length <= MAX_VERSIONS) return;
-  const rows = (await versionRows(metas)).filter((v) => !v.promotionBaseline).sort(byNewest);
+  const rows = (await versionRows(metas)).filter((v) => !v.promotionBaseline && v.origin !== 'variant').sort(byNewest);
   for (const old of rows.slice(MAX_VERSIONS)) await versions.delete(old.versionId);
 }
 
 /** Every version row of one tenant (erasure). */
+/** Every kept version of an organisation's pages. */
+export async function listVersionsForOrg(tenantId: string, orgId: string): Promise<PageVersion[]> {
+  return (await tenantVersions(tenantId)).filter((v) => v.orgId === orgId);
+}
 async function tenantVersions(tenantId: string): Promise<PageVersion[]> {
   if (await versions.tenantIndexVerified()) return versions.listForTenantIndexed(tenantId);
   return (await versions.list()).filter((v) => v.tenantId === tenantId);
 }
-const redirects = new DurableCollection<Redirect>('cms:redirect', (r) => r.redirectId);
-declareCollection('cms:redirect', { // ADR 1169 P2
-  owner: 'cms', description: 'A slug redirect of an org from an old page slug to the current one', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until a slug change or the page delete removes it' },
-});
 const MAX_VERSIONS = 50;
 let versionSeq = 0;
 
@@ -3038,7 +3251,7 @@ async function snapshotPage(page: Page, publishedBy: string, origin: 'publish' |
   // ADR 0836 D4 — page ids are per tenant: without the tenant/org filter, tenant
   // B's publish of a same-id page deduped against (and PROMOTED) tenant A's row.
   const newest = await firstRow((await pageVersionMetas(page.tenantId, page.orgId, page.pageId))
-    .filter((x) => x.origin !== 'seed' && !x.baseline)); // ADR 0817: an offer, not a capture
+    .filter((x) => x.origin !== 'seed' && x.origin !== 'variant' && x.origin !== 'agent' && !x.baseline)); // ADR 0817: an offer, not a capture; ADR 1290: a test arm; ADR 1368: a way back
   if (newest && newest.version === page.version) {
     // ADR 0593 §C3 (CMSA-11) — dedupe, but PROMOTE. `transitionPage` never
     // bumps `version`, so an approve lands on exactly the row submit captured
@@ -3071,6 +3284,45 @@ async function snapshotPage(page: Page, publishedBy: string, origin: 'publish' |
   };
   await versions.put(v);
   await capPageVersions(page.tenantId, page.orgId, page.pageId);
+}
+
+const agentVersionId = (page: Pick<Page, 'tenantId' | 'orgId' | 'pageId'>, runId: string): string =>
+  `pver:${createHash('sha256').update(JSON.stringify(['agent', page.tenantId, page.orgId, page.pageId, runId])).digest('hex')}`;
+
+/**
+ * ADR 1368 D5 — keep the page as it was before a run's first write to it. The id comes
+ * from the run and the page, so a run's later writes, and a replay, find the same row.
+ * Until the page carries this run's mark the row is taken again: an attempt that lost
+ * its race kept a page somebody has since changed.
+ */
+async function keepBeforeAgentRun(before: Page, after: Page, runId: string): Promise<void> {
+  const stored = new Map(before.sections.map((s) => [s.sectionId, s] as const));
+  const writes = after.sections.flatMap((s) => changedPaths(stored.get(s.sectionId), s).map((path) => ({ sectionId: s.sectionId, path })));
+  if (writes.length === 0) return;
+  const versionId = agentVersionId(before, runId);
+  const row = before.sections.some((s) => s.agentEdits?.some((e) => e.runId === runId)) ? await versions.get(versionId) : null;
+  const kept = row && row.tenantId === before.tenantId && row.pageId === before.pageId ? row : null;
+  const known = kept?.agentRun?.writes ?? [];
+  await versions.put({
+    ...(kept ?? {
+      versionId, origin: 'agent' as const, tenantId: before.tenantId, orgId: before.orgId, pageId: before.pageId, version: before.version,
+      snapshot: { title: before.title, slug: before.slug, sections: before.sections },
+      publishedBy: runId, publishedAt: nowIso(), seq: ++versionSeq,
+    }),
+    agentRun: { runId, writes: [...known, ...writes.filter((w) => !known.some((k) => k.sectionId === w.sectionId && k.path === w.path))] },
+  });
+  if (!kept) await capPageVersions(before.tenantId, before.orgId, before.pageId);
+}
+
+/** What undoing one run's work on a page would change. Null when there is nothing to go
+ *  back to: no such run, or its kept page has been dropped from the history. */
+export async function agentRunChangesOf(tenantId: string, orgId: string, pageId: string, runId: string): Promise<{ agentId?: string; at: string; changes: AgentRunChange[] } | null> {
+  const page = await getPage(tenantId, orgId, pageId);
+  if (!page) return null;
+  const kept = await getVersion(tenantId, orgId, pageId, agentVersionId(page, runId));
+  if (!kept?.agentRun) return null;
+  const agentId = page.sections.flatMap((s) => s.agentEdits ?? []).find((e) => e.runId === runId)?.agentId;
+  return { ...(agentId ? { agentId } : {}), at: kept.publishedAt, changes: agentRunChanges(runId, kept.snapshot.sections, kept.agentRun.writes, page.sections) };
 }
 
 /**
@@ -3111,6 +3363,55 @@ export async function offerSeedVersion(
   return v;
 }
 
+/** ADR 1290 — at most this many one-change test versions per page. */
+export const MAX_ONE_CHANGE_VERSIONS = 20;
+/** How many sections one page holds. */
+export const MAX_PAGE_SECTIONS = MAX.sections;
+
+/**
+ * ADR 1290 (EXP-02) — store `sections` (the live page's content with one section's
+ * fields changed) as a `'variant'` version, so a test can serve that one change
+ * against the live page. Validated like any page write. Section ids are kept, so
+ * heat maps and section metrics line up across arms. Over the per-page limit, the
+ * oldest one-change versions no test uses (`inUse`) are deleted; when every one is
+ * in use, this refuses.
+ */
+export async function captureOneChangeVersion(
+  page: Page,
+  sections: unknown,
+  change: { sectionId: string; fields: string[] },
+  inUse: ReadonlySet<string>,
+  actor: string,
+  mayDesign: MayDesign | undefined,
+): Promise<PageVersion> {
+  const clean = validateSections(sections, 'en', page.tenantId);
+  await keepDesign(page.tenantId, page.orgId, page.sections, clean, mayDesign);
+  const own = (await versionRows((await pageVersionMetas(page.tenantId, page.orgId, page.pageId)).filter((m) => m.origin === 'variant'))).sort(byNewest);
+  if (own.length >= MAX_ONE_CHANGE_VERSIONS) {
+    const free = own.filter((v) => !inUse.has(v.versionId)).reverse();
+    const excess = own.length - MAX_ONE_CHANGE_VERSIONS + 1;
+    if (free.length < excess) {
+      throw new OpenwopError('conflict', `This page already has ${MAX_ONE_CHANGE_VERSIONS} one-change versions in tests. Delete or finish a test first.`, 409, { reason: 'too_many_variant_versions', max: MAX_ONE_CHANGE_VERSIONS });
+    }
+    for (const v of free.slice(0, excess)) await versions.delete(v.versionId);
+  }
+  const v: PageVersion = {
+    origin: 'variant',
+    variantOf: { baseVersion: page.version, sectionId: change.sectionId, fields: change.fields },
+    versionId: `pver:${randomUUID()}`,
+    tenantId: page.tenantId,
+    orgId: page.orgId,
+    pageId: page.pageId,
+    version: page.version,
+    snapshot: { title: page.title, slug: page.slug, sections: clean },
+    publishedBy: actor,
+    publishedAt: nowIso(),
+    seq: ++versionSeq,
+  };
+  await versions.put(v);
+  return v;
+}
+
 export async function listVersions(tenantId: string, orgId: string, pageId: string): Promise<PageVersion[]> {
   // newest first — createdAt primary (restart-safe), seq tiebreaker
   return versionRows((await pageVersionMetas(tenantId, orgId, pageId)).filter((m) => !m.baseline));
@@ -3119,7 +3420,7 @@ export async function listVersions(tenantId: string, orgId: string, pageId: stri
 /** UXG-1112-14 — a history entry without its sections: what the editor's History
  *  list and the experiment variant picker show. Compare reads the whole row through
  *  `getVersion`. */
-export type PageVersionSummary = Pick<PageVersion, 'versionId' | 'tenantId' | 'orgId' | 'pageId' | 'version' | 'publishedAt' | 'publishedBy' | 'origin' | 'seq'>
+export type PageVersionSummary = Pick<PageVersion, 'versionId' | 'tenantId' | 'orgId' | 'pageId' | 'version' | 'publishedAt' | 'publishedBy' | 'origin' | 'seq' | 'variantOf'>
   & { snapshot: { title: string; slug: string } };
 
 /** `listVersions` without the sections, from the index markers. A marker written
@@ -3130,6 +3431,7 @@ export type PageVersionSummary = Pick<PageVersion, 'versionId' | 'tenantId' | 'o
 export async function listVersionSummaries(tenantId: string, orgId: string, pageId: string): Promise<PageVersionSummary[]> {
   const out: PageVersionSummary[] = [];
   for (const m of (await pageVersionMetas(tenantId, orgId, pageId)).filter((x) => !x.baseline)) {
+    // A one-change version's marker always carries `variantOf`: the kind is newer than it.
     let head: { title: string; slug: string; publishedBy: string } | null =
       typeof m.title === 'string' && typeof m.slug === 'string' && typeof m.publishedBy === 'string'
         ? { title: m.title, slug: m.slug, publishedBy: m.publishedBy } : null;
@@ -3141,6 +3443,7 @@ export async function listVersionSummaries(tenantId: string, orgId: string, page
     out.push({
       versionId: m.versionId, tenantId: m.tenantId, orgId: m.orgId, pageId: m.pageId, version: m.version,
       publishedAt: m.publishedAt, publishedBy: head.publishedBy, seq: m.seq, ...(m.origin ? { origin: m.origin } : {}),
+      ...(m.variantOf ? { variantOf: m.variantOf } : {}),
       snapshot: { title: head.title, slug: head.slug },
     });
   }
@@ -3265,7 +3568,7 @@ export async function restoreVersion(
   // the page never leaves the public surface from a reader's point of view, and a
   // fire-and-forget `unpublished` racing the `published` could evict a live docs
   // page from the KB.
-  opts?: { expectedVersion?: number; republishing?: boolean; promotion?: PagePromotionGuard },
+  opts?: { expectedVersion?: number; republishing?: boolean; promotion?: PagePromotionGuard; mayDesign?: MayDesign },
 ): Promise<Page | null> {
   const p = await getPage(tenantId, orgId, pageId);
   if (!p) return null;
@@ -3281,6 +3584,8 @@ export async function restoreVersion(
   if (!v || v.pageId !== pageId || v.tenantId !== tenantId || v.orgId !== orgId) {
     throw new OpenwopError('not_found', 'Version not found for this page.', 404, { versionId });
   }
+  // ADR 1365 D5 — an experiment swaps between versions that each met the lock when saved.
+  if (opts?.republishing === undefined) await keepDesign(tenantId, orgId, p.sections, v.snapshot.sections, opts?.mayDesign);
   const wasLive = p.status === 'published' || p.status === 'archived';
   const next: Page = { ...p, title: v.snapshot.title, sections: v.snapshot.sections, status: 'draft', version: p.version + 1, updatedBy: actor, updatedAt: nowIso() };
   // A restore lands in draft: a pending schedule was set against other content
@@ -3289,6 +3594,9 @@ export async function restoreVersion(
   delete next.scheduledPublishVersion;
   delete next.scheduledUnpublishAt;
   applyPromotionGuard(p, next, opts?.promotion);
+  // Keep what the restore replaces: History holds submitted and published content only, so
+  // edits made since would otherwise be gone. Nobody approved them, hence `submit`.
+  await snapshotPage(p, actor, 'submit');
   await casPage(p, next);
   if (p.scheduledPublishAt) await dropMarker(scheduledMarkers, tenantId, orgId, pageId);
   if (p.scheduledUnpublishAt) await dropMarker(scheduledUnpublishMarkers, tenantId, orgId, pageId);
@@ -3312,6 +3620,335 @@ export async function restoreVersion(
   return next;
 }
 
+/**
+ * ADR 1280 D2 (PAG-07) — put a stored version back on a LIVE page in one write: the
+ * page never leaves the public site (a restore lands it in draft, which takes it
+ * off). The same checks as any change readers see: the publish blockers and the
+ * resolved-size cap run before the write, so a version that can no longer be
+ * served (a section since made unpublishable, a shared section grown too large)
+ * is refused and the live page is untouched. The rolled-back content becomes a new
+ * version (history only grows) and is itself kept. A pending review of the
+ * pre-rollback content is closed: it is about content no longer on the page.
+ *
+ * The CALLER decides whether a direct change may reach readers (the routes refuse
+ * it under the approval gate, like a direct publish).
+ */
+export async function rollbackLiveVersion(
+  tenantId: string,
+  orgId: string,
+  pageId: string,
+  versionId: string,
+  actor: string,
+  opts?: { expectedVersion?: number },
+): Promise<Page | null> {
+  const p = await getPage(tenantId, orgId, pageId);
+  if (!p) return null;
+  if (opts?.expectedVersion !== undefined && p.version !== opts.expectedVersion) {
+    throw new OpenwopError(
+      'conflict',
+      `The page changed since it was loaded (version ${p.version}, expected ${opts.expectedVersion}) — reload before rolling back.`,
+      409,
+      { pageId, currentVersion: p.version, expectedVersion: opts.expectedVersion },
+    );
+  }
+  if (p.status !== 'published') {
+    throw new OpenwopError('conflict', 'Only a live page can be rolled back and stay live. Restore the version into the draft instead.', 409, { pageId, status: p.status, reason: 'not_live' });
+  }
+  const v = await versions.get(versionId);
+  // An internal promotion baseline is not history a person chose (it is hidden from the list).
+  if (!v || v.pageId !== pageId || v.tenantId !== tenantId || v.orgId !== orgId || v.promotionBaseline) {
+    throw new OpenwopError('not_found', 'Version not found for this page.', 404, { versionId });
+  }
+  return writeLiveContent(p, { title: v.snapshot.title, sections: v.snapshot.sections }, actor, {
+    closeReviewNote: 'Closed automatically — the live page was rolled back to an earlier version.',
+    detail: { restoredVersion: v.version, live: true },
+  });
+}
+
+/**
+ * The one write that puts new content on a LIVE page and keeps it live: ADR 1280's
+ * rollback and ADR 1356's draft publish. The publish blockers and the resolved-size
+ * cap run before the write; the content becomes a new version, kept as history; a
+ * pending review of the old content is closed; the lifecycle re-fires.
+ */
+async function writeLiveContent(
+  p: Page,
+  content: { title: string; sections: Section[] },
+  actor: string,
+  opts: { closeReviewNote: string; detail: Record<string, unknown> },
+): Promise<Page> {
+  const { tenantId, orgId, pageId } = p;
+  const now = nowIso();
+  const next: Page = { ...p, title: content.title, sections: content.sections, version: p.version + 1, updatedBy: actor, updatedAt: now };
+  next.publishedVersion = next.version;
+  // A pending scheduled publish was set against other content. A pending unpublish
+  // (the end of an embargo) still applies to the live page and stays.
+  delete next.scheduledPublishAt;
+  delete next.scheduledPublishVersion;
+  await assertNotInRelease(p);
+  assertNoPublishBlockers(next);
+  await assertResolvedPageFits(next);
+  await casPage(p, next);
+  if (p.scheduledPublishAt) await dropMarker(scheduledMarkers, tenantId, orgId, pageId).catch((err: unknown) => log.warn('cms_marker_drop_failed', { pageId, error: err instanceof Error ? err.message : String(err) }));
+  try { await snapshotPage(next, actor, 'publish'); } catch (err) {
+    log.error('cms_snapshot_failed_after_commit', { tenantId, pageId, action: 'rollback', error: err instanceof Error ? err.message : String(err) });
+  }
+  await syncPageUsage(next);
+  try {
+    await rejectPendingApprovalForPage(tenantId, pageId, opts.closeReviewNote, true);
+  } catch (err) {
+    log.warn('cms pending approval cascade failed', { pageId, error: err instanceof Error ? err.message : String(err) });
+  }
+  // The existing `restored` event (a new `host.cms.page.*` type is an operator-catalog
+  // change, ADR 0617 D4); `live: true` tells it apart from a restore into the draft.
+  recordCmsAction('restore', next, actor, opts.detail);
+  // Readers' content changed without a transition: re-fire the lifecycle (the live-edit rule).
+  void fireCmsPageLifecycle({
+    tenantId: next.tenantId, orgId: next.orgId, pageId: next.pageId, slug: next.slug,
+    title: next.title, ...(next.collection ? { collection: next.collection } : {}), event: 'published',
+  });
+  return next;
+}
+
+// ── ADR 1366 — the page rows of a release ────────────────────────────────────
+
+/** Mark the page as going live with this release, or (null) take the mark off. */
+export async function markForRelease(page: Page, release: Page['release'] | null): Promise<Page> {
+  const next: Page = { ...page };
+  if (release) next.release = release; else delete next.release;
+  await casPage(page, next);
+  return next;
+}
+/** Take this release's lock off a page: it did not go live after all. */
+export async function unlockPage(tenantId: string, orgId: string, pageId: string, releaseId: string): Promise<void> {
+  for (let i = 0; i < 4; i += 1) {
+    const cur = await getPage(tenantId, orgId, pageId);
+    if (!cur?.release?.locked || cur.release.releaseId !== releaseId) return;
+    if (await pages.cas(cur, { ...cur, release: { releaseId } })) return;
+  }
+  throw new OpenwopError('conflict', 'The page changed while a launch was being undone.', 409, { pageId });
+}
+
+/**
+ * Store one page of a release that has gone live, and everything a publish leaves behind:
+ * history, picture use, closed reviews, events. Safe to repeat, so a launch that stopped
+ * here is finished by the sweep.
+ */
+export async function settleReleasePage(item: FrozenItem, replaced: PageContent): Promise<void> {
+  const { tenantId, orgId, pageId, releaseId } = item;
+  const after = versionAfter(replaced, item);
+  let stored: Page | null = null;
+  for (let i = 0; i < 8 && !stored; i += 1) {
+    const cur = await getPage(tenantId, orgId, pageId);
+    if (!cur) return;
+    if (cur.release?.releaseId === releaseId && cur.release.locked) {
+      const next = pageAfter(cur, item);
+      if (await pages.cas(cur, next)) stored = next;
+    } else if (cur.version === after && cur.updatedAt === item.at) {
+      stored = cur; // stored by an attempt that stopped before the rest
+    } else return; // stored, and changed again since
+  }
+  if (!stored) throw new OpenwopError('conflict', 'A page of the release kept changing while it was being stored.', 409, { pageId, releaseId });
+  if (item.kind !== 'unpublish') {
+    try { await snapshotPage(stored, item.by, 'publish'); } catch (err) {
+      log.error('cms_snapshot_failed_after_commit', { tenantId, pageId, action: 'release', error: err instanceof Error ? err.message : String(err) });
+    }
+    await syncPageUsage(stored);
+  }
+  try {
+    await rejectPendingApprovalForPage(tenantId, pageId, 'Closed automatically — the page went live with a release.', true);
+  } catch (err) {
+    log.warn('cms pending approval cascade failed', { pageId, error: err instanceof Error ? err.message : String(err) });
+  }
+  recordCmsAction(item.kind === 'unpublish' ? 'unpublish' : 'publish', stored, item.by, { releaseId });
+  // The draft has done its job, unless someone wrote more in it since.
+  if (item.draftId) {
+    try {
+      const draft = await getPage(tenantId, orgId, item.draftId);
+      if (draft && draft.version === item.draftVersion) await removePublishedDraft(tenantId, orgId, draft.pageId, stored);
+    } catch (err) {
+      log.warn('cms_live_draft_cleanup_failed', { tenantId, pageId: item.draftId, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+}
+
+// ── ADR 1356 (PAG-07) — draft changes beside the live page ──────────────────
+
+/** Remove a draft whose content is now the live page, alone or with a release (ADR 1366).
+ *  Deleting a page deletes its comments, so the draft's threads move to the live page
+ *  first; if they cannot, this throws and the draft stays.
+ *  Dynamic import: comments imports THIS module (the `deletePage` cascade's reason). */
+async function removePublishedDraft(tenantId: string, orgId: string, draftId: string, live: Page): Promise<void> {
+  const { moveThreads } = await import('../comments/commentsService.js');
+  await moveThreads(tenantId, orgId, 'cms_page', draftId, live.pageId, String(live.version));
+  await deletePage(tenantId, orgId, draftId, { moveCommentsTo: live });
+}
+
+/** The one draft a live page can have: a fixed id, so two "edit as draft" clicks,
+ *  or two people, open the SAME draft (the create below is create-only). */
+export function liveDraftIdFor(pageId: string): string {
+  return `${pageId}~draft`;
+}
+
+/** The live content a draft started from. The digest decides (title and sections
+ *  are all a draft publishes, so a changed slug, SEO or tag on the live page is not
+ *  a conflict); the version is what the refusal names. */
+export interface LiveDraftBase { version: number; contentDigest: string }
+
+function liveDraftBaseOf(live: Page): LiveDraftBase {
+  // Through JSON first, so an `undefined` property and an absent one digest alike.
+  const content: unknown = JSON.parse(JSON.stringify([live.title, live.sections]));
+  return { version: live.version, contentDigest: createHash('sha256').update(canonicalJson(content)).digest('hex') };
+}
+
+function liveMoved(draft: Page, live: Page, baseVersion: number): OpenwopError {
+  return new OpenwopError(
+    'conflict',
+    'The live page changed after this draft was opened. Compare them, then keep the draft or discard it.',
+    409,
+    { reason: 'live_moved', pageId: draft.pageId, livePageId: live.pageId, baseVersion, liveVersion: live.version },
+  );
+}
+
+/** Refuse to put a draft over live content its author never saw. */
+export function assertLiveUnmoved(draft: Page, live: Page): void {
+  if (draft.draftBase && draft.draftBase.contentDigest !== liveDraftBaseOf(live).contentDigest) throw liveMoved(draft, live, draft.draftBase.version);
+}
+
+/**
+ * Keep a draft over live content that changed since it was opened: the draft's base
+ * becomes the live version the author was SHOWN (`liveVersion`; a later one is
+ * refused again). A new draft version, so a review of the old one cannot approve it.
+ */
+export async function keepLiveDraft(tenantId: string, orgId: string, draftId: string, actor: string, opts: { liveVersion: number }): Promise<Page | null> {
+  const draft = await getPage(tenantId, orgId, draftId);
+  if (!draft) return null;
+  if (!draft.draftOf) throw new OpenwopError('conflict', 'This page is not a draft of a live page.', 409, { pageId: draftId, reason: 'not_a_draft' });
+  if (draft.status !== 'draft') {
+    throw new OpenwopError('conflict', 'This draft is in review. Send it back first, then choose which version to keep.', 409, { pageId: draftId, reason: 'draft_in_review', status: draft.status });
+  }
+  const live = await getPage(tenantId, orgId, draft.draftOf);
+  if (!live || live.status !== 'published') {
+    throw new OpenwopError('conflict', 'The page these changes are for is no longer live. Publish or restore it first, or discard this draft.', 409, { reason: 'live_page_gone', pageId: draftId, livePageId: draft.draftOf });
+  }
+  if (live.version !== opts.liveVersion) throw liveMoved(draft, live, opts.liveVersion);
+  const next: Page = { ...draft, draftBase: liveDraftBaseOf(live), version: draft.version + 1, updatedBy: actor, updatedAt: nowIso() };
+  await casPage(draft, next);
+  recordCmsAction('update', next, actor, { draftOf: live.pageId, keptOverLiveVersion: live.version });
+  return next;
+}
+
+/**
+ * Open the draft of changes to a LIVE page: a copy of its title and sections as
+ * an ordinary draft page (`draftOf` names the live page), so every editor, the AI
+ * section tools, comments and preview links work on it unchanged while visitors
+ * keep seeing the live page. Returns the existing draft when there is one.
+ * Slug, SEO, navigation and tags stay on the live page and are edited there.
+ */
+export async function openLiveDraft(tenantId: string, orgId: string, pageId: string, actor: string): Promise<{ draft: Page; created: boolean }> {
+  const live = await getPage(tenantId, orgId, pageId);
+  if (!live) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId });
+  if (live.draftOf) throw new OpenwopError('conflict', 'This page is already a draft of a live page.', 409, { pageId, reason: 'is_draft', draftOf: live.draftOf });
+  if (live.status !== 'published') {
+    throw new OpenwopError('conflict', 'Only a live page has a separate draft. Edit this page directly.', 409, { pageId, status: live.status, reason: 'not_live' });
+  }
+  const draftId = liveDraftIdFor(pageId);
+  const prior = await pages.get(tenantId, draftId);
+  if (prior) {
+    if (prior.orgId !== orgId || prior.draftOf !== pageId) throw new OpenwopError('conflict', 'That id is already in use.', 409, { pageId: draftId });
+    return { draft: prior, created: false };
+  }
+  const existing = await listPages(tenantId, orgId);
+  if (existing.length >= MAX.perOrgPages) {
+    throw new OpenwopError('validation_error', `This org has the maximum ${MAX.perOrgPages} pages.`, 409, { max: MAX.perOrgPages });
+  }
+  const ts = nowIso();
+  const draft: Page = {
+    pageId: draftId,
+    tenantId,
+    orgId,
+    title: live.title,
+    // A slug of its own so it never collides with a live address; a draft is never
+    // served publicly, so the slug is only a label in the page list.
+    slug: uniqueSlug(slugify(`${live.slug}-draft`), new Set(existing.map((x) => x.slug)), 'page'),
+    status: 'draft',
+    sections: live.sections,
+    ...(live.kind !== undefined ? { kind: live.kind } : {}),
+    ...(live.collection !== undefined ? { collection: live.collection } : {}),
+    draftOf: pageId,
+    draftBase: liveDraftBaseOf(live),
+    version: 1,
+    createdBy: actor,
+    updatedBy: actor,
+    createdAt: ts,
+    updatedAt: ts,
+  };
+  try {
+    await pages.create(draft);
+  } catch (err) {
+    if (!(err instanceof OpenwopError && err.code === 'conflict')) throw err;
+    const raced = await pages.get(tenantId, draftId);
+    if (raced && raced.orgId === orgId && raced.draftOf === pageId) return { draft: raced, created: false };
+    throw err;
+  }
+  await syncPageUsage(draft);
+  recordCmsAction('create', draft, actor, { draftOf: pageId });
+  return { draft, created: true };
+}
+
+/**
+ * Publish a draft of changes: its title and sections become the live page's new
+ * version in one write (the rollback write — blockers, size cap, history, the
+ * lifecycle), the live page never leaves the site, and the draft is removed.
+ * `expectedVersion` pins the DRAFT (what the publisher or reviewer read).
+ * The CALLER decides whether a direct change may reach readers: the route refuses
+ * it under the approval gate; the approval handler calls it on approve.
+ * `draftKept` on the answer: the changes are live but the draft could not be removed.
+ * Publishing it later would write over newer changes to the live page, so say so.
+ */
+export async function publishLiveDraft(
+  tenantId: string,
+  orgId: string,
+  draftId: string,
+  actor: string,
+  opts?: { expectedVersion?: number },
+): Promise<(Page & { draftKept?: true }) | null> {
+  const draft = await getPage(tenantId, orgId, draftId);
+  if (!draft) return null;
+  if (!draft.draftOf) throw new OpenwopError('conflict', 'This page is not a draft of a live page.', 409, { pageId: draftId, reason: 'not_a_draft' });
+  if (opts?.expectedVersion !== undefined && draft.version !== opts.expectedVersion) {
+    throw new OpenwopError(
+      'conflict',
+      `The draft changed since it was read (version ${draft.version}, expected ${opts.expectedVersion}). Re-open it and try again.`,
+      409,
+      { reason: 'stale_review', pageId: draftId, currentVersion: draft.version, approvedVersion: opts.expectedVersion },
+    );
+  }
+  const live = await getPage(tenantId, orgId, draft.draftOf);
+  if (!live || live.status !== 'published') {
+    throw new OpenwopError(
+      'conflict',
+      'The page these changes are for is no longer live. Publish or restore it first, or discard this draft.',
+      409,
+      { reason: 'live_page_gone', pageId: draftId, livePageId: draft.draftOf, ...(live ? { status: live.status } : {}) },
+    );
+  }
+  assertLiveUnmoved(draft, live);
+  const next = await writeLiveContent(live, { title: draft.title, sections: draft.sections }, actor, {
+    closeReviewNote: 'Closed automatically — new changes from a draft were published to the live page.',
+    detail: { fromDraft: draftId, live: true },
+  });
+  // The changes are live; the draft has done its job. Removing it is best-effort
+  // and logged: a draft left behind is inert (it never publishes at its own slug).
+  try {
+    await removePublishedDraft(tenantId, orgId, draftId, next);
+  } catch (err) {
+    log.warn('cms_live_draft_cleanup_failed', { tenantId, pageId: draftId, error: err instanceof Error ? err.message : String(err) });
+    if (await getPage(tenantId, orgId, draftId).catch(() => draft)) return { ...next, draftKept: true };
+  }
+  return next;
+}
+
 /** ADR 0836 D8 — the `unpublish` event + lifecycle a restore of a live page owes.
  *  Exported for the one caller that suppresses it (`republishing`) and must still
  *  emit it when its republish then fails. */
@@ -3332,6 +3969,20 @@ const EVENT_FOR_ACTION: Record<string, string> = {
   unpublish: 'host.cms.page.unpublished',
   restore: 'host.cms.page.restored',
 };
+
+/** ADR 1366 D7 — who changed what, for the edits that announce nothing. Ids and field names,
+ *  never content. Best-effort, after the write. */
+export function auditCms(action: string, at: { tenantId: string; orgId: string }, resource: string, actor: string, extra: Record<string, unknown> = {}): void {
+  try {
+    void hostExtStorage()
+      .appendAudit({ timestamp: nowIso(), principalId: actor, action: `cms.${action}`, resource, outcome: 'success', payload: { tenantId: at.tenantId, orgId: at.orgId, actor, ...extra } })
+      .catch((err: unknown) => log.warn('cms audit append failed', { action, resource, error: err instanceof Error ? err.message : String(err) }));
+  } catch { /* storage unwired (unit tests) */ }
+}
+const AUDITED_FIELDS = ['title', 'slug', 'sections', 'tags', 'kind', 'authorId', 'category', 'docsNav', 'siteNav'] as const;
+function changedFields(before: Page, after: Page): string[] {
+  return AUDITED_FIELDS.filter((k) => JSON.stringify(before[k]) !== JSON.stringify(after[k]));
+}
 
 /**
  * Record a CMS action: an audit row (C5 — `payload.tenantId` is REQUIRED, the
@@ -3466,9 +4117,9 @@ export function publishBlockers(page: Pick<Page, 'sections'>): PublishBlocker[] 
  * refs is what its save measured, so it costs no read.
  */
 export async function assertResolvedPageFits(page: Page, pending?: SharedSection): Promise<void> {
-  if (!page.sections.some((s) => s.ref)) return;
-  const bytes = Buffer.byteLength(JSON.stringify((await resolveSharedRefs(page, pending)).sections));
-  if (bytes <= PAGE_SECTIONS_MAX_BYTES) return;
+  if (!page.sections.some((s) => s.ref || s.type === 'component')) return;
+  const bytes = resolvedPageOversize(page, (await resolveSharedRefs(page, pending)).sections);
+  if (bytes === null) return;
   throw new OpenwopError(
     'validation_error',
     pending
@@ -3480,6 +4131,14 @@ export async function assertResolvedPageFits(page: Page, pending?: SharedSection
       blockers: [{ rule: 'too_large', bytes, limit: PAGE_SECTIONS_MAX_BYTES }] satisfies PublishBlocker[],
     },
   );
+}
+
+/** The size of a page readers would get when it is over the limit, else null. The one rule
+ *  behind the publish refusal above and the pre-publish checks (ADR-1316). */
+export function resolvedPageOversize(page: { sections: readonly Section[] }, resolved: readonly Section[]): number | null {
+  if (!page.sections.some((s) => s.ref || s.type === 'component')) return null;
+  const bytes = Buffer.byteLength(JSON.stringify(resolved));
+  return bytes > PAGE_SECTIONS_MAX_BYTES ? bytes : null;
 }
 
 /** Throws the typed `422 validation_error` (`details.reason: 'publish_blocked'`). */
@@ -3530,6 +4189,22 @@ export async function transitionPage(
   const rule = TRANSITIONS[action];
   if (!rule.from.includes(p.status)) {
     throw new OpenwopError('validation_error', `Cannot ${action} a page in status \`${p.status}\`.`, 409, { status: p.status, action });
+  }
+  // ADR 1356 — a draft of a live page never goes live at its own slug: its
+  // changes are published INTO that page (`publishLiveDraft`).
+  if (rule.to === 'published' && p.draftOf) {
+    throw new OpenwopError('conflict', 'This is a draft of a live page. Publish its changes to that page instead.', 409, { pageId, reason: 'draft_of_live', draftOf: p.draftOf });
+  }
+  // ADR 1356 correction — a draft over newer live content is refused at SUBMIT, where
+  // its author can still choose, not only at the approval that would publish it.
+  if (action === 'submit' && p.draftOf) {
+    const live = await getPage(tenantId, orgId, p.draftOf);
+    if (live) assertLiveUnmoved(p, live);
+  }
+  if (rule.to === 'published' || action === 'submit') {
+    await assertNotInRelease(p);
+    const live = p.draftOf ? await getPage(tenantId, orgId, p.draftOf) : null;
+    if (live) await assertNotInRelease(live);
   }
   // ADR 0836 D9 — the server half of the pre-publish checklist. Every lane that
   // moves content TO READERS meets it here: the routes, the protocol lane,
@@ -3604,7 +4279,7 @@ export interface CmsLocaleGrant {
 
 const localeGrants = new DurableCollection<CmsLocaleGrant>('cms:localegrant', (g) => g.grantId);
 declareCollection('cms:localegrant', { // ADR 1169 P2
-  owner: 'cms', description: 'A translator grant naming the locales one member may edit in an org, and who last set it', tenantKey: 'id-prefix', pii: ['subject', 'updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the grant is cleared; deleted when the member is erased' },
+  owner: 'cms', description: 'A translator grant naming the locales one member may edit in an org, and who last set it', tenantKey: 'id-prefix', pii: ['subject', 'updatedBy'], erasure: 'eraser', eraser: 'eraseCmsSubject', retention: { kind: 'permanent', reason: 'kept until the grant is cleared; deleted when the member is erased' },
 });
 
 export async function listLocaleGrants(tenantId: string, orgId: string): Promise<CmsLocaleGrant[]> {
@@ -3717,7 +4392,7 @@ export interface SharedSection {
 
 const sharedSections = new DurableCollection<SharedSection>('cms:sharedsection', (s) => s.sharedSectionId);
 declareCollection('cms:sharedsection', { // ADR 1169 P2
-  owner: 'cms', description: 'A reusable CMS section of an org: name, type, data, localizations, version and the creating and last editing users', tenantKey: 'field', pii: ['createdBy', 'updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the shared section' },
+  owner: 'cms', description: 'A reusable CMS section of an org: name, type, data, localizations, version and the creating and last editing users', tenantKey: 'field', pii: ['createdBy', 'updatedBy'], erasure: 'eraser', eraser: 'eraseCmsSubject', retention: { kind: 'permanent', reason: 'kept until a user deletes the shared section' },
 });
 const MAX_SHARED_SECTIONS = 100;
 
@@ -3736,6 +4411,7 @@ export async function createSharedSection(
   input: { name: string; type: unknown; data: unknown; localizations?: unknown },
   createdBy: string,
   baseLocale = 'en',
+  mayDesign?: MayDesign,
 ): Promise<SharedSection> {
   const existing = await listSharedSections(tenantId, orgId);
   if (existing.length >= MAX_SHARED_SECTIONS) {
@@ -3770,7 +4446,10 @@ export async function createSharedSection(
   };
   const [stamped] = stampSourceDigests(undefined, [{ ...row, sectionId: row.sharedSectionId }]);
   if (stamped?.sourceDigest) row.sourceDigest = stamped.sourceDigest;
+  const asSection = { sectionId: row.sharedSectionId, type, data, ...(localizations ? { localizations } : {}) } as Section;
+  await keepDesign(tenantId, orgId, [], [asSection], mayDesign);
   await sharedSections.put(row);
+  auditCms('shared-section-created', row, row.sharedSectionId, createdBy);
   return row;
 }
 
@@ -3781,6 +4460,7 @@ export async function updateSharedSection(
   patch: { name?: string; data?: unknown; localizations?: unknown },
   updatedBy: string,
   baseLocale = 'en',
+  mayDesign?: MayDesign,
 ): Promise<SharedSection | null> {
   const cur = await getSharedSection(tenantId, orgId, sharedSectionId);
   if (!cur) return null;
@@ -3801,6 +4481,7 @@ export async function updateSharedSection(
     if (loc && Object.keys(loc).length > 0) next.localizations = loc;
     else delete next.localizations;
   }
+  await keepDesign(tenantId, orgId, [{ ...cur, sectionId: cur.sharedSectionId } as unknown as Section], [{ ...next, sectionId: cur.sharedSectionId } as unknown as Section], mayDesign);
   // ADR 0861 D6 — the stamp against the stored row (a base edit leaves an unchanged
   // overlay's stamp in place, which is what makes it read `outdated`).
   const [stamped] = stampSourceDigests(
@@ -3820,6 +4501,8 @@ export async function updateSharedSection(
     }
   }
   await sharedSections.put(next);
+  await bumpSiteContent(tenantId, orgId, 'shared-section'); // ADR 1370 — no page row is written
+  auditCms('shared-section-edited', next, sharedSectionId, updatedBy, { version: next.version });
   // ADR 1122 P1 — the section reaches every published page that uses it, and none of
   // them is written. Resync each, off the write path: the page list is read after this
   // returns, and not at all while grants are off.
@@ -3894,14 +4577,60 @@ export async function publishedPageRefs(tenantId: string): Promise<Array<{ orgId
   return (await pages.listForTenant(tenantId)).filter((p) => p.tenantId === tenantId && p.status === 'published').map((p) => ({ orgId: p.orgId, pageId: p.pageId }));
 }
 
-export async function listPagesUsingSharedSection(tenantId: string, orgId: string, sharedSectionId: string): Promise<Array<{ pageId: string; title: string; slug: string; status: PageStatus; scheduledPublishAt?: string }>> {
+/** ADR 1367 D4 — the pages that show records of a type, with the fields their settings
+ *  name. Drafts, languages, test variants and shared sections all count: each may be, or
+ *  become, what a visitor sees. */
+export async function pagesShowingType(tenantId: string, typeName: string): Promise<EntityFieldUse[]> {
+  const fieldsOf = (sections: ReadonlyArray<{ type: string; data: unknown }>): string[] | null => {
+    const found = sections.filter((s) => (s.type === 'entityList' || s.type === 'entityDetail') && (s.data as { typeName?: unknown } | null)?.typeName === typeName);
+    if (found.length === 0) return null;
+    return found.flatMap(({ data }) => {
+      const d = data as Record<string, unknown>;
+      const filters = Array.isArray(d.filters) ? d.filters.map((f: { key?: unknown }) => f?.key) : [];
+      return [d.titleField, d.bodyField, d.sortKey, d.filterKey, d.imageField, d.linkField, ...(Array.isArray(d.metaFields) ? d.metaFields : []), ...filters]
+        .filter((k): k is string => typeof k === 'string' && k !== '');
+    });
+  };
+  const out: EntityFieldUse[] = [];
+  for (const p of (await pages.listForTenant(tenantId)).filter((x) => x.tenantId === tenantId)) {
+    const fields = fieldsOf([...p.sections, ...(await deliverableSectionsForPage(await resolveSharedRefs(p)))]);
+    if (fields) out.push({ orgId: p.orgId, id: p.pageId, title: p.title, fields: [...new Set(fields)] });
+  }
+  return out;
+}
+
+/**
+ * ADR 1366 D5 — the pages, and their drafts, that a release in review, approved, timed or
+ * launching will put live, with that release. Shared sections and SEO are read when a page is
+ * served and move no page version, so the release's own content hash cannot see them change:
+ * the live-edit rules ask here instead.
+ */
+export async function pagesHeldByRelease(tenantId: string, orgId: string): Promise<Map<string, string>> {
+  const held = new Map<string, string>();
+  for (const r of await committedReleases(tenantId, orgId)) {
+    for (const i of r.items) { held.set(i.pageId, r.name); held.set(liveDraftIdFor(i.pageId), r.name); }
+  }
+  return held;
+}
+
+export interface SharedSectionUse { pageId: string; title: string; slug: string; status: PageStatus; scheduledPublishAt?: string; heldBy?: string }
+export async function listPagesUsingSharedSection(tenantId: string, orgId: string, sharedSectionId: string): Promise<SharedSectionUse[]> {
   const all = await listPages(tenantId, orgId);
-  const out: Array<{ pageId: string; title: string; slug: string; status: PageStatus; scheduledPublishAt?: string }> = [];
+  const out: SharedSectionUse[] = [];
+  // What a release will launch counts as well as what the page or its draft says now: a draft
+  // edited after the approval still launches the approved words.
+  const launching = new Map<string, string>();
+  for (const r of await committedReleases(tenantId, orgId)) {
+    for (const f of await frozenOf(r)) {
+      if (f.kind !== 'unpublish' && f.content.sections.some((s) => s.ref?.sharedSectionId === sharedSectionId)) launching.set(f.pageId, r.name);
+    }
+  }
   for (const p of all) {
     // §C9 F1 — the DELIVERABLE sections, not merely the live ones.
     const sections = await deliverableSectionsForPage(p);
-    if (sections.some((s) => s.ref?.sharedSectionId === sharedSectionId)) {
-      out.push({ pageId: p.pageId, title: p.title, slug: p.slug, status: p.status, ...(p.scheduledPublishAt ? { scheduledPublishAt: p.scheduledPublishAt } : {}) });
+    const heldBy = launching.get(p.pageId);
+    if (heldBy !== undefined || sections.some((s) => s.ref?.sharedSectionId === sharedSectionId)) {
+      out.push({ pageId: p.pageId, title: p.title, slug: p.slug, status: p.status, ...(p.scheduledPublishAt ? { scheduledPublishAt: p.scheduledPublishAt } : {}), ...(heldBy !== undefined ? { heldBy } : {}) });
     }
   }
   return out;
@@ -3913,16 +4642,17 @@ export async function listPagesUsingSharedSection(tenantId: string, orgId: strin
  * (`host:members:manage`), whatever the approval-gate setting. Page PATCH and
  * delete already held this for non-draft pages (ADR 0748); SEO and shared-section
  * content did not, and neither did a SCHEDULED draft — whose SEO row and shared
- * content change without moving the page `version` the schedule is pinned to.
+ * content change without moving the page `version` the schedule is pinned to. `heldBy`: a
+ * release in review, approved or timed launches this page (ADR 1366 D5).
  */
-export function isLiveTierPage(p: { status: PageStatus; scheduledPublishAt?: string }): boolean {
-  return p.status !== 'draft' || Boolean(p.scheduledPublishAt);
+export function isLiveTierPage(p: { status: PageStatus; scheduledPublishAt?: string; heldBy?: string | undefined }): boolean {
+  return p.status !== 'draft' || Boolean(p.scheduledPublishAt) || p.heldBy !== undefined;
 }
 
 /** Delete a shared section — 409 while any page still references it (the
  *  reference would dangle; delivery drops dangling refs but the editor must
  *  clean up deliberately). */
-export async function deleteSharedSection(tenantId: string, orgId: string, sharedSectionId: string): Promise<boolean> {
+export async function deleteSharedSection(tenantId: string, orgId: string, sharedSectionId: string, actor = 'system:cms'): Promise<boolean> {
   const cur = await getSharedSection(tenantId, orgId, sharedSectionId);
   if (!cur) return false;
   const used = await listPagesUsingSharedSection(tenantId, orgId, sharedSectionId);
@@ -3930,6 +4660,7 @@ export async function deleteSharedSection(tenantId: string, orgId: string, share
     throw new OpenwopError('conflict', `Shared section is referenced by ${used.length} page(s) — detach or remove those sections first.`, 409, { pages: used.map((p) => p.pageId) });
   }
   await sharedSections.delete(sharedSectionId);
+  auditCms('shared-section-deleted', cur, sharedSectionId, actor);
   return true;
 }
 
@@ -3967,7 +4698,7 @@ export async function pageTranslationStatus(
 }
 
 export async function resolveSharedRefs(page: Page, pending?: SharedSection): Promise<Page> {
-  if (!page.sections.some((s) => s.ref)) return page;
+  if (!page.sections.some((s) => s.ref)) return withComponents(page);
   const resolved: Section[] = [];
   for (const s of page.sections) {
     if (!s.ref) { resolved.push(s); continue; }
@@ -3983,7 +4714,17 @@ export async function resolveSharedRefs(page: Page, pending?: SharedSection): Pr
       ...(shared.localizations ? { localizations: shared.localizations } : {}),
     });
   }
-  return { ...page, sections: resolved };
+  return withComponents({ ...page, sections: resolved });
+}
+
+/** ADR 1365 D2 — each component section carries the design it names, so every place that
+ *  draws a page has it. A version never changes once published. */
+async function withComponents(page: Page): Promise<Page> {
+  if (!page.sections.some((s) => s.type === 'component')) return page;
+  return { ...page, sections: await Promise.all(page.sections.map(async (s) => {
+    const design = s.type === 'component' ? await componentDesignOf(page.tenantId, page.orgId, s.data) : null;
+    return design ? { ...s, data: { ...s.data, design } } : s;
+  })) };
 }
 
 // ── Scheduled publishing (ADR 0204 C2) ──────────────────────────────────────
@@ -4001,6 +4742,10 @@ export async function setScheduledPublish(tenantId: string, orgId: string, pageI
   if (Number.isNaN(at)) throw new OpenwopError('validation_error', 'Invalid `at` — expected an ISO-8601 timestamp.', 400, { at: atIso });
   if (at <= Date.now()) throw new OpenwopError('validation_error', '`at` must be in the future.', 400, { at: atIso });
   // ADR 0836 D3 — pin the schedule to the content the scheduler is looking at.
+  if (p.draftOf) {
+    throw new OpenwopError('conflict', 'This is a draft of a live page and cannot be scheduled on its own. Publish its changes to that page instead.', 409, { pageId, reason: 'draft_of_live' });
+  }
+  await assertNotInRelease(p);
   const next: Page = { ...p, scheduledPublishAt: new Date(at).toISOString(), scheduledPublishVersion: p.version, updatedBy: actor, updatedAt: nowIso() };
   await casPage(p, next);
   // ADR 0408 — the sweep reads MARKERS, never the page store (see the sweep).
@@ -4115,14 +4860,14 @@ export async function listScheduledDueUnpublishPages(nowIso_: string): Promise<P
 /** Resolve a slug to a PUBLISHED page, following at most one redirect hop. Drafts
  *  / in-review / archived pages are invisible by slug. */
 export async function getPublishedBySlug(tenantId: string, orgId: string, slug: string): Promise<{ page: Page; redirectedFrom?: string } | null> {
-  const all = await listPages(tenantId, orgId);
+  const all = await pagesForVisitors(orgId, await listPages(tenantId, orgId));
   const direct = all.find((p) => p.slug === slug && p.status === 'published');
   // ADR 0204 C4 — the ONE delivery chokepoint resolves shared-section refs
   // (every published read routes through here: cms by-slug, publishing public
   // page, /v1/content, the workflow surface's getPage).
   // ADR 0355 (correction 2026-12-15) — review-only [src_N] markers never reach a reader.
   if (direct) return { page: stripSourceMarkersDeep(await resolveSharedRefs(direct)) };
-  const redirect = (await redirects.list()).find((r) => r.tenantId === tenantId && r.orgId === orgId && r.fromSlug === slug);
+  const redirect = (await orgRedirects(tenantId, orgId)).filter(isSlugRedirect).find((r) => r.fromSlug === slug);
   if (redirect) {
     const target = all.find((p) => p.slug === redirect.toSlug && p.status === 'published');
     if (target) return { page: stripSourceMarkersDeep(await resolveSharedRefs(target)), redirectedFrom: slug };
@@ -4260,6 +5005,9 @@ export async function setLocalePublishState(
   // pending scheduled publish follows this version rather than dying at fire time.
   if (next.scheduledPublishAt) next.scheduledPublishVersion = next.version;
   await casPage(p, next);
+  // ADR 1370 — the lifecycle seam deliberately stays silent for a language flip (it
+  // would evict the page from the docs KB), so the page cache is told here.
+  if (next.status === 'published') await bumpSiteContent(tenantId, orgId, 'locale');
   recordCmsAction('locale-publish-state', next, actor, { locale, state });
   return next;
 }
@@ -4371,6 +5119,9 @@ export async function eraseCmsSubject(tenantId: string, subjectKey: string): Pro
     if (hit(p.authorId)) next = { ...(next ?? p), authorId: ERASED_SUBJECT };
     if (hit(p.createdBy)) next = { ...(next ?? p), createdBy: ERASED_SUBJECT };
     if (hit(p.updatedBy)) next = { ...(next ?? p), updatedBy: ERASED_SUBJECT };
+    const marks = eraseAcceptedBy(p.sections, hit, ERASED_SUBJECT); // ADR 1368 D4
+    if (marks) next = { ...(next ?? p), sections: marks };
+    if (p.importedFrom && hit(p.importedFrom.confirmedBy)) next = { ...(next ?? p), importedFrom: { ...p.importedFrom, confirmedBy: ERASED_SUBJECT } };
     return next;
   };
   for (const listed of await pages.listForTenant(tenantId)) {
@@ -4380,7 +5131,7 @@ export async function eraseCmsSubject(tenantId: string, subjectKey: string): Pro
       const next = p ? redact(p) : null;
       if (!p || !next) break;
       try {
-        await casPage(p, next);
+        await casPage(p, next, { throughLock: true }); // the lock is kept: `redact` spreads the row
         touched += 1;
         break;
       } catch (err) {
@@ -4390,8 +5141,9 @@ export async function eraseCmsSubject(tenantId: string, subjectKey: string): Pro
     }
   }
   for (const v of await tenantVersions(tenantId)) {
-    if (!hit(v.publishedBy)) continue;
-    await versions.put({ ...v, publishedBy: ERASED_SUBJECT });
+    const marks = eraseAcceptedBy(v.snapshot.sections, hit, ERASED_SUBJECT); // ADR 1368 D4 — a kept version holds the marks too
+    if (!marks && !hit(v.publishedBy)) continue;
+    await versions.put({ ...v, ...(marks ? { snapshot: { ...v.snapshot, sections: marks } } : {}), ...(hit(v.publishedBy) ? { publishedBy: ERASED_SUBJECT } : {}) });
     touched += 1;
   }
   for (const g of await localeGrants.list()) {
@@ -4414,6 +5166,10 @@ export async function eraseCmsSubject(tenantId: string, subjectKey: string): Pro
   // ADR 0592 §8 (CMSLWF-9) — page-experiment creator attribution (cms-owned
   // sibling store; call-time import keeps the module edge cycle-safe).
   touched += await erasePageExperimentSubject(tenantId, forms, ERASED_SUBJECT);
+  touched += await eraseReleaseSubject(tenantId, hit, ERASED_SUBJECT); // ADR 1366
+  touched += await deleteProposalsWhere(tenantId, (p) => hit(p.userId)); // ADR 1368 D3
+  touched += await eraseComponentSubject(tenantId, hit, ERASED_SUBJECT); // ADR 1365
+  touched += await eraseRedirectSubject(tenantId, forms, ERASED_SUBJECT); // ADR-1315 — who added a path redirect
   log.info('cms_subject_erased', { tenantId, rows: touched });
   return { rowsTouched: touched };
 }
@@ -4426,16 +5182,22 @@ export async function eraseCmsSubject(tenantId: string, subjectKey: string): Pro
  *  - `cmsPagesAttributed`: pages the person is byline author of, created or last
  *    updated: id, title, slug, status, kind and times, plus which of the three
  *    roles are theirs; the other roles' ids become `other-participant`;
+ *    `acceptedSuggestions` says the page, or the version, holds a suggestion they accepted;
  *  - `cmsVersionsPublished`: page versions the person published (id, page,
  *    version, time), without the snapshot;
  *  - `cmsSharedSections`: shared sections they created or last updated (id,
  *    name, type, times), without the section data;
+ *  - `cmsComponents`: components they created, last changed or published a version of
+ *    (ADR 1365), without the design;
+ *  - `cmsSuggestedChanges`: changes the assistant suggested to them (ADR 1368): the page,
+ *    the summary and times, without the page text;
  *  - `cmsLocaleGrants`: their own translator grants (org, locales); a grant
  *    someone else set has `updatedBy` masked. Grants the person SET for someone
  *    else are left out: that row describes the other member.
  *  - `cmsLanguageSettings`: the per-org content-language settings the person
  *    last changed (org, locales, time, `updatedBy`) — ADR 1227 P2: the eraser
  *    re-attributes this `updatedBy`, so the export shows it first.
+ *  - `cmsRedirects`: the path redirects they added (ADR-1315).
  * Left out: page sections and localizations, and page-experiment attribution.
  * Read only.
  */
@@ -4447,17 +5209,19 @@ export async function exportCmsSubject(tenantId: string, subjectKey: string): Pr
   const pageRows: unknown[] = [];
   for (const p of await pages.listForTenant(tenantId)) {
     if (p.tenantId !== tenantId) continue;
-    if (!hit(p.authorId) && !hit(p.createdBy) && !hit(p.updatedBy)) continue;
+    if (!hit(p.authorId) && !hit(p.createdBy) && !hit(p.updatedBy) && !hit(p.importedFrom?.confirmedBy) && !acceptedAnyOf(p.sections, hit)) continue;
     pageRows.push({
       pageId: p.pageId, orgId: p.orgId, title: p.title, slug: p.slug, status: p.status, kind: p.kind ?? 'page',
       createdAt: p.createdAt, updatedAt: p.updatedAt,
       ...(p.authorId !== undefined ? { authorId: mask(p.authorId) } : {}),
       createdBy: mask(p.createdBy), updatedBy: mask(p.updatedBy),
+      ...(acceptedAnyOf(p.sections, hit) ? { acceptedSuggestions: true } : {}),
+      ...(p.importedFrom ? { importedFrom: { ...p.importedFrom, confirmedBy: mask(p.importedFrom.confirmedBy) } } : {}),
     });
   }
   const versionRows = (await tenantVersions(tenantId))
-    .filter((v) => v.tenantId === tenantId && hit(v.publishedBy))
-    .map((v) => ({ versionId: v.versionId, pageId: v.pageId, orgId: v.orgId, version: v.version, publishedBy: v.publishedBy, publishedAt: v.publishedAt }));
+    .filter((v) => v.tenantId === tenantId && (hit(v.publishedBy) || acceptedAnyOf(v.snapshot.sections, hit)))
+    .map((v) => ({ versionId: v.versionId, pageId: v.pageId, orgId: v.orgId, version: v.version, publishedBy: mask(v.publishedBy), ...(acceptedAnyOf(v.snapshot.sections, hit) ? { acceptedSuggestions: true } : {}), publishedAt: v.publishedAt }));
   const sectionRows = (await sharedSections.list())
     .filter((s) => s.tenantId === tenantId && (hit(s.createdBy) || hit(s.updatedBy)))
     .map((s) => ({ sharedSectionId: s.sharedSectionId, orgId: s.orgId, name: s.name, type: s.type, createdBy: mask(s.createdBy), updatedBy: mask(s.updatedBy), createdAt: s.createdAt, updatedAt: s.updatedAt }));
@@ -4466,11 +5230,23 @@ export async function exportCmsSubject(tenantId: string, subjectKey: string): Pr
     .map((g) => ({ orgId: g.orgId, subject: g.subject, locales: g.locales, updatedBy: mask(g.updatedBy), updatedAt: g.updatedAt }));
   const languageRows = (await contentLanguageSettingsUpdatedBy(tenantId, forms))
     .map((l) => ({ orgId: l.orgId, baseLocale: l.baseLocale, supportedLocales: l.supportedLocales, autoTranslateOnPublish: l.autoTranslateOnPublish, updatedBy: l.updatedBy, updatedAt: l.updatedAt }));
+  const componentRows = await componentsOfSubject(tenantId, hit, mask);
+  const proposalRows = await proposalsOfSubject(tenantId, hit);
+  const releaseRows = (await releasesOfSubject(tenantId, hit)).map((r) => ({
+    releaseId: r.releaseId, orgId: r.orgId, name: r.name, state: r.state, createdAt: r.createdAt, updatedAt: r.updatedAt,
+    createdBy: mask(r.createdBy), updatedBy: mask(r.updatedBy),
+    ...(r.submittedBy ? { submittedBy: mask(r.submittedBy) } : {}), ...(r.publishedBy ? { publishedBy: mask(r.publishedBy) } : {}),
+  }));
+  const redirectRows = await listRedirectsForSubjectExport(tenantId, forms);
   return {
+    ...(redirectRows.length ? { cmsRedirects: redirectRows } : {}),
     ...(pageRows.length ? { cmsPagesAttributed: pageRows } : {}),
     ...(versionRows.length ? { cmsVersionsPublished: versionRows } : {}),
     ...(sectionRows.length ? { cmsSharedSections: sectionRows } : {}),
+    ...(componentRows.length ? { cmsComponents: componentRows } : {}),
+    ...(proposalRows.length ? { cmsSuggestedChanges: proposalRows } : {}),
     ...(grantRows.length ? { cmsLocaleGrants: grantRows } : {}),
     ...(languageRows.length ? { cmsLanguageSettings: languageRows } : {}),
+    ...(releaseRows.length ? { cmsReleases: releaseRows } : {}),
   };
 }

@@ -112,6 +112,9 @@ export interface DataHealthReport {
   /** ADR 1242 D2 — the last install alert pass, read from its stored state.
    *  Absent from a backend older than ADR 1242 P1b. */
   alerts?: AlertsReport;
+  /** ADR 1217 D6 — false when the operator set OPENWOP_DATA_HEALTH_BANNER=off.
+   *  Absent from an older backend, which reads as allowed. */
+  banner?: boolean;
 }
 
 export interface AlertsReport {
@@ -186,4 +189,71 @@ export async function setConversionsPaused(paused: boolean): Promise<{ paused: b
       body: JSON.stringify({ paused }),
     })),
   );
+}
+
+/* ── ADR 1221 D6 / P5 — the Data retention page ─────────────────────────────── */
+
+export type RetentionClassKind = 'operational' | 'event' | 'scratch';
+
+export interface RetentionNamespaceRow {
+  namespace: string;
+  class: RetentionClassKind;
+  windowMs: number;
+  /** Null when the report could not count this store's expired rows. */
+  expired: number | null;
+  heldKept: number;
+  total: number;
+  confirmed: boolean;
+  newSinceConfirmed: boolean;
+  /** A system cover's reason (first seen empty, …), or null. */
+  auto: string | null;
+  keep: boolean;
+}
+
+export interface RetentionClassConfirmation {
+  class: RetentionClassKind;
+  covered: Array<{ ns: string; windowMs: number }>;
+  confirmedBy: string;
+  confirmedAt: string;
+  reportAt: string;
+  wouldDelete: number;
+}
+
+export interface RetentionView {
+  paused: boolean;
+  report: { generatedAt: string; holdsUnreadable: boolean } | null;
+  firstReportAt: string | null;
+  minReportDays: number;
+  wouldDelete: Partial<Record<RetentionClassKind, number>>;
+  confirmations: Partial<Record<RetentionClassKind, RetentionClassConfirmation | null>>;
+  namespaces: RetentionNamespaceRow[];
+}
+
+const postJson = async <T>(path: string, body: unknown): Promise<T> => readOrThrow<T>(
+  await fetch(`${base}${path}`, fetchOpts({
+    method: 'POST',
+    headers: authedHeaders({ 'content-type': 'application/json' }),
+    body: JSON.stringify(body),
+  })),
+);
+
+export async function getRetention(): Promise<RetentionView> {
+  return readOrThrow<RetentionView>(await fetch(`${base}/retention`, fetchOpts({ headers: authedHeaders() })));
+}
+
+/** D2 — confirm a class: the body names the count the operator read, and a changed report is a 409. */
+export async function confirmRetentionClass(kind: RetentionClassKind, wouldDelete: number): Promise<RetentionClassConfirmation> {
+  return postJson(`/retention/classes/${encodeURIComponent(kind)}/confirm`, { wouldDelete });
+}
+
+export async function revokeRetentionClass(kind: RetentionClassKind): Promise<{ class: RetentionClassKind; revoked: boolean }> {
+  return postJson(`/retention/classes/${encodeURIComponent(kind)}/revoke`, {});
+}
+
+export async function setRetentionKeep(namespace: string, keep: boolean): Promise<{ namespace: string; keep: boolean }> {
+  return postJson(`/retention/namespaces/${encodeURIComponent(namespace)}/keep`, { keep });
+}
+
+export async function setRetentionPaused(paused: boolean): Promise<{ paused: boolean }> {
+  return postJson('/retention/pause', { paused });
 }

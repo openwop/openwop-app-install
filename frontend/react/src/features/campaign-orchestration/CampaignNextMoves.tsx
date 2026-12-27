@@ -16,8 +16,9 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
+import { planLimitOf, type Refusal } from '../../client/planLimit.js';
 import { Button } from '../../ui/Button.js';
-import { Notice } from '../../ui/Notice.js';
+import { RefusalNotice } from '../../ui/Refusal.js';
 import { FlaskIcon } from '../../ui/icons/index.js';
 import { FollowUpError, startFollowUp, type MarketingCampaign } from './campaignStudioClient.js';
 import type { ExperimentSuggestion, ExperimentTarget, ResultsSection } from './resultsClient.js';
@@ -70,7 +71,9 @@ export function ExperimentSuggestionCard({ campaign, section }: { campaign: Mark
   );
 }
 
-function followUpRefusal(t: TFn, e: unknown): string {
+function followUpRefusal(t: TFn, e: unknown): Refusal {
+  const limit = planLimitOf(e);
+  if (limit) return limit;
   if (e instanceof FollowUpError) {
     if (e.status === 403) return t('followUpNoWrite');
     if (e.reason === 'brief_missing') return t('followUpBriefMissing');
@@ -83,7 +86,7 @@ export function FollowUpCard({ campaign }: { campaign: MarketingCampaign }): JSX
   const { t } = useTranslation('campaign-orchestration');
   const navigate = useNavigate();
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Refusal | null>(null);
   const start = async (): Promise<void> => {
     setBusy(true); setError(null);
     try {
@@ -99,7 +102,7 @@ export function FollowUpCard({ campaign }: { campaign: MarketingCampaign }): JSX
       <h2 id="campaign-follow-up-title" className="u-mt-0 u-mb-1 u-fs-16">{t('followUpTitle')}</h2>
       <p className="u-m-0 u-mb-2 muted">{t('followUpBody')}</p>
       <Button variant="secondary" size="sm" loading={busy} onClick={() => void start()}>{t('followUpStart')}</Button>
-      {error ? <div className="u-mt-2"><Notice variant="error" announce={error}>{error}</Notice></div> : null}
+      {error ? <div className="u-mt-2"><RefusalNotice refusal={error} /></div> : null}
     </section>
   );
 }

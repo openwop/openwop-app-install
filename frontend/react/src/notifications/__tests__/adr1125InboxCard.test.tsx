@@ -21,6 +21,7 @@ import type { useNotificationStore as RealStore } from '../notificationStore.js'
 import type { Notification } from '../types.js';
 import { messages as en } from '../i18n/en.js';
 import { askerOf, groupCards, reasonOf } from '../inboxCards.js';
+import { neighbourOf } from '../inboxFocus.js';
 
 type StoreState = ReturnType<typeof RealStore.getState>;
 const store = vi.hoisted(() => ({
@@ -165,5 +166,23 @@ describe('ADR 1125 D3/D5 — the metadata readers take host shapes only', () => 
   it('collapses on type, title and asker together', () => {
     const g = groupCards([news('a'), news('b', { metadata: { asker: 'Other' } }), news('c', { type: 'workflow.failed' }), news('d')]);
     expect(g.map((x) => [x.key, x.rest.map((r) => r.notificationId)])).toEqual([['a', ['d']], ['b', []], ['c', []]]);
+  });
+});
+
+// WCAG 2.4.3 — when an Inbox card leaves the list (Archive, or Approve, which archives it), focus goes
+// to the card that shifts into its slot, else the one before; never to <body>. `neighbourOf` picks it
+// for both handlers in NotificationsPage.
+describe('neighbourOf — the card that takes focus when one leaves the Inbox', () => {
+  const list = [{ notificationId: 'a' }, { notificationId: 'b' }, { notificationId: 'c' }];
+  it('is the next card, which shifts into the slot', () => {
+    expect(neighbourOf(list, 'a')?.notificationId).toBe('b');
+    expect(neighbourOf(list, 'b')?.notificationId).toBe('c');
+  });
+  it('is the card before when the last one leaves', () => {
+    expect(neighbourOf(list, 'c')?.notificationId).toBe('b');
+  });
+  it('is none for the only card, or a card not in the list', () => {
+    expect(neighbourOf([{ notificationId: 'a' }], 'a')).toBeUndefined();
+    expect(neighbourOf(list, 'zz')).toBeUndefined();
   });
 });

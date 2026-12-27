@@ -5,7 +5,7 @@ import type { Request } from 'express';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { OpenwopError } from '../../types.js';
 import { createDocument, getDocument, getVersion, addVersion, listDocuments } from '../documents/documentsService.js';
-import { getAsset, viewAsset } from '../media/mediaService.js';
+import { readAssetAs, viewAsset } from '../media/mediaService.js';
 import { audienceFilm } from '../../../../../contracts/films.js';
 import { filmTimingHash, validateFilmPerformance, type FilmPerformance } from '../../../../../contracts/filmPerformance.js';
 import { filmPlaybackHash, validFilmAppearance, type FilmAppearance } from '../../../../../contracts/filmPlayback.js';
@@ -85,7 +85,7 @@ export function registerFilmPlaybackRoutes({ app }: Pick<RouteDeps, 'app'>, base
     const assetUrls: Record<string, string> = {}; let missingMedia = 0;
     const ids = new Set(p.film.scenes.flatMap(scene => scene.elements.filter(e => e.kind === 'image').map(e => e.assetId!)));
     for (const id of ids) {
-      const asset = await getAsset(s.tenantId, s.orgId, id);
+      const asset = await readAssetAs(s.tenantId, s.orgId, id, s.userId); // ADR 1211 D5.1
       if (asset && ['image/jpeg', 'image/png', 'image/webp'].includes(asset.contentType)) assetUrls[id] = viewAsset(asset).serveUrl;
       else missingMedia++;
     }

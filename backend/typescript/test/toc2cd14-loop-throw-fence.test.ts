@@ -32,7 +32,7 @@ beforeAll(async () => {
   await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
   // TRUSTED on purpose: its success is unfenced, so only the throw provenance can fence it.
   registerFeatureAgentTool({
-    contentTrust: 'trusted', effect: 'read',
+    contentTrust: 'trusted', contentOrigin: 'workspace', effect: 'read',
     def: { name: THROWS, description: 'throws', inputSchema: { type: 'object' } },
     run: async () => { throw new Error(HOSTILE); },
   });

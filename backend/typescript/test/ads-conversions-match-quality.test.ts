@@ -37,6 +37,8 @@ import {
   relayConversion, listConversions, upsertPixel, hashEmail, hashPhone, buildFbc, __resetPixels,
 } from '../src/features/campaign-connectors/pixelService.js';
 import { deliverQueuedConversions } from '../src/features/campaign-connectors/conversionDelivery.js';
+import { recordConsent } from '../src/features/consent/consentService.js';
+import { mintPublicSubjectToken } from '../src/features/consent/publicSubjectToken.js';
 
 interface Hit { path: string; auth?: string; dev?: string; body: Record<string, unknown> }
 const T = 'mq-t';
@@ -188,7 +190,9 @@ describe('ADR 0907 D5/D6 — delivery', () => {
   it('a Google pixel with no action for the event is not a target: the row completes on Meta and its IP + UA are dropped', async () => {
     // google is enabled (beforeEach) and mapped for `purchase` only — not for `lead`.
     await upsertPixel(T, ORG, { platform: 'meta', pixelId: 'PX-M' });
-    await upsertPixel(T, ORG, { platform: 'google', pixelId: 'AW-1', googleCustomerId: '1234567890', conversionActions: { purchase: ACTION } });
+    await upsertPixel(T, ORG, { platform: 'google', pixelId: 'AW-1001', googleCustomerId: '1234567890', conversionActions: { purchase: ACTION } });
+    // ADR 1289 D7 — a row is sent only on the visitor's own `advertising` yes.
+    for (const vk of ['vk-l', 'vk-b']) await recordConsent({ tenantId: T, subjectKey: vk, categories: { advertising: true }, source: 'public:test' });
     await relayConversion(T, ORG, { eventId: 'lead-1', eventName: 'lead', email: 'l@x.test', gclid: 'G9', ip: '203.0.113.9', userAgent: 'UA/1', visitor: 'vk-l' });
     await relayConversion(T, ORG, { eventId: 'buy-1', eventName: 'purchase', email: 'b@x.test', gclid: 'G8', ip: '203.0.113.8', userAgent: 'UA/2', visitor: 'vk-b' });
     expect((await deliverQueuedConversions(adapter(), T, ORG)).sent).toBe(2);
@@ -201,16 +205,17 @@ describe('ADR 0907 D5/D6 — delivery', () => {
   });
 
   it('a row that is not fully delivered keeps its IP + UA for the retry', async () => {
-    await upsertPixel(T, ORG, { platform: 'google', pixelId: 'AW-1', googleCustomerId: '1234567890', conversionActions: { purchase: ACTION } });
+    await upsertPixel(T, ORG, { platform: 'google', pixelId: 'AW-1001', googleCustomerId: '1234567890', conversionActions: { purchase: ACTION } });
     googleReply = { partialFailureError: { message: 'nope' } };
+    await recordConsent({ tenantId: T, subjectKey: 'vk-b2', categories: { advertising: true }, source: 'public:test' });
     await relayConversion(T, ORG, { eventId: 'buy-2', eventName: 'purchase', gclid: 'G7', ip: '203.0.113.7', userAgent: 'UA/3', visitor: 'vk-b2' });
     expect((await deliverQueuedConversions(adapter(), T, ORG)).sent).toBe(0);
     expect((await listConversions(T, ORG))[0]).toMatchObject({ status: 'queued', ip: '203.0.113.7', userAgent: 'UA/3' });
   });
 
   it('pixel config validates the Google customer and the action map', async () => {
-    await expect(upsertPixel(T, ORG, { platform: 'google', pixelId: 'AW-1', googleCustomerId: '12' })).rejects.toThrow(/10-digit/);
-    await expect(upsertPixel(T, ORG, { platform: 'google', pixelId: 'AW-1', conversionActions: { purchase: 'purchase' } })).rejects.toThrow(/conversionActions/);
+    await expect(upsertPixel(T, ORG, { platform: 'google', pixelId: 'AW-1001', googleCustomerId: '12' })).rejects.toThrow(/10-digit/);
+    await expect(upsertPixel(T, ORG, { platform: 'google', pixelId: 'AW-1001', conversionActions: { purchase: 'purchase' } })).rejects.toThrow(/conversionActions/);
   });
 });
 
@@ -231,9 +236,11 @@ describe('ADR 0907 D6 — the public intake and the workspace read', () => {
     expect(login.status).toBe(201);
     const tenantId = (login.body.user as { tenantId: string }).tenantId;
     const orgId = (await c.call('POST', '/host/openwop-app/orgs', { name: 'Acme' })).body.orgId as string;
-    // The consent toggle is off in this app, so a vk-carrying visitor is consented (the D1 test's premise).
+    // ADR 1289 D7 — the visitor's consent token, whose subject said yes to advertising.
+    const { token, subjectKey } = mintPublicSubjectToken(tenantId);
+    await recordConsent({ tenantId, subjectKey, categories: { advertising: true }, source: `public:${orgId}` });
     const r = await c.call('POST', `/host/openwop-app/public/${orgId}/conversions`,
-      { vk: 'vk-mq', eventId: 'pub-1', eventName: 'purchase', phone: '+1 555 123 4567', gclid: 'GC1', ip: '6.6.6.6' },
+      { ct: token, eventId: 'pub-1', eventName: 'purchase', phone: '+1 555 123 4567', gclid: 'GC1', ip: '6.6.6.6' },
       { 'user-agent': 'TestUA/9' });
     expect(r.body).toMatchObject({ recorded: true });
     const stored = (await listConversions(tenantId, orgId)).find((x) => x.eventId === 'pub-1')!;

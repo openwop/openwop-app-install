@@ -416,10 +416,14 @@ is unchanged".
   the bell is a 40px icon button.
 - Collapsed: a navigation rail, a 56x32 pill indicator around the icon. The
   admin icon strip widens from 44px to 56px for it.
+  > **CORRECTED 2026-12-22 (ADR 1350):** the rail now shows its labels, is 80px
+  > wide (the admin strip too), draws 24px icons, and is the layout at
+  > 600–839px; the phone layout is under 600px, not 860px.
 - Admin rail: the same item and heading treatment, a quiet title, 40px circular
   collapse button; on a phone the disclosure row is a 56px tonal card.
 - Phone: the bottom bar is a Material 3 navigation bar (`--app-surface-container`,
-  `--app-elev-2`, the active icon in a `--app-container-2` pill, label under it);
+  `--app-elev-2`, the active icon in a `--app-container-2` pill, label under it;
+  ADR 1350 D4 moved the pill to `--app-container`, the drawer's role);
   the drawer is modal with rounded end corners and `--app-scrim`.
 - The chat header is a 64px top app bar (`--app-top-bar-height`). The admin back
   link (`.page-header__back`) is a text button. The chrome banner
@@ -429,3 +433,188 @@ is unchanged".
 
 Test: `styles/__tests__/material3Nav.test.ts` (scope, load order, reduced motion,
 `nav-rail-*` coverage, tokens only).
+
+## Token fixes from CasaVoga's Material 3 grade (2026-12-22)
+
+CasaVoga's Material 3 forms grade listed three host tokens it inherits.
+
+- **MOTION-1, implemented.** In the app scope `--ease-standard` is now
+  `var(--app-ease)`, Material 3's standard curve, so all of its users in the
+  app move with it. It is set in the `body:has(.app-shell, .app-gate)` block of
+  `primitives/material3.css`, not with the aliases in `global.css`, whose set
+  `appShellTokens.test.ts` pins to the `--x: var(--app-x)` pairs. The public
+  site keeps the brand curve on `:root`, for the same reason D1 keeps the stock
+  look there.
+- **LAYOUT-1, implemented.** `--hit-target` is 48px, Material 3's minimum touch
+  target, everywhere (it was 44px). It is an accessibility floor, not part of the
+  look, so it is not scoped to the app. All 11 uses are coarse-pointer
+  `min-height`s, one `min-width` (the admin rail toggle) or absolutely placed
+  `::after` hit areas, so none can widen a 375px page.
+- **FORM-7, fixed, with one deliberate deviation.** Section 1's disabled rule
+  (`primitives/material3.css`) gives a disabled field `--surface-low`, a `--rule`
+  outline and `--ink-3` text, and R5 gives the notched label `--ink-3`. Its
+  `opacity: 1` never applied, though: the stock fade in `global.css`
+  (`select:disabled`, `input:disabled`, `textarea:disabled`, specificity (0,1,1))
+  outranked the app rule, whose scopes sit in `:where()` and leave only
+  `:disabled`, (0,1,0). So disabled fields in the app faded to 0.6 on top of
+  the quiet colours. (The first draft of this note said the item was "already
+  met"; CasaVoga's session caught the specificity.) An opacity-only reset at
+  (0,1,1), loaded after `global.css`, now wins. The colours stay at (0,1,0), so a
+  feature's own class rule still beats them. `appShellTokens.test.ts` computes
+  both specificities from the stylesheets. **Deviation:** Material 3 draws
+  disabled content at 38% of on-surface. We keep `--ink-3`, the AA muted text
+  colour (4.5:1 or more on paper in both themes): disabled fields here still
+  show values people read, and 38% is hard to read in the dark theme.
+
+## Chat on phones (2026-12-22)
+
+From CasaVoga's Material 3 grade (CHAT-1, CHAT-5, CHAT-6, CHAT-8), all in
+`global.css`'s chat rules and `chat/ChatInput.tsx`, tokens only:
+
+- On a touch screen (`pointer: coarse`) the composer's in-field icon buttons
+  (attach, mic, `/`, `@`) keep their 40px circle and answer to a 48px target, a
+  transparent `::after` 4px past each edge; the field's gap grows to 8px there,
+  so the targets meet and do not overlap. The voice clip's Remove and the file
+  chip's remove reach 48px too. Send and Stop were already 48px.
+- Welcome cards are outlined cards: `--app-outline-variant`, `--app-card-radius`,
+  a hover and press state layer over the card fill, disabled at 0.38.
+- Reaction chips are 32px (M3 chip height).
+- The pending voice clip row uses a named class on the surface-container role
+  instead of px utility classes.
+
+CHAT-7 and CHAT-9 waited on an owner decision; see the next section.
+
+Test: `styles/__tests__/appShellTokens.test.ts` ("composer touch targets"). The
+touch targets' transparent `::after` areas take `--app-shape-full` (they were
+`inherit`), which the shape-scale case from the token fixes above requires.
+
+### Owner decisions (2026-12-22): chat layout and chat motion
+
+**CHAT-7, chat layout by width.** On the Material 3 window classes (ADR 1350):
+under 840px (compact and medium) the chat opens full screen; at 840px and up
+(expanded, large) it opens as a side pane beside the page.
+
+- `chat/lib/chatPaneLayout.ts` holds the rule once: `CHAT_PANE_MIN_WIDTH` (840),
+  `CHAT_FULL_SCREEN_QUERY` (`(max-width: 839px)`), `chatLayoutForWidth()` and
+  `useChatFullScreen()`. The breakpoint gate (`check-breakpoints.mjs`) adds 840
+  and 1200 as the Material 3 window classes, the same edit as ADR 1350 D6.
+- The pocket (`ChatPocket`, `.chat-pocket`): under 840 it fills the window from
+  the top to the bottom reserve, so the navigation bar and a tutorial offer stay
+  reachable; from 840 it is a `--chat-pane-w` (400px) pane at the inline end, full
+  height, and the shell gives up that width (`padding-inline-end` on `.app-shell`
+  while the pane is open), so the page sits beside it, not under it. It replaces
+  the 420px floating card and the 639px bottom sheet.
+- The chat page's own panes (the left rail and the Workbench in `ChatSidebar`
+  and `TabChatDeck`) overlay the chat full width under 840 (they did under 720)
+  and sit beside it from 1200 (amended 2026-12-23, below).
+- **Amendment (2026-12-23): the chat column keeps a usable width.** A live
+  check at 840px found the thread about 250px wide on the chat page: the 248px
+  navigation drawer, the 320px conversations rail (`--leftrail-w`, open by
+  default) and the page left it the rest of 840. Material 3's expanded class is
+  list-detail, and the detail pane must stay usable (about 360px). So from 840
+  to 1199 (expanded) the rail and the Workbench **overlay** the thread as a
+  raised drawer (`.leftrail-aside--overlay`, `.workbench-aside--overlay`,
+  `--app-elev-3`) instead of docking, the deck's rail starts closed (the chat
+  header's rail toggle opens it), picking a conversation closes an overlaid
+  rail, and at most one of the two is open (`useMobilePaneArbitration`). At 840
+  with the drawer expanded the thread keeps 592px. At 1200 and up (large) both
+  dock as before; under 840 nothing changes. `chatPaneLayout.ts` holds the rule:
+  `CHAT_DOCKED_PANES_MIN_WIDTH` (1200), `CHAT_OVERLAY_PANES_QUERY`
+  (`(max-width: 1199px)`), `CHAT_MIN_COLUMN_WIDTH` (360), `chatPanesForWidth()`
+  and `useChatPanesOverlay()`. The pocket (`--chat-pane-w`) is unchanged.
+- Focus: opening moves focus into the composer and Esc or Close returns it to
+  the launcher, in both layouts. The switch is CSS on the same element, so focus
+  inside the chat stays put when the window crosses 840. Full screen covers the
+  page, so the page's `<main>` is `inert` while it is open (an `inert` set by
+  another owner is left alone); a window shrinking under 840 with focus on the
+  page moves focus into the chat. The dialog stays non-modal because the
+  navigation bar stays usable.
+
+**CHAT-9, chat motion.** Things appearing in the chat (the pocket, the channel
+empty state's glyph and title) use Material 3 emphasized motion:
+`--app-dur-emphasized` (400ms, medium4) on `--app-ease-emphasized-decelerate`
+(`cubic-bezier(0.05, 0.7, 0.1, 1)`). The mic's recording and live pulse slows to
+`--app-dur-pulse` (2s) on the standard curve `--app-ease`; Material 3 has no token
+for a loop, so 2s is the owner's value. The three tokens are new in
+`tokens.json` and `foundations/tokens.css` beside MOTION-1's `--app-ease` and
+`--app-dur-*`, which they reuse rather than repeat. Under `prefers-reduced-motion:
+reduce` and under the in-app setting (`:root[data-reduce-motion="reduce"]`) each
+of these animations is `none`.
+
+Tests: `chat/__tests__/chatPaneLayout.test.tsx` (839 vs 840 in the script rule
+and in the stylesheet, the gate, focus in both layouts and across the switch;
+known positive: the old stylesheet is not full screen at 839) and
+`styles/__tests__/chatMotion.test.ts` (token values, each animation's duration
+and easing from tokens, both reduced-motion paths; known positive: the old
+`1.2s ease-in-out` pulse and the old reduce block fail the same checks).
+`e2e/viewport.spec.ts` now expects the full-width pocket under 840 and the 400px
+pane from 840, and adds 839 and 840 to its widths.
+
+## Small gaps from CasaVoga's Material 3 grade (2026-12-23)
+
+The host items CasaVoga's grade still marked open after the navigation (ADR
+1350), chat and role-name (ADR 1352) waves. NAV-5, NAV-6, NAV-8, CHAT-5 and
+CHAT-6 were already done by those PRs.
+
+- **STATE-2, disabled at 38%.** A new token, `--app-disabled-opacity` (0.38,
+  ADR 1352 second batch), is read by every faded control in the app: the stock
+  `button:disabled` and `button.is-disabled` (0.5), disabled ghost buttons
+  (0.5), icon buttons (0.5), the accent buttons (0.55), the composer's `/` and
+  `@` buttons (0.6), the tab deck's pop-out (0.4), the notification day toggles
+  and urgent row (0.4) and the notebook level buttons (0.5). The new rules are
+  in `material3-controls.css` §8, app-scoped, at each stock rule's own
+  specificity and loaded after it, so a feature's more specific rule still
+  wins. Menu items, welcome cards, checkboxes and switches read the token in
+  place of their literal 0.38. Left alone: fields (FORM-7 keeps them at full
+  opacity with quiet colours), a sign-in provider that is waiting (busy, not
+  disabled), the `u-dim-disabled` utility and the read-only team skill chip.
+  The public site keeps the stock fades. A brand that wants a lighter fade sets
+  the token once. Visible change: disabled buttons in the app are fainter (0.5 →
+  0.38). That is what Material 3 asks for.
+- **OVL-6, snackbar targets.** The snackbar's action and close draw at 36px in
+  the 48px row and answer to a 48px target: a transparent `::after` that reaches
+  out by half the shortfall to `--hit-target` on each side, and by nothing where
+  the control is already that size. Under 600px both draw at `--hit-target`
+  (was 44px). The stock offset that lifts the toast stack above the phone bar
+  is `--app-mobile-nav-block-size` + `--space-1` (was a literal 68px; same value).
+- **OVL-7, dialog anatomy.** `<Modal>` takes three optional props: `headline`
+  (an `<h2>` at headline-small), `supportingText` (body-medium, and the dialog's
+  description when `describedBy` is not given) and `actions` (an end-aligned
+  row with 24px above it). Each renders only when passed; the accessible name
+  stays `label`. No existing caller changes.
+- **PROJ-6, tab scrolling by window class.** The tab row scrolls instead of
+  wrapping under 840px (compact and medium), not under 760px. From 600px the
+  rail takes 80px, so the content is no wider than the old phone range.
+- **MOTION-3, old motion tokens.** In the app scope `--ease-enter` follows
+  `--app-ease-emphasized-decelerate`, `--dur-enter` follows
+  `--app-dur-emphasized` (380 → 400ms) and `--dur-ui` follows `--app-dur-short`
+  (150ms either way), set beside MOTION-1's `--ease-standard` alias. Every rule
+  that reads them moves without a rename. `--ease-stamp` (the completion press),
+  `--ease-reveal` and `--dur-micro` have no Material 3 counterpart and stay. The
+  public site keeps its values on `:root`.
+- **CHAT-8, the rest.** The composer's four 11px `u-fs-11` uses (attach and
+  recorder errors, the voice menu's hints) take `.chatinput-meta`, M3
+  label-small, which also follows the font-scale pref. Same size at the stock
+  scale.
+- **NAV-7.** See the ADR 1350 D4 correction (one indicator role everywhere).
+
+Not done, and why:
+
+- **ICON-1, a 24px default icon.** The 131 `ui/icons` components default to
+  16px (85) or 14px (42), and about 1,650 call sites pass a size (14 and 13
+  most often). Raising
+  the default would enlarge every unsized icon in every adopter, inside dense
+  rows, chips and text, where Material 3 itself uses 18 or 20. The places
+  Material 3 fixes at 24 (navigation) are 24 since ADR 1350. A per-component
+  pass (icon buttons, list leading icons, top app bar) is the safe route.
+- **LAYOUT-4, the 6px and 10px half steps.** `--space-1-5` and `--space-2-5`
+  have about 500 uses. Changing their values would move every adopter's
+  spacing; removing them is a migration of its own. Material 3 component specs
+  use 2dp steps inside components, so the half steps do not break the 4dp
+  layout grid. Left as is.
+
+Tests: `appShellTokens.test.ts`, "Material 3 small gaps (ADR 1267)" (OVL-6,
+PROJ-6, STATE-2, MOTION-3, CHAT-8; witnessed red by moving the tab query back to
+759px and by dropping a selector from the disabled list), the ADR 1350 nav case
+(NAV-7) and `ui/__tests__/ui.test.tsx` (OVL-7: the three slots in order, the
+description, an explicit `describedBy` winning, and none of them by default).

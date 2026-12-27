@@ -20,6 +20,7 @@
  *   - G7 a cover thumbnail from the post's OG image, when the author set one.
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { trackPageview } from './visitorSignal.js';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import { brand } from '../../brand/brand.js';
@@ -30,6 +31,7 @@ import { assetUrl } from '../cms/cmsClient.js';
 import { fetchBlog, blogFeedUrl, type BlogPost } from './blogClient.js';
 import { applyFeedAlternate } from './siteSeo.js';
 import type { BlogRoute } from './blogRoute.js';
+import { HEAT_PAGE, usePublicHeat } from './usePublicHeat.js';
 
 /** Posts revealed per batch (G3). Small enough that the first screen stays
  *  light, large enough that most archives never need a second click. */
@@ -157,6 +159,8 @@ export function BlogPage({ orgId, route }: { orgId: string; route: BlogRoute }):
   // the user is typing in another field (other inputs keep their meaning —
   // the shortcut yields rather than hijacks).
   const searchRef = useRef<HTMLInputElement | null>(null);
+  // BEH-01 (ADR 1288) — the blog's clicks, once the list has loaded.
+  usePublicHeat(orgId, done && !error ? HEAT_PAGE.blog : null);
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (!(e.key === 'k' || e.key === 'K') || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
@@ -197,6 +201,8 @@ export function BlogPage({ orgId, route }: { orgId: string; route: BlogRoute }):
     // document AND refetch (excerpts/reading estimates localize server-side).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [orgId, key, attempt, t]);
+  // ADR 1276 D4 (ANL-03) — one pageview per blog listing opened (each filter is its own address).
+  useEffect(() => trackPageview(orgId), [orgId, key]);
 
   const q = query.trim().toLowerCase();
   const matches = useMemo(

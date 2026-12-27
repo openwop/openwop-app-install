@@ -71,7 +71,7 @@ const rows = new DurableCollection<SyncBinding>(
   (r) => r.tenantId,
 );
 declareCollection('app-builder:sync-binding', { // ADR 1169 P2
-  owner: 'app-builder', description: 'The GitHub repo binding of one app-builder canvas: owner, repo, branch, target, webhook id, the sealed webhook secret, and the member who bound it', tenantKey: 'indexed', pii: ['boundBy', 'owner'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until unbound; deleted with the canvas' }, references: [{ field: 'canvasId', target: 'canvas', onDelete: 'cascade' }],
+  owner: 'app-builder', description: 'The GitHub repo binding of one app-builder canvas: owner, repo, branch, target, webhook id, the sealed webhook secret, and the member who bound it', tenantKey: 'indexed', pii: ['boundBy', 'owner'], erasure: 'eraser', eraser: 'eraseSyncBindingSubject', retention: { kind: 'permanent', reason: 'kept until unbound; deleted with the canvas' }, references: [{ field: 'canvasId', target: 'canvas', onDelete: 'cascade' }],
 });
 // Census wave G — the member who bound the canvas; eraseSyncBindingSubject matches every key form.
 declarePiiFields('app-builder:sync-binding', ['boundBy'], { maskGloballyByFieldName: false });

@@ -2,6 +2,7 @@
  * ADR 1133 (issue #5970) — a run a private project is working on is read only by
  * people who may read that project, at every door that serves it:
  *  - `GET /runs/:id`, its event poll, and `GET /runs` lists;
+ *  - the review of a step the run waits on: the inbox list, the single read, the decide;
  *  - the artifact library's `run-event:*` lane: the GET, its revision, and the list.
  *
  * Driven over HTTP in a shared workspace. The run is bound to the project the way
@@ -15,10 +16,11 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { getSetCookies } from './headerCookies.js';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import { persistRunArtifact } from '../src/host/runArtifactStore.js';
+import { builtinAgentTool } from '../src/host/agentToolProvider.js';
 import { invalidatePrivateProjects, privateProjectProbe, registerPrivateProjectProbe, runProjectReader } from '../src/host/runProjectAccess.js';
 
 let server: http.Server;
@@ -108,7 +110,7 @@ async function workspace() {
     return out!;
   };
   const scheduled = { schedule: { ownerScope: `project:${project.id}` } };
-  return { owner, ws, project, member: member.c, outsider: outsider.c, run, at, wire, deliver, scheduled };
+  return { owner, ws, project, member: member.c, outsider: outsider.c, memberId: member.userId, outsiderId: outsider.userId, run, at, wire, deliver, scheduled };
 }
 
 const listedRuns = async (c: Client): Promise<Set<string>> => {
@@ -167,11 +169,41 @@ describe('ADR 1133 — a private project\'s runs are read by its people', () => 
     expect(refused.body.error).toBe(unknown.body.error);
   });
 
+  it('the failure-diagnosis tool answers a non-member as for a run that does not exist', async () => {
+    const w = await workspace();
+    const now = new Date().toISOString();
+    const runId = `diag-1133-${n++}`;
+    await storage.insertRun({ runId, tenantId: w.ws, workflowId: 'wf-1133', status: 'failed', error: { code: 'provider_error', message: 'Down.' }, inputs: {}, metadata: w.scheduled, configurable: {}, createdAt: now, updatedAt: now });
+    const read = async (actingUserId: string, id: string) => (await builtinAgentTool('openwop:runs.diagnose')!.run({ runId: id }, { tenantId: w.ws, actingUserId })).content;
+    expect(await read(w.memberId, runId)).toContain('provider_error');
+    expect(await read(w.outsiderId, runId)).toBe(await read(w.outsiderId, 'no-such-run'));
+  });
+
   it('a card run on the project\'s board is bound the same way', async () => {
     const w = await workspace();
     const bound = await w.run({ kanban: { boardId: w.project.boardId } });
     expect((await w.member.get(`/runs/${w.at(bound)}`)).status).toBe(200);
     expect((await w.outsider.get(`/runs/${w.at(bound)}`)).status).toBe(404);
+  });
+
+  it('the review of a step the run waits on: a member sees it, a non-member gets the absent 404 and no list entry', async () => {
+    const w = await workspace();
+    const waiting = async (binding?: Record<string, unknown>): Promise<string> => {
+      const id = await w.run(binding);
+      await vi.waitFor(async () => { expect((await storage.getRun(id))?.status).toBe('completed'); }, { timeout: 5000, interval: 20 });
+      await storage.updateRun(id, { status: 'waiting-approval' });
+      await storage.insertInterrupt({ interruptId: `int-1133-${id}`, runId: id, nodeId: 'approve', kind: 'approval', token: `tok-1133-${id}`, data: { prompt: 'Approve the cut' }, createdAt: new Date().toISOString() });
+      return `interrupt:int-1133-${id}`;
+    };
+    const bound = await waiting(w.scheduled);
+    const plain = await waiting();
+    const R = '/host/openwop-app/reviews';
+    const inbox = async (c: Client): Promise<string[]> => (await c.get<{ items: { reviewId: string }[] }>(R)).body.items.map((x) => x.reviewId);
+    expect((await inbox(w.member)).sort()).toEqual([bound, plain].sort());
+    expect((await w.member.get(`${R}/${enc(bound)}`)).status).toBe(200);
+    expect(await inbox(w.outsider), 'a run with no project is unchanged').toEqual([plain]);
+    expect((await w.outsider.get(`${R}/${enc(bound)}`)).status).toBe(404);
+    expect((await w.outsider.post(`${R}/${enc(bound)}/actions/approve`, {})).status).toBe(404);
   });
 
   it('a fork of a private-project run is refused to a non-member: the binding is derived, never stamped', async () => {

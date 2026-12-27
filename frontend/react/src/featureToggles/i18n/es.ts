@@ -115,4 +115,8 @@ export const messages = {
   historyChange: "{{from}} → {{to}}",
   historyBy: "por {{who}}",
   staleReloaded: "Otra persona cambió «{{label}}» desde que lo abriste. Ahora muestra su versión: vuelve a aplicar tu cambio si aún hace falta.",
+
+  // FeatureGate — a locked part of a page
+  lockedLine: "No incluido en tu plan: {{names}}.",
+  lockedLineAskAdmin: "Consulta a una persona administradora del espacio de trabajo.",
 } as const;

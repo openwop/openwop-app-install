@@ -13,6 +13,8 @@
  * module owns only the identity comparison, so two kinds cannot drift on it.
  */
 import { canonicalDecider } from './delegatedSubject.js';
+import { isAnyOfThem, type DeciderIdentity } from './approvalIdentity.js';
+import { OpenwopError } from '../types.js';
 import { createLogger } from '../observability/logger.js';
 
 const log = createLogger('host.approvalSelfCheck');
@@ -20,7 +22,8 @@ const log = createLogger('host.approvalSelfCheck');
 export interface SelfApprovalQuestion {
   tenantId: string;
   approvalId: string;
-  decidedBy: string;
+  /** ADR 1355 — who is deciding. Required: a lane cannot pass a bare id. */
+  decider: DeciderIdentity;
   /** Everyone who submitted (and, for CMS, caused an actorless submit). */
   submitters: readonly string[];
   /** Is there an approver who is neither `decider` nor any of `exclude`? */
@@ -29,18 +32,36 @@ export interface SelfApprovalQuestion {
   logTag: string;
 }
 
-export async function selfApprovalBlockedCore(q: SelfApprovalQuestion): Promise<boolean> {
+/** `own_second_row`: the only other approver is a second membership of the decider's
+ *  own, left from before they signed in for good. Still refused (ADR 1355). */
+export type SelfApprovalVerdict = 'allowed' | 'other_approver' | 'own_second_row';
+
+export async function selfApprovalVerdict(q: SelfApprovalQuestion): Promise<SelfApprovalVerdict> {
   if (q.submitters.length === 0) {
     log.warn(`${q.logTag}_unbound_submitter`, { tenantId: q.tenantId, approvalId: q.approvalId });
-    return false;
+    return 'allowed';
   }
-  const decider = await canonicalDecider(q.tenantId, q.decidedBy);
-  const subs = await Promise.all(q.submitters.map((s) => canonicalDecider(q.tenantId, s)));
-  const isSubmitter = decider === null || subs.some((s) => s === null || s === decider);
-  if (!isSubmitter) return false;
+  // REFUSE direction: every id the decider is known by.
+  if (!(await isAnyOfThem(q.tenantId, q.decider, q.submitters))) return 'allowed';
   // "Someone else can approve" means someone who is neither the decider nor ANY
   // submitter (code grade CMSA2CD-3): two approvers who both submitted must not each be
   // refused for the other. Unresolvable submitters are excluded in their raw form.
-  const others = q.submitters.map((s, i) => subs[i] ?? s);
-  return q.otherApproverExists(decider ?? q.decidedBy, others);
+  // Leaving someone out here EXEMPTS the decider, so it is a grant: only the ids on
+  // their own request (ADR 1355 D2), never the wide set.
+  const submitters = await Promise.all(q.submitters.map(async (s) => (await canonicalDecider(q.tenantId, s)) ?? s));
+  const self = (await canonicalDecider(q.tenantId, q.decider.ref)) ?? q.decider.ref;
+  const exclude = [...new Set([...submitters, ...q.decider.grantIds])];
+  if (!(await q.otherApproverExists(self, exclude))) return 'allowed';
+  return (await q.otherApproverExists(self, [...new Set([...exclude, ...q.decider.refuseIds])])) ? 'other_approver' : 'own_second_row';
+}
+
+export async function selfApprovalBlockedCore(q: SelfApprovalQuestion): Promise<boolean> {
+  return (await selfApprovalVerdict(q)) !== 'allowed';
+}
+
+/** The refusal for a verdict that is not `allowed`. `message` is the kind's own. */
+export function selfApprovalRefusal(verdict: Exclude<SelfApprovalVerdict, 'allowed'>, message: string, details: Record<string, unknown> = {}): OpenwopError {
+  return verdict === 'own_second_row'
+    ? new OpenwopError('forbidden', 'The only other approver here is a second membership of your own. Sign out and sign in again to join the two, then approve.', 403, { ...details, reason: 'separation-of-duties', cause: 'own_second_membership' })
+    : new OpenwopError('forbidden', message, 403, { ...details, reason: 'separation-of-duties' });
 }

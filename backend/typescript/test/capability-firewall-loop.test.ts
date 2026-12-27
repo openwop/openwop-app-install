@@ -32,8 +32,11 @@ function scripted(seq: string[]) {
   return async (_r: AiToolCallRequest): Promise<AiToolCallResult> =>
     i < seq.length ? { content: '', toolCalls: [{ id: String(i), name: seq[i++]!, input: {} }] } : { content: 'done', toolCalls: [] };
 }
+// ADR 1009 P2b — the firewall is this file's subject, so the untrusted-write hold
+// (which also stops this READ → EGRESS turn: a knowledge-base search is outside
+// content) is off here. The last case shows the two stacking.
 function opts(extra: Partial<ChatToolLoopOpts>): ChatToolLoopOpts {
-  return { provider: 'p', model: 'm', credentialRef: 'byok:k', systemPrompt: 's', messages: [{ role: 'user', content: 'hi' }], tools: TOOLS, agentId: 'a', persona: 'P', maxRounds: 5, ...extra };
+  return { provider: 'p', model: 'm', credentialRef: 'byok:k', systemPrompt: 's', messages: [{ role: 'user', content: 'hi' }], tools: TOOLS, agentId: 'a', persona: 'P', maxRounds: 5, untrustedHold: { mode: 'off' }, ...extra };
 }
 
 describe('capability firewall in runChatToolLoop (ADR 0135 P2)', () => {
@@ -101,5 +104,13 @@ describe('capability firewall in runChatToolLoop (ADR 0135 P2)', () => {
     expect(executed).toEqual([READ]);                // read ran
     expect(executed).not.toContain(MYSTERY);         // unclassified treated as risky egress → deferred
     expect(res.pendingApprovals?.map((p) => p.toolName)).toEqual([MYSTERY]);
+  });
+  it('ADR 1009 P2b: a firewall-approved egress after an imported document is still refused when no one can be asked', async () => {
+    executed.length = 0;
+    const firewall = buildFirewallHook({ rules: [recommendedExfilRule()], approvedTools: new Set([EGRESS]) });
+    const res = await runChatToolLoop(opts({ firewall, untrustedHold: { mode: 'refuse' } }), { callAIWithTools: scripted([READ, EGRESS]), executeTool });
+    expect(executed).toEqual([READ]);
+    const ret = res.events.find((e) => e.type === 'agent.toolReturned' && e.toolName === EGRESS) as { error?: { code?: string } } | undefined;
+    expect(ret?.error?.code).toBe('untrusted_content_no_approver');
   });
 });

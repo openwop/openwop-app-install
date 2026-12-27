@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| **Status** | implemented (all 5 phases, 2026-07-17) |
+| **Status** | implemented (all 5 phases, 2026-07-17) · **Addition 2026-12-22: accepted, phases open** (more channels and campaign handoff) |
 | **Date** | 2026-07-17 |
 | **Feature** | extends **`creative-briefs`** (ADR 0353) — toggle id **stable** (`creative-briefs`), no new toggle |
 | **Closes** | MYNDHYVE-GAP-ANALYSIS §Ads "Static ad-layout renderer w/ platform safe-zones (M)" (the one real Ads Studio piece only partially ported — line 51 / §260) |
@@ -201,3 +201,72 @@ changed. Full composition qualification is required before release.
 ## RFC verdict
 
 **Host-ext, no new RFC.** Deterministic in-tenant rendering that persists a Media asset (ADR 0007/0352 surfaces) and attaches through the **already-Accepted** ads-dispatch seam (RFC 0045/0046/0047/0079/0095, ADR 0167/0223). No new run-event, capability flag, envelope kind, or endpoint contract touches the OpenWOP wire — the render node returns a Media artifact through the existing projection, and dispatch is unchanged. Host-extension routes stay under `/v1/host/openwop-app/*`.
+
+---
+
+## Addition: missing channel sizes, and the picture reaches the ad (CRV-05) — 2026-12-22
+
+Status: Accepted (2026-12-22, user direction: build all planned work). Requirement: CRV-05 (R1).
+
+### State on `origin/main` `f3d6e28813`
+
+- 14 templates render deterministic PNGs with safe zones and brand locks
+  (`backend/typescript/src/features/creative-briefs/render/templates.ts:276`). Platforms are Meta, TikTok,
+  LinkedIn and Google Display. There is no 4:5 feed layout, LinkedIn square, Pinterest pin, X landscape,
+  Snapchat or YouTube frame.
+- **Defect found: §6 above is not true end to end.** The pack node `publish-ad-variants` accepts a
+  `mediaAssetId` (`packs/feature.campaign-channels.nodes/index.mjs:1274`), but the chain that runs it,
+  `campaign-studio.channel.ad-variants` (`examples/workflow-chain-packs/campaign-channels/pack.json`), has no
+  such parameter and binds none. When the chain is run with an ad account, the ad goes
+  out **without a picture**. (Corrected 2026-12-22 from the build: "Use in campaign" only copies the asset id to the
+  clipboard, and a campaign start passes no `adAccountId`, so it makes an ad-copy document, not an ad.) The node also does not tell the adapter that the media is AI-made.
+
+### D-A — Six more layouts, sizes from the one table
+
+New rows in `AD_LAYOUT_TEMPLATES`: Meta feed 4:5, LinkedIn 1:1, Pinterest 2:3, X 16:9, Snapchat 9:16 and
+YouTube 16:9. Each names its `channelSpecId`, and its pixel size must pass `sizeSatisfies`
+(`host/contentRules/channelSpecs.ts:148`). A size missing from `channelSpecs.json` is added there with its
+source, never in the template. The platform union grows by `pinterest`, `x`, `snapchat` and `youtube`.
+Snapchat uses its own safe zones. A template says whether the app can send to that network. For those it
+cannot, the action reads "Download", never "Publish".
+
+Existing templates and `RENDERER_VERSION` do not change, so no stored render moves.
+
+### D-B — The chosen picture reaches the ad
+
+- `MarketingCampaign.adMedia?: Partial<Record<'meta' | 'tiktok', { mediaAssetId; chosenBy; chosenAt }>>`
+  (as built in PR #7300: only the platforms that can carry a picture, and no render id). "Use in campaign" sets it for the render's platform. It must be one of the
+  campaign's `assetIds` and in the campaign's org.
+- The chain gains a `mediaAssetId` parameter bound to the publish node. The campaign start fills it from
+  `adMedia[platform]`. The approval card shows the picture beside the copy, so the person approves both.
+- The node resolves the asset through the media surface and passes `mediaAssetId`, `mediaKind` and
+  `aiGeneratedMedia` **from provenance**, never from an input. The adapter's gate decides as today.
+- No picture chosen: the card says "No picture. This ad will be text only" and the person can stop. A chosen
+  asset that was deleted fails with `ad_media_missing`. It never falls back to text.
+- The adapter puts a picture only in Meta and TikTok ads. Google and LinkedIn ignored one silently. Until they
+  support it, the card says so before approval, and a picture chosen for one of them is refused for that platform only.
+- Left open by PR #7300: the `marketing` chain pack also publishes ads and still sends no picture. It gets the same
+  parameter and card in its own PR after #7300.
+- When the campaign has an approved variant set, the member's `ref` wins, and ADS-02 sends one ad per member.
+
+### Matrix and RFC changes
+
+Package `creative-briefs`, plus one field in `campaign-orchestration`. No toggle, store, agent or envelope.
+`feature.creative-briefs.nodes` (template enum, parity-pinned), `feature.campaign-channels.nodes` and the chain
+pack are bumped. Choosing needs `workspace:write` on the org. A replay reads the recorded render; a fork's ad
+dispatch is refused by the adapter as now. `chosenBy` joins the campaign's existing eraser. **Host extension,
+no RFC.** Real spend keeps the approval, the created-paused rule and the caps.
+
+### Phases (one PR each)
+
+| P | Scope | Acceptance | Tests to extend | Sabotage |
+|---|---|---|---|---|
+| 6 | D-B (first: it fixes R1 behaviour) | A dry run of a campaign ad holds the approved picture; an ungrounded AI product picture is refused; a deleted one fails by name | `ads-adapter-meta.test.ts`, `campaign-generation-qa.test.ts`, `chain-config-conformance.test.ts`, FE `r2RenderLane` | Remove the chain binding: the dry-run case has no picture |
+| 7 | D-A | All templates render, satisfy their spec, have no text in a safe zone; old hashes are unchanged | `creative-briefs-render.test.ts`, `creative-briefs-render-pack.test.ts`, `adr0946-channel-specs.test.ts` | Make the 4:5 height 1300: the spec case reddens |
+
+### Overlaps and defaults
+
+- **copy-ads** ADS-02 extends the same chain and node. Phase 6 lands first, and ADS-02 loops over what it adds.
+- Phase 6 lands before P2 of ADR 1312 or after it; both edit different lines.
+- Alternative refused: attach the newest render automatically. A person must see the picture that will run.
+- Default: one picture per platform. Several pictures are a variant set.

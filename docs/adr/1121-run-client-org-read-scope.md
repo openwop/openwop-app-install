@@ -73,6 +73,26 @@ no lookup.
   and an index for it is a migration. The page filter is correct, and its only
   cost is short pages.
 
+## Doors found later (2026-12-22)
+
+Seven reads and actions take a run id outside the run routes and checked the workspace
+only. Each now asks the same decision (`runClientReader` for a request, `runUserReader`
+for a person), so ADR 1133's private projects are covered too, and each refuses with the
+answer it gives for a run that does not exist:
+
+| Door | Where |
+|---|---|
+| Chat tool `openwop:runs.diagnose` | `host/runDiagnoseTool.ts` |
+| Chat tool `openwop:agent-evals.get-summary` | `host/evals/agentTools.ts` |
+| Eval workflow surface `getRun`, and `cancelRun` (`runs:cancel`, in the client) | `host/evals/surface.ts` |
+| Baseline of a new eval run, over HTTP and from the chat tool | `host/evals/createEvalRun.ts` |
+| Compensation timeline, and its recovery actions (the action's scope, in the client) | `features/operations/routes.ts` |
+| CRM run provenance | `features/crm/routes.ts` |
+| App Builder `resolve-paused-task` over MCP (`approvals:respond`, in the client) | `features/app-builder/mcpControlNodes.ts` |
+
+Tests: the "door" cases of `test/adr1121-run-client-org-read.test.ts`, and the diagnosis
+case of `test/adr1133-run-private-project-read.test.ts`.
+
 ## Residue (not in this ADR's diff)
 
 Other run listers and readers still answer by tenant. Each is a candidate for
@@ -102,6 +122,24 @@ owned separately.
 > | `features/task-deck/routes.ts` | the caller's own runs and their descendants; `wholeTenant` only in the caller's own personal workspace (the ADR's personal grant) | No change: ownership-scoped. |
 > | `routes/interrupts.ts` | the run-scoped routes already go through `loadOwnedRun`, so the ADR's floor applies. The `getRun` calls are the token lanes (`/interrupts/:token`, `interrupt-action`), where the capability token is the authority (RFC 0093), and internal helpers. | No change. |
 
+> **CORRECTED 2026-12-22 — the "No change" on `routes/interrupts.ts` missed the
+> review inbox.** `GET /reviews`, `GET /reviews/:id` and its decide action read
+> interrupts through `host/reviewProjection.ts`, which checked the tenant only, so the
+> review of a client's run was not held to the client floor. The decide floor
+> (`holdsDecideFloor`) had the same gap, for the resume token too: it asked whether the
+> person holds `approvals:respond` in the workspace, never in the client.
+>
+> Now the review of a run that names a client shows only to people who may read that
+> client, and an open gate on it is decided only by people who hold `approvals:respond`
+> in that client. Refused reads answer 404. Three choices:
+>
+> - **An approver the gate names still sees and decides it** in the inbox, even one who
+>   cannot open the run. ADR 1140 stops asking them by notification; that is unchanged.
+> - **The whole run-read decision applies** (`requestRunReviewAccess`), so the review of
+>   a run a private project is working on follows ADR 1133 too. A run with no client and
+>   no private project keeps the workspace rule it had.
+> - **The live `review.updated` hint** goes only to people the inbox shows the review to.
+
 ## Implementation record
 
 | Piece | Where | Test |
@@ -111,3 +149,4 @@ owned separately.
 | List and hand-rolled sites | `routes/runs.ts` | same: list, `:diff`, `DELETE` |
 | Residue: workforce dashboards | `routes/workforces.ts` | same: the trace-search case |
 | Residue: agent evals | `routes/agentEvals.ts` | same: the eval-progress case (a stub eval run stamped for each client) |
+| Reviews: list, single read, decide, resume token, live hint | `host/reviewProjection.ts`, `routes/reviews.ts`, `routes/interrupts.ts`, `routes/notifications.ts` | same: the reviews describe |

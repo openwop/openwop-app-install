@@ -1,8 +1,8 @@
 {
   "name": "core.openwop.workflows.campaign-channels",
-  "version": "1.8.0",
+  "version": "1.10.0",
   "kind": "workflow-chain",
-  "description": "The five campaign channel child workflows (ADR 0157) — generate→approve→publish DAGs the orchestration fans out over — migrated from the deprecated builtins (ADR 0472 P4). chainIds keep the original ids. v1.5.0 (user decision 2026-11-19): an approved draft is created in the real tool. Landing page → a draft CMS page, email sequence → draft email campaigns, ad variants → a PAUSED campaign when an ad account is given, else a draft ad-copy document, social posts → a draft social-calendar document. Creative briefs keep create-creative-briefs. A rejected or skipped channel creates nothing. Each chain also notes its channel's state on the run's campaign (ADR 1154 D4): awaiting review once a draft exists, approved once the post-approval step has run. The first note feeds the second, so it is never a terminal: a rejected draft still fails the run. v1.7.0 (GEN-06): each chain takes an optional `refineOp` parameter and hands it to generate; unset keeps a plain draft.",
+  "description": "The campaign channel child workflows (ADR 0157): generate, approve and publish DAGs the orchestration fans out over, migrated from the deprecated builtins (ADR 0472 P4) under their original ids. An approved draft is created in the real tool (v1.5.0): landing page as a draft CMS page, email sequence as draft email campaigns, ad variants as a PAUSED campaign (or a draft ad-copy document without an ad account), social posts as a draft social-calendar document, creative briefs through create-creative-briefs, and (v1.10.0, ADR 1347 D9) sms as one to three SMS templates in Email, each checked against the host's SMS rules; nothing is sent. A rejected or skipped channel creates nothing. Each chain notes its channel's state on the run's campaign (ADR 1154 D4); a rejected draft still fails the run. v1.7.0: an optional refineOp parameter is handed to generate.",
   "keywords": [
     "Campaign"
   ],
@@ -12,7 +12,7 @@
   "chains": [
     {
       "chainId": "campaign-studio.channel.landing-page",
-      "version": "1.8.0",
+      "version": "1.9.0",
       "label": "Landing page",
       "description": "Generate a campaign landing page from the brief, approve it, then create it as a draft CMS page.",
       "parameters": {
@@ -38,6 +38,22 @@
           "personaId": {
             "type": "string",
             "description": "Optional. Write this draft for ONE of the brief's personas (its id). It must be a persona of the brief; the generate node refuses any other. Leave unset to write for all of them."
+          },
+          "buyerStage": {
+            "type": "string",
+            "description": "Optional (ADR 1347 D4). The buyer stage to write for: unaware, problem_aware, solution_aware or product_aware. The generate node refuses any other before its model call. Leave unset to follow the brief."
+          },
+          "pain": {
+            "type": "string",
+            "description": "Optional (ADR 1347 D4). One pain point, copied exactly from one of the brief's personas (from personaId's when that is set). The generate node refuses any other. Leave unset to cover the personas' pains."
+          },
+          "tone": {
+            "type": "string",
+            "description": "Optional (ADR 1347 D4). The tone: the brief's own tone or a channel tone, or one of professional, friendly, confident, playful, urgent, empathetic. The generate node refuses any other."
+          },
+          "priorDraft": {
+            "type": "object",
+            "description": "Set only by the campaign page's \"more like this\" retry (ADR 1347 D10): the one item to write more of, read by the host from the ended run. Leave unset."
           }
         },
         "required": [
@@ -66,7 +82,11 @@
               "provider": "{{params.provider}}",
               "model": "{{params.model}}",
               "refineOp": "{{params.refineOp}}",
-              "personaId": "{{params.personaId}}"
+              "personaId": "{{params.personaId}}",
+              "buyerStage": "{{params.buyerStage}}",
+              "pain": "{{params.pain}}",
+              "tone": "{{params.tone}}",
+              "priorDraft": "{{params.priorDraft}}"
             }
           },
           {
@@ -161,7 +181,7 @@
     },
     {
       "chainId": "campaign-studio.channel.ad-variants",
-      "version": "1.8.0",
+      "version": "1.9.0",
       "label": "Ad variants",
       "description": "Generate ad variants per platform, approve them, then create the campaign PAUSED on the ad platform, or a draft ad-copy document when no ad account is given (ADR 0167).",
       "parameters": {
@@ -211,6 +231,22 @@
           "personaId": {
             "type": "string",
             "description": "Optional. Write this draft for ONE of the brief's personas (its id). It must be a persona of the brief; the generate node refuses any other. Leave unset to write for all of them."
+          },
+          "buyerStage": {
+            "type": "string",
+            "description": "Optional (ADR 1347 D4). The buyer stage to write for: unaware, problem_aware, solution_aware or product_aware. The generate node refuses any other before its model call. Leave unset to follow the brief."
+          },
+          "pain": {
+            "type": "string",
+            "description": "Optional (ADR 1347 D4). One pain point, copied exactly from one of the brief's personas (from personaId's when that is set). The generate node refuses any other. Leave unset to cover the personas' pains."
+          },
+          "tone": {
+            "type": "string",
+            "description": "Optional (ADR 1347 D4). The tone: the brief's own tone or a channel tone, or one of professional, friendly, confident, playful, urgent, empathetic. The generate node refuses any other."
+          },
+          "priorDraft": {
+            "type": "object",
+            "description": "Set only by the campaign page's \"more like this\" retry (ADR 1347 D10): the one item to write more of, read by the host from the ended run. Leave unset."
           }
         },
         "required": [
@@ -239,7 +275,11 @@
               "provider": "{{params.provider}}",
               "model": "{{params.model}}",
               "refineOp": "{{params.refineOp}}",
-              "personaId": "{{params.personaId}}"
+              "personaId": "{{params.personaId}}",
+              "buyerStage": "{{params.buyerStage}}",
+              "pain": "{{params.pain}}",
+              "tone": "{{params.tone}}",
+              "priorDraft": "{{params.priorDraft}}"
             }
           },
           {
@@ -341,7 +381,7 @@
     },
     {
       "chainId": "campaign-studio.channel.email-sequence",
-      "version": "1.8.0",
+      "version": "1.9.0",
       "label": "Email sequence",
       "description": "Generate a campaign email sequence, approve it, then create it as draft email campaigns (never sent).",
       "parameters": {
@@ -367,6 +407,22 @@
           "personaId": {
             "type": "string",
             "description": "Optional. Write this draft for ONE of the brief's personas (its id). It must be a persona of the brief; the generate node refuses any other. Leave unset to write for all of them."
+          },
+          "buyerStage": {
+            "type": "string",
+            "description": "Optional (ADR 1347 D4). The buyer stage to write for: unaware, problem_aware, solution_aware or product_aware. The generate node refuses any other before its model call. Leave unset to follow the brief."
+          },
+          "pain": {
+            "type": "string",
+            "description": "Optional (ADR 1347 D4). One pain point, copied exactly from one of the brief's personas (from personaId's when that is set). The generate node refuses any other. Leave unset to cover the personas' pains."
+          },
+          "tone": {
+            "type": "string",
+            "description": "Optional (ADR 1347 D4). The tone: the brief's own tone or a channel tone, or one of professional, friendly, confident, playful, urgent, empathetic. The generate node refuses any other."
+          },
+          "priorDraft": {
+            "type": "object",
+            "description": "Set only by the campaign page's \"more like this\" retry (ADR 1347 D10): the one item to write more of, read by the host from the ended run. Leave unset."
           }
         },
         "required": [
@@ -395,7 +451,11 @@
               "provider": "{{params.provider}}",
               "model": "{{params.model}}",
               "refineOp": "{{params.refineOp}}",
-              "personaId": "{{params.personaId}}"
+              "personaId": "{{params.personaId}}",
+              "buyerStage": "{{params.buyerStage}}",
+              "pain": "{{params.pain}}",
+              "tone": "{{params.tone}}",
+              "priorDraft": "{{params.priorDraft}}"
             }
           },
           {
@@ -491,7 +551,7 @@
     },
     {
       "chainId": "campaign-studio.channel.creative-briefs",
-      "version": "1.7.0",
+      "version": "1.8.0",
       "label": "Creative briefs",
       "description": "Generate creative briefs per format, then approve — accept all or refine a format.",
       "parameters": {
@@ -517,6 +577,22 @@
           "personaId": {
             "type": "string",
             "description": "Optional. Write this draft for ONE of the brief's personas (its id). It must be a persona of the brief; the generate node refuses any other. Leave unset to write for all of them."
+          },
+          "buyerStage": {
+            "type": "string",
+            "description": "Optional (ADR 1347 D4). The buyer stage to write for: unaware, problem_aware, solution_aware or product_aware. The generate node refuses any other before its model call. Leave unset to follow the brief."
+          },
+          "pain": {
+            "type": "string",
+            "description": "Optional (ADR 1347 D4). One pain point, copied exactly from one of the brief's personas (from personaId's when that is set). The generate node refuses any other. Leave unset to cover the personas' pains."
+          },
+          "tone": {
+            "type": "string",
+            "description": "Optional (ADR 1347 D4). The tone: the brief's own tone or a channel tone, or one of professional, friendly, confident, playful, urgent, empathetic. The generate node refuses any other."
+          },
+          "priorDraft": {
+            "type": "object",
+            "description": "Set only by the campaign page's \"more like this\" retry (ADR 1347 D10): the one item to write more of, read by the host from the ended run. Leave unset."
           }
         },
         "required": [
@@ -545,7 +621,11 @@
               "provider": "{{params.provider}}",
               "model": "{{params.model}}",
               "refineOp": "{{params.refineOp}}",
-              "personaId": "{{params.personaId}}"
+              "personaId": "{{params.personaId}}",
+              "buyerStage": "{{params.buyerStage}}",
+              "pain": "{{params.pain}}",
+              "tone": "{{params.tone}}",
+              "priorDraft": "{{params.priorDraft}}"
             }
           },
           {
@@ -641,7 +721,7 @@
     },
     {
       "chainId": "campaign-studio.channel.social-posts",
-      "version": "1.8.0",
+      "version": "1.9.0",
       "label": "Social posts",
       "description": "Generate social posts, approve them, then create a draft social-calendar document (no live posting).",
       "parameters": {
@@ -667,6 +747,22 @@
           "personaId": {
             "type": "string",
             "description": "Optional. Write this draft for ONE of the brief's personas (its id). It must be a persona of the brief; the generate node refuses any other. Leave unset to write for all of them."
+          },
+          "buyerStage": {
+            "type": "string",
+            "description": "Optional (ADR 1347 D4). The buyer stage to write for: unaware, problem_aware, solution_aware or product_aware. The generate node refuses any other before its model call. Leave unset to follow the brief."
+          },
+          "pain": {
+            "type": "string",
+            "description": "Optional (ADR 1347 D4). One pain point, copied exactly from one of the brief's personas (from personaId's when that is set). The generate node refuses any other. Leave unset to cover the personas' pains."
+          },
+          "tone": {
+            "type": "string",
+            "description": "Optional (ADR 1347 D4). The tone: the brief's own tone or a channel tone, or one of professional, friendly, confident, playful, urgent, empathetic. The generate node refuses any other."
+          },
+          "priorDraft": {
+            "type": "object",
+            "description": "Set only by the campaign page's \"more like this\" retry (ADR 1347 D10): the one item to write more of, read by the host from the ended run. Leave unset."
           }
         },
         "required": [
@@ -695,7 +791,11 @@
               "provider": "{{params.provider}}",
               "model": "{{params.model}}",
               "refineOp": "{{params.refineOp}}",
-              "personaId": "{{params.personaId}}"
+              "personaId": "{{params.personaId}}",
+              "buyerStage": "{{params.buyerStage}}",
+              "pain": "{{params.pain}}",
+              "tone": "{{params.tone}}",
+              "priorDraft": "{{params.priorDraft}}"
             }
           },
           {
@@ -737,6 +837,176 @@
             "name": "Note: approved",
             "config": {
               "channel": "social_posts",
+              "state": "approved"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "generate",
+            "to": "approve",
+            "condition": {
+              "type": "falsy",
+              "left": "skipped"
+            }
+          },
+          {
+            "from": "generate",
+            "to": "skipped",
+            "condition": {
+              "type": "truthy",
+              "left": "skipped"
+            }
+          },
+          {
+            "from": "approve",
+            "to": "publish"
+          },
+          {
+            "from": "generate.draft",
+            "to": "publish.draft",
+            "condition": {
+              "type": "falsy",
+              "left": "skipped"
+            }
+          },
+          {
+            "from": "generate",
+            "to": "note_review",
+            "condition": {
+              "type": "falsy",
+              "left": "skipped"
+            }
+          },
+          {
+            "from": "publish",
+            "to": "note_approved"
+          },
+          {
+            "from": "note_review",
+            "to": "note_approved"
+          }
+        ]
+      }
+    },
+    {
+      "chainId": "campaign-studio.channel.sms",
+      "version": "1.10.0",
+      "label": "Text messages (SMS)",
+      "description": "Generate one to three marketing texts, approve them, then save them as SMS templates in Email (nothing is sent).",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "briefId": {
+            "type": "string",
+            "description": "The campaign brief to generate this channel from."
+          },
+          "provider": {
+            "type": "string",
+            "description": "AI provider id for this chain's model-calling nodes (for example anthropic, openai, google). Fixed into those nodes when the workflow is created. Leave unset to keep the nodes' own default."
+          },
+          "model": {
+            "type": "string",
+            "description": "Model id for this chain's model-calling nodes. Must be offered by `provider` in the host catalog. Set it together with `provider`."
+          },
+          "refineOp": {
+            "type": "string",
+            "description": "Optional. A named way the draft should differ (one of the generate node's refine operations, for example simplify, shorten, more-technical, add-urgency, add-proof, change-angle). Leave unset for a plain draft from the brief."
+          },
+          "personaId": {
+            "type": "string",
+            "description": "Optional. Write this draft for ONE of the brief's personas (its id). It must be a persona of the brief; the generate node refuses any other. Leave unset to write for all of them."
+          },
+          "buyerStage": {
+            "type": "string",
+            "description": "Optional (ADR 1347 D4). The buyer stage to write for: unaware, problem_aware, solution_aware or product_aware. The generate node refuses any other before its model call. Leave unset to follow the brief."
+          },
+          "pain": {
+            "type": "string",
+            "description": "Optional (ADR 1347 D4). One pain point, copied exactly from one of the brief's personas (from personaId's when that is set). The generate node refuses any other. Leave unset to cover the personas' pains."
+          },
+          "tone": {
+            "type": "string",
+            "description": "Optional (ADR 1347 D4). The tone: the brief's own tone or a channel tone, or one of professional, friendly, confident, playful, urgent, empathetic. The generate node refuses any other."
+          },
+          "priorDraft": {
+            "type": "object",
+            "description": "Set only by the campaign page's \"more like this\" retry (ADR 1347 D10): the one item to write more of, read by the host from the ended run. Leave unset."
+          }
+        },
+        "required": [
+          "briefId"
+        ]
+      },
+      "producedVariables": [
+        {
+          "name": "channelResult",
+          "producedBy": "generate",
+          "type": "object",
+          "description": "This channel's result, {channel, draft} or {channel, skipped, reason}; an orchestration maps it out (ADR 1020 D2)."
+        }
+      ],
+      "dag": {
+        "nodes": [
+          {
+            "id": "generate",
+            "typeId": "feature.campaign-channels.nodes.generate@1.5.0",
+            "config": {
+              "skipDisabledChannel": true
+            },
+            "inputs": {
+              "briefId": "{{params.briefId}}",
+              "channel": "sms",
+              "provider": "{{params.provider}}",
+              "model": "{{params.model}}",
+              "refineOp": "{{params.refineOp}}",
+              "personaId": "{{params.personaId}}",
+            "buyerStage": "{{params.buyerStage}}",
+            "pain": "{{params.pain}}",
+            "tone": "{{params.tone}}",
+            "priorDraft": "{{params.priorDraft}}"
+            }
+          },
+          {
+            "id": "approve",
+            "typeId": "core.approvalGate@1.0.0",
+            "config": {
+              "prompt": "Review the generated texts. Approve them to save them as SMS templates in Email (nothing is sent; a journey sends a template); reject them to discard them.",
+              "itemsFrom": "messages"
+            }
+          },
+          {
+            "id": "skipped",
+            "typeId": "core.noop@1.0.0",
+            "name": "Channel not enabled",
+            "inputs": {
+              "summary": "Skipped: this brief does not enable the text messages (SMS) channel, so nothing was generated."
+            }
+          },
+          {
+            "id": "publish",
+            "typeId": "feature.campaign-channels.nodes.publish-sms@1.0.0",
+            "name": "Save the SMS templates",
+            "inputs": {
+              "briefId": "{{params.briefId}}"
+            }
+          },
+          {
+            "id": "note_review",
+            "typeId": "feature.campaign-channels.nodes.record-outcome@1.0.0",
+            "name": "Note: waiting for review",
+            "config": {
+              "channel": "sms",
+              "state": "awaiting-review"
+            }
+          },
+          {
+            "id": "note_approved",
+            "typeId": "feature.campaign-channels.nodes.record-outcome@1.0.0",
+            "name": "Note: approved",
+            "config": {
+              "channel": "sms",
               "state": "approved"
             }
           }

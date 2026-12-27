@@ -31,6 +31,7 @@ import { Notice } from '../../ui/Notice.js';
 import { CheckboxField, TextField } from '../../ui/Field.js';
 import { getAgentProfile, putAgentProfile, type AgentProfile, type AgentProfileInput } from '../../agents/rosterClient.js';
 import { writeErrorMessage, useAgentWriteAccess } from '../../agents/agentWriteAccess.js';
+import { announceProfileSaved, useProfileSaves } from '../../agents/sharedAgentProfile.js';
 import { useFeatureLocked, useFeatureVisible } from '../../featureToggles/FeatureAccessContext.js';
 
 export const COMPACTION_TOGGLE_ID = 'tool-output-compaction';
@@ -97,6 +98,7 @@ export function AgentCompactionPanel({ rosterId }: { rosterId: string }): JSX.El
   const { t } = useTranslation(['tool-output-compaction', 'agents', 'common']);
   const headingId = useId();
   const [profile, setProfile] = useState<AgentProfile | null>(null);
+  useProfileSaves(rosterId, setProfile);
   const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [draft, setDraft] = useState<Draft>({ lossy: false, head: '', tail: '' });
   const [busy, setBusy] = useState(false);
@@ -144,9 +146,10 @@ export function AgentCompactionPanel({ rosterId }: { rosterId: string }): JSX.El
       const next = await putAgentProfile(
         rosterId,
         buildCompactionInput(profile, { lossy: draft.lossy, ...(headN != null ? { head: headN } : {}), ...(tailN != null ? { tail: tailN } : {}) }),
-        { ifMatch: profile?.etag },
+        profile ? { ifMatch: profile.etag } : { createOnly: true },
       );
       setProfile(next);
+      announceProfileSaved(rosterId, profile, next);
       setDraft(draftFrom(next));
       setNotice(t('compactionSaved'));
     } catch (err) {

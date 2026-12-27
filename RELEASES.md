@@ -67,6 +67,15 @@ upgrade is neither: list it in `breakingConfig`.
 
 ## Version log
 
+### v0.27.0 — 2026-12-24
+
+- **Required stop:** no. **Rolling-safe:** yes, from 0.26.1. On Postgres, finish 0.26.1's second deploy (migration 61) first: the migration guard refuses 0.27.0 while 61 is deferred. From 0.24.x or 0.25.x, do 0.26.1's two deploys, then this. pg 66 is a contract the guard grants once pg 59 has aged; until then 0.27.0 runs at 65.
+- **Schema:** sqlite 68 / postgres 66 · **App migrations:** 27 → 28. Expand only (two indexes, a nullable `webhooks.created_by` and the empty `media_bytes` table), except pg 66: a NOT VALID check that a messaging routing rule names a workflow or an agent (SQLite 68: the same check as triggers). App migration 28 keeps existing custom-domain sites' look while new sites get the designed look by default (an install that already saved that toggle keeps its setting).
+- **Background conversions:** `kv-expiry-stamp`, `kv-expiry-restamp`, `analytics-run-cost-history` (none deletes anything).
+- **Added:** Campaign Studio forms (multiple choice, hidden fields, versioned consent wording), experiments with up to six variants, budget plans with platform limits, TikTok and LinkedIn ad sheets, dynamic page text from campaign links, a pages host for workspaces with no domain, workspace-wide knowledge search, and the chat model receipt. **Changed:** webhooks in a shared workspace are managed by its admins (ADR 0755). **Fixed:** SAML owner rights, erasure cancels Stripe subscriptions, and media and slide-export access.
+- **Breaking:** `OPENWOP_SAML_TENANT` set to `user:`/`anon:` stops the server from starting, and a blank value means `default`. A member's API key can no longer manage webhooks in a shared workspace under `OPENWOP_KEY_AUTHORITY=report` or `off`. API keys with scopes need `approvals:respond` to approve or reject, and `runs:create` for live agent dispatch; resolving an approval needs `resumeValue.action`. A workflow started with an `OPENWOP_API_KEYS` key no longer reaches contacts from its sub-workflows.
+- **Operator action:** SAML hosts seat an admin and review owners; Stripe commerce hosts delete an erased buyer's Stripe customer; large installs may pre-build the two indexes concurrently. See [CHANGELOG](./CHANGELOG.md#0270--2026-12-24).
+
 ### v0.26.1 — 2026-12-20
 
 - **Required stop:** no. **Rolling-safe:** yes, from 0.26.0. **Install this, and skip v0.26.0.** An install on 0.24.x or 0.25.x jumps straight here; on Postgres it deploys twice (below).

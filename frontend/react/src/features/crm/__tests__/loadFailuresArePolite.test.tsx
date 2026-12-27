@@ -53,7 +53,7 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock('../crmOrgClient.js', async (orig) => {
   const actual = await orig<Record<string, unknown>>();
-  return { ...actual, ...api, getContactAccess: async () => ({ canAssign: true, canAddUnassigned: true, clients: [], writableClients: null }) };
+  return { ...actual, ...api };
 });
 
 // LOW-2 — `listContactFields` MUST be stubbed. This factory SPREADS the real

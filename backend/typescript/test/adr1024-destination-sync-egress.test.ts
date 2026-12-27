@@ -59,6 +59,7 @@ import {
 import { ONWARD_SYNC_WORKFLOW_ID } from '../src/features/destination-sync/onwardSyncWorkflow.js';
 import { insertRunWithStartContext } from '../src/host/runInsert.js';
 import { deleteDestinationSync, listDestinationSyncs, updateDestinationSync } from '../src/features/destination-sync/destinationSyncService.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 let app: Awaited<ReturnType<typeof createApp>>;
 let server: Server;
@@ -322,15 +323,15 @@ describe('D3 — a warehouse approval is bound to its rows, decidable in the inb
     const out = await warehouseLoad(loadDeps(editor), { syncId, records: [{ id: 'c9', email: 'z@x.test' }] });
     if (out.status !== 'requires_approval') throw new Error(`expected requires_approval, got ${out.status}`);
 
-    await expect(claimApproval(decideDeps(), { tenantId: WS, decidedBy: editor }, out.approvalId))
+    await expect(claimApproval(decideDeps(), { tenantId: WS, decider: actor(editor) }, out.approvalId))
       .rejects.toMatchObject({ httpStatus: 403, details: { reason: 'separation-of-duties' } });
     // The viewer is refused by the write-scope check, not by separation of duties.
-    await expect(claimApproval(decideDeps(), { tenantId: WS, decidedBy: userIdFor(WS, VIEWER) }, out.approvalId))
+    await expect(claimApproval(decideDeps(), { tenantId: WS, decider: actor(userIdFor(WS, VIEWER)) }, out.approvalId))
       .rejects.toMatchObject({ httpStatus: 403, code: 'forbidden_scope', message: 'Missing required scope: workspace:write' });
     expect((await getApproval(out.approvalId))?.status).toBe('pending');
 
     // The inbox decides it (this was 404 "Proposing agent no longer exists" before ADR 1024).
-    await claimApproval(decideDeps(), { tenantId: WS, decidedBy: userIdFor(WS, EDITOR2) }, out.approvalId);
+    await claimApproval(decideDeps(), { tenantId: WS, decider: actor(userIdFor(WS, EDITOR2)) }, out.approvalId);
     expect((await getApproval(out.approvalId))?.status).toBe('approved');
 
     // The same rows now pass the gate and reach the insert (no BigQuery connection here).
@@ -342,12 +343,12 @@ describe('D3 — a warehouse approval is bound to its rows, decidable in the inb
     const editor = userIdFor(WS, EDITOR);
     const w = await warehouseLoad(loadDeps(editor), { syncId, records: [{ id: 'c10', email: 'w@x.test' }] });
     if (w.status !== 'requires_approval') throw new Error(`expected requires_approval, got ${w.status}`);
-    await rejectApproval(decideDeps(), { tenantId: WS, decidedBy: editor }, w.approvalId);
+    await rejectApproval(decideDeps(), { tenantId: WS, decider: actor(editor) }, w.approvalId);
     expect(await getApproval(w.approvalId)).toMatchObject({ status: 'rejected', decidedBy: editor });
 
     const p = await warehouseLoad(loadDeps(editor), { syncId, records: [{ id: 'c11', email: 'p@x.test' }] });
     if (p.status !== 'requires_approval') throw new Error(`expected requires_approval, got ${p.status}`);
-    await claimApproval(decideDeps(), { tenantId: WS, decidedBy: editor, decidedByPersonalOwner: true }, p.approvalId);
+    await claimApproval(decideDeps(), { tenantId: WS, decider: actor(editor), decidedByPersonalOwner: true }, p.approvalId);
     expect(await getApproval(p.approvalId)).toMatchObject({ status: 'approved', decidedBy: editor });
   });
 });

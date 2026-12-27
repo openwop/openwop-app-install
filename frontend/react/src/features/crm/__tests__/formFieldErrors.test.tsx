@@ -97,10 +97,25 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('DealsTab create form (CRM-UX-15)', () => {
+  // Red when: the add form shows over existing deals (the Campaign Studio board leads
+  // with the deals), or New deal / Cancel stop opening and closing it.
+  it('with deals listed, the form waits behind New deal', async () => {
+    org.listDeals.mockResolvedValue([DEAL]);
+    render(<MemoryRouter><DealsTab orgId="org:1" /></MemoryRouter>);
+    // Wait for the deals to land: the form must stay closed over them.
+    await screen.findAllByText('Globex expansion');
+    expect(screen.queryByLabelText('Title')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'New deal' }));
+    expect(screen.getByLabelText('Title')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByLabelText('Title')).toBeNull();
+    expect(screen.getByRole('button', { name: 'New deal' })).toBeTruthy();
+  });
+
   it('amount "abc": the AMOUNT field is aria-invalid, described by the message, focused; no createDeal', async () => {
     render(<MemoryRouter><DealsTab orgId="org:1" /></MemoryRouter>);
     await waitFor(() => expect(org.listPipelines).toHaveBeenCalled());
-    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Big one' } });
+    fireEvent.change(await screen.findByLabelText('Title'), { target: { value: 'Big one' } });
     const amount = screen.getByLabelText('Amount');
     fireEvent.change(amount, { target: { value: 'abc' } });
     fireEvent.submit(amount.closest('form')!);
@@ -115,7 +130,7 @@ describe('DealsTab create form (CRM-UX-15)', () => {
   it('currency with no amount attaches "needs an amount" to the AMOUNT field (where the fix goes)', async () => {
     render(<MemoryRouter><DealsTab orgId="org:1" /></MemoryRouter>);
     await waitFor(() => expect(org.listPipelines).toHaveBeenCalled());
-    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Big one' } });
+    fireEvent.change(await screen.findByLabelText('Title'), { target: { value: 'Big one' } });
     fireEvent.change(screen.getByLabelText('Currency'), { target: { value: 'EUR' } });
     fireEvent.submit(screen.getByLabelText('Amount').closest('form')!);
     await waitFor(() => expect(toastError).toHaveBeenCalled());

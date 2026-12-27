@@ -31,6 +31,7 @@
  * - `entity:count`  — a CAS-guarded per-type row counter enforcing the honest
  *   row cap without re-scanning the type on every create.
  */
+import type { ReferenceTargetResolver } from '../referenceTargetResolvers.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
 import { DurableCollection, hostExtStorage } from '../../host/hostExtPersistence.js';
@@ -38,6 +39,8 @@ import { declareCollection } from '../../host/dataCatalog.js';
 import {
   FIELD_TYPES,
   buildFieldSpec,
+  isTextField,
+  textExcerpt,
   getFieldKindValidator,
   isStrictDate,
   validateFieldValues,
@@ -49,6 +52,8 @@ import { normalizeTypeName, projectKeyOf, requireProjectNamespace } from './name
 import { listNamespaceTaxonomies, purgeNamespaceTaxonomies, termNamespace } from './taxonomyService.js';
 import { afterSystemWrite, beforeSystemWrite, configureSystemIndex } from '../../host/contentKernel/systemIndex.js';
 import type { EntityRecord } from '../../host/contentKernel/entityRecord.js';
+import { entityFieldUses, type EntityFieldUse } from '../../host/entityUsagePort.js';
+import { publicAssetGrantsActive, schedulePublicAssetResync } from '../../host/assetGrants.js';
 
 export { normalizeTypeName, requireProjectNamespace } from './namespace.js';
 
@@ -186,7 +191,7 @@ function buildFields(rawFields: unknown, allowedRefEntities: string[], allowExte
   }
   const specs = rawFields.map((f) => {
     const input = (f ?? {}) as {
-      key?: unknown; label?: unknown; type?: unknown; required?: unknown; options?: unknown; refEntityType?: unknown; localizable?: unknown;
+      key?: unknown; label?: unknown; type?: unknown; required?: unknown; options?: unknown; refEntityType?: unknown; localizable?: unknown; maxLength?: unknown;
     };
     return buildFieldSpec(
       {
@@ -198,6 +203,7 @@ function buildFields(rawFields: unknown, allowedRefEntities: string[], allowExte
         ...(input.refEntityType !== undefined ? { refEntityType: input.refEntityType } : {}),
         // ADR 0406 D2 — the seam enforces string-only + boolean.
         ...(input.localizable !== undefined ? { localizable: input.localizable } : {}),
+        ...(input.maxLength !== undefined ? { maxLength: input.maxLength } : {}),
       },
       allowedRefEntities,
       allowExtensionKinds ? { allowExtensionKinds } : undefined,
@@ -269,12 +275,43 @@ export async function getEntityType(
   return rec && rec.tenantId === tenantId ? rec : null;
 }
 
+/** ADR 1367 D4 — what a change of fields takes away: the records whose stored value stops
+ *  being served (or that lack a value now required) and the pages that show such a field.
+ *  A new label changes nothing: values and pages hold the key. */
+export interface FieldChangeImpact { fields: string[]; records: number; pages: EntityFieldUse[] }
+
+async function fieldChangeImpact(before: EntityTypeRecord, after: EntityTypeRecord): Promise<FieldChangeImpact> {
+  const required = after.fields.filter((f) => f.required && !before.fields.some((b) => b.key === f.key && b.required)).map((f) => f.key);
+  const gone = before.fields.filter((f) => after.fields.find((n) => n.key === f.key)?.type !== f.type).map((f) => f.key);
+  const narrowed = before.fields.filter((f) => (f.options ?? []).some((o) => !(after.fields.find((n) => n.key === f.key)?.options ?? []).includes(o))).map((f) => f.key);
+  const fields = [...new Set([...gone, ...narrowed, ...required])];
+  if (fields.length === 0) return { fields, records: 0, pages: [] };
+  // What is served today and would not be tomorrow, by the projection every reader uses.
+  // Changing a field back brings values back, so it takes nothing away.
+  const [was, will] = [liveProjector(before), liveProjector(after)];
+  const rows = await records.listByPrefix(`${before.typeId}|`);
+  const hit = (r: EntityRecord): boolean => {
+    const next = will(r).values;
+    return Object.keys(was(r).values).some((k) => next[k] === undefined) || required.some((k) => next[k] === undefined);
+  };
+  // Pages name a type of the workspace itself, never a project's.
+  const uses = before.projectId || gone.length === 0 ? [] : await entityFieldUses(before.tenantId, before.name);
+  return {
+    fields,
+    records: rows.filter(hit).length,
+    pages: uses.filter((u) => u.fields.some((k) => gone.includes(k))),
+  };
+}
+
 export async function updateEntityType(input: {
   tenantId: string;
   projectId?: string;
   name: string;
   patch: { displayName?: string; description?: string | null; fields?: unknown; status?: EntityTypeStatus; publicRead?: unknown };
   actor: string;
+  /** ADR 1367 D4 — a person is asking: refuse a change that breaks something until they
+   *  send back the count they were shown. Absent for the host's own seeds. */
+  confirmImpact?: { count: number | undefined; mayRead: (orgId: string) => Promise<boolean> };
 }): Promise<EntityTypeRecord | null> {
   // Bounded CAS loop: field edits from two admins converge, never silently clobber.
   for (let attempt = 0; attempt < 4; attempt += 1) {
@@ -302,6 +339,7 @@ export async function updateEntityType(input: {
       const refTargets = siblings.map((t) => t.name);
       if (!refTargets.includes(existing.name)) refTargets.push(existing.name);
       next.fields = buildFields(input.patch.fields, refTargets);
+      if (input.confirmImpact) await assertImpactConfirmed(await fieldChangeImpact(existing, next), input.confirmImpact);
     }
     if (input.patch.status !== undefined) {
       if (input.patch.status !== 'draft' && input.patch.status !== 'published') {
@@ -321,9 +359,26 @@ export async function updateEntityType(input: {
       if (input.patch.publicRead) next.publicRead = true;
       else delete next.publicRead;
     }
-    if (await types.compareAndSwap(existing, next)) return next;
+    if (await types.compareAndSwap(existing, next)) {
+      resyncTypePictures(existing, next);
+      return next;
+    }
   }
   throw new OpenwopError('conflict', 'Concurrent type update — retry.', 409, { name: input.name });
+}
+
+/** One refusal for "not confirmed" and "the count moved": both carry the count as it is now. */
+async function assertImpactConfirmed(impact: FieldChangeImpact, confirm: { count: number | undefined; mayRead: (orgId: string) => Promise<boolean> }): Promise<void> {
+  const count = impact.records + impact.pages.length;
+  if (count === 0 || confirm.count === count) return;
+  const pageTitles: string[] = [];
+  for (const p of impact.pages) if (pageTitles.length < 20 && (await confirm.mayRead(p.orgId))) pageTitles.push(p.title);
+  throw new OpenwopError(
+    'conflict',
+    `This changes ${impact.records} records and ${impact.pages.length} pages. Send \`confirm: ${count}\` to go ahead.`,
+    409,
+    { reason: 'confirm_field_change', confirm: count, fields: impact.fields, records: impact.records, pages: impact.pages.length, pageTitles },
+  );
 }
 
 export async function deleteEntityType(input: {
@@ -412,6 +467,7 @@ function liveValueFits(spec: FieldSpec, v: unknown): boolean {
     case 'date': return typeof v === 'string' && isStrictDate(v);
     case 'enum': return typeof v === 'string' && (spec.options ?? []).includes(v);
     case 'string':
+    case 'longText':
     case 'reference':
     case 'media': return typeof v === 'string';
     default: return false;
@@ -462,7 +518,7 @@ function liveRow(type: EntityTypeRecord, specs: Map<string, FieldSpec>, rec: Ent
       const kept: Record<string, string> = {};
       for (const [k, v] of Object.entries(overlay)) {
         const spec = specs.get(k);
-        if (spec && spec.localizable === true && spec.type === 'string' && typeof v === 'string') kept[k] = v;
+        if (spec && spec.localizable === true && isTextField(spec.type) && typeof v === 'string') kept[k] = v;
       }
       if (Object.keys(kept).length > 0) overlays[locale] = kept;
     }
@@ -486,6 +542,60 @@ function compactValues(values: Record<string, unknown>): Record<string, unknown>
 }
 
 const MAX_TERMS_PER_ENTITY = 32;
+
+// ── Pictures a public record shows (ADR 1122, ADR 1367 D3) ──────────────────
+
+/** The asset-grant surface of user records; the grantor id is the record key. */
+export const RECORD_ASSET_SURFACE = 'entity-record';
+const showsPictures = (type: EntityTypeRecord): boolean => !type.system && type.fields.some((f) => f.type === 'media');
+function resyncRecordPictures(type: EntityTypeRecord, rec: EntityRecord): void {
+  if (showsPictures(type)) schedulePublicAssetResync(RECORD_ASSET_SURFACE, rec.tenantId, rec.recordKey);
+}
+/** A type opened, closed or reshaped changes what every record of it shows. Off the
+ *  request; the reconcile catches whatever this misses. */
+function resyncTypePictures(before: EntityTypeRecord, after: EntityTypeRecord): void {
+  if (!publicAssetGrantsActive() || !(showsPictures(before) || showsPictures(after))) return;
+  void records.listByPrefix(`${after.typeId}|`)
+    .then((rows) => { for (const r of rows) schedulePublicAssetResync(RECORD_ASSET_SURFACE, r.tenantId, r.recordKey); })
+    .catch(() => undefined);
+}
+export async function recordRefOf(tenantId: string, recordKey: string): Promise<{ projectId?: string; typeName: string; entityId: string } | null> {
+  const rec = await records.get(recordKey);
+  const type = rec && rec.tenantId === tenantId ? await types.get(rec.typeId) : null;
+  return rec && type && type.tenantId === tenantId
+    ? { ...(type.projectId ? { projectId: type.projectId } : {}), typeName: type.name, entityId: rec.entityId }
+    : null;
+}
+/** One bounded step of the grant backfill: the type rows on a cursor, then the records of
+ *  each public type that has a picture field, 200 at a time. */
+export async function publicRecordsStep(cursor: string | undefined): Promise<{ items: Array<{ tenantId: string; id: string }>; next?: string }> {
+  let at: { after?: string; type?: { key: string; typeId: string; inner?: string } } = {};
+  if (cursor) { try { at = JSON.parse(cursor) as typeof at; } catch { at = {}; } }
+  const storage = hostExtStorage();
+  const page = async (prefix: string, after: string | undefined, limit: number): Promise<ReadonlyArray<{ key: string; value: string }>> =>
+    storage.kvListPage
+      ? storage.kvListPage(prefix, { ...(after ? { after } : {}), limit })
+      : (await storage.kvList(prefix)).filter((r) => !after || r.key > after).slice(0, limit);
+  if (at.type) {
+    const prefix = `hostext:entity:record:${at.type.typeId}|`;
+    const rows = await page(prefix, at.type.inner, 200);
+    const items = rows.flatMap(({ key, value }) => {
+      const tenantId = (JSON.parse(value) as { tenantId?: unknown }).tenantId;
+      return typeof tenantId === 'string' ? [{ tenantId, id: key.slice('hostext:entity:record:'.length) }] : [];
+    });
+    const last = rows[rows.length - 1]?.key;
+    return { items, next: JSON.stringify(rows.length === 200 && last ? { type: { ...at.type, inner: last } } : { after: at.type.key }) };
+  }
+  const rows = await page('hostext:entity:type:', at.after, 200);
+  for (const { key, value } of rows) {
+    const type = JSON.parse(value) as EntityTypeRecord;
+    if (type.publicRead === true && type.status === 'published' && showsPictures(type)) {
+      return { items: [], next: JSON.stringify({ type: { key, typeId: type.typeId } }) };
+    }
+  }
+  const last = rows[rows.length - 1]?.key;
+  return { items: [], ...(rows.length === 200 && last ? { next: JSON.stringify({ after: last }) } : {}) };
+}
 
 /** The reference-resolver injected into the ONE validator (ADR 0257): a
  *  `reference` value must name an EXISTING entity of the target type in the
@@ -575,6 +685,20 @@ function emitEntityWritten(tenantId: string, typeName: string, entityId: string,
   });
 }
 
+/** ADR 1367 D3 — a live record shows its pictures to everyone, so its writer must be able
+ *  to open each NEW one. Asked for a draft and a closed type too: either can open later.
+ *  What the record held is kept. Absent: the host's own write. */
+export type MayShowPicture = (token: string) => Promise<boolean>;
+async function assertPicturesReadable(type: EntityTypeRecord, values: Record<string, unknown>, held: Record<string, unknown>, mayShow: MayShowPicture | undefined): Promise<void> {
+  if (!mayShow) return;
+  const media = type.fields.filter((f) => f.type === 'media');
+  const kept = new Set(media.map((f) => held[f.key]));
+  for (const { key } of media) {
+    const token = values[key];
+    if (typeof token === 'string' && !kept.has(token) && !(await mayShow(token))) throw new OpenwopError('not_found', 'Media asset not found.', 404, { key });
+  }
+}
+
 export async function createEntity(input: {
   tenantId: string;
   projectId?: string;
@@ -589,6 +713,7 @@ export async function createEntity(input: {
   /** Deterministic id (ADR 0162) — a re-run with the same id returns the existing row. */
   entityId?: string;
   createdBy: string;
+  mayShowPicture?: MayShowPicture;
 }): Promise<EntityRecord> {
   const status = parseEntryStatus(input.status);
   const type = await getEntityType(input.tenantId, input.projectId, input.typeName);
@@ -608,6 +733,7 @@ export async function createEntity(input: {
     if (input.entityId) return liveView(type, prior); // idempotent re-create (ADR 0162)
     throw new OpenwopError('conflict', 'Entity id collision — retry.', 409, { entityId });
   }
+  await assertPicturesReadable(type, values, {}, input.mayShowPicture);
   await bumpCount(input.tenantId, type.typeId, 1);
   const now = new Date().toISOString();
   const rec: EntityRecord = {
@@ -635,6 +761,7 @@ export async function createEntity(input: {
   await syncRefIndex(rec, [], refTargetKeysOf(type, values));
   await syncTermIndex(rec, [], termIds);
   emitEntityWritten(rec.tenantId, type.name, rec.entityId, 'create');
+  resyncRecordPictures(type, rec);
   return liveView(type, rec);
 }
 
@@ -764,7 +891,7 @@ export async function mintSystemType(input: {
  *  other `ext` keys stored blind (façade domain metadata). */
 async function validateSystemScalars(type: EntityTypeRecord, values: Record<string, unknown>): Promise<Record<string, string | number | boolean>> {
   const scalarDefs = type.fields.filter((f) => (FIELD_TYPES as string[]).includes(f.type));
-  return (await validateFieldValues(scalarDefs, compactValues(values), { requireAll: true, entityLabel: type.name })) as Record<string, string | number | boolean>;
+  return (await validateFieldValues(scalarDefs, compactValues(values), { requireAll: true, entityLabel: type.name, cutLong: true })) as Record<string, string | number | boolean>;
 }
 async function buildSystemExt(type: EntityTypeRecord, raw: Record<string, unknown> | undefined): Promise<Record<string, unknown> | undefined> {
   if (raw === undefined) return undefined;
@@ -1028,6 +1155,19 @@ export async function listLiveEntities(tenantId: string, typeName: string): Prom
   return (await records.listByPrefix(`${type.typeId}|`)).map(liveProjector(type));
 }
 
+/** ADR 1222 D8 — how the orphan scan and the delete engine resolve an id of a
+ *  kernel-backed namespace (`crm:company` → `crm.company` rows): a point read
+ *  in the tenant. No `holdsRows`: a global count is a scan, so these targets
+ *  never read `suspect`. */
+export function systemEntityTargetResolver(typeName: string): ReferenceTargetResolver {
+  return {
+    async resolve(id, tenantId) {
+      const rec = await getSystemEntity(tenantId, typeName, id);
+      return rec ? { exists: true, tenantId: rec.tenantId } : { exists: false };
+    },
+  };
+}
+
 /** Point read of one SYSTEM row. */
 export async function getSystemEntity(tenantId: string, typeName: string, entityId: string): Promise<EntityRecord | null> {
   const type = await getEntityType(tenantId, undefined, typeName);
@@ -1100,6 +1240,9 @@ function parseEntryStatus(raw: unknown): 'draft' | 'live' | undefined {
 export interface PublicEntity {
   entityId: string;
   values: Record<string, string | number | boolean>;
+  /** ADR 1367 D2 — each `longText` value's first words, plain, for a list. A key here
+   *  also says that the value is formatted text. Absent when the type has none. */
+  excerpts?: Record<string, string>;
   termIds?: string[];
   createdAt: string;
   updatedAt: string;
@@ -1109,13 +1252,19 @@ export function toPublicEntity(
   /** ADR 0406 — resolve values to ONE locale (exact → family → base); the
    *  overlay map itself never reaches the anonymous wire. Absent ⇒ base. */
   locale?: { negotiated: string; baseLocale: string },
+  fields: readonly FieldSpec[] = [],
 ): PublicEntity {
   const values = locale
     ? resolveLocalizedValues(rec.values, rec.localizations, locale.negotiated, locale.baseLocale)
     : rec.values;
+  const long = fields.flatMap((f) => {
+    const v = f.type === 'longText' ? values[f.key] : undefined;
+    return typeof v === 'string' && v ? [[f.key, textExcerpt(v)]] : [];
+  });
   return {
     entityId: rec.entityId,
     values,
+    ...(long.length > 0 ? { excerpts: Object.fromEntries(long) } : {}),
     ...(rec.termIds && rec.termIds.length > 0 ? { termIds: rec.termIds } : {}),
     createdAt: rec.createdAt,
     updatedAt: rec.updatedAt,
@@ -1185,6 +1334,7 @@ export async function updateEntity(input: {
    *  precedent); `null`/`{}` clears it. */
   localizations?: unknown;
   actor: string;
+  mayShowPicture?: MayShowPicture;
 }): Promise<EntityRecord | null> {
   const nextStatus = parseEntryStatus(input.status);
   const type = await getEntityType(input.tenantId, input.projectId, input.typeName);
@@ -1213,6 +1363,7 @@ export async function updateEntity(input: {
       entityLabel: type.name,
       resolveReference: referenceResolverFor(type),
     })) as Record<string, string | number | boolean>;
+    await assertPicturesReadable(type, validated, existing.values, input.mayShowPicture);
     const nextValues = { ...existing.values, ...validated };
     for (const key of cleared) delete nextValues[key];
     const next: EntityRecord = {
@@ -1237,6 +1388,7 @@ export async function updateEntity(input: {
       await syncRefIndex(next, refTargetKeysOf(type, existing.values), refTargetKeysOf(type, nextValues));
       if (nextTermIds !== undefined) await syncTermIndex(next, existing.termIds ?? [], nextTermIds);
       emitEntityWritten(next.tenantId, type.name, next.entityId, 'update');
+      resyncRecordPictures(type, next);
       return liveView(type, next);
     }
   }
@@ -1373,6 +1525,7 @@ export async function deleteEntity(input: {
     if (deleted) {
       await bumpCount(d.rec.tenantId, d.type.typeId, -1);
       emitEntityWritten(d.rec.tenantId, d.type.name, d.rec.entityId, 'delete');
+      resyncRecordPictures(d.type, d.rec);
     }
     if (d.rec.recordKey === rec.recordKey) deletedTarget = deleted;
   }
@@ -1430,6 +1583,8 @@ export async function queryEntities(input: {
   termId?: string;
   limit?: number;
   cursor?: string;
+  /** ADR 1367 D3 — rows to skip, for a list in numbered pages. A `cursor` wins. */
+  offset?: number;
   /** ADR 0407 — the public read serves LIVE rows only. Applied BEFORE
    *  sort/pagination so page sizes and cursors stay stable. */
   excludeDrafts?: boolean;
@@ -1449,6 +1604,9 @@ export async function queryEntities(input: {
       const spec = specByKey.get(key);
       if (!spec) {
         throw new OpenwopError('validation_error', `Unknown filter field \`${key}\`.`, 400, { key });
+      }
+      if (spec.type === 'longText') {
+        throw new OpenwopError('validation_error', `\`${key}\` is a long text, which cannot be filtered on.`, 400, { key });
       }
       const op = String(f.op ?? 'eq') as QueryOp;
       if (!QUERY_OPS.includes(op)) {
@@ -1502,6 +1660,9 @@ export async function queryEntities(input: {
   if (sortKey !== undefined && !type.fields.some((f) => f.key === sortKey) && sortKey !== 'createdAt' && sortKey !== 'updatedAt') {
     throw new OpenwopError('validation_error', `Unknown sort field \`${sortKey}\`.`, 400, { key: sortKey });
   }
+  if (type.fields.some((f) => f.key === sortKey && f.type === 'longText')) {
+    throw new OpenwopError('validation_error', `\`${sortKey}\` is a long text, which cannot be sorted by.`, 400, { key: sortKey });
+  }
   filtered.sort((a, b) => {
     const av = sortKey === undefined || sortKey === 'createdAt' ? a.createdAt : sortKey === 'updatedAt' ? a.updatedAt : a.values[sortKey];
     const bv = sortKey === undefined || sortKey === 'createdAt' ? b.createdAt : sortKey === 'updatedAt' ? b.updatedAt : b.values[sortKey];
@@ -1518,7 +1679,7 @@ export async function queryEntities(input: {
   const sortValueOf = (r: EntityRecord): string | number | boolean | undefined =>
     sortKey === undefined || sortKey === 'createdAt' ? r.createdAt : sortKey === 'updatedAt' ? r.updatedAt : r.values[sortKey];
   const limit = Math.min(Math.max(input.limit ?? 50, 1), 200);
-  let start = 0;
+  let start = Math.max(0, Math.floor(input.offset ?? 0));
   if (input.cursor) {
     try {
       const parsed = JSON.parse(Buffer.from(input.cursor, 'base64url').toString('utf8')) as { v?: unknown; id?: unknown };
@@ -1591,6 +1752,7 @@ export async function importEntities(input: {
    *  rows carrying overlays while it's off error PER-ROW (never a silent drop). */
   allowLocalizations?: boolean;
   actor: string;
+  mayShowPicture?: MayShowPicture;
 }): Promise<ImportResult> {
   const type = await getEntityType(input.tenantId, input.projectId, input.typeName);
   if (!type) throw new OpenwopError('not_found', 'Entity type not found.', 404, { typeName: input.typeName });
@@ -1635,6 +1797,7 @@ export async function importEntities(input: {
         ...(parsed.localizations !== undefined ? { localizations: parsed.localizations } : {}),
         entityId,
         createdBy: input.actor,
+        ...(input.mayShowPicture ? { mayShowPicture: input.mayShowPicture } : {}),
       });
       if (before) result.existing += 1;
       else result.created += 1;
@@ -1753,6 +1916,7 @@ export async function purgeEntityNamespace(tenantId: string, projectId: string):
       if (await records.delete(row.recordKey)) {
         n += 1;
         emitEntityWritten(tenantId, t.name, row.entityId, 'delete');
+        resyncRecordPictures(t, row);
       }
     }
   }

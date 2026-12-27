@@ -15,10 +15,14 @@
  */
 import type { BackendFeature } from '../types.js';
 import { registerOperationsRoutes } from './routes.js';
+import { startUnknownRegistrantNotice } from './unknownRegistrantNotice.js';
 
 export const operationsFeature: BackendFeature = {
   id: 'operations',
   registerRoutes: registerOperationsRoutes,
+  // ADR 0755 — one pass per boot: tells a shared workspace's admins, once, about
+  // webhooks nobody is recorded for. Not a daemon, so there is nothing to stop.
+  onStart: (ctx) => { startUnknownRegistrantNotice(ctx.storage); return null; },
   toggleDefault: {
     id: 'operations',
     label: 'Operations Console',

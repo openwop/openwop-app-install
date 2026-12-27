@@ -3,7 +3,7 @@
    Those pages are the SEMANTIC prerender (features/publishing/sectionHtml.ts):
    headings, paragraphs, lists, figures and tables, with no classes. This sheet
    styles that markup through the stable hooks the prerender stamps on each
-   section (`data-owp-section`, `-layout`, `-visual`, `-motion`), so there is ONE
+   section (`data-owp-section`, `-layout`, `-visual`, `-motion`, `-tone`), so there is ONE
    renderer of markup and no second copy of the SPA's design to drift.
 
    Served from the ADR 1015 `_rt` door only when the workspace turns on
@@ -12,12 +12,17 @@
    the SPA's own files, imported, never copied. No JavaScript. */
 @import '../styles/foundations/tokens.css';
 @import '../brand/brand.css';
+@import '../styles/features/component-parts.css';
 
 body[data-owp-site] {
   /* ADR 1030 P2 — tokens.css derives the glow from --clay on :root, BEFORE a site
      brand's --clay (set on this element) applies; re-derive it here, with the
      same expression, so the glow follows the site's own accent. */
   --clay-glow: oklch(from var(--clay) l c h / 0.50);
+  /* The dark band's steps, derived as the SPA derives them (global.css, ADR 1063 D1). */
+  --tone-inverse-bg: oklch(from var(--clay) 25% 0.06 h);
+  --tone-inverse-panel: oklch(from var(--clay) 31% 0.07 h);
+  --tone-inverse-ink: oklch(from var(--clay) 96% 0.01 h);
   margin: 0;
   background: var(--paper);
   color: var(--ink);
@@ -30,17 +35,67 @@ body[data-owp-site] {
 [data-owp-site] [data-owp-section] {
   box-sizing: border-box;
   margin: 0;
-  padding: calc(var(--space-6) * 1.5) max(var(--space-4), calc((100% - 1120px) / 2));
+  padding: var(--site-section-pad, calc(var(--space-6) * 1.5)) max(var(--space-4), calc((100% - var(--site-shell-max, 1120px)) / 2));
 }
-[data-owp-site] [data-owp-section] + [data-owp-section] { border-top: 1px solid var(--rule); }
+[data-owp-site] [data-owp-section] + [data-owp-section] { border-top: var(--site-section-rule, 1px solid var(--rule)); }
+
+/* Section tone: the band an author chose. Each re-declares the local ink, rule and
+   paper tokens, as the SPA's `.fp-tone` does, so everything inside follows. */
+@media (prefers-color-scheme: dark) {
+  :root:not(.theme-light) body[data-owp-site] { --tone-inverse-bg: color-mix(in oklab, var(--paper) 58%, black); --tone-inverse-panel: var(--paper-2); }
+}
+[data-owp-site] [data-owp-tone], [data-owp-site] [data-owp-tone] + [data-owp-section] { border-top-color: transparent; }
+[data-owp-site] [data-owp-tone="muted"] { background: var(--paper-2); }
+[data-owp-site] :is([data-owp-tone="inverse"], [data-owp-tone="accent"]) {
+  --ink: var(--tone-inverse-ink);
+  --ink-2: color-mix(in oklab, var(--tone-inverse-ink) 82%, transparent);
+  --ink-3: color-mix(in oklab, var(--tone-inverse-ink) 68%, transparent);
+  --rule: color-mix(in oklab, var(--tone-inverse-ink) 18%, transparent);
+  --rule-2: color-mix(in oklab, var(--tone-inverse-ink) 26%, transparent);
+  --clay-text: oklch(from var(--clay) 84% 0.08 h);
+  color: var(--ink);
+}
+[data-owp-site] [data-owp-tone="inverse"] { background: var(--tone-inverse-bg); --paper: var(--tone-inverse-panel); }
+[data-owp-site] [data-owp-tone="accent"] { background: var(--clay-strong); --paper: color-mix(in oklab, var(--clay-strong) 82%, var(--tone-inverse-ink)); }
+
+/* ADR 1362 D1: the site's header, menu and footer. */
+[data-owp-site] [data-owp-skip] { position: absolute; inset-inline-start: var(--space-3); inset-block-start: -10rem; z-index: 2; padding: var(--space-2) var(--space-4); background: var(--paper); color: var(--ink); }
+[data-owp-site] [data-owp-skip]:focus { inset-block-start: var(--space-3); }
+[data-owp-site] #owp-main:focus { outline: none; }
+[data-owp-site] [data-owp-frame] { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-5); padding: var(--space-3) max(var(--space-4), calc((100% - var(--site-shell-max, 1120px)) / 2)); background: var(--paper); }
+[data-owp-site] [data-owp-frame="header"] { position: relative; border-bottom: 1px solid var(--rule); }
+[data-owp-site] [data-owp-frame="footer"] { padding-block: var(--space-6); border-top: 1px solid var(--rule); justify-content: space-between; }
+[data-owp-site] [data-owp-frame] p { margin: 0; }
+[data-owp-site] [data-owp-frame] ul { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-5); }
+[data-owp-site] [data-owp-frame] :is(a, summary) { display: inline-flex; align-items: center; min-block-size: 44px; color: var(--ink); text-decoration: none; }
+[data-owp-site] [data-owp-frame] :is(a:hover, a[aria-current]) { text-decoration: underline; }
+[data-owp-site] [data-owp-frame] a[data-owp-brand] { margin-inline-end: auto; font-weight: var(--weight-head); font-size: var(--text-subtitle); text-decoration: none; }
+[data-owp-site] [data-owp-frame] a[data-owp-cta] { padding-inline: var(--space-4); border-radius: var(--site-button-radius, var(--radius)); background: var(--clay-strong); color: var(--color-on-scrim); font-weight: var(--weight-head); }
+[data-owp-site] [data-owp-menu] { padding: 0; border: 0; }
+[data-owp-site] [data-owp-menu] > nav { position: absolute; inset-block-start: 100%; inset-inline: 0; z-index: 1; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: var(--space-5); padding: var(--space-5) max(var(--space-4), calc((100% - var(--site-shell-max, 1120px)) / 2)); background: var(--paper); border-bottom: 1px solid var(--rule); box-shadow: 0 30px 60px -40px var(--clay-glow); }
+[data-owp-site] [data-owp-menu] ul { display: block; }
+[data-owp-site] [data-owp-menu] p { font-size: var(--text-sm); color: var(--ink-3); }
+[data-owp-site] [data-owp-menu] small { display: block; }
+@media (max-width: 760px) { [data-owp-site] [data-owp-primary] { display: none; } }
+
+/* Section heading and call-to-action choices (ADR 1362 D2). */
+[data-owp-site] [data-owp-head-size="sm"] > h2, [data-owp-site] [data-owp-head-size="sm"] > h1[data-owp-title] { font-size: calc(var(--text-display) * var(--site-type-scale, 1)); }
+[data-owp-site] [data-owp-section="cta"][data-owp-align="center"] { text-align: center; }
+[data-owp-site] [data-owp-section="cta"][data-owp-align="center"] > * { margin-inline: auto; }
+@media (min-width: 900px) {
+  [data-owp-site] [data-owp-head="split"] > h2, [data-owp-site] [data-owp-head="split"] > h1[data-owp-title] { float: inline-start; inline-size: 46%; }
+  [data-owp-site] [data-owp-head="split"] > h2 + p, [data-owp-site] [data-owp-head="split"] > h1[data-owp-title] + p { margin-inline-start: 50%; }
+  [data-owp-site] [data-owp-head="split"] > :is(ul, ol, dl, figure, table) { clear: both; }
+  [data-owp-site] [data-owp-align="split"] { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-4); }
+}
 
 /* Type */
 [data-owp-site] h1, [data-owp-site] h2, [data-owp-site] h3 { margin: 0 0 var(--space-3); font-family: var(--serif); font-weight: var(--weight-display); line-height: var(--leading-tight); color: var(--ink); }
-[data-owp-site] h1 { font-size: clamp(calc(var(--text-display) * 1.4), 5.6vw, calc(var(--text-display) * 2.6)); max-width: 20ch; }
+[data-owp-site] h1 { font-size: calc(clamp(calc(var(--text-display) * 1.4), 5.6vw, calc(var(--text-display) * 2.6)) * var(--site-type-scale, 1)); max-width: 20ch; }
 /* ADR 1244 — a page with no hero promotes its first section heading to <h1>,
    marked `data-owp-title`. It keeps the section-title look: the h2 rule, not the
    hero's. (The selector outranks `[data-owp-site] h1` above.) */
-[data-owp-site] h2, [data-owp-site] h1[data-owp-title] { font-size: calc(var(--text-display) * 1.15); max-width: 28ch; }
+[data-owp-site] h2, [data-owp-site] h1[data-owp-title] { font-size: calc(var(--text-display) * 1.15 * var(--site-type-scale, 1)); max-width: 28ch; }
 [data-owp-site] h3 { font-family: var(--sans); font-size: var(--text-subtitle); font-weight: var(--weight-head); }
 [data-owp-site] p { margin: 0 0 var(--space-3); color: var(--ink-2); max-width: 70ch; }
 [data-owp-site] small { font-size: var(--text-sm); color: var(--ink-3); }
@@ -49,14 +104,16 @@ body[data-owp-site] {
 [data-owp-site] img { max-width: 100%; height: auto; border-radius: var(--radius-lg); }
 
 /* Hero: the header section. Its CTA paragraph's links read as buttons. */
-[data-owp-site] [data-owp-section="hero"] { padding-block: calc(var(--space-6) * 2.5); }
+[data-owp-site] [data-owp-section="hero"] { padding-block: calc(var(--site-section-pad, calc(var(--space-6) * 1.5)) * 5 / 3); }
 [data-owp-site] [data-owp-section="hero"] > p:first-child,
 [data-owp-site] [data-owp-section] > p:first-child:has(+ h2),
 [data-owp-site] [data-owp-section] > p:first-child:has(+ h1[data-owp-title]) { font-family: var(--mono); font-size: var(--text-eyebrow); font-weight: var(--weight-head); letter-spacing: 0.06em; text-transform: uppercase; color: var(--clay-text); }
 [data-owp-site] [data-owp-section="hero"] p:has(> a) { display: flex; flex-wrap: wrap; gap: var(--space-3); margin-top: var(--space-5); }
 [data-owp-site] [data-owp-section="hero"] p > a,
-[data-owp-site] [data-owp-section="cta"] p > a { display: inline-block; padding: var(--space-3) var(--space-5); border-radius: var(--radius); background: var(--clay-strong); color: var(--color-on-scrim); font-weight: var(--weight-head); text-decoration: none; }
+[data-owp-site] [data-owp-section="cta"] p > a { display: inline-block; padding: var(--space-3) var(--space-5); border-radius: var(--site-button-radius, var(--radius)); background: var(--clay-strong); color: var(--color-on-scrim); font-weight: var(--weight-head); text-decoration: none; }
 [data-owp-site] [data-owp-section="hero"] p > a + a { background: transparent; color: var(--ink); box-shadow: inset 0 0 0 1px var(--rule-2); }
+/* On the accent band a filled button would be the band's own colour. */
+[data-owp-site] [data-owp-tone="accent"]:is([data-owp-section="hero"], [data-owp-section="cta"]) p > a:first-child { background: var(--tone-inverse-ink); color: var(--clay-strong); }
 
 /* Figures inside the hero (the plan and activity cards) and quotes. */
 [data-owp-site] figure { margin: var(--space-5) 0 0; }
@@ -73,6 +130,10 @@ body[data-owp-site] {
 
 /* Ordered sequences: steps and timeline. */
 [data-owp-site] [data-owp-section] > ol { margin: var(--space-5) 0 0; padding-inline-start: var(--space-6); display: grid; gap: var(--space-4); }
+[data-owp-site] [data-owp-section="hero"] > img { display: block; width: 100%; max-height: 32rem; margin-top: var(--space-6); object-fit: cover; }
+[data-owp-site] [data-owp-layout="logos"] > ul { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--space-5) var(--space-6); list-style: none; padding: 0; }
+[data-owp-site] [data-owp-layout="logos"] > ul > li { padding: 0; border: 0; background: none; }
+[data-owp-site] [data-owp-layout="logos"] img { height: 40px; width: auto; border-radius: 0; }
 [data-owp-site] [data-owp-layout="timeline"] > ol { list-style: none; position: relative; }
 [data-owp-site] [data-owp-layout="timeline"] > ol::before { content: ""; position: absolute; inset-block: var(--space-2); inset-inline-start: 7px; inline-size: 2px; background: var(--clay-strong); border-radius: var(--radius-pill); }
 
@@ -84,6 +145,13 @@ body[data-owp-site] {
 [data-owp-site] summary { cursor: pointer; font-weight: var(--weight-head); color: var(--ink); }
 [data-owp-site] table { width: 100%; border-collapse: collapse; margin-top: var(--space-5); font-size: var(--text-sm); }
 [data-owp-site] th, [data-owp-site] td { padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--rule); text-align: start; }
+/* ADR 1367 D3 — a collection list: cards by default, one column as rows. */
+[data-owp-site] [data-owp-section="entityList"] ul:has(> li > article) { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: var(--space-4); }
+[data-owp-site] [data-owp-section="entityList"][data-owp-layout="rows"] ul:has(> li > article) { grid-template-columns: 1fr; }
+[data-owp-site] [data-owp-section="entityList"] article img { inline-size: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: var(--radius); }
+[data-owp-site] [data-owp-section="entityList"] td img, [data-owp-site] [data-owp-section="entityList"] th img { inline-size: 64px; }
+[data-owp-site] [data-owp-meta] { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-3); padding: 0; list-style: none; font-size: var(--text-sm); color: var(--ink-3); }
+[data-owp-site] [data-owp-pages] a { margin-inline-end: var(--space-4); }
 [data-owp-site] blockquote { margin: 0; padding-inline-start: var(--space-4); border-inline-start: 3px solid var(--clay); font-family: var(--serif); font-size: var(--text-lg); color: var(--ink); }
 
 /* ADR 0295 correction 2026-12-15 — the form the server renders on the page. */
@@ -98,7 +166,7 @@ body[data-owp-site] {
 [data-owp-site] [data-owp-field] [data-owp-error] { color: var(--color-danger-text); }
 [data-owp-site] [data-owp-form-errors] { padding: var(--space-4); border: 1px solid var(--danger-rule); border-radius: var(--radius); background: var(--danger-wash); }
 [data-owp-site] [data-owp-form-errors] p { margin: 0; color: var(--ink); }
-[data-owp-site] [data-owp-form] button { padding: var(--space-3) var(--space-5); border: 0; border-radius: var(--radius); background: var(--clay-strong); color: var(--color-on-scrim); font: inherit; font-weight: var(--weight-head); cursor: pointer; }
+[data-owp-site] [data-owp-form] button { padding: var(--space-3) var(--space-5); border: 0; border-radius: var(--site-button-radius, var(--radius)); background: var(--clay-strong); color: var(--color-on-scrim); font: inherit; font-weight: var(--weight-head); cursor: pointer; }
 [data-owp-site] [data-owp-form] button:focus-visible { outline: 2px solid var(--clay-text); outline-offset: 2px; }
 [data-owp-site] [data-owp-form-notice] { margin: var(--space-5) 0 0; padding: var(--space-4); border: 1px solid var(--rule); border-radius: var(--radius); background: var(--paper-2); }
 
@@ -143,6 +211,112 @@ body[data-owp-site] {
 }
 
 @media (max-width: 599px) {
-  [data-owp-site] [data-owp-section] { padding-block: calc(var(--space-6) * 1.1); }
-  [data-owp-site] [data-owp-section="hero"] { padding-block: calc(var(--space-6) * 1.6); }
+  [data-owp-site] [data-owp-section] { padding-block: var(--site-section-pad, calc(var(--space-6) * 1.1)); }
+  [data-owp-site] [data-owp-section="hero"] { padding-block: calc(var(--site-section-pad, calc(var(--space-6) * 1.1)) * 16 / 11); }
 }
+
+/* PAG-04 device settings (ADR 1287) — generated by sectionDevices.ts deviceCss(); do not edit by hand. */
+[data-owp-ordered] { display: flex; flex-direction: column; }
+@media (min-width: 1024px) {
+  [data-owp-ordered] > * { order: 21; }
+  [data-owp-hide~="desktop"]:not([data-owp-show-hidden] *) { display: none !important; }
+  [data-owp-show-hidden] [data-owp-hide~="desktop"] { opacity: 0.4; }
+  [data-owp-pad-d="none"] { padding-top: 0 !important; padding-bottom: 0 !important; }
+  [data-owp-pad-d="compact"] { padding-top: var(--space-5) !important; padding-bottom: var(--space-5) !important; }
+  [data-owp-pad-d="roomy"] { padding-top: calc(var(--space-6) * 3.5) !important; padding-bottom: calc(var(--space-6) * 3.5) !important; }
+  [data-owp-align-d="start"] { text-align: start; }
+  [data-owp-align-d="center"] { text-align: center; }
+  [data-owp-align-d="end"] { text-align: end; }
+  [data-owp-size-d="smaller"] { zoom: 0.9; }
+  [data-owp-size-d="larger"] { zoom: 1.12; }
+  [data-owp-cols-d="one"] * { grid-template-columns: minmax(0, 1fr) !important; }
+  [data-owp-order-d="1"] { order: 1; }
+  [data-owp-order-d="2"] { order: 2; }
+  [data-owp-order-d="3"] { order: 3; }
+  [data-owp-order-d="4"] { order: 4; }
+  [data-owp-order-d="5"] { order: 5; }
+  [data-owp-order-d="6"] { order: 6; }
+  [data-owp-order-d="7"] { order: 7; }
+  [data-owp-order-d="8"] { order: 8; }
+  [data-owp-order-d="9"] { order: 9; }
+  [data-owp-order-d="10"] { order: 10; }
+  [data-owp-order-d="11"] { order: 11; }
+  [data-owp-order-d="12"] { order: 12; }
+  [data-owp-order-d="13"] { order: 13; }
+  [data-owp-order-d="14"] { order: 14; }
+  [data-owp-order-d="15"] { order: 15; }
+  [data-owp-order-d="16"] { order: 16; }
+  [data-owp-order-d="17"] { order: 17; }
+  [data-owp-order-d="18"] { order: 18; }
+  [data-owp-order-d="19"] { order: 19; }
+  [data-owp-order-d="20"] { order: 20; }
+}
+@media (min-width: 600px) and (max-width: 1023px) {
+  [data-owp-ordered] > * { order: 21; }
+  [data-owp-hide~="tablet"]:not([data-owp-show-hidden] *) { display: none !important; }
+  [data-owp-show-hidden] [data-owp-hide~="tablet"] { opacity: 0.4; }
+  [data-owp-pad-t="none"] { padding-top: 0 !important; padding-bottom: 0 !important; }
+  [data-owp-pad-t="compact"] { padding-top: var(--space-5) !important; padding-bottom: var(--space-5) !important; }
+  [data-owp-pad-t="roomy"] { padding-top: calc(var(--space-6) * 3.5) !important; padding-bottom: calc(var(--space-6) * 3.5) !important; }
+  [data-owp-align-t="start"] { text-align: start; }
+  [data-owp-align-t="center"] { text-align: center; }
+  [data-owp-align-t="end"] { text-align: end; }
+  [data-owp-size-t="smaller"] { zoom: 0.9; }
+  [data-owp-size-t="larger"] { zoom: 1.12; }
+  [data-owp-cols-t="one"] * { grid-template-columns: minmax(0, 1fr) !important; }
+  [data-owp-order-t="1"] { order: 1; }
+  [data-owp-order-t="2"] { order: 2; }
+  [data-owp-order-t="3"] { order: 3; }
+  [data-owp-order-t="4"] { order: 4; }
+  [data-owp-order-t="5"] { order: 5; }
+  [data-owp-order-t="6"] { order: 6; }
+  [data-owp-order-t="7"] { order: 7; }
+  [data-owp-order-t="8"] { order: 8; }
+  [data-owp-order-t="9"] { order: 9; }
+  [data-owp-order-t="10"] { order: 10; }
+  [data-owp-order-t="11"] { order: 11; }
+  [data-owp-order-t="12"] { order: 12; }
+  [data-owp-order-t="13"] { order: 13; }
+  [data-owp-order-t="14"] { order: 14; }
+  [data-owp-order-t="15"] { order: 15; }
+  [data-owp-order-t="16"] { order: 16; }
+  [data-owp-order-t="17"] { order: 17; }
+  [data-owp-order-t="18"] { order: 18; }
+  [data-owp-order-t="19"] { order: 19; }
+  [data-owp-order-t="20"] { order: 20; }
+}
+@media (max-width: 599px) {
+  [data-owp-ordered] > * { order: 21; }
+  [data-owp-hide~="mobile"]:not([data-owp-show-hidden] *) { display: none !important; }
+  [data-owp-show-hidden] [data-owp-hide~="mobile"] { opacity: 0.4; }
+  [data-owp-pad-m="none"] { padding-top: 0 !important; padding-bottom: 0 !important; }
+  [data-owp-pad-m="compact"] { padding-top: var(--space-5) !important; padding-bottom: var(--space-5) !important; }
+  [data-owp-pad-m="roomy"] { padding-top: calc(var(--space-6) * 3.5) !important; padding-bottom: calc(var(--space-6) * 3.5) !important; }
+  [data-owp-align-m="start"] { text-align: start; }
+  [data-owp-align-m="center"] { text-align: center; }
+  [data-owp-align-m="end"] { text-align: end; }
+  [data-owp-size-m="smaller"] { zoom: 0.9; }
+  [data-owp-size-m="larger"] { zoom: 1.12; }
+  [data-owp-cols-m="one"] * { grid-template-columns: minmax(0, 1fr) !important; }
+  [data-owp-order-m="1"] { order: 1; }
+  [data-owp-order-m="2"] { order: 2; }
+  [data-owp-order-m="3"] { order: 3; }
+  [data-owp-order-m="4"] { order: 4; }
+  [data-owp-order-m="5"] { order: 5; }
+  [data-owp-order-m="6"] { order: 6; }
+  [data-owp-order-m="7"] { order: 7; }
+  [data-owp-order-m="8"] { order: 8; }
+  [data-owp-order-m="9"] { order: 9; }
+  [data-owp-order-m="10"] { order: 10; }
+  [data-owp-order-m="11"] { order: 11; }
+  [data-owp-order-m="12"] { order: 12; }
+  [data-owp-order-m="13"] { order: 13; }
+  [data-owp-order-m="14"] { order: 14; }
+  [data-owp-order-m="15"] { order: 15; }
+  [data-owp-order-m="16"] { order: 16; }
+  [data-owp-order-m="17"] { order: 17; }
+  [data-owp-order-m="18"] { order: 18; }
+  [data-owp-order-m="19"] { order: 19; }
+  [data-owp-order-m="20"] { order: 20; }
+}
+/* end PAG-04 device settings */

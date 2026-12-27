@@ -27,6 +27,9 @@ import { fileURLToPath } from 'node:url';
 export const WIDE_FILES_DEFAULT = 60;
 
 const SRC = 'backend/typescript/src';
+/** The A2A server (ADR 1045), under SRC: caller, codecs, service, task store and the
+ *  routes file that mounts them. Both `auth` and `erasure-tenant`. */
+const A2A_SERVER = 'host/a2a(Caller|Server|Server10|Service|TaskStore)\\.ts$|routes/agents\\.ts$';
 const IS_TEST_OR_DOC = /(^|\/)(test|tests|__tests__|e2e)\/|\.(test|spec)\.[cm]?[jt]sx?$|\.md$|(^|\/)docs\//;
 
 /**
@@ -44,9 +47,11 @@ export const RULES = [
   },
   {
     id: 'gate', label: 'the gate or deploy itself', lanes: ['batch', 'review'],
+    // 2026-12-22: migration-guard.mjs decides which migrations a deploy may run, and
+    // rated low risk (the 0.26.0 release-flag fix).
     // 2026-12-20: the machine-wide heavy slot (heavy.sh, heavy-priority.sh, any heavy-*)
     // decides what runs at once and what reads as held; it rated low risk (#7199).
-    pattern: /^(scripts\/(ci|merge-train|batch|review-lane|preflight-[a-z-]+|deploy[a-z-]*|tracegate[a-z-]*|heavy(-[a-z-]+)?|check-heavy-canonical)\.(sh|mjs)|scripts\/lib\/|scripts\/vendor\/|Dockerfile|\.github\/)/,
+    pattern: /^(scripts\/(ci|merge-train|batch|review-lane|preflight-[a-z-]+|deploy[a-z-]*|tracegate[a-z-]*|heavy(-[a-z-]+)?|check-heavy-canonical|migration-guard)\.(sh|mjs)|scripts\/lib\/|scripts\/vendor\/|Dockerfile|\.github\/)/,
     docs: ['0880', '0976', '1169'],
   },
   {
@@ -106,8 +111,12 @@ export const RULES = [
       + '|routes/(mcp|mcpInvokeSeam|accessControl|operatorAccess)\\.ts$|host/mcp[A-Z][A-Za-z]*\\.ts$|middleware/rateLimit\\.ts$|host/operatorPlanExemption\\.ts$'
       + '|(features/[a-z0-9-]+|host/[a-z]+)/(access|[a-z][A-Za-z]*Access)\\.ts$'
       + '|features/(app-builder|cad|campaign-studio|cms|drawings|email|funnels|podcasts|production|slides)/agentTools\\.ts$'
+      // 2026-12-23: which workspace may save, restore or launch a workflow id.
+      + '|host/(workflowOwnership|workflowId|resolveLaunchDefinition)\\.ts$|routes/workflows\\.ts$'
+      // 2026-12-23: the A2A server: who is calling, which tenant's task they reach.
+      + `|${A2A_SERVER}`
       + ')|^frontend/react/src/auth/'),
-    docs: ['0002', '0088', '0557'],
+    docs: ['0002', '0088', '0557', '1045'],
   },
   {
     id: 'erasure-tenant', label: 'erasure or tenant data', lanes: ['review'], source: true,
@@ -117,8 +126,19 @@ export const RULES = [
       // resolver, the re-tenant fold, and the host's client-org floor and collaborators.
       + '|features/crm/((leadIntel/)?[A-Za-z]*[Rr]outes|surface|[a-z]*Visibility|shareResolver|orgScopeRetenant)\\.ts$'
       + '|host/(clientOrgGate|runClientOrg|externalCollaborators)\\.ts$'
+      // 2026-12-22: #7266 moved one client's contacts out of another client's reach in
+      // the segment-entry daemon, promotions, recommendations and channel eligibility,
+      // and rated low risk: these feature services pick whose contacts a run may touch.
+      + '|features/crm/(channelEligibility|segmentsService)\\.ts$'
+      + '|features/cdp/(segmentEntryDaemon|identityService|routes|surface)\\.ts$'
+      + '|features/(promotions|recommendations)/([a-z]+Service|routes|surface)\\.ts$'
+      // The one audience rule those services call, the client test, and its other callers.
+      + '|features/crm/contactAudience\\.ts$|host/campaignClients\\.ts$'
+      + '|features/(campaign-connectors/audienceService|campaign-journeys/journeyService|email/(emailService|engagementService))\\.ts$'
+      // 2026-12-23: A2A task records, and the runs they name, belong to one tenant.
+      + `|${A2A_SERVER}`
       + ')'),
-    docs: ['0381', '0837', '1121'],
+    docs: ['0381', '0837', '1045', '1121'],
   },
   {
     id: 'payments', label: 'payments (Stripe, commerce-connect)', lanes: ['review'], source: true,
@@ -127,8 +147,8 @@ export const RULES = [
   },
   {
     id: 'egress', label: 'outbound egress', lanes: ['review'], source: true,
-    pattern: new RegExp(`^(${SRC}|packs)/.*([Ee]gress|[Ss]srf|[Oo]utbound)|^${SRC}/host/knowledgeSourceFetch\\.ts$`),
-    docs: ['0187', '0201'],
+    pattern: new RegExp(`^(${SRC}|packs)/.*([Ee]gress|[Ss]srf|[Oo]utbound)|^${SRC}/host/(knowledgeSourceFetch|a2aPushDelivery)\\.ts$`),
+    docs: ['0187', '0201', '1045'],
   },
   {
     id: 'secrets', label: 'secrets or BYOK', lanes: ['review'], source: true,

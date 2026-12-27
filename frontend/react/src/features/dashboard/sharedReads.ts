@@ -16,6 +16,7 @@ export function readConnections(): Promise<Connection[]> {
   return sharedRead(CONNECTIONS_KEY, () => listConnections());
 }
 
+/** For NAMES only (the runs a tile lists), so it includes host-run workflows. */
 export function readWorkflowSummaries(): Promise<WorkflowSummaryDTO[]> {
-  return sharedRead(WORKFLOW_SUMMARIES_KEY, () => listWorkflowSummaries());
+  return sharedRead(WORKFLOW_SUMMARIES_KEY, () => listWorkflowSummaries({ includeManaged: true }));
 }

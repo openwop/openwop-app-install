@@ -9,7 +9,8 @@ import type { Request } from 'express';
 import { OpenwopError } from '../types.js';
 import { tenantOf, callerSubject, personalTenantOf, isPersonalTenantId } from './requestSubject.js';
 import { credentialAuthority, keyDeclarationPermits, tenantOwnerScopes } from './protocolAuthorization.js';
-import { assertTenantScope } from './accessControlService.js';
+import { assertTenantScope, runOrgScopeSubject } from './accessControlService.js';
+import { hostExtStorage } from './hostExtPersistence.js';
 import { isConfiguredOperatorIssuerFor } from './delegatedSubject.js';
 
 /**
@@ -85,6 +86,46 @@ export async function hasWorkflowScope(
     if (err instanceof OpenwopError && err.httpStatus === 403) return false;
     throw err;
   }
+}
+
+/** A run tree is bounded where it is made (the sub-workflow and canvas-invoke caps). */
+const MAX_OWNER_HOPS = 32;
+
+/**
+ * Does the personal workspace this run is in belong to the person it runs for, as an
+ * ANCESTOR run was stamped? A child run carries its parent's person (ADR 0832 D3) but not
+ * the parent's `personalTenant`, and a personal workspace need not hold a member row.
+ *
+ * The stamp GRANTS, so it is honoured only up an unbroken line: the child has no actor
+ * and no stamp of its own, every run is in this tenant, and every one is for the same
+ * person. It ends at the first run that acts for somebody itself. It is read here, for the two floors below, and never copied onto the child.
+ */
+async function ownsPersonalWorkspaceThroughParent(scope: RunPersonScope, person: string): Promise<boolean> {
+  if (scope.actingUserId || scope.personalTenant || !scope.runId || !isPersonalTenantId(scope.tenantId)) return false;
+  const storage = hostExtStorage();
+  let run = await storage.getRun(scope.runId);
+  for (let hop = 0; hop < MAX_OWNER_HOPS; hop += 1) {
+    if (!run || run.tenantId !== scope.tenantId || !run.parentRunId) return false;
+    run = await storage.getRun(run.parentRunId);
+    if (!run || run.tenantId !== scope.tenantId) return false;
+    const meta = (run.metadata ?? {}) as { actingUserId?: string; orgScopeSubject?: string; personalTenant?: unknown };
+    if (runOrgScopeSubject(meta) !== person) return false;
+    // A run with an actor, or a fork, answers for itself: `:fork` drops the stamp on purpose.
+    if (meta.personalTenant !== undefined || meta.actingUserId || run.forkMode) return meta.personalTenant === scope.tenantId;
+  }
+  return false;
+}
+
+type RunPersonScope = Parameters<typeof runOrgScopeSubject>[0] & { tenantId: string; runId?: string | undefined; personalTenant?: string | undefined };
+
+/** {@link hasWorkflowScope} for the PERSON behind a run (its actor, else whoever caused
+ *  it): the floor `ctx.canvas` and `ctx.kanban` share. False when there is no person;
+ *  each caller decides first what a run with nobody behind it may do. */
+export async function runPersonHasWorkflowScope(scope: RunPersonScope, needed: 'workspace:read' | 'workspace:write'): Promise<boolean> {
+  const person = runOrgScopeSubject(scope);
+  if (!person) return false;
+  if (await hasWorkflowScope({ tenantId: scope.tenantId, actingUserId: person, personalTenant: scope.personalTenant }, needed)) return true;
+  return ownsPersonalWorkspaceThroughParent(scope, person);
 }
 
 async function requireWorkflowScope(req: Request, scope: 'workspace:read' | 'workspace:write'): Promise<void> {

@@ -74,4 +74,5 @@ export const messages = {
   keyNotYours: 'Appartient à quelqu’un d’autre',
   mayAskApproval: 'Peut demander une approbation',
   toolsHelpMountOff: 'Quand ce déploiement acceptera les clients IA, un client connecté en votre nom pourra utiliser ces outils.',
+  workspaceOnlyNotice: 'Vous vous êtes connecté via la connexion propre à cet espace de travail, vous ne pouvez donc pas créer de clé. Demandez à un propriétaire ou à un administrateur qui se connecte directement.',
 } as const;

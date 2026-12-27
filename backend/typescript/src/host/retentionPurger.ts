@@ -18,6 +18,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createLogger } from '../observability/logger.js';
 import type { DataClassification } from './dataClassification.js';
 import { getRetentionHold } from './retentionHold.js';
+import { noteTestWipe, restoreArrayUnion } from './testWipes.js';
 
 const log = createLogger('host.retentionPurger');
 
@@ -185,7 +186,11 @@ export async function countRetained(
 }
 
 /** Test-only: clear registered purgers (mirrors `__resetSubjectErasers`). */
-export function __resetRetentionPurgers(): void { purgers.length = 0; }
+export function __resetRetentionPurgers(): void {
+  const saved = [...purgers];
+  noteTestWipe('retentionPurgers', () => restoreArrayUnion(purgers, saved, (p) => p));
+  purgers.length = 0;
+}
 
 /**
  * ADR 0951 D3/D4 — a store whose retention window is a property of the DATA, not

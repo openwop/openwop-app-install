@@ -38,7 +38,7 @@ const RESOURCE_ENUM = [...RESOURCE_TYPES];
 
 export function registerCommentsAgentTools(): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: COMMENTS_LIST_TOOL_ID,
@@ -77,7 +77,7 @@ export function registerCommentsAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: COMMENTS_POST_TOOL_ID,

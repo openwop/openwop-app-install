@@ -142,7 +142,7 @@ const attestations = new DurableCollection<AttestationRecord>(
   (a) => a.tenantId,
 );
 declareCollection('job-search:attestation', { // ADR 1169 P2
-  owner: 'job-search', description: 'A conduct attestation issued for one job application: deal, campaign, token hash, frozen claim set, issuer and revocation', tenantKey: 'indexed', pii: ['issuedBy', 'claims', 'campaignId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'frozen evidence with no delete path; revocation keeps the row, and erasure replaces the issuer and grantor ids and revokes it, but does not scrub campaignId' }, references: [{ field: 'dealId', target: 'crm:deal', onDelete: 'keep' }],
+  owner: 'job-search', description: 'A conduct attestation issued for one job application: deal, campaign, token hash, frozen claim set, issuer and revocation', tenantKey: 'indexed', pii: ['issuedBy', 'claims', 'campaignId'], erasure: 'eraser', eraser: 'eraseSubjectAttestations', retention: { kind: 'permanent', reason: 'frozen evidence with no delete path; revocation keeps the row, and erasure replaces the issuer and grantor ids and revokes it, but does not scrub campaignId' }, references: [{ field: 'dealId', target: 'crm:deal', onDelete: 'keep' }],
 });
 
 /** Hash → record pointer, so verification never scans. */

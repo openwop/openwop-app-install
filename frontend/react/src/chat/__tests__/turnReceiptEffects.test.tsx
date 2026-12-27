@@ -10,13 +10,13 @@
 import { render, screen, cleanup, fireEvent, within } from '@testing-library/react';
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 
-vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (k: string, o?: { count?: number }) => (o?.count !== undefined ? `${k}:${o.count}` : k) }) }));
+vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (k: string, o?: { count?: number; reported?: string; requested?: string }) => (o?.count !== undefined ? `${k}:${o.count}` : o?.reported ? `${k}:${o.reported}<${o.requested ?? ''}` : k) }) }));
 let known: Record<string, 'read' | 'write'> = {};
 vi.mock('../lib/toolEffects.js', () => ({
   useToolEffects: (names: string[]) => new Map(names.filter((n) => known[n]).map((n) => [n, known[n]!])),
 }));
 
-import { TurnReceipt, summarizeTurn } from '../TurnReceipt.js';
+import { TurnReceipt, answeredByAnother, summarizeTurn } from '../TurnReceipt.js';
 import type { AgentToolCall, ChatMessage } from '../types.js';
 
 const call = (id: string, toolName: string): AgentToolCall => ({
@@ -63,5 +63,29 @@ describe('receipt reads/changes (ADR 0784)', () => {
     expect(within(rows[1]!).queryByText('receiptEffectRead')).toBeNull();
     // The unknown tool is never guessed at: no tag at all.
     expect(within(rows[2]!).queryByText(/receiptEffect/)).toBeNull();
+  });
+});
+
+describe('the model the provider reported', () => {
+  const reply = (requested: string, reported: string): ChatMessage => ({ ...turn([]), meta: { servedModel: { requested, reported } } });
+
+  it('says when another model answered than the one asked for', () => {
+    render(<TurnReceipt message={reply('gemini-3.5-flash', 'gemini-3.6-flash')} />);
+    expect(screen.getByText('receiptServedByAnother:gemini-3.6-flash<gemini-3.5-flash')).toBeTruthy();
+  });
+
+  it('names just the model when it is the one asked for', () => {
+    render(<TurnReceipt message={reply('gemini-3.8-flash', 'gemini-3.8-flash')} />);
+    expect(screen.getByText('gemini-3.8-flash')).toBeTruthy();
+    expect(screen.queryByText(/receiptServedByAnother/)).toBeNull();
+  });
+
+  it.each([
+    ['gpt-5.5', 'gpt-5.5-2026-04-23', false],
+    ['claude-haiku-4-5', 'claude-haiku-4-5-20251001', false],
+    ['gemini-3.5-flash', 'gemini-3.5-flash-lite', true],
+    ['gpt-5.4', 'gpt-5.4-mini', true],
+  ])('%s → %s is another model: %s', (requested, reported, other) => {
+    expect(answeredByAnother(requested, reported)).toBe(other);
   });
 });

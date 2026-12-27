@@ -44,7 +44,7 @@ describe('ADR 0186 slice 4a/4b — ctx.ads Google Ads HTTP paths', () => {
         res.writeHead(200, { 'content-type': 'application/json' });
         const q = String(body.query ?? '');
         if ((req.url ?? '').includes(':mutate')) { res.end(JSON.stringify({ results: [{ resourceName: 'customers/1/campaignBudgets/9' }] })); return; }
-        if (q.includes('campaign_budget')) { res.end(JSON.stringify({ results: [{ campaign: { campaignBudget: 'customers/1/campaignBudgets/9' } }] })); return; }
+        if (q.includes('campaign_budget')) { res.end(JSON.stringify({ results: [{ campaign: { campaignBudget: 'customers/1/campaignBudgets/9' }, campaignBudget: { amountMicros: '20000000' } }] })); return; }
         res.end(JSON.stringify({ results: [{ metrics: { impressions: '1200', clicks: '48', costMicros: '15500000', ctr: '4.0', averageCpc: '320000' } }] }));
       });
     });

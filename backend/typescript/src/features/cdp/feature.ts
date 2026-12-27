@@ -18,6 +18,8 @@ import { registerCdpRoutes } from './routes.js';
 import { registerCdpAgentTools } from './agentTools.js';
 import { buildCdpSurface } from './surface.js';
 import { registerCdpErasure } from './erasure.js';
+import { listEventSchemas } from './eventSchemaService.js';
+import { registerCustomerDataEventTypes } from '../../host/customerDataEventTypes.js';
 import { cdpDemo } from './demoSeeders.js';
 import { startSegmentEntryDaemon } from './segmentEntryDaemon.js';
 
@@ -38,6 +40,8 @@ export const cdpFeature: BackendFeature = {
     // an inline closure re-registers as a duplicate, because
     // `registerSubjectEraser` dedupes BY REFERENCE.
     registerCdpErasure();
+    // ADR 1282 (ANL-01) — the analytics event list shows these types read-only.
+    registerCustomerDataEventTypes(async (tenantId) => (await listEventSchemas(tenantId)).map((r) => ({ eventType: r.eventType, version: r.version })));
   },
   // ADR 0267 / CDP-E — segment-entered trigger: diff watched-segment membership
   // and emit `crm.segment.entered` per newly-entered contact (fires bound journeys

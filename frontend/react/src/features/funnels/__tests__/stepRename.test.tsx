@@ -159,3 +159,101 @@ describe('FN-B-8 — the step-rename edit surface', () => {
     expect(sentSteps()[1]).not.toHaveProperty('name');
   });
 });
+
+// ADR 1281 (FUN-01) — the flow view: the same steps as a canvas, with undo.
+describe('the funnel flow editor', () => {
+  const FLOW: Funnel = {
+    ...FUNNEL,
+    steps: [
+      { stepId: 's1', kind: 'landing', pageId: 'p1', name: 'Warm welcome', position: { x: 120, y: 60 }, routing: [{ when: { outcome: 'declined' }, goto: 's2' }] },
+      { stepId: 's2', kind: 'thankyou', pageId: 'p1' },
+    ],
+  };
+  const openFlow = async (): Promise<void> => {
+    api.getFunnel.mockResolvedValue(FLOW);
+    view();
+    await editorReady();
+    fireEvent.click(screen.getByRole('button', { name: 'Flow' }));
+    await screen.findByRole('group', { name: /funnel flow/i });
+  };
+  const nodeBox = (label: string): HTMLElement => screen.getByRole('group', { name: label });
+
+  it('draws each step at its saved place (or in order), with the order link and each rule as a link', async () => {
+    await openFlow();
+    expect(nodeBox('Warm welcome').style.transform).toBe('translate(120px, 60px)');
+    // Never placed: second in the row.
+    expect(nodeBox('Thank you').style.transform).toBe('translate(320px, 40px)');
+    expect(screen.getByText('next')).toBeTruthy();
+    expect(screen.getByText('If declined')).toBeTruthy();
+    // The node body names the step's page.
+    expect(nodeBox('Warm welcome').textContent).toContain('Landing');
+    expect(screen.getByRole('button', { name: 'Undo' })).toHaveProperty('disabled', true);
+  });
+
+  it('connecting adds a rule; its condition is changed below; undo and redo walk back and forth; save sends the result', async () => {
+    await openFlow();
+    fireEvent.click(screen.getByRole('button', { name: 'Connect from Thank you' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Connect to Warm welcome' }));
+    const when = await screen.findByRole('combobox', { name: 'Send visitors here when' });
+    expect((when as HTMLSelectElement).value).toBe('always');
+    fireEvent.change(when, { target: { value: 'accepted' } });
+    expect(screen.getAllByText('If accepted').length).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+    expect((screen.getByRole('combobox', { name: 'Send visitors here when' }) as HTMLSelectElement).value).toBe('always');
+    // Ctrl+Z on the canvas: the same history.
+    fireEvent.keyDown(screen.getByRole('group', { name: /funnel flow/i }), { key: 'z', ctrlKey: true });
+    expect(screen.queryByRole('combobox', { name: 'Send visitors here when' })).toBeNull();
+    fireEvent.keyDown(screen.getByRole('group', { name: /funnel flow/i }), { key: 'z', ctrlKey: true, shiftKey: true });
+    fireEvent.click(screen.getByRole('button', { name: 'Redo' }));
+    expect(screen.getByRole('button', { name: 'Redo' })).toHaveProperty('disabled', true);
+
+    // A keyboard nudge moves a step and is kept on save; the never-moved step stays unplaced.
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Warm welcome' }), { key: 'ArrowRight' });
+    expect(nodeBox('Warm welcome').style.transform).toBe('translate(128px, 60px)');
+    // The move is its own undo entry: undo puts the step back and leaves the rule.
+    fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+    expect(nodeBox('Warm welcome').style.transform).toBe('translate(120px, 60px)');
+    const edgeLabels = (): string[] => [...document.querySelectorAll('.cv-graph__edge-label')].map((n) => n.textContent ?? '');
+    expect(edgeLabels().sort()).toEqual(['If accepted', 'If declined', 'next']);
+    fireEvent.click(screen.getByRole('button', { name: 'Redo' }));
+    expect(nodeBox('Warm welcome').style.transform).toBe('translate(128px, 60px)');
+    fireEvent.click(screen.getByRole('button', { name: /save steps/i }));
+    await waitFor(() => expect(api.updateFunnel).toHaveBeenCalledTimes(1));
+    expect(sentSteps()).toEqual([
+      { stepId: 's1', kind: 'landing', pageId: 'p1', name: 'Warm welcome', position: { x: 128, y: 60 }, routing: [{ when: { outcome: 'declined' }, goto: 's2' }] },
+      { stepId: 's2', kind: 'thankyou', pageId: 'p1', routing: [{ when: { outcome: 'accepted' }, goto: 's1' }] },
+    ]);
+  });
+
+  it('a step added after another has an id at once and is its next; an order link cannot be deleted; Enter opens the step in the list', async () => {
+    await openFlow();
+    fireEvent.click(screen.getByRole('button', { name: 'Warm welcome' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add a step after Warm welcome' }));
+    const boxes = screen.getAllByRole('group').filter((g) => g.classList.contains('cv-graph__node'));
+    expect(boxes.map((g) => g.getAttribute('aria-label'))).toEqual(['Warm welcome', 'Landing', 'Thank you']);
+    // It needs a page before the funnel can be saved.
+    expect(screen.getByRole('button', { name: /save steps/i })).toHaveProperty('disabled', true);
+    fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+    expect(screen.getByRole('button', { name: /save steps/i })).toHaveProperty('disabled', false);
+
+    // Select the order link from step 1 (e cycles its links, order link first) and
+    // press Delete: nothing is removed.
+    const surface = screen.getByRole('group', { name: /funnel flow/i });
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Warm welcome' }), { key: 'e' });
+    await waitFor(() => expect(screen.getByText(/this link follows the order of the steps/i)).toBeTruthy());
+    fireEvent.keyDown(surface, { key: 'Delete' });
+    expect(screen.getByText('next')).toBeTruthy();
+
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Thank you' }), { key: 'Enter' });
+    const name2 = await screen.findByRole('textbox', { name: /name for step 2/i });
+    await waitFor(() => expect(document.activeElement?.closest('#funnel-step-s2')).toBeTruthy());
+    expect(name2).toBeTruthy();
+
+    // A step added in the list also has an id at once, so it can take a rule before saving.
+    fireEvent.click(screen.getByRole('button', { name: 'Add step' }));
+    const addRule = screen.getAllByRole('button', { name: 'Add routing rule' });
+    expect(addRule).toHaveLength(3);
+    expect(addRule[2]).toHaveProperty('disabled', false);
+  });
+});

@@ -4,7 +4,7 @@
  */
 import { authedHeaders, config, fetchOpts } from '../../client/config.js';
 
-export type EntityFieldType = 'string' | 'number' | 'boolean' | 'date' | 'enum' | 'reference' | 'media';
+export type EntityFieldType = 'string' | 'longText' | 'number' | 'boolean' | 'date' | 'enum' | 'reference' | 'media';
 
 export interface EntityFieldSpec {
   key: string;
@@ -14,7 +14,9 @@ export interface EntityFieldSpec {
   options?: string[];
   /** reference only — the target type's machine name. */
   refEntityType?: string;
-  /** ADR 0406 — string fields only; the value may carry per-locale overlays. */
+  /** ADR 1367 D2 — string fields only: the most characters one value may hold (120 if absent). */
+  maxLength?: number;
+  /** ADR 0406 — string and long text fields only; the value may carry per-locale overlays. */
   localizable?: boolean;
 }
 
@@ -91,11 +93,20 @@ const base = `${config.baseUrl}/host/openwop-app/entities`;
 
 const jsonHeaders = (): Record<string, string> => authedHeaders({ 'content-type': 'application/json' });
 
+/** ADR 1367 D4 — a change of fields the server will not make until `confirm` is sent back. */
+export class FieldChangeError extends Error {
+  constructor(message: string, readonly impact: { confirm: number; records: number; pages: number; pageTitles: string[] }) {
+    super(message);
+  }
+}
+
 async function asJson<T>(res: Response, ctx: string): Promise<T> {
   if (!res.ok) {
     let detail = '';
     try {
-      detail = ((await res.json()) as { message?: string })?.message ?? '';
+      const body = (await res.json()) as { message?: string; details?: { reason?: string } & FieldChangeError['impact'] } | null;
+      detail = body?.message ?? '';
+      if (body?.details?.reason === 'confirm_field_change') return Promise.reject(new FieldChangeError(detail, body.details));
     } catch {
       /* non-JSON */
     }
@@ -143,7 +154,7 @@ export async function createEntityType(input: {
 
 export async function updateEntityType(
   name: string,
-  patch: { displayName?: string; description?: string | null; fields?: Array<Omit<EntityFieldSpec, 'label'> & { label?: string }>; status?: 'draft' | 'published'; publicRead?: boolean },
+  patch: { displayName?: string; description?: string | null; fields?: Array<Omit<EntityFieldSpec, 'label'> & { label?: string }>; status?: 'draft' | 'published'; publicRead?: boolean; confirm?: number },
 ): Promise<EntityType> {
   const res = await fetch(
     `${base}/types/${encodeURIComponent(name)}`,

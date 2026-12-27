@@ -1,6 +1,6 @@
 # ADR 1154 — Campaign Studio guided flow
 
-Status: Accepted (P1 backend records and P2 progress reads built 2026-11-21, with one P1 part still owed, the D4 channel chain step; P3, the step rail on the campaign page, and P4, the home, built 2026-11-22 behind `campaigns.guided`, default OFF; the P5 step panels built 2026-11-27, D8 still owed; the nav entry rule moved to P6; P6 step 3, the tabs retired, built 2026-12-20, with the nav entry rule and the two toggles left to a product decision, see the open questions)
+Status: implemented (2026-12-23; every phase built and live, the last in #7363 at d90517b38b; see "Implemented" under the implementation record. the follow-up questions were closed the same day, see the 2026-12-23 correction)
 
 Date: 2026-11-20. Extends `campaigns` (ADR 0200) and `campaign-orchestration`
 (ADRs 0158, 0941, 0960). Source: an in-conversation design, drawn at
@@ -270,6 +270,28 @@ publish (ADR 0953); the step says they are handed to the user.
   (ADR 0139) keep working.
 - The Campaign Studio nav entry is shown whenever any campaign feature is on,
   not only when `campaigns` is on.
+  > **CORRECTED 2026-12-22 (user decision: "ask the architect and review what is
+  > the best UX, move it if needed"):** `campaigns` is KEPT, as the menu layout
+  > only. Retiring it would take Campaign Studio out of the sellable Marketing
+  > bundle (an always-on frontend-only feature cannot sit in a bundle), drop it
+  > from distributions that pick Marketing, and delete the stored "off" of every
+  > tenant that chose one entry per page. What changed instead:
+  > - **ON:** one Campaign Studio entry, shown only while at least one campaign
+  >   page is visible (`nav.requiresHubMember: 'campaigns'`, read through the same
+  >   `visibleHubRoutes` the home uses). Before, `campaigns` (default ON) showed
+  >   the entry in a workspace with every campaign feature off, onto an empty home.
+  > - **OFF:** each campaign page has its own Marketing entry, an operator choice.
+  > - **A page's own entry hides only while the entry that replaces it is usable**
+  >   (visible, not locked by the plan, allowed by authority). Before, on a plan
+  >   without Marketing, the locked Campaign Studio entry still hid Operations and
+  >   Playbooks, which no bundle sells, so they had no menu entry at all.
+  > - **The campaign page is always guided**, whatever `campaigns` says; the
+  >   toggle decides only where its breadcrumb leads (the Studio home, or the
+  >   campaigns list). Autopilot, an alternative path and not a step (ADR 1246
+  >   D5), is on the campaign overview.
+  > - **`campaigns.guided` is retired** (user decision 2026-12-20): no default,
+  >   and listed in `RETIRED_TOGGLE_IDS`, so its stored overrides are deleted at
+  >   boot. Nothing had read it since P6 step 3.
 - A shared step-rail primitive is added to `ui/` with its rule in `DESIGN.md`.
   It is presentation only and takes the server's read.
 
@@ -586,6 +608,53 @@ Library cards and links where their work is.
   Removing it means adding it to `RETIRED_TOGGLE_IDS`, which deletes every stored
   override of it at boot. Left for that decision.
 
+#### P6, the toggles (2026-12-22)
+
+| Part | Where | Test |
+|---|---|---|
+| The Campaign Studio entry shows only while a campaign page is visible | `nav.requiresHubMember` in `chrome/featureTypes.ts`, read in `chrome/navConfig/resolveNav.ts`; set in `features/campaigns/routes.tsx` | `resolveNav.test.ts` (requiresHubMember), `adr0200-campaign-hub.test.ts` (no campaign page on) |
+| A page's own entry hides only while its replacing entry is usable (visible, not locked, allowed) | `resolveNav.ts` (`locked` input, `subsumed`); `NavConfigProvider.tsx` passes `useFeatureLocked` | `resolveNav.test.ts` (locked, authority), `adr0200-campaign-hub.test.ts` (a plan without Marketing) |
+| The campaign page is always guided; the breadcrumb leads to the Studio home or the campaigns list; Autopilot on the overview | `features/campaign-orchestration/CampaignDetailPage.tsx` | `campaignGuidedFlow.test.tsx`, `campaignStepDepth.test.tsx` |
+| `campaigns.guided` retired; `campaigns` describes the menu layout | `features/campaigns/feature.ts`, `features/index.ts` | `adr1154-p2-campaign-progress.test.ts` (retired case) |
+
+#### Implemented (2026-12-23)
+
+Every phase in the table above is built and live in production at `d90517b38b`
+(landing batch #7431, backend and frontend both serving it, checked 2026-12-23):
+P1–P2 (2026-11-21), the D4 chain step and D8 (2026-11-27 and 2026-11-30), P3–P5,
+the P6 browser passes (2026-12-04, 2026-12-10), the orphan-page homes (#7160,
+#7159), the tabs retired (#7211) and the toggles settled (#7363). The guided flow
+was walked again in production on 2026-12-22 for ADR 1246 (recorded there).
+
+Left open, not blocking: a campaign-less brief's eager row (D3 says when opened),
+and whether `/pacing` and `/forecast` filter by campaign. D5's one gap stands as
+recorded: a `campaign-spend` approval raised outside a campaign run carries no
+campaign id.
+
+> **CORRECTED 2026-12-23 — the three follow-ups are closed.**
+>
+> - **`/forecast`** already filtered by campaign: `campaign-intel/routes.ts`
+>   passes `?campaignId=` to the org-scoped `listRecords`, as `/budget` does.
+>   **`/pacing`** did not. It now takes `?campaignId=` and narrows the
+>   per-campaign rows only, after the client-wide read, the D7 `/attribution`
+>   rule; `unplanned` stays the client's count. Test: the pacing case in
+>   `adr1154-p1-campaign-records.test.ts`.
+> - **D5.** The threshold gate and the brand-compliance approval in
+>   `host/adsAdapter.ts` now label a `campaign-spend` approval raised outside a
+>   campaign run with its brief's campaign (`spendLabelCampaign`, through the
+>   `campaignForBrief` seam). Only that brief's own campaign, and only when it
+>   belongs to the client org the adapter acts for. A workflow run's adapter acts
+>   for the tenant (`orgId: run.tenantId`, `executor/executor.ts`), so a run gets
+>   no org check, only the tenant-scoped brief lookup. That matches the dispatch
+>   ledger, which already attributes a run's dispatch to its brief's campaign the
+>   same way (`campaignForRun` in `host/campaignRefs.ts`), so the label agrees with
+>   where the spend is counted. It is read after the spend key is fixed and is never part of it
+>   or of any gate check; a failed read leaves the label off. The audience
+>   upload names no brief, so its approvals still carry no campaign. Test: the
+>   D5 case in `campaign-governance.test.ts` (B3).
+> - **The eager row** stays as D3 decided: a brief gets its campaign when it is
+>   opened, not on the first home load, because a home read must not write.
+
 ## Risks
 
 - **Pinned tests.** `adr0200-campaign-hub.test.ts`, `adr0145-rehoming.test.ts`,
@@ -607,8 +676,9 @@ Library cards and links where their work is.
 
 ## Open questions
 
-- [ ] Should a campaign-less brief get its row eagerly on first home load, or
-      only when opened (D3 says when opened)?
+- [x] Should a campaign-less brief get its row eagerly on first home load, or
+      only when opened (D3 says when opened)? **SETTLED 2026-12-23:** when opened,
+      as D3 says. A home read must not write rows.
 - [x] Does the Review step need its own filter for client approvals from
       `campaign-ops`, whose `campaignId` is optional? **SETTLED 2026-12-19 (P6,
       user decision "Both"):** no second filter. A change sent for review stamps
@@ -616,9 +686,10 @@ Library cards and links where their work is.
       `campaignId` filter lists it; requests waiting on the agency come through
       the attention seam (see the D9 correction). A request with no campaign shows
       in the home's "Needs you" only.
-- [ ] `GET /pacing` and `/forecast`: whether they already filter by campaign was
-      not read. Check in P1.
-- [ ] Measure (gap 8 of the P6 walk): turn `campaign-intel` on wherever the
+- [x] `GET /pacing` and `/forecast`: whether they already filter by campaign was
+      not read. Check in P1. **SETTLED 2026-12-23:** `/forecast` already did;
+      `/pacing` now does (rows only, the `/attribution` rule).
+- [x] Measure (gap 8 of the P6 walk): turn `campaign-intel` on wherever the
       guided flow is on, or give the step a results panel of its own over the
       D7 campaign-filtered reads (`/overview`, `/attribution`, `/anomalies`).
       The second is the step the design drew; the first only adds the plans list.
@@ -627,12 +698,16 @@ Library cards and links where their work is.
       tracking health) always shows. Intel sections (pacing, anomalies, budget
       moves, funnel) show when `campaign-intel` is on. Both use one aggregation.
 - [x] Which agent keeps the "Campaign Strategist" label (D10). The orchestrator; see the note under D10.
-- [ ] (P6 step 3, 2026-12-20) The nav entry rule and the `campaigns` toggle: show
+- [x] (P6 step 3, 2026-12-20) The nav entry rule and the `campaigns` toggle: show
       the one Campaign Studio entry whenever any campaign feature is on and retire
       the standalone entries (D9 as written), which leaves `campaigns`, a Marketing
       bundle feature, deciding nothing; or keep `campaigns` off ⇒ one menu entry
       per campaign page as an operator choice. Then remove `campaigns.guided`
       (`RETIRED_TOGGLE_IDS`) or keep it. This ADR is implemented once that is done.
+      **SETTLED 2026-12-22:** keep `campaigns` as the menu layout, show its entry
+      only while a campaign page is visible, never let a locked entry hide a page,
+      make the campaign page always guided, and retire `campaigns.guided`. See the
+      D9 correction and the "P6, the toggles" record.
 
 ## Correction — launch and a paused campaign (2026-12-15)
 

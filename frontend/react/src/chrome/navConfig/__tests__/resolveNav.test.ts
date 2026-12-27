@@ -117,6 +117,48 @@ describe('resolveNav — hiddenWhenFeature inverse gate (ADR 0144)', () => {
     const paths = r.admin.flatMap((g) => g.items.map((i) => i.to));
     expect(paths).toEqual(['/access']);
   });
+
+  // ADR 1154 D9 (correction 2026-12-22). Sabotage: hiding on `access()` alone
+  // again (ignoring the lock) reds this case.
+  it('a LOCKED subsuming entry hides nothing: the subsumed item shows beside it', () => {
+    const r = resolveNav({ features, access: allow, locked: (id) => id === 'access-hub' });
+    const paths = r.admin.flatMap((g) => g.items.map((i) => i.to));
+    expect(paths).toEqual(['/keys', '/access']);
+  });
+
+  it('a subsuming entry the caller cannot open (authority) hides nothing', () => {
+    const ws = features.map((f) => (f.path === '/keys' ? { ...f, tier: 'workspace' as const, archetype: 'standard-index' as const } : f));
+    const r = resolveNav({ features: ws, access: allow, authority: { admin: false, superadmin: false, scopes: [] } });
+    expect(r.workspace.flatMap((g) => g.items.map((i) => i.to))).toEqual(['/keys']);
+    expect(r.admin.flatMap((g) => g.items.map((i) => i.to))).toEqual([]);
+  });
+});
+
+describe('resolveNav — requiresHubMember (ADR 1154 D9 correction)', () => {
+  const tab = (path: string, featureId: string): FeatureRoute => ({
+    path, element: createElement('div'), tier: 'workspace', archetype: 'standard-index',
+    nav: { group: 'Marketing', label: path, icon, hint: '', featureId, hiddenWhenFeature: 'console' },
+    hubTab: { hub: 'campaigns', featureId },
+  });
+  const features: FeatureRoute[] = [
+    { path: '/console', element: createElement('div'), tier: 'workspace', archetype: 'standard-index',
+      nav: { group: 'Marketing', label: 'Console', icon, hint: '', featureId: 'console', requiresHubMember: 'campaigns' } },
+    tab('/a', 'a'), tab('/b', 'b'),
+  ];
+  const paths = (r: ReturnType<typeof resolveNav>): string[] => r.workspace.flatMap((g) => g.items.map((i) => i.to));
+
+  // Sabotage: dropping the hub-member check reds this case.
+  it('a console with no visible tab is not shown, and does not hide anything', () => {
+    expect(paths(resolveNav({ features, access: (id) => id === 'console' }))).toEqual([]);
+  });
+
+  it('one visible tab: the console shows and its tab collapses into it', () => {
+    expect(paths(resolveNav({ features, access: (id) => id === 'console' || id === 'a' }))).toEqual(['/console']);
+  });
+
+  it('the console off: each visible tab is its own entry', () => {
+    expect(paths(resolveNav({ features, access: (id) => id === 'a' || id === 'b' }))).toEqual(['/a', '/b']);
+  });
 });
 
 describe('resolveNav — visibility overrides', () => {

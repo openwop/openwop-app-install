@@ -13,9 +13,16 @@ import { MemoryRouter } from 'react-router-dom';
 import { __resetVisitorConsentForTests, loadPosture, recordChoice } from '../visitorConsent.js';
 import { __resetVisitorSignalForTests, noteLanding, utmParams, visitorSignal } from '../visitorSignal.js';
 import { FrontPage } from '../FrontPage.js';
+import { BlogPage } from '../BlogPage.js';
+import { BlogPostPage } from '../BlogPostPage.js';
+import { PricingPage } from '../PricingPage.js';
+import { StorefrontPage } from '../../commerce/StorefrontPage.js';
+import { FunnelViewerPage } from '../../funnels/viewer/FunnelViewerPage.js';
+import { SYSTEM_SITE_ORG } from '../../cms/cmsClient.js';
 
 vi.mock('../../../client/useDemoMode.js', () => ({ useDemoMode: () => false }));
-vi.mock('../heatCapture.js', () => ({ startHeatCapture: async () => () => {} }));
+const heatStarts = vi.hoisted(() => [] as Array<Record<string, unknown>>);
+vi.mock('../heatCapture.js', () => ({ startHeatCapture: async (o: Record<string, unknown>) => { heatStarts.push(o); return () => {}; } }));
 vi.mock('../webVitalsBeacon.js', () => ({ reportWebVitals: () => {} }));
 
 const ORG = 'org-sig';
@@ -23,6 +30,7 @@ const SRC = `owp:src:${ORG}`;
 interface Call { url: string; body: Record<string, unknown> }
 const calls: Call[] = [];
 let experiment: { experimentId: string; variant: string } | undefined;
+let layoutVersion: number | undefined;
 
 function stub(regime: 'opt-in' | 'opt-out'): void {
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -39,6 +47,7 @@ function stub(regime: 'opt-in' | 'opt-out'): void {
       sections: [{ sectionId: 's', type: 'richText', data: { heading: `Page ${slug}`, text: 'Body' } }],
       seo: { title: slug, description: '', canonicalUrl: '', ogTitle: slug, ogDescription: '', noindex: false },
       ...(experiment ? { experiment } : {}),
+      ...(layoutVersion !== undefined ? { layoutVersion } : {}),
     });
   }));
 }
@@ -50,7 +59,7 @@ const arriveAt = (path: string, referrer = ''): void => {
 };
 
 beforeEach(() => {
-  localStorage.clear(); sessionStorage.clear(); calls.length = 0; experiment = undefined;
+  localStorage.clear(); sessionStorage.clear(); calls.length = 0; experiment = undefined; layoutVersion = undefined; heatStarts.length = 0;
   __resetVisitorConsentForTests(); __resetVisitorSignalForTests();
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); Reflect.deleteProperty(document, 'referrer'); window.history.replaceState(null, '', '/'); });
@@ -111,6 +120,67 @@ describe('the page view of a public page', () => {
   });
 });
 
+// ADR 1276 (Campaign Studio ANL-03) — an ad click is named on the arrival as a marker
+// (the identifier is an ad platform's, never sent under analytics consent), and every
+// public page type sends its own page view, not only CMS pages.
+describe('ADR 1276 — ad clicks and every page type (ANL-03)', () => {
+  const viewsOf = (org: string): Array<Record<string, unknown>> => calls.filter((c) => c.url.endsWith(`/public-analytics/${encodeURIComponent(org)}/collect`)).map((c) => c.body);
+
+  it('the arrival names which ad platforms\' click ids it carried, never the ids, and a later page does not repeat it', async () => {
+    stub('opt-out');
+    arriveAt('/p/one?gclid=SECRET-G-123&fbclid=SECRET-F-456&utm_source=ads');
+    const view = render(ui('one'));
+    await waitFor(() => expect(pageviews()).toHaveLength(1));
+    expect(pageviews()[0]!.clickIds).toEqual({ gclid: '1', fbclid: '1' });
+    expect(JSON.stringify(calls.map((c) => c.body)), 'the identifier itself never leaves the page').not.toMatch(/SECRET-/);
+    window.history.replaceState(null, '', '/p/two?gclid=SECRET-G-789');
+    view.rerender(ui('two'));
+    await waitFor(() => expect(pageviews()).toHaveLength(2));
+    expect(pageviews()[1]).not.toHaveProperty('clickIds');
+  });
+
+  it('opt-in: the ad click the page opened with is named when the visitor accepts later, even if the address changed', async () => {
+    stub('opt-in');
+    arriveAt('/p/one?gclid=SECRET-G-1');
+    render(ui('one'));
+    await screen.findByText('Page one');
+    window.history.replaceState(null, '', '/p/one');
+    expect(pageviews()).toHaveLength(0);
+    await act(async () => { await recordChoice(ORG, true); });
+    await waitFor(() => expect(pageviews()).toHaveLength(1));
+    expect(pageviews()[0]!.clickIds).toEqual({ gclid: '1' });
+  });
+
+  it.each([
+    ['a blog listing', '/blog', () => <BlogPage orgId={ORG} route={{ kind: 'index' }} />, ORG],
+    ['a blog post', '/blog/launch', () => <BlogPostPage orgId={ORG} slug="launch" />, ORG],
+    ['the storefront', `/store/${ORG}`, () => <StorefrontPage orgId={ORG} />, ORG],
+    ['a funnel', `/fn/${ORG}/spring`, () => <FunnelViewerPage orgId={ORG} slug="spring" />, ORG],
+    ['the pricing page', '/pricing', () => <PricingPage />, SYSTEM_SITE_ORG],
+  ])('%s sends one page view with its arrival', async (_name, path, page, org) => {
+    stub('opt-out');
+    arriveAt(`${path}?utm_source=news`, 'https://social.example/post');
+    render(<MemoryRouter>{page()}</MemoryRouter>);
+    await waitFor(() => expect(viewsOf(org)).toHaveLength(1));
+    expect(viewsOf(org)[0]).toMatchObject({ type: 'pageview', path, utm: { source: 'news' }, referrer: 'https://social.example/post' });
+  });
+
+  it('a blog post that does not exist sends no page view', async () => {
+    stub('opt-out');
+    arriveAt('/blog/missing');
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, body: typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {} });
+      if (url.endsWith('/posture')) return new Response(JSON.stringify({ regime: 'opt-out' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      return new Response(JSON.stringify({ error: 'not_found' }), { status: 404, headers: { 'content-type': 'application/json' } });
+    }));
+    render(<MemoryRouter><BlogPostPage orgId={ORG} slug="missing" /></MemoryRouter>);
+    await waitFor(() => expect(calls.some((c) => c.url.includes('/pages/missing'))).toBe(true));
+    await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+    expect(pageviews()).toHaveLength(0);
+  });
+});
+
 describe('the signal a later conversion carries', () => {
   it('keeps the arrival tags for the visit under consent, and drops them on withdrawal', async () => {
     stub('opt-out');
@@ -145,5 +215,23 @@ describe('the signal a later conversion carries', () => {
     arriveAt('/p/two', `${window.location.origin}/p/one`);
     noteLanding(ORG);
     expect(visitorSignal(ORG)).not.toHaveProperty('referrer');
+  });
+});
+
+// ADR 1279 (BEH-09) — heat capture is told the version whose sections are on screen.
+describe('the page layout heat is recorded against', () => {
+  it('heat starts with the page version the server named, and with none when it named none', async () => {
+    stub('opt-out');
+    layoutVersion = 7;
+    arriveAt('/p/launch');
+    render(ui('launch'));
+    await screen.findByText('Page launch');
+    await waitFor(() => expect(heatStarts).toHaveLength(1));
+    expect(heatStarts[0]).toMatchObject({ orgId: ORG, page: 'launch', version: 7 });
+    cleanup(); heatStarts.length = 0; layoutVersion = undefined;
+    render(ui('other'));
+    await screen.findByText('Page other');
+    await waitFor(() => expect(heatStarts).toHaveLength(1));
+    expect(heatStarts[0]).not.toHaveProperty('version');
   });
 });

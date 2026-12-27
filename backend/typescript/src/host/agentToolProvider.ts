@@ -23,6 +23,7 @@ import { LeaseLostError } from './runEffectContext.js';
 import type { BundleScope } from './inMemorySurfaces.js';
 import type { TurnRunDispatchSink } from './turnRunDispatch.js';
 import type { AgentToolDef, ExecuteAgentTool, ResolveAgentTool } from './agentDispatch.js';
+import type { ToolReplayPolicy } from './replayToolResults.js';
 import { getNodeRegistry } from '../executor/nodeRegistry.js';
 import { featureAccessRefusal } from './workflowFeatureGate.js';
 import { toolError, untrustedToolError } from './agentToolKit.js';
@@ -34,6 +35,7 @@ import { getAgentProfile } from './agentProfileService.js';
 import { createHash } from 'node:crypto';
 import { createCard, ensureSubjectBoard, getCard, listBoardsForSubject, notifyBoardChanged, todoColumnOf } from './kanbanService.js';
 import { getRosterEntry } from './rosterService.js';
+import { hasWorkflowScope } from './workflowWriteAuthority.js';
 import { persistRunArtifact } from './runArtifactStore.js';
 import { chatArtifactRunId } from './chatArtifactScope.js';
 
@@ -78,10 +80,47 @@ export interface BuiltinTool {
    *  write). `'read'` otherwise, including external READS and pure compute. An
    *  argument-dependent tool (`preview | apply`) is `'write'`. Shown on the turn
    *  receipt, and (CC-AGENT-3) read by the tool loop's repeat guard to answer an
-   *  identical repeat of a READ from its earlier result. Never an input to gating,
-   *  capability or permission checks. Mislabel a write as `'read'` and an identical
-   *  repeat of it inside one turn is not re-run. */
+   *  identical repeat of a READ from its earlier result. Mislabel a write as
+   *  `'read'` and an identical repeat of it inside one turn is not re-run.
+   *
+   *  CORRECTED 2026-12-21 (ADR 1009 P2b, RFC 0256 §C): this used to say "never an
+   *  input to gating, capability or permission checks". It is one now: the
+   *  untrusted-write hold (`runChatToolLoop`) holds every call whose effect is not
+   *  `'read'` once the turn has read outside content. So a write mislabelled
+   *  `'read'` also escapes the hold; label by what a call CAN do. */
   effect: 'read' | 'write';
+  /** RFC 0256 G3 / §D (ADR 1011 P2g) — the tool's `replayPolicy`. OPTIONAL, and
+   *  absent means `non-deterministic`, which is the fail-closed reading: on a
+   *  lease-reclaim recovery a call in doubt is re-run only when this says
+   *  `deterministic` or `idempotent`, and any other fails the node
+   *  `tool_outcome_unknown`. A record failure also fails the node unless this
+   *  says `deterministic`. Set it only on a tool that is genuinely read-only:
+   *  re-running it changes nothing and gives the same answer. A read that
+   *  reaches outside the host (web, HTTP) is left unlabelled. */
+  replayPolicy?: ToolReplayPolicy;
+  /** ADR 1009 P2 / RFC 0256 §C — can this tool's RESULT carry content authored
+   *  OUTSIDE the workspace? REQUIRED, the `contentTrust` way: the compiler is the
+   *  ratchet, and there is no default.
+   *
+   *  `'outside'` if the result can carry text that came from outside the
+   *  workspace's members (user decision 2026-12-21). That means any of these:
+   *  - the open web (research, fetch);
+   *  - an MCP server;
+   *  - inbound email and messages (channel and widget visitors, support tickets,
+   *    public form submissions);
+   *  - imported documents (knowledge base, notebook sources, uploads, retrievers);
+   *  - external feeds and listings.
+   *
+   *  `'workspace'` otherwise: the app's own data that its members wrote or the
+   *  host computed.
+   *
+   *  It is NOT `contentTrust`. That one decides FENCING and is deliberately broad
+   *  (any store an outsider can reach, any carried-through text). This one
+   *  decides whether a turn becomes untrusted: an `'outside'` result marks the
+   *  run (ADR 1009), restricts clarifications (ADR 1001 D4), and puts the turn's
+   *  later writes behind the run creator's approval (RFC 0256 §C). A FACTORY
+   *  MUST take it as a parameter. */
+  contentOrigin: 'outside' | 'workspace';
   /**
    * ADR 0604 (TOCC-2) — does this tool's RESULT carry a CLOSED WORLD the model
    * must cite back exactly? Set `true` for a JSON Schema, an enum, a catalog of
@@ -226,8 +265,10 @@ function computeNodeTool(typeId: string, effect: BuiltinTool['effect'], declared
   const schemaCarrying = declared ? declared.schemaCarrying : SCHEMA_CARRYING_PROJECTED_TYPE_IDS.has(typeId);
   return {
     // RFC 0137 §F1 — a compute node returns whatever its inputs produced; the caller supplies them
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace', // ADR 1009 P2 — a pure node computes from its inputs; it brings in no content
     effect,
+    // RFC 0256 G3 — pure compute: re-running it gives the same answer.
+    ...(effect === 'read' ? { replayPolicy: 'deterministic' as const } : {}),
     ...(schemaCarrying ? { schemaCarrying: true as const } : {}),
     def: {
       name: `openwop:${typeId}`,
@@ -326,7 +367,10 @@ export const KNOWLEDGE_RETRIEVER_DESCRIPTION =
 const KNOWLEDGE_SEARCH: BuiltinTool = {
   // RFC 0137 §F1 — KB chunks carry per-chunk contentTrust — synced/ingested docs are untrusted
   contentTrust: 'untrusted',
+  // ADR 1009 P2 — knowledge-base chunks are imported documents.
+  contentOrigin: 'outside',
   effect: 'read',
+  replayPolicy: 'deterministic', // RFC 0256 G3 — a read of the workspace's own index
   def: {
     name: 'openwop:knowledge.search',
     description:
@@ -365,7 +409,7 @@ const KNOWLEDGE_SEARCH: BuiltinTool = {
  *  tool and dead-ends at "Retrieving evidence" (ADR 0089). */
 const WEB_RESEARCH: BuiltinTool = {
   // RFC 0137 §F1 — WEB SEARCH RESULTS — the canonical prompt-injection vector
-  contentTrust: 'untrusted',
+  contentTrust: 'untrusted', contentOrigin: 'outside', // ADR 1009 P2 — the open web
   effect: 'read',
   def: {
     name: 'openwop:ai.research.web',
@@ -408,7 +452,7 @@ const WEB_RESEARCH: BuiltinTool = {
  *  unlike web search it needs NO provider key. */
 const HTTP_FETCH: BuiltinTool = {
   // RFC 0137 §F1 — arbitrary remote body from an attacker-choosable host
-  contentTrust: 'untrusted',
+  contentTrust: 'untrusted', contentOrigin: 'outside', // ADR 1009 P2 — a fetched page from the open web
   effect: 'read',
   def: {
     name: 'openwop:core.openwop.http.fetch',
@@ -438,8 +482,10 @@ const HTTP_FETCH: BuiltinTool = {
 function knowledgeRetrieverTool(name: string, effect: BuiltinTool['effect']): BuiltinTool {
   return {
     // RFC 0137 §F1 — retrieved corpus passages — same taint as knowledge.search
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'outside', // ADR 1009 P2 — retrieved passages are imported documents
     effect,
+    // RFC 0256 G3 — a read of the workspace's own index, like knowledge.search.
+    ...(effect === 'read' ? { replayPolicy: 'deterministic' as const } : {}),
     def: {
       name,
       description:
@@ -487,10 +533,11 @@ const RAG_RETRIEVER_IDS = ['openwop:core.rag.retriever-basic', 'openwop:core.rag
  *  agents-propose loop ONCE a workflow is bound (per-card or the column trigger); a bare
  *  card is a visible, human-manageable backlog item, deliberately NOT auto-executed.
  *  Static CORE builtin (host.kanban is core, untoggled — the knowledge.search posture);
- *  fail-closed on the ADR 0308 floor (acting user + a specific agent). */
+ *  fail-closed on the ADR 0308 floor (acting user + a specific agent), and the acting
+ *  user needs `workspace:write`, as on the board routes (ADR 0774 D5). */
 const KANBAN_ADD_TODO: BuiltinTool = {
   // RFC 0137 §F1 — returns a host-authored write acknowledgement, not stored content
-  contentTrust: 'trusted',
+  contentTrust: 'trusted', contentOrigin: 'workspace',
   effect: 'write',
   def: {
     name: 'openwop:kanban.add-todo',
@@ -514,6 +561,11 @@ const KANBAN_ADD_TODO: BuiltinTool = {
     if (!scope.actingUserId) return err('acting_user_required', 'Todos can only be filed from a human-initiated turn.');
     const agentId = scope.agentProfileId;
     if (!agentId) return err('agent_required', 'Todos need a specific agent to own them — this turn has none.');
+    // The board routes' rule (ADR 0774 D5): writing an agent's board needs
+    // `workspace:write`. Asked before any board is read or created.
+    if (!(await hasWorkflowScope(scope, 'workspace:write'))) {
+      return err('forbidden_scope', 'Filing a todo needs edit access to this workspace, and this person does not have it. An Editor can file it, or a workspace admin can give them access.');
+    }
     const title = typeof input.title === 'string' ? input.title.replace(/\s+/g, ' ').trim() : '';
     if (!title) return err('validation_error', '`title` is required.');
     if (title.length > 300) return err('validation_error', '`title` must be at most 300 characters.');
@@ -575,7 +627,7 @@ const KANBAN_ADD_TODO: BuiltinTool = {
 
 const CODE_EXEC: BuiltinTool = {
   // RFC 0137 §F1 — arbitrary program output
-  contentTrust: 'untrusted',
+  contentTrust: 'untrusted', contentOrigin: 'outside', // ADR 1009 P2 — sandbox output can carry anything the code fetched
   effect: 'write',
   def: {
     name: 'openwop:feature.code-exec.nodes.run',
@@ -666,8 +718,9 @@ const CODE_EXEC: BuiltinTool = {
  *  tenant-independent (all three registries are host-global). */
 const SCHEMA_LOOKUP: BuiltinTool = {
   // RFC 0137 §F1 — host-authored schema; fencing would bury the contract the model must read
-  contentTrust: 'trusted',
+  contentTrust: 'trusted', contentOrigin: 'workspace',
   effect: 'read',
+  replayPolicy: 'deterministic', // RFC 0256 G3 — reads the host's own schemas
   // ADR 0604 (TOCC-2) — the archetype: its whole output IS the schema.
   schemaCarrying: true,
   def: {
@@ -756,6 +809,25 @@ export function approvalDescriberFor(id: string): BuiltinTool['describeApproval'
 
 export function registerFeatureAgentTool(tool: BuiltinTool): void {
   (BUILTINS as Map<string, BuiltinTool>).set(tool.def.name, tool);
+}
+
+/** Test-only: remove a probe tool a test registered, so it does not outlive the file. */
+export function __unregisterFeatureAgentTool(name: string): boolean {
+  return (BUILTINS as Map<string, BuiltinTool>).delete(name);
+}
+
+/** Test-only (ADR 1237 P2): snapshot the live tool registry; the returned function puts
+ *  it back exactly, so a tool an earlier warm file added is gone and one it REPLACED
+ *  under a real id is the real one again. Safe for feature tools: each is registered by
+ *  a boot (`registerRoutes`), never at import and never behind a latch, so the next
+ *  file's `createApp` registers it again. */
+export function __snapshotAgentTools(): () => void {
+  const saved = [...BUILTINS];
+  return () => {
+    const live = BUILTINS as Map<string, BuiltinTool>;
+    live.clear();
+    for (const [id, tool] of saved) live.set(id, tool);
+  };
 }
 
 let declaredProjectionsRegistered = false;

@@ -27,6 +27,7 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { createMember, createOrg } from '../src/host/accessControlService.js';
 import { claimApproval } from '../src/host/approvalDecision.js';
+import { createDelegation } from '../src/host/approvalDelegations.js';
 import { getApproval, listApprovals } from '../src/host/approvalService.js';
 import { insertRunWithStartContext } from '../src/host/runInsert.js';
 import { createBrief } from '../src/features/campaign-brief/briefService.js';
@@ -39,6 +40,7 @@ import { createPage, transitionPage } from '../src/features/cms/cmsService.js';
 import { createFunnel, getFunnel } from '../src/features/funnels/funnelsService.js';
 import { requestFunnelPublish } from '../src/features/funnels/funnelPublishApproval.js';
 import type { RunRecord } from '../src/types.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 const T = 'adr0948-p1b-autonomy';
 let storage: Storage;
@@ -63,7 +65,7 @@ async function insertRun(metadata: Record<string, unknown>): Promise<RunRecord> 
   return (await storage.getRun(run.runId)) ?? run;
 }
 /** A campaign run stamped through the real seam; the acting requester is u1. */
-const campaignRun = (): Promise<RunRecord> => insertRun({ campaignOrchestration: stampCampaignRun(campaign, { role: 'stage' }), actingUserId: 'u1' });
+const campaignRun = (actingUserId = 'u1'): Promise<RunRecord> => insertRun({ campaignOrchestration: stampCampaignRun(campaign, { role: 'stage' }), actingUserId });
 
 async function setCampaignRules(rules: ActionRule[]): Promise<void> {
   const expected = await getBinding(T, orgId, campaign.id);
@@ -77,7 +79,7 @@ async function draftFunnel(): Promise<string> {
   await transitionPage(T, orgId, page.pageId, 'publish', 'seed');
   return (await createFunnel({ tenantId: T, orgId, createdBy: 'seed', name: `Funnel ${n++}`, steps: [{ kind: 'landing', pageId: page.pageId }] })).funnelId;
 }
-const decide = (approvalId: string, decidedBy: string) => claimApproval(deps, { tenantId: T, decidedBy }, approvalId);
+const decide = (approvalId: string, decidedBy: string) => claimApproval(deps, { tenantId: T, decider: actor(decidedBy) }, approvalId);
 
 beforeAll(async () => {
   process.env.OPENWOP_STORAGE_DSN = 'memory://';
@@ -116,6 +118,31 @@ describe('ADR 0948 P1b × ADR 0942 — a campaign run\'s funnel publish follows 
     expect((await getFunnel(T, orgId, funnelId))?.status).toBe('draft');
     await decide(out.approvalId, 'u-owner');
     expect((await getFunnel(T, orgId, funnelId))?.status).toBe('published');
+  });
+
+  it('ADR 1355: covering for the requester is not a second opinion; covering for another approver is', async () => {
+    await setCampaignRules([ownerOnly]);
+    await createMember({ tenantId: T, orgId, subject: 'u-cover', displayName: 'u-cover', roles: ['admin'] });
+    const window = { startsAt: new Date(Date.now() - 60_000).toISOString(), endsAt: new Date(Date.now() + 3_600_000).toISOString() };
+    await createDelegation({ tenantId: T, fromSubject: 'u-owner', toSubject: 'u-cover', ...window, createdBy: 'u-owner' });
+    const review = async (requester: string): Promise<{ approvalId: string; funnelId: string }> => {
+      const funnelId = await draftFunnel();
+      const run = await campaignRun(requester);
+      const out = await requestFunnelPublish(T, orgId, funnelId, { requestedBy: requester, runId: run.runId });
+      if (!out) throw new Error('expected a review');
+      return { approvalId: out.approvalId, funnelId };
+    };
+    const own = await review('u-owner');
+    await expect(decide(own.approvalId, 'u-cover')).rejects.toMatchObject({ httpStatus: 403, details: { reason: 'autonomy_self_approval_refused' } });
+    expect((await getFunnel(T, orgId, own.funnelId))?.status).toBe('draft');
+    const others = await review('u1');
+    await decide(others.approvalId, 'u-cover');
+    expect((await getFunnel(T, orgId, others.funnelId))?.status).toBe('published');
+
+    // A policy that allows no delegation allows none on this lane too.
+    await setCampaignRules([{ actionClass: 'content.publish', default: { outcome: 'approve', approver: { ...DEFAULT_APPROVER, roleRefs: ['owner'], delegation: 'none' } } }]);
+    const strict = await review('u1');
+    await expect(decide(strict.approvalId, 'u-cover')).rejects.toMatchObject({ httpStatus: 403, details: { reason: 'autonomy_not_eligible' } });
   });
 
   it('blocked: the request is refused before any review exists; the funnel stays a draft', async () => {

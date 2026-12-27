@@ -56,6 +56,7 @@ import { openStorage } from '../src/storage/index.js';
 /** The table the closed `RESOLVERS` map held on main before S2 (`toggleId` per type). */
 const DEFAULT_TOGGLE_IDS: Record<string, string | null> = {
   cms_page: null,
+  cms_release: 'cms-site-releases', // ADR 1366 D4
   kb_collection: null,
   document: 'documents',
   conversation: null,

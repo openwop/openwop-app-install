@@ -1,0 +1,90 @@
+/**
+ * ADR 0755 correction (2026-12-23) — tell a shared workspace's admins, once, that it has
+ * webhooks nobody is recorded for.
+ *
+ * Those webhooks were registered before the registrant was stored, when any member could
+ * add one, and they keep receiving the full events. The Operations → Webhooks page marks
+ * them; this is what sends an admin there. Runs once per boot (`onStart`), no daemon.
+ *
+ * - **Where:** a workspace several people share (`isMultiMemberWorkspace`), and only while
+ *   the `operations` feature is on there, because the page the notice links to is behind
+ *   it. A workspace without it is left unmarked and asked again on the next boot.
+ * - **Once:** a durable marker per workspace, written with an insert-if-absent, so a
+ *   restart or a second instance sends nothing. `claimOnce` would not do: its rows are
+ *   pruned after a week. A failed send removes the marker, so the next boot tries again.
+ * - **What it says:** how many, and where to look. Never an address.
+ */
+import type { Storage } from '../../storage/storage.js';
+import { createLogger } from '../../observability/logger.js';
+import { getNotificationEmitter } from '../../notifications/emitter.js';
+import { isMultiMemberWorkspace } from '../../host/accessControlService.js';
+import { defineCollection } from '../../host/dataCatalog.js';
+import { resolveOne } from '../../host/featureToggles/service.js';
+
+const log = createLogger('operations.unknownRegistrantNotice');
+
+export const UNKNOWN_REGISTRANT_NOTICE_TYPE = 'openwop-app.operations.webhooks-unknown-registrant';
+
+interface NoticeSent { tenantId: string; sentAt: string }
+
+const sent = defineCollection<NoticeSent>({
+  name: 'operations:webhook-registrant-notice',
+  owner: 'operations',
+  description: 'Marks that a workspace\'s admins were told once about webhooks whose registrant was never recorded',
+  idOf: (r) => r.tenantId,
+  tenantOf: (r) => r.tenantId,
+  tenantKey: 'indexed',
+  pii: [],
+  erasure: 'not-subject-keyed',
+  retention: { kind: 'permanent', reason: 'the notice is sent once per workspace, so the marker lives as long as the workspace' },
+  schema: {
+    type: 'object',
+    required: ['tenantId', 'sentAt'],
+    additionalProperties: false,
+    properties: { tenantId: { type: 'string', minLength: 1 }, sentAt: { type: 'string', minLength: 1 } },
+  },
+});
+
+/** Returns the number of workspaces THIS call told. */
+export async function sendUnknownRegistrantNotices(storage: Storage, now: number = Date.now()): Promise<number> {
+  let told = 0;
+  for (const tenantId of await storage.listTenantsWithUnknownWebhookCreators()) {
+    if (!isMultiMemberWorkspace(tenantId)) continue;
+    try {
+      if ((await resolveOne('operations', { tenantId }))?.enabled !== true) {
+        log.info('unknown_registrant_notice_waits', { tenantId, reason: 'operations_off' });
+        continue;
+      }
+      if (await sent.get(tenantId)) continue;
+      const count = (await storage.listWebhooks({ tenantId })).filter((w) => w.createdBy === undefined).length;
+      if (count === 0) continue;
+      if (!(await sent.putIfAbsent({ tenantId, sentAt: new Date(now).toISOString() }))) continue;
+      try {
+        await getNotificationEmitter().emit({
+          tenantId,
+          recipientRole: 'admin',
+          type: UNKNOWN_REGISTRANT_NOTICE_TYPE,
+          priority: 'high',
+          title: count === 1 ? 'A webhook was registered by an unknown member' : `${count} webhooks were registered by unknown members`,
+          message: `${count === 1 ? 'It keeps' : 'They keep'} sending this workspace's events to an outside address. Open Webhooks to keep or delete ${count === 1 ? 'it' : 'each one'}.`,
+          actionUrl: '/operations/webhooks',
+          metadata: { count },
+        });
+        told += 1;
+      } catch (err) {
+        await sent.delete(tenantId);
+        throw err;
+      }
+    } catch (err) {
+      log.warn('unknown_registrant_notice_failed', { tenantId, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  return told;
+}
+
+/** Boot: one pass, off the boot path. A failure is logged and the next boot asks again. */
+export function startUnknownRegistrantNotice(storage: Storage): void {
+  void sendUnknownRegistrantNotices(storage).catch((err: unknown) => {
+    log.warn('unknown_registrant_notice_failed', { error: err instanceof Error ? err.message : String(err) });
+  });
+}

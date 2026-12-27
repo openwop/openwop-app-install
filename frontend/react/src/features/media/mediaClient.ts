@@ -63,6 +63,8 @@ export interface MediaAsset {
    *  Absent on non-images, SVG and assets uploaded before the field. */
   width?: number;
   height?: number;
+  /** ADR 1370 D2 — the smaller copies this image has, narrowest first. */
+  sizes?: Array<{ width: number; height: number; contentType: string; bytes: number }>;
   tags: string[];
   marketing?: MediaMarketing;
   /** ADR 0229 / ADR 0945 — provenance (absent on plain uploads). */
@@ -161,6 +163,12 @@ export async function uploadAsset(orgId: string, file: File, collectionId?: stri
     }),
   );
   return asJson<MediaAsset>(res, 'uploadAsset');
+}
+
+/** ADR 1370 D2 — store smaller copies of an image. The server keeps the ones that fit it. */
+export async function putAssetSizes(orgId: string, assetId: string, sizes: Array<{ contentBase64: string; contentType: string }>): Promise<MediaAsset> {
+  const res = await fetch(`${orgBase(orgId)}/assets/${encodeURIComponent(assetId)}/sizes`, fetchOpts({ method: 'PUT', headers: jsonHeaders(), body: JSON.stringify({ sizes }) }));
+  return asJson<MediaAsset>(res, 'putAssetSizes');
 }
 
 /** One file's outcome from the bulk route (ADR 0352 P2). `deduplicated` means the

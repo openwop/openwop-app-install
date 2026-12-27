@@ -418,6 +418,7 @@ export const messages = {
   errStep: 'Debe ir en pasos de {{step}}.',
   errPhone: 'Introduzca un número de teléfono, por ejemplo +34 600 000 000.',
   errDate: 'Introduzca una fecha.',
+  errConsentChanged: 'El texto de este consentimiento ha cambiado. Léelo de nuevo y marca la casilla si estás de acuerdo.',
   errNumber: 'Introduzca un número.',
   errTooLong: 'Manténlo por debajo de 5.000 caracteres.',
   errInteger: 'Introduzca un número entero.',

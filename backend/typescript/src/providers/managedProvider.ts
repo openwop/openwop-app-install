@@ -67,11 +67,15 @@ import { isBillingExemptTenant } from '../host/planLimitsSeam.js';
 import { isSinglePrincipalTenant } from '../host/accessControlService.js';
 import { createHash } from 'node:crypto';
 import { listManagedProviderIds } from './catalog.js';
-import { dispatchChat, type ChatMessage, type ContentPart, type ProviderId } from './dispatch.js';
+import { dispatchChat, isStreamIncompleteError, isUnsupportedAttachmentError, type ChatMessage, type ContentPart, type ProviderId } from './dispatch.js';
 import { dispatchGoogleToolsRound, dispatchMiniMaxToolsRound, dispatchOpenAIToolsRound } from './dispatchProviderTools.js';
 import { dispatchAnthropicToolsRound, type ToolDef, type ToolUseBlock } from './dispatchAnthropicTools.js';
 import { OWNED_REF_PREFIXES } from '../byok/refNamespaces.js';
 import { resolveSecret } from '../byok/secretResolver.js';
+import { sanitizeFreeText } from '../byok/textRedaction.js';
+import { ReplayEffectError } from '../host/runEffectContext.js';
+import { scrubSecretShaped } from '../host/redactSecrets.js';
+import { OpenwopError } from '../types.js';
 
 const log = createLogger('providers.managed');
 
@@ -373,14 +377,30 @@ export type ManagedErrorCode =
   | 'sign_in_required'
   | 'daily_limit_reached'
   | 'managed_unavailable'
+  // This request cannot be served as it is (too long, malformed, an attachment it
+  // cannot read): sending it again gets the same answer.
+  | 'managed_request_refused'
+  // This server does not offer it at all: waiting does not help.
+  | 'managed_not_offered'
   | 'managed_unknown';
+
+/** What went wrong at the hidden provider, without naming it: the HTTP status when
+ *  there was one (the chat's retry check reads it), or the kind of failure. */
+export interface ManagedUpstreamFailure {
+  status?: number;
+  reason?: 'timeout' | 'stream_incomplete' | 'attachment';
+}
 
 export class ManagedProviderError extends Error {
   readonly code: ManagedErrorCode;
-  constructor(code: ManagedErrorCode, message: string) {
+  readonly status?: number;
+  readonly reason?: ManagedUpstreamFailure['reason'];
+  constructor(code: ManagedErrorCode, message: string, upstream: ManagedUpstreamFailure = {}) {
     super(message);
     this.code = code;
     this.name = 'ManagedProviderError';
+    if (upstream.status !== undefined) this.status = upstream.status;
+    if (upstream.reason !== undefined) this.reason = upstream.reason;
   }
 }
 
@@ -711,7 +731,7 @@ async function prepareManagedDispatch(
   const target = getTargets()[userFacingProvider];
   if (!target) throw new ManagedProviderError('managed_unknown', `No managed target configured for provider "${userFacingProvider}".`);
   if (managedAnonSignInRequired() && tenantId.startsWith('anon:')) throw new ManagedProviderError('sign_in_required', 'Sign in to use the free tier.');
-  if (!storageRef) throw new ManagedProviderError('managed_unavailable', 'Free tier not configured on this server.');
+  if (!storageRef) throw new ManagedProviderError('managed_not_offered', 'Free tier not configured on this server.');
 
   const date = todayUtc();
   // ADR 0693 — cap on the BUCKET, not the raw tenant. For a personal tenant the
@@ -904,6 +924,9 @@ export interface ManagedToolsRoundRequest {
   signal?: AbortSignal;
   /** ADR 1003 D3 — see `ToolsRoundRequest.cacheConversation`. */
   cacheConversation?: boolean;
+  /** Told just before the provider is called, so after every refusal of ours
+   *  (sign-in, daily limit, not offered): a refused round was never a call. */
+  onProviderCall?: () => void;
 }
 export interface ManagedToolsRoundResult {
   text: string;
@@ -940,6 +963,66 @@ function logManagedCache(kind: 'tools-round' | 'chat', tenantId: string, provide
   });
 }
 
+/** The hidden provider's own words, for the SERVER LOG only. Left out for a rejected
+ *  key: such a body can echo it. */
+function upstreamForLog(message: string, status: number | undefined, apiKey: string): string | undefined {
+  if (status === 401 || status === 403) return undefined;
+  const masked = message.split(apiKey).join('***').replace(/AIza[0-9A-Za-z_-]{4,}/g, 'AIza***');
+  return scrubSecretShaped(sanitizeFreeText(masked)).slice(0, 200);
+}
+
+/** The provider refused THIS request (malformed, too large), not all requests. */
+const isRequestRefusal = (status: number | undefined): boolean => status === 400 || status === 413 || status === 422;
+
+function publicFailureMessage(status: number | undefined, reason: ManagedUpstreamFailure['reason']): string {
+  if (reason === 'attachment') return 'The free tier cannot read this kind of attachment. Remove it, or add your own API key.';
+  if (reason === 'timeout') return 'The free tier did not answer in time. Try again, or add your own API key.';
+  if (status === 429) return 'The free tier is busy right now. Try again in a minute, or add your own API key.';
+  if (isRequestRefusal(status)) return 'The free tier could not take this request. Try a shorter message, or add your own API key.';
+  return 'The free tier could not answer right now. Try again in a minute, or add your own API key.';
+}
+
+/**
+ * Run one call to the hidden provider. Its failures become a `ManagedProviderError`
+ * that names only the free tier: the raw error carries the provider's name and its
+ * response body, and used to reach the reply, the run event and the error card.
+ *
+ * Passed through unchanged: the caller's own cancellation (callers tell it apart by
+ * name), the host's own refusals, and an error thrown by a caller's callback.
+ */
+async function callHiddenProvider<T>(
+  userFacingProvider: string, target: ManagedTarget, apiKey: string, signal: AbortSignal | undefined,
+  call: (own: <A>(cb: (arg: A) => Promise<void> | void) => (arg: A) => Promise<void>) => Promise<T>,
+): Promise<T> {
+  const callbackErrors = new Set<unknown>();
+  const own = <A>(cb: (arg: A) => Promise<void> | void) => async (arg: A): Promise<void> => {
+    try { await cb(arg); } catch (err) { callbackErrors.add(err); throw err; }
+  };
+  try {
+    return await call(own);
+  } catch (err) {
+    if (callbackErrors.has(err) || err instanceof OpenwopError || err instanceof ReplayEffectError) throw err;
+    const aborted = err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError');
+    if (signal?.aborted && (aborted || err === signal.reason)) throw err;
+    const message = err instanceof Error ? err.message : String(err);
+    const matched = /^[a-z][a-z0-9-]*_(\d{3}):/i.exec(message)?.[1];
+    const status = matched ? Number(matched) : undefined;
+    const reason = aborted ? 'timeout' as const
+      : isStreamIncompleteError(err) ? 'stream_incomplete' as const
+      : isUnsupportedAttachmentError(err) ? 'attachment' as const : undefined;
+    const upstreamMessage = upstreamForLog(message, status, apiKey);
+    log.warn('managed_provider_call_failed', {
+      tier: userFacingProvider, provider: target.provider, model: target.model,
+      ...(status !== undefined ? { status } : {}), ...(reason ? { failure: reason } : {}),
+      ...(upstreamMessage ? { upstreamMessage } : {}),
+    });
+    const code = reason === 'attachment' || isRequestRefusal(status) ? 'managed_request_refused' : 'managed_unavailable';
+    throw new ManagedProviderError(code, publicFailureMessage(status, reason), {
+      ...(status !== undefined ? { status } : {}), ...(reason ? { reason } : {}),
+    });
+  }
+}
+
 export async function dispatchManagedToolsRound(req: ManagedToolsRoundRequest): Promise<ManagedToolsRoundResult> {
   const { target, apiKey, messages, date, meter } = await prepareManagedDispatch(req.userFacingProvider, req.tenantId, req.messages, req.actingSubject);
   const toolsRound = target.provider === 'minimax' ? dispatchMiniMaxToolsRound
@@ -948,9 +1031,10 @@ export async function dispatchManagedToolsRound(req: ManagedToolsRoundRequest): 
     : target.provider === 'google' ? dispatchGoogleToolsRound
     : null;
   if (!toolsRound) {
-    throw new ManagedProviderError('managed_unavailable', 'Tool calling is not available on this managed tier.');
+    throw new ManagedProviderError('managed_not_offered', 'Tool calling is not available on this managed tier.');
   }
-  const round = await toolsRound({
+  req.onProviderCall?.();
+  const round = await callHiddenProvider(req.userFacingProvider, target, apiKey, req.signal, () => toolsRound({
     model: target.model,
     apiKey,
     messages,
@@ -958,7 +1042,7 @@ export async function dispatchManagedToolsRound(req: ManagedToolsRoundRequest): 
     ...(req.maxTokens != null ? { maxTokens: req.maxTokens } : {}),
     ...(req.signal ? { signal: req.signal } : {}),
     ...(req.cacheConversation ? { cacheConversation: true } : {}),
-  });
+  }));
   const charged = await recordManagedUsage(req.tenantId, req.userFacingProvider, date, round.inputTokens ?? 0, round.outputTokens ?? 0, req.actingSubject,
     { provider: target.provider, ...(round.cachedReadTokens != null ? { cachedReadTokens: round.cachedReadTokens } : {}), cachedReadWeight: target.cachedReadWeight }, meter);
   logManagedCache('tools-round', req.tenantId, req.userFacingProvider, round.inputTokens, round.cachedReadTokens);
@@ -980,17 +1064,17 @@ export async function dispatchManagedChat(
     req.userFacingProvider, req.tenantId, req.messages, req.actingSubject,
   );
 
-  const result = await dispatchChat({
+  const result = await callHiddenProvider(req.userFacingProvider, target, apiKey, req.signal, (own) => dispatchChat({
     provider: target.provider,
     model: target.model,
     apiKey,
     messages,
     ...(req.maxTokens != null ? { maxTokens: req.maxTokens } : {}),
-    ...(req.onDelta ? { onDelta: req.onDelta } : {}),
-    ...(req.onReasoningDelta ? { onReasoningDelta: req.onReasoningDelta } : {}),
-    ...(req.onReasoningBlock ? { onReasoningBlock: req.onReasoningBlock } : {}),
+    ...(req.onDelta ? { onDelta: own(req.onDelta) } : {}),
+    ...(req.onReasoningDelta ? { onReasoningDelta: own(req.onReasoningDelta) } : {}),
+    ...(req.onReasoningBlock ? { onReasoningBlock: own(req.onReasoningBlock) } : {}),
     ...(req.signal ? { signal: req.signal } : {}),
-  });
+  }));
 
   const charged = await recordManagedUsage(req.tenantId, req.userFacingProvider, date, result.usage?.inputTokens ?? 0, result.usage?.outputTokens ?? 0, req.actingSubject,
     { provider: target.provider, ...(result.usage?.cachedReadTokens != null ? { cachedReadTokens: result.usage.cachedReadTokens } : {}), cachedReadWeight: target.cachedReadWeight }, meter);
@@ -1176,4 +1260,13 @@ export function _clearManagedCacheForTests(): void {
   tierMemo = null;
   tierRefresh = null;
   tierRefreshStartedAt = 0;
+}
+
+/** Test-only: the caches above AND the storage the last app boot configured, as in a
+ *  process that booted nothing. `_clearManagedCacheForTests` keeps the storage, because
+ *  tests call it after their own `configureManagedProvider`. */
+export function __resetManagedProviderForTests(): void {
+  _clearManagedCacheForTests();
+  storageRef = null;
+  masterKeyPathRef = null;
 }

@@ -31,6 +31,8 @@ export interface Booking {
   inviteeName: string;
   inviteeEmail: string;
   inviteeNote?: string;
+  /** The zone the visitor chose the time in, for the times in their emails. Absent ⇒ the link's zone. */
+  inviteeTimezone?: string;
   /** The captured/matched CRM contact + meeting activity. */
   contactId?: string;
   activityId?: string;
@@ -59,7 +61,7 @@ function isBooking(v: unknown): Booking | null {
 
 const bookings = new DurableCollection<Booking>('crm:booking', (b) => b.bookingId, isBooking, (b) => b.tenantId);
 declareCollection('crm:booking', { // ADR 1169 P2
-  owner: 'crm', description: 'One claimed slot on a booking link, with the invitee name, email, note and status', tenantKey: 'indexed', pii: ['inviteeName', 'inviteeEmail', 'inviteeNote', 'cancelReason'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the org calendar record; removed when its booking link is deleted, and an erasure scrubs the invitee' },
+  owner: 'crm', description: 'One claimed slot on a booking link, with the invitee name, email, note and status', tenantKey: 'indexed', pii: ['inviteeName', 'inviteeEmail', 'inviteeNote', 'inviteeTimezone', 'cancelReason'], erasure: 'eraser', eraser: 'eraseCrmSubject', retention: { kind: 'permanent', reason: 'the org calendar record; removed when its booking link is deleted, and an erasure scrubs the invitee' },
   references: [{ field: 'bookingLinkId', target: 'crm:booking-link', onDelete: 'cascade' }],
 });
 

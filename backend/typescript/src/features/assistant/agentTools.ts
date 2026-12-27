@@ -65,7 +65,7 @@ export function registerAssistantAgentTools(): void {
   // ── Reads (grounding; fail EMPTY without an acting user) ──────────────
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: ASSISTANT_LIST_COMMITMENTS_TOOL_ID,
@@ -96,7 +96,7 @@ export function registerAssistantAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: ASSISTANT_LIST_PENDING_ACTIONS_TOOL_ID,
@@ -122,7 +122,7 @@ export function registerAssistantAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: ASSISTANT_COMPOSE_BRIEFING_TOOL_ID,
@@ -167,7 +167,7 @@ export function registerAssistantAgentTools(): void {
   // ── Actions (SUBMIT only; workspace:write authority; fail TYPED) ──────
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: ASSISTANT_UPSERT_COMMITMENT_TOOL_ID,
@@ -221,7 +221,7 @@ export function registerAssistantAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: ASSISTANT_POPULATE_BOARD_TOOL_ID,
@@ -261,7 +261,7 @@ export function registerAssistantAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: ASSISTANT_ENQUEUE_ACTION_TOOL_ID,

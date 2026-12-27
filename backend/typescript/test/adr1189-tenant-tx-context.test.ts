@@ -598,20 +598,33 @@ describe('ADR 1189 TXC-4 / TXC-N6 — no bare transaction anywhere in src/', () 
     return readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
       e.isDirectory() ? walk(join(dir, e.name)) : /\.[cm]?ts$/.test(e.name) ? [join(dir, e.name)] : []);
   }
+  // TXC-N10 (grade-data) — the whole file, any case, `BEGIN` or `START TRANSACTION`,
+  // and the SQL may start on the line after `query(`. A line-by-line, upper-case,
+  // BEGIN-only pattern let `client.query(\n  'begin')` through.
+  const OPENS_TX = /query\(\s*['"`]\s*(?:BEGIN|START\s+TRANSACTION)\b/gi;
+  const bareOpens = (text: string): number[] => [...text.matchAll(OPENS_TX)]
+    .map((m) => text.slice(0, m.index).split('\n').length)
+    .filter((line) => !/^\s*(\/\/|\*)/.test(text.split('\n')[line - 1] ?? ''));
   it('every query(\'BEGIN…\') in src/ goes through beginTenantTx / beginTenantTxFolded', () => {
     const bare: string[] = [];
     for (const f of walk(SRC)) {
       const rel = relative(SRC, f).split(sep).join('/');
       if (rel in ALLOWED) continue;
-      readFileSync(f, 'utf8').split('\n').forEach((l, i) => {
-        if (/query\(\s*['"`]BEGIN\b/.test(l) && !/^\s*(\/\/|\*)/.test(l)) bare.push(`${rel}:${i + 1}: ${l.trim()}`);
-      });
+      const text = readFileSync(f, 'utf8');
+      for (const line of bareOpens(text)) bare.push(`${rel}:${line}: ${(text.split('\n')[line - 1] ?? '').trim()}`);
     }
     expect(bare).toEqual([]);
   });
+  it('TXC-N10: the pattern sees lowercase, START TRANSACTION and a statement on the next line', () => {
+    expect(bareOpens(`await c.query(\n  'begin');`)).toEqual([1]);
+    expect(bareOpens(`await c.query("START  TRANSACTION")`)).toEqual([1]);
+    expect(bareOpens(`await c.query(\`BEGIN ISOLATION LEVEL SERIALIZABLE\`)`)).toEqual([1]);
+    expect(bareOpens(`// await c.query('BEGIN')`)).toEqual([]);
+    expect(bareOpens(`await c.query('BEGINNING')`)).toEqual([]);
+  });
   it('the allowlist is live: each allowed file still has a bare BEGIN (else drop it)', () => {
     for (const rel of Object.keys(ALLOWED)) {
-      expect(/query\(\s*['"`]BEGIN\b/.test(readFileSync(join(SRC, rel), 'utf8')), rel).toBe(true);
+      expect(bareOpens(readFileSync(join(SRC, rel), 'utf8')).length, rel).toBeGreaterThan(0);
     }
   });
   it('the sites TXC-N6 named carry a scope', () => {

@@ -25,6 +25,8 @@
 import type { BackendFeature } from '../types.js';
 import { STRATEGY_TOGGLE_ID } from './types.js';
 import { registerStrategyRoutes } from './routes.js';
+import { CADENCE_JOB_PREFIX } from './cadence.js';
+import { registerScheduledJobFireGate } from '../../host/scheduledJobFireGates.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { eraseSubjectStrategy, exportSubjectStrategy } from './strategyService.js';
 import { registerSubjectExporter } from '../../host/subjectExport.js';
@@ -47,6 +49,15 @@ export const strategyFeature: BackendFeature = {
     // inside each tool's run().
     registerStrategyAgentTools();
     registerStrategyRoutes(deps);
+    // Reserve the cadence jobs' id prefix. The fire-time feature check is already the
+    // job's `featureId` (ADR 0676 D3), so the gate itself lets every fire through.
+    registerScheduledJobFireGate('strategy-cadence', {
+      owns: (job) => job.jobId.startsWith(CADENCE_JOB_PREFIX),
+      gate: async () => null,
+      refusal: 'dispatch-error',
+      reservedJobIdPrefix: CADENCE_JOB_PREFIX,
+      managedBy: { id: 'strategy', message: 'This schedule belongs to the strategy cadence. Change it in the strategy cadence settings.' },
+    });
     // R2 STR2-M7 — GDPR subject erasure. Registered unconditionally: an erasure must not
     // depend on a feature toggle being on today.
     registerSubjectEraser(eraseSubjectStrategy);

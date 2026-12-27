@@ -18,8 +18,8 @@ import { createApp } from '../src/index.js';
 import { signSession, COOKIE_TTL_SECONDS } from '../src/middleware/cookieSession.js';
 import { createWorkspace, createMember, deleteMember } from '../src/host/accessControlService.js';
 import { upsertFromPrincipal } from '../src/features/users/usersService.js';
-import { storeMediaAsset } from '../src/host/inMemorySurfaces.js';
-import { grantPublicAsset, revokePublicAsset } from '../src/host/assetAccess.js';
+import { deleteMediaAsset, resolveMediaAsset, setMediaAssetCopies, storeMediaAsset } from '../src/host/inMemorySurfaces.js';
+import { assetCacheControl, grantPublicAsset, revokePublicAsset } from '../src/host/assetAccess.js';
 
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 let BASE: string;
@@ -119,6 +119,53 @@ describe('ADR 1122 P0 — the serve route decides who may read an asset', () => 
     expect(r.cache).toBe('public, max-age=60');
     await revokePublicAsset(wsTenant, pub, 'cms:page:test');
     expect((await read(pub)).status).toBe(404);
+  });
+
+  it('ADR 1370 D3: an image on a published page may be kept for an hour; nothing else may', async () => {
+    setMode('enforce');
+    const pub = await store(wsTenant);
+    // An address names fixed bytes: storing again always makes a new one, so an hour is safe.
+    expect(await store(wsTenant)).not.toBe(pub);
+    await grantPublicAsset(wsTenant, pub, 'cms-page:p1');
+    expect((await read(pub)).cache).toBe('public, max-age=3600');
+    // A member's own read stays private, whatever page shows the image.
+    expect((await read(pub, memberCookie)).cache).toMatch(/^private/);
+    process.env.OPENWOP_PAGE_IMAGE_TTL_S = '60';
+    try { expect((await read(pub)).cache).toBe('public, max-age=60'); } finally { delete process.env.OPENWOP_PAGE_IMAGE_TTL_S; }
+    const onPage = { allowed: true, arm: 'public', onPage: true } as const;
+    expect(assetCacheControl(onPage, 'video/mp4')).toBe('public, max-age=60');
+    expect(assetCacheControl({ allowed: true, arm: 'public', onPage: false }, 'image/png')).toBe('public, max-age=60');
+    expect(assetCacheControl({ allowed: true, arm: 'signed', remaining: 9000 }, 'image/png')).toBe('private, max-age=300');
+    await revokePublicAsset(wsTenant, pub, 'cms-page:p1');
+    expect((await read(pub)).status).toBe(404);
+  });
+
+  // ADR 1370 D2. Sabotage: serve a copy by its own token; look a copy up before the
+  // original's decision; keep the copies when the original goes.
+  it('a smaller copy is read through its original: same decision, same end', async () => {
+    setMode('enforce');
+    const pub = await store(wsTenant);
+    const small = Buffer.from(PNG, 'base64').toString('base64').slice(0, 40);
+    expect(await setMediaAssetCopies('ws:other', pub, [{ width: 480, contentBase64: small, contentType: 'image/webp' }])).toBe(false);
+    expect(await setMediaAssetCopies(wsTenant, pub, [{ width: 480, contentBase64: small, contentType: 'image/webp' }])).toBe(true);
+    const copy = (await resolveMediaAsset(pub))!.copies![0]!.token;
+    const get = (path: string, cookie?: string): Promise<Response> => fetch(`${BASE}/host/openwop-app/assets/${path}`, cookie ? { headers: { cookie } } : {});
+    expect((await get(`${pub}?w=480`)).status).toBe(404);
+    expect((await get(`${pub}?w=480`, memberCookie)).headers.get('content-type')).toBe('image/webp');
+    await grantPublicAsset(wsTenant, pub, 'cms-page:p2');
+    const r = await get(`${pub}?w=480`);
+    expect([r.status, r.headers.get('content-type'), r.headers.get('cache-control')]).toEqual([200, 'image/webp', 'public, max-age=3600']);
+    // A width it has not got is the image itself; the copy's own token is no address.
+    for (const q of ['?w=481', '?w=abc', '']) expect((await get(`${pub}${q}`)).headers.get('content-type')).toBe('image/png');
+    for (const m of ['off', 'enforce'] as const) { setMode(m); expect((await get(copy, memberCookie)).status, m).toBe(404); }
+    // New copies replace the old ones, bytes and all.
+    expect(await setMediaAssetCopies(wsTenant, pub, [{ width: 960, contentBase64: small, contentType: 'image/webp' }])).toBe(true);
+    expect(await resolveMediaAsset(copy)).toBeNull();
+    const kept = (await resolveMediaAsset(pub))!.copies![0]!.token;
+    await revokePublicAsset(wsTenant, pub, 'cms-page:p2');
+    expect((await get(`${pub}?w=960`)).status).toBe(404);
+    expect(await deleteMediaAsset(wsTenant, pub)).toBe(true);
+    expect(await resolveMediaAsset(kept)).toBeNull();
   });
 
   it('concurrent grants and revokes keep every other grantor (compare-and-swap)', async () => {

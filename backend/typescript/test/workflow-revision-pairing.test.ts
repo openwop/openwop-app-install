@@ -23,7 +23,7 @@ import { describe, expect, it } from 'vitest';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join, dirname, relative } from 'node:path';
-import { stripComments } from './helpers/stripComments.js';
+import { stripIfNamed } from './helpers/stripComments.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const SRC = join(here, '../src');
@@ -62,14 +62,19 @@ function walk(dir: string, out: string[] = []): string[] {
 const REGISTERS = /\b(registerWorkflow|registerWorkflowDurable|reRegisterWorkflow)\(/;
 const RECORDS = /\brecordRevision\(/;
 
+/** Every REGISTERS alternative contains one of these. RECORDS is only asked of a
+ *  file that registers, so it needs no word of its own. */
+const REGISTER_WORDS = ['registerWorkflow', 'reRegisterWorkflow'] as const;
+
 /** src/ read ONCE per file run (both cases share it): rel path → code with
- *  comments and import/re-export lines removed. */
+ *  comments and import/re-export lines removed, or '' for a file that names no
+ *  register call. */
 let codeCache: Map<string, string> | null = null;
 function sourceCode(): Map<string, string> {
   if (codeCache) return codeCache;
   codeCache = new Map();
   for (const file of walk(SRC)) {
-    const text = stripComments(readFileSync(file, 'utf8'));
+    const text = stripIfNamed(readFileSync(file, 'utf8'), REGISTER_WORDS);
     // Call sites only — strip the import lines so `registerWorkflow as X` doesn't count.
     codeCache.set(relative(SRC, file), text.split('\n').filter((l) => !/^\s*import\b/.test(l) && !/^\s*export \{/.test(l)).join('\n'));
   }

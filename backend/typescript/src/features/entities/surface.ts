@@ -22,7 +22,8 @@ import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { surfaceStr as str, surfaceOptStr as optStr, type FeatureSurface } from '../../host/featureSurfaces.js';
 import { resolveLocalizedValues } from '../../host/i18n/index.js';
 import { OpenwopError } from '../../types.js';
-import { entityLocaleContext } from './common.js';
+import { runFileReader } from '../../host/accessControlService.js';
+import { entityLocaleContext, pictureReader } from './common.js';
 import { filterRunReadable, runCallerAllows, runCallerOf } from './namespaceAccess.js';
 import {
   createEntity,
@@ -82,6 +83,7 @@ export function projectType(t: EntityTypeRecord): Record<string, unknown> {
       ...(f.options ? { options: f.options } : {}),
       ...(f.refEntityType ? { refEntityType: f.refEntityType } : {}),
       ...(f.localizable === true ? { localizable: true } : {}),
+      ...(f.maxLength !== undefined ? { maxLength: f.maxLength } : {}),
     })),
   };
 }
@@ -90,6 +92,7 @@ export function buildEntitiesSurface(scope: BundleScope): FeatureSurface {
   const tenantId = scope.tenantId;
   const actor = `run:${scope.runId ?? 'unknown'}`;
   const caller = runCallerOf(scope);
+  const mayShowPicture = pictureReader(tenantId, [runFileReader(scope).subject], scope.orgScopeSubject);
   const projectIdOf = (args: Record<string, unknown>): string | undefined => optStr(args.projectId);
   const mayRead = (args: Record<string, unknown>): Promise<boolean> => runCallerAllows(tenantId, caller, projectIdOf(args), 'read');
   /** Writes refused as not-found: a namespace the caller cannot reach is indistinguishable from absent. */
@@ -182,6 +185,7 @@ export function buildEntitiesSurface(scope: BundleScope): FeatureSurface {
         // The node layer supplies the deterministic id (ADR 0162).
         ...(optStr(args.entityId) !== undefined ? { entityId: str(args.entityId) } : {}),
         createdBy: actor,
+        mayShowPicture,
       });
       return { entity: projectOne(entity) };
     },
@@ -203,6 +207,7 @@ export function buildEntitiesSurface(scope: BundleScope): FeatureSurface {
         ...(args.status !== undefined ? { status: args.status } : {}),
         ...(args.localizations !== undefined ? { localizations: args.localizations } : {}),
         actor,
+        mayShowPicture,
       });
       return { entity: projectOne(entity) };
     },

@@ -34,7 +34,9 @@ import { runChatToolLoop, repeatedCallNote, TOOL_ROUNDS_EXHAUSTED, type Compiled
 import type { AiToolCallRequest, AiToolCallResult } from '../src/executor/types.js';
 
 const tool = (name: string): CompiledTool => ({ def: { name, description: name, inputSchema: { type: 'object' } }, validate: () => ({ ok: true }) });
+// ADR 1009 P2b — these fixture tools are the workspace's own (no label of their own), so the untrusted-write hold, which has its own cases (adr1009-approval-trust), does not apply.
 const opts = (maxRounds: number) => ({
+  toolOrigin: (): 'workspace' => 'workspace',
   provider: 'p', model: 'm', credentialRef: 'r', systemPrompt: 'sp',
   messages: [{ role: 'user' as const, content: 'make the challenge' }],
   tools: [tool('candidates'), tool('factory.run')], agentId: 'a', persona: 'Author', maxRounds,

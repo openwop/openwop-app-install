@@ -14,6 +14,7 @@ import { describe, it, expect, vi } from 'vitest';
 import type { AiToolCallRequest } from '../src/executor/types.js';
 import { withRateLimitRetry, providerFailureFields } from '../src/host/conversationToolLoop.js';
 import { AiProviderError } from '../src/aiProviders/aiProvidersHost.js';
+import { ManagedProviderError } from '../src/providers/managedProvider.js';
 
 const req: AiToolCallRequest = { provider: 'p', model: 'm', systemPrompt: 's', messages: [], tools: [] };
 const ok = { content: 'answer', toolCalls: [] };
@@ -94,6 +95,19 @@ describe('isProviderRateLimited — the shared vocabulary (grade-pass RESIL-2)',
       .mockResolvedValueOnce(ok);
     await expect(withRateLimitRetry(call, 1)(req)).resolves.toEqual(ok);
     expect(call).toHaveBeenCalledTimes(2);
+  });
+
+  it('the free tier\'s own error: a 429, a 5xx and a cut stream are retried; a timeout, a 400 and the daily limit are not', async () => {
+    const failed = (upstream: ConstructorParameters<typeof ManagedProviderError>[2]) => new ManagedProviderError('managed_unavailable', 'The free tier could not answer.', upstream);
+    for (const [err, calls] of [
+      [failed({ status: 429 }), 2], [failed({ status: 503 }), 2], [failed({ reason: 'stream_incomplete' }), 2],
+      [failed({ reason: 'timeout' }), 1], [failed({ status: 400 }), 1], [new ManagedProviderError('daily_limit_reached', 'Daily limit.'), 1],
+    ] as const) {
+      const call = vi.fn().mockRejectedValue(err);
+      await expect(withRateLimitRetry(call, 1)(req)).rejects.toBe(err);
+      expect(call, JSON.stringify(err)).toHaveBeenCalledTimes(calls);
+    }
+    expect(providerFailureFields(failed({ status: 503 }))).toEqual({ code: 'managed_unavailable', status: 503 });
   });
 
   it('does not match other raw upstream statuses or non-errors', async () => {

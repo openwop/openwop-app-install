@@ -1,7 +1,8 @@
 /**
  * Knowledge-sync client (ADR 0107) — host-extension, non-normative. Wraps
- * /host/openwop-app/knowledge-sync/*. The backend 404s every route when the
- * `knowledge-sync` toggle is off, so the panel self-hides on a failed list.
+ * /host/openwop-app/knowledge-sync/*. While the feature is off, the backend refuses every
+ * route except listing and removing the sources that exist (`removeOnly`), and with no
+ * source it refuses the list too, so the panel hides.
  */
 import { authedHeaders, config, fetchOpts } from '../../client/config.js';
 import { ApiError } from '../../client/requestJson.js';
@@ -74,6 +75,8 @@ export interface SyncSource {
   createdBy?: string;
   /** ADR 1101 D5 — how many documents this source synced (what Remove takes with it). */
   syncedDocuments?: number;
+  /** The feature is off, or not in the plan: this source can only be removed. */
+  removeOnly?: boolean;
 }
 
 export interface SyncRunResult {
@@ -104,9 +107,9 @@ async function jsonOrThrow(res: Response): Promise<unknown> {
 }
 
 /**
- * List the org's sync sources. Returns **`null`** for exactly one condition — a
- * 404, meaning the feature is off for this tenant — and **throws** on everything
- * else.
+ * List the org's sync sources. Returns **`null`** for exactly one condition — the
+ * feature is off for this tenant (404) or not in its plan (403 naming the `plan`),
+ * with no source to remove — and **throws** on everything else.
  *
  * This used to reject for 404 too, so the panel could not tell "feature off" from
  * "server unreachable" and swallowed both into `available = false`, i.e. rendering
@@ -118,7 +121,11 @@ async function jsonOrThrow(res: Response): Promise<unknown> {
 export async function listSyncSources(orgId: string): Promise<SyncSource[] | null> {
   const res = await fetch(`${BASE}?orgId=${encodeURIComponent(orgId)}`, fetchOpts({ headers: authedHeaders() }));
   if (res.status === 404) return null;
-  return ((await jsonOrThrow(res)) as { sources: SyncSource[] }).sources;
+  try { return ((await jsonOrThrow(res)) as { sources: SyncSource[] }).sources; }
+  catch (err) {
+    if (err instanceof ApiError && err.status === 403 && (err.body as { details?: { plan?: unknown } } | null)?.details?.plan !== undefined) return null;
+    throw err;
+  }
 }
 
 export async function createSyncSource(input: {
@@ -128,7 +135,7 @@ export async function createSyncSource(input: {
   return ((await jsonOrThrow(res)) as { source: SyncSource }).source;
 }
 
-export interface RemoveResult { deleted: boolean; removing?: boolean; remaining?: number; documentsRemoved: number }
+export interface RemoveResult { deleted: boolean; removing?: boolean; remaining?: number; documentsRemoved: number; /** Documents that stay because the caller may not open them. */ documentsKept?: number }
 
 /** ADR 1101 D5 — remove a source AND the documents it synced. The server removes a
  *  bounded batch per request and answers 202 `{ removing, remaining }` while more is
@@ -140,7 +147,7 @@ export async function deleteSyncSource(id: string, maxRounds = 20): Promise<Remo
     const res = await fetch(`${BASE}/${encodeURIComponent(id)}`, fetchOpts({ method: 'DELETE', headers: authedHeaders() }));
     const out = (await jsonOrThrow(res)) as RemoveResult;
     documentsRemoved += out.documentsRemoved ?? 0;
-    if (!out.removing) return { ...out, documentsRemoved };
+    if (!out.removing || out.documentsKept) return { ...out, documentsRemoved };
   }
   return { deleted: false, removing: true, documentsRemoved };
 }

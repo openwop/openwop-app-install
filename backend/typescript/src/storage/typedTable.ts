@@ -84,6 +84,41 @@ export interface TableSpec {
   /** The tenant fold's answer to an id that exists under both tenants (D5).
    *  Default `refuse`. */
   foldConflict?: TableFoldConflict;
+  /** ADR 1222 D6 (REF-6) — what a declared text column points at, keyed by row
+   *  field. A reference to another typed table (`table:<name>`) whose
+   *  `onDelete` is not `keep` gets a database foreign key; see
+   *  {@link tableForeignKeys}. Every other reference stays catalog-only. */
+  references?: Readonly<Record<string, TableReferenceSpec>>;
+}
+
+/** What a delete of the referenced row does to this row (the ADR 1169 verbs). */
+export type TableReferenceOnDelete = 'cascade' | 'unlink' | 'refuse' | 'keep';
+
+export interface TableReferenceSpec {
+  /** `table:<name>` for another typed table, else a catalog namespace (`crm:contact`, `run`, …). */
+  target: string;
+  onDelete: TableReferenceOnDelete;
+}
+
+export interface TableReferenceDef {
+  readonly field: string;
+  readonly column: string;
+  readonly target: string;
+  readonly onDelete: TableReferenceOnDelete;
+}
+
+/** ADR 1222 D6 — a foreign key a declaration implies: composite on the tenant,
+ *  so a cross-tenant reference cannot exist, and deferred, so the tenant fold
+ *  can move parent and child in one transaction in any order. */
+export interface TableForeignKeyDef {
+  /** `<table>_<column>_fk`. */
+  readonly name: string;
+  readonly columns: readonly ['tenant_id', string];
+  readonly refTable: string;
+  readonly refColumns: readonly ['tenant_id', 'id'];
+  /** `cascade` → CASCADE; `refuse` and `unlink` → NO ACTION (for `unlink` the
+   *  delete engine clears the column first, and the key proves it did). */
+  readonly onDelete: 'CASCADE' | 'NO ACTION';
 }
 
 export interface TableColumnDef {
@@ -116,6 +151,8 @@ export interface TableDef {
   readonly maxPage: number;
   readonly supersedes?: string;
   readonly foldConflict: TableFoldConflict;
+  /** ADR 1222 D6 — declared references, in field order. */
+  readonly references: readonly TableReferenceDef[];
 }
 
 /** A row as written: the tenant and id plus the declared fields. */
@@ -154,7 +191,10 @@ export type TypedTableErrorCode =
   | 'table_row_invalid'
   | 'table_query_invalid'
   | 'table_query_unindexed'
-  | 'table_fold_conflict';
+  | 'table_fold_conflict'
+  /** ADR 1222 D6 — a write or delete a typed-table foreign key refused: the
+   *  referenced row is missing in this tenant, or rows still point at it. */
+  | 'table_reference_violated';
 
 export class TypedTableError extends Error {
   constructor(public readonly code: TypedTableErrorCode, message: string) {
@@ -301,6 +341,28 @@ export function compileTableDef(spec: TableSpec): TableDef {
   const foldConflict = spec.foldConflict ?? 'refuse';
   if (!FOLD_CONFLICTS.includes(foldConflict)) fail('table_def_invalid', `${where}: foldConflict must be one of ${FOLD_CONFLICTS.join(', ')}`);
 
+  // ADR 1222 D6 — references.
+  const references: TableReferenceDef[] = [];
+  for (const [field, r] of Object.entries(spec.references ?? {})) {
+    const c = byField.get(field);
+    if (!c || c.required) fail('table_def_invalid', `${where}: reference '${field}' names no declared column`);
+    if (c.type !== 'text') fail('table_def_invalid', `${where}: reference '${field}' must be a text column`);
+    if (!r || !REFERENCE_ON_DELETE.includes(r.onDelete)) fail('table_def_invalid', `${where}: reference '${field}' onDelete must be one of ${REFERENCE_ON_DELETE.join(', ')}`);
+    if (typeof r.target !== 'string' || r.target.length === 0) fail('table_def_invalid', `${where}: reference '${field}' needs a target`);
+    if (r.onDelete === 'unlink' && !c.nullable) fail('table_def_invalid', `${where}: reference '${field}' is unlink, so its column must be nullable`);
+    if (r.target.startsWith(TABLE_TARGET_PREFIX)) {
+      const refTable = r.target.slice(TABLE_TARGET_PREFIX.length);
+      if (!TABLE_IDENT_RE.test(refTable)) fail('table_def_invalid', `${where}: reference '${field}' target '${r.target}' is not a table name`);
+      if (r.onDelete !== 'keep') {
+        if (`${spec.name}_${c.column}_fk`.length > 63) fail('table_def_invalid', `${where}: reference '${field}': foreign key name '${spec.name}_${c.column}_fk' is longer than 63 bytes`);
+        // A cascade or a NO ACTION check reads the child by this column: without
+        // an index it scans the child table on every parent delete.
+        if (!indexes.some((i) => i.fields[0] === field)) fail('table_def_invalid', `${where}: reference '${field}' has a foreign key, so it must lead an index`);
+      }
+    }
+    references.push(Object.freeze({ field, column: c.column, target: r.target, onDelete: r.onDelete }));
+  }
+
   return Object.freeze({
     name: spec.name,
     owner: spec.owner,
@@ -312,7 +374,51 @@ export function compileTableDef(spec: TableSpec): TableDef {
     maxPage,
     ...(spec.supersedes !== undefined ? { supersedes: spec.supersedes } : {}),
     foldConflict,
+    references: Object.freeze(references),
   });
+}
+
+const TABLE_TARGET_PREFIX = 'table:';
+const REFERENCE_ON_DELETE: readonly TableReferenceOnDelete[] = ['cascade', 'unlink', 'refuse', 'keep'];
+
+/**
+ * ADR 1222 D6 — the foreign keys a declaration implies: one per reference to
+ * another typed table whose `onDelete` is not `keep`. A reference to a
+ * `host_ext_kv` collection, to `run`, or to `wfreg` has none: it stays a catalog
+ * reference. The table's creating migration writes exactly these, in both
+ * schemas, `DEFERRABLE INITIALLY DEFERRED`; the parity test holds them equal.
+ */
+export function tableForeignKeys(def: TableDef): TableForeignKeyDef[] {
+  return def.references
+    .filter((r) => r.target.startsWith(TABLE_TARGET_PREFIX) && r.onDelete !== 'keep')
+    .map((r) => Object.freeze({
+      name: `${def.name}_${r.column}_fk`,
+      columns: Object.freeze(['tenant_id', r.column]) as readonly ['tenant_id', string],
+      refTable: r.target.slice(TABLE_TARGET_PREFIX.length),
+      refColumns: Object.freeze(['tenant_id', 'id']) as readonly ['tenant_id', 'id'],
+      onDelete: r.onDelete === 'cascade' ? 'CASCADE' as const : 'NO ACTION' as const,
+    }));
+}
+
+/** Every foreign-key name a defined typed table declared (`defineTable` →
+ *  {@link registerTypedTableFold}). A Postgres 23503 on one of these is mapped. */
+const TYPED_TABLE_FKS = new Set<string>();
+
+/**
+ * ADR 1222 D6 — a foreign-key refusal from a typed-table statement, as the
+ * typed error; null for anything else. Postgres names the constraint (23503);
+ * SQLite does not (`SQLITE_CONSTRAINT_FOREIGNKEY`), but only typed-table
+ * statements reach this, so a foreign-key failure there is a typed table's.
+ * The message names the table, never a tenant or an id.
+ */
+export function typedTableReferenceError(err: unknown, table: string): TypedTableError | null {
+  if (typeof err !== 'object' || err === null) return null;
+  const e = err as { code?: unknown; constraint?: unknown };
+  const pg = e.code === '23503' && typeof e.constraint === 'string' && TYPED_TABLE_FKS.has(e.constraint);
+  const lite = e.code === 'SQLITE_CONSTRAINT_FOREIGNKEY';
+  if (!pg && !lite) return null;
+  return new TypedTableError('table_reference_violated',
+    `table '${table}': a foreign key refused the statement${pg ? ` (${String(e.constraint)})` : ''}: the referenced row is missing in this tenant, or rows still point at the row being deleted (ADR 1222 D6)`);
 }
 
 // ── identifiers ─────────────────────────────────────────────────────────────
@@ -764,9 +870,33 @@ export function planDelete(dialect: TableDialect, def: TableDef, tenantId: strin
  *  host registry, so the storage layer keeps this one map. */
 const FOLD_POLICIES = new Map<string, TableFoldConflict>();
 
-/** Record a defined table's fold policy (`defineTable` calls this). */
+/** Every cascade foreign key a defined typed table declared, as child → parent. */
+const CASCADE_REFS: Array<{ child: string; field: string; parent: string }> = [];
+
+/** Record a defined table's fold policy (`defineTable` calls this).
+ *
+ *  Refuses a cascade reference to a `keep-destination` parent, whichever is defined
+ *  first: the fold deletes the source rows of a colliding parent, and the cascade
+ *  would delete that parent's children with them, rows that did not collide, are not
+ *  counted, and survive or not by the order the fold visits the tables (ADR 1203 D5
+ *  "a fold never silently deletes data"; review of #7443). */
 export function registerTypedTableFold(def: TableDef): void {
+  for (const r of def.references) {
+    if (r.onDelete !== 'cascade' || !r.target.startsWith(TABLE_TARGET_PREFIX)) continue;
+    const parent = r.target.slice(TABLE_TARGET_PREFIX.length);
+    // A self-reference: this table's own policy is not recorded yet on its first registration.
+    if (parent === def.name && def.foldConflict === 'keep-destination') fail('table_def_invalid', `table '${def.name}': foldConflict 'keep-destination' and reference '${r.field}' cascades from the table itself: a tenant fold would delete non-colliding rows that point at a colliding one (ADR 1203 D5)`);
+    if (FOLD_POLICIES.get(parent) === 'keep-destination') fail('table_def_invalid', `table '${def.name}': reference '${r.field}' cascades from '${parent}', whose foldConflict is 'keep-destination': a tenant fold would delete this table's rows with each colliding parent (ADR 1203 D5)`);
+  }
+  if (def.foldConflict === 'keep-destination') {
+    const child = CASCADE_REFS.find((c) => c.parent === def.name && c.child !== def.name);
+    if (child) fail('table_def_invalid', `table '${def.name}': foldConflict 'keep-destination', but '${child.child}'.'${child.field}' cascades from it: a tenant fold would delete those rows with each colliding parent (ADR 1203 D5)`);
+  }
+  for (const r of def.references) {
+    if (r.onDelete === 'cascade' && r.target.startsWith(TABLE_TARGET_PREFIX)) CASCADE_REFS.push({ child: def.name, field: r.field, parent: r.target.slice(TABLE_TARGET_PREFIX.length) });
+  }
   FOLD_POLICIES.set(def.name, def.foldConflict);
+  for (const fk of tableForeignKeys(def)) TYPED_TABLE_FKS.add(fk.name);
 }
 
 /** The fold policy of a defined typed table, or undefined for any other

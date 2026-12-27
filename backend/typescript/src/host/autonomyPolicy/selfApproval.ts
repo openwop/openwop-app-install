@@ -17,7 +17,8 @@
  * issuer (`canonicalDecider`, an unresolvable one is treated as the requester —
  * fail closed), and a scheme-prefixed subject to its userId.
  */
-import { canonicalDecider, isDelegatedSubject } from '../delegatedSubject.js';
+import { canonicalDecider, isDelegatedSubject, issuerOfStoredKey } from '../delegatedSubject.js';
+import { isAnyOfThem, type DeciderIdentity } from '../approvalIdentity.js';
 import { canonicalReviewerUserId, resolveEligibleApprovers, type ApproverRefs } from '../approverResolution.js';
 import { isRunOwnedBy, type RunSubjectV2 } from '../runOwner.js';
 import { hasDistinctScopeHolder, resolveEffectiveAccess } from '../accessControlService.js';
@@ -38,10 +39,11 @@ export function isAutonomyGateData(data: unknown): boolean {
   return isObj(data) && isObj(data.autonomy) && typeof data.autonomy.actionClass === 'string';
 }
 
-/** Is `voter` (or the principal a delegate acts for) one of the run's requesters? */
+/** Is any of `voters` (the decider, or the principal a delegate acts for) one of the
+ *  run's requesters? REFUSE direction (ADR 1355). */
 export async function isAutonomyRequester(
   run: { tenantId: string; metadata?: Record<string, unknown> | null },
-  voters: ReadonlyArray<string | undefined>,
+  voters: ReadonlyArray<DeciderIdentity | undefined>,
 ): Promise<boolean> {
   const metadata = run.metadata ?? {};
   const actor = typeof metadata.actingUserId === 'string' && metadata.actingUserId.trim() ? metadata.actingUserId : undefined;
@@ -49,21 +51,23 @@ export async function isAutonomyRequester(
   // Same actor-else-cause precedence as the run membership floor. This identity
   // only DENIES a vote; it grants no role, credential or notice authority.
   const requester = actor ?? cause;
-  const requesters = new Set<string>();
+  const requesters: string[] = [];
   if (requester) {
-    const decider = await canonicalDecider(run.tenantId, requester);
-    if (decider === null) return true;
-    requesters.add(requester); requesters.add(decider);
-    requesters.add(await canonicalReviewerUserId(run.tenantId, decider));
+    const issuer = isDelegatedSubject(requester) ? await issuerOfStoredKey(run.tenantId, requester) : requester;
+    if (issuer === null) return true;
+    requesters.push(requester, issuer, await canonicalReviewerUserId(run.tenantId, issuer));
   }
-  for (const raw of voters) {
-    if (!raw) continue;
-    // The opaque owner can name the raw API key rather than its issuer.
-    if (isRunOwnedBy(run, raw)) return true;
-    const decider = await canonicalDecider(run.tenantId, raw);
-    if (decider === null) return true;
-    const userId = await canonicalReviewerUserId(run.tenantId, decider);
-    if ([raw, decider, userId].some((alias) => requesters.has(alias) || isRunOwnedBy(run, alias))) return true;
+  for (const voter of voters) {
+    if (!voter) continue;
+    if (await isAnyOfThem(run.tenantId, voter, requesters)) return true;
+    // A key nobody can trace to a person could be the requester's.
+    if (isDelegatedSubject(voter.ref) && voter.refuseIds.length === 1) return true;
+    for (const id of voter.refuseIds) {
+      // The opaque owner can name the raw API key rather than its issuer.
+      if (isRunOwnedBy(run, id)) return true;
+      const userId = await canonicalReviewerUserId(run.tenantId, id);
+      if (userId !== id && (requesters.includes(userId) || isRunOwnedBy(run, userId))) return true;
+    }
   }
   return false;
 }
@@ -76,8 +80,8 @@ export interface SoleAdminQuestion {
   orgId?: string;
   /** The interrupt or approval id, for the record and the logs. */
   gateId: string;
-  /** The identity that voted, exactly as received. */
-  voter: string;
+  /** Who voted. */
+  voter: DeciderIdentity;
   /** True only for a person voting through their own interactive session. API keys,
    *  capability tokens, agents, delegates and host lanes pass false. */
   humanSession: boolean;
@@ -143,22 +147,22 @@ export async function soleAdminSelfApproval(q: SoleAdminQuestion): Promise<SoleA
 }
 
 async function decideSoleAdmin(q: SoleAdminQuestion): Promise<SoleAdminVerdict> {
-  if (!isInteractivePersonVote(q.voter, q.humanSession)) return { allowed: false, why: 'not_a_person' };
+  if (!isInteractivePersonVote(q.voter.ref, q.humanSession)) return { allowed: false, why: 'not_a_person' };
   if (q.quorum) return { allowed: false, why: 'quorum' };
   for (const run of q.runs) {
     const { floors } = runAutonomyOf(run);
     if (floors.mcpOrigin) return { allowed: false, why: 'mcp_origin' };
     if (floors.forkPosture === 'attended') return { allowed: false, why: 'attended_fork' };
   }
-  const decider = await canonicalDecider(q.tenantId, q.voter);
+  const decider = await canonicalDecider(q.tenantId, q.voter.ref);
   if (decider === null) return { allowed: false, why: 'unresolved' };
   const access = await resolveEffectiveAccess(q.tenantId, { subject: decider, ...(q.orgId ? { orgId: q.orgId } : {}) });
   if (!(access.scopes as readonly string[]).includes(SOLE_ADMIN_SCOPE)) return { allowed: false, why: 'not_admin' };
   // The voter is always a submitter here (they were refused as a requester), so the
   // shared ADR 0905 D3 helper reduces to "does anyone else exist?".
-  const submitters = [...new Set([q.voter, ...q.runs.flatMap(requesterIdsOf), ...(q.submitters ?? [])])];
+  const submitters = [...new Set([q.voter.ref, ...q.runs.flatMap(requesterIdsOf), ...(q.submitters ?? [])])];
   const blocked = await selfApprovalBlockedCore({
-    tenantId: q.tenantId, approvalId: q.gateId, decidedBy: q.voter, submitters, logTag: 'autonomy_review',
+    tenantId: q.tenantId, approvalId: q.gateId, decider: q.voter, submitters, logTag: 'autonomy_review',
     otherApproverExists: async (who, exclude) => {
       if (await hasDistinctScopeHolder(q.tenantId, SOLE_ADMIN_SCOPE, who, { ...(q.orgId ? { orgId: q.orgId } : {}), alsoExclude: exclude })) return true;
       try {

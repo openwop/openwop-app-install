@@ -172,7 +172,7 @@ export function registerCrmAgentTools(): void {
   // ── Reads (org-scoped, workspace:read; fail EMPTY without a user) ──────────
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: CRM_LIST_COMPANIES_TOOL_ID,
@@ -200,7 +200,7 @@ export function registerCrmAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: CRM_GET_COMPANY_TOOL_ID,
@@ -229,7 +229,7 @@ export function registerCrmAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: CRM_LIST_DEALS_TOOL_ID,
@@ -262,7 +262,7 @@ export function registerCrmAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: CRM_GET_DEAL_TOOL_ID,
@@ -291,7 +291,7 @@ export function registerCrmAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: CRM_LIST_TASKS_TOOL_ID,
@@ -324,7 +324,7 @@ export function registerCrmAgentTools(): void {
   // ── Assistive writes (org-scoped, workspace:write; fail TYPED without a user) ─
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: CRM_LOG_ACTIVITY_TOOL_ID,
@@ -361,7 +361,7 @@ export function registerCrmAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: CRM_CREATE_TASK_TOOL_ID,
@@ -397,7 +397,7 @@ export function registerCrmAgentTools(): void {
   //    write that makes the ADR 0469 anon write tier real) ─────────────────────
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: CRM_LEAD_CAPTURE_TOOL_ID,
@@ -459,7 +459,7 @@ export function registerCrmAgentTools(): void {
   // org (a held tool runs with the tenant and run only), so it does not check the
   // answers against a client's model; the shape is bounded instead.
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     // The typed email is unverified, so an auto-run grant would let anyone attach
     // statements to an existing contact. Hold-only: an operator sees every one.
@@ -527,7 +527,7 @@ export function registerCrmAgentTools(): void {
   //    legs — vocabulary + validate are the PURE projected nodes) ─────────────
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: CRM_LIST_SEGMENT_MEMBERS_TOOL_ID,
@@ -554,7 +554,7 @@ export function registerCrmAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: CRM_PERSIST_SEGMENT_TOOL_ID,

@@ -51,7 +51,7 @@ import { buildBoardInterceptor, buildProjectConveneInterceptor, runProjectConven
 import { useBoardroomCadence } from '../conversations/useBoardroomCadence.js';
 import { registerDefaultCommands } from '../registry/defaultCommands.js';
 import { formatUsd, sessionCostUsd } from '../lib/cost.js';
-import { DEFAULT_ASSISTANT_ID } from '../activeAgents/constants.js';
+import { DEFAULT_ASSISTANT_ID, defaultAssistantPersona } from '../activeAgents/constants.js';
 import { participantsToLineup } from '../conversations/participantLineup.js';
 import { useChannelMessageStream } from '../conversations/useChannelMessageStream.js';
 import { deriveActivity } from './useTabBadges.js';
@@ -66,6 +66,10 @@ import { useRecordDecision } from '../decisions/useRecordDecision.js';
 import { useClarificationAnswer } from '../hooks/useClarificationAnswer.js';
 import { chatDraftKey } from '../composerSeed.js';
 import { useChatHeaderMenuActions } from '../ChatHeaderFeatureActions.js';
+import { CompactChatBar, useCompactModelMenu } from '../CompactChatBar.js';
+import { useCompactWindow } from '../lib/useCompactWindow.js';
+import { useConversationSubjectName } from '../lib/useConversationSubjectName.js';
+import type { CompactDeckControls } from './compactTabSwitcher.js';
 
 // ADR 0117 Phase 3 — the read-only side-by-side compare view; lazy (zero entry-budget),
 // mirrors ChatSidebar.
@@ -169,10 +173,17 @@ export interface TabSessionProps {
   onRequestClose?: () => void;
   /** ADR 0768 follow-up P2 — open a run's durable artifact in the deck's Workbench. */
   onOpenArtifact?: (a: { artifactId: string }) => void;
+  /** ADR 1284 — open a new conversation tab: the compact (phone) header's New chat
+   *  icon. Supplied by TabChatDeck (`newTab`, stable). */
+  onNewChat?: () => void;
+  /** ADR 1284 P2 — on a phone the deck hides its tab strip and hands its controls to
+   *  this tab's compact header: the rail toggle, the open-tab switcher, and the deck's
+   *  own ⋮ entries. Absent (a wide window, or a test of the tab alone): no switcher. */
+  compactDeck?: CompactDeckControls;
 }
 
 function TabSessionImpl({
-  sessionId, config, byokStored, tenantId = 'anon', isActive = true, participants, conversationType, boardId, onSessionIdChange, onStreamingChange, onActivity, onAddParticipant, onRemoveParticipant, onAttachBoard, ownerSubject, client, scopeAgentId, defaultAgentId, draftAgentScope, onReconfigureBYOK, onWorkflowRuns, onSources, onOpenConversation, refreshConversations, onRequestClose, onOpenArtifact,
+  sessionId, config, byokStored, tenantId = 'anon', isActive = true, participants, conversationType, boardId, onSessionIdChange, onStreamingChange, onActivity, onAddParticipant, onRemoveParticipant, onAttachBoard, ownerSubject, client, scopeAgentId, defaultAgentId, draftAgentScope, onReconfigureBYOK, onWorkflowRuns, onSources, onOpenConversation, refreshConversations, onRequestClose, onOpenArtifact, onNewChat, compactDeck,
 }: TabSessionProps): JSX.Element {
   const { t } = useTranslation('chat');
   const scopeIntent = draftAgentScope?.intent;
@@ -481,7 +492,7 @@ function TabSessionImpl({
   // ADR 1156 — the held-call card's Continue: the same submit as the approvals dialog's.
   const heldCallHost = useMemo(() => ({ sessionId: session.id, onContinue: (text: string) => approvalContinueRef.current?.(text) }), [session.id]);
   const { composerModifiers, modelSwitcher, getSubmitExtras, selectedModel } = useComposerModifiers({
-    sessionId, supportsWebSearch, supportsTools, activeProvider: config.provider,
+    sessionId, supportsWebSearch, supportsTools, activeProvider: config.provider, activeModel: config.model,
     // ADR 0834 D6 — re-read pending tool approvals after each turn; the approvals
     // dialog's Continue sends through this surface's own submit (bound below).
     // FW2-UX-1 — the hook re-reads when the turn SETTLES (both are needed for that).
@@ -547,8 +558,18 @@ function TabSessionImpl({
   // bare `modelSwitcher` is only the SECONDARY per-exchange override. `onRemoved` routes
   // to the wizard: compact mode surfaces no remove button (disconnect lives in the
   // wizard), so this is never invoked here but satisfies the required prop honestly.
+  // ADR 1284 — on a phone (M3 compact window) the model zone and the ⋯ menu leave the
+  // composer for the compact header at the top of the tab (`CompactChatBar`), which leads
+  // with the agent and the conversation's subject.
+  const compact = useCompactWindow();
+  const currentAgentName = activeAgents.lineup.find((a) => a.agentId === (activeAgents.currentAgentId ?? DEFAULT_ASSISTANT_ID))?.persona;
+  const subjectName = useConversationSubjectName(ownerSubject, client, compact && isActive);
+  const compactTitle = conversationType === 'channel' && channelRoster.detail?.channel?.name ? `#${channelRoster.detail.channel.name}` : (currentAgentName ?? defaultAssistantPersona());
+  const modelMenu = useCompactModelMenu({
+    config, stored: byokStored, onChangeProvider: onReconfigureBYOK, onRemoveProvider: onReconfigureBYOK, modelSwitcher, costUsd: sessionCostUsd(session),
+  });
   const tabComposerModifiers = useMemo(
-    () => (
+    () => compact ? composerModifiers : (
       <>
         {composerModifiers}
         <span className="chathdr-model">
@@ -566,7 +587,7 @@ function TabSessionImpl({
         ) : null}
       </>
     ),
-    [composerModifiers, modelSwitcher, actionMenuItems, config, byokStored, onReconfigureBYOK, t],
+    [compact, composerModifiers, modelSwitcher, actionMenuItems, config, byokStored, onReconfigureBYOK, t],
   );
 
   // Lift this tab's workflow runs (most-recent first) + cancel handler to the deck so the
@@ -675,6 +696,22 @@ function TabSessionImpl({
           />
         </Suspense>
       ) : null}
+      {compact ? (
+        <>
+          <CompactChatBar
+            title={compactTitle}
+            subject={subjectName}
+            onNewChat={hasTurns ? onNewChat : undefined}
+            menuItems={[modelMenu.item, ...actionMenuItems, ...(compactDeck?.menuItems ?? [])]}
+            leading={compactDeck?.leading}
+            switcher={compactDeck ? {
+              label: t('compactTabSwitcher', { title: subjectName ? `${compactTitle} · ${subjectName}` : compactTitle, count: compactDeck.tabCount }),
+              items: compactDeck.switcherItems,
+            } : undefined}
+          />
+          {modelMenu.dialog}
+        </>
+      ) : null}
       {/* Per-tab "in this conversation" lineup (ADR 0140 G2) — restores the standalone's
           always-visible active-agents tracking (CHAT-PARITY.md R1): show it once a chat has
           substance (turns) OR a real team (>1), so a fresh empty tab stays clean but any
@@ -731,15 +768,17 @@ function TabSessionImpl({
           below the fold of attention; this states the same facts under the tab
           title. Hidden above the content breakpoint (CSS), where the composer
           toolbar already shows them. */}
-      <TabSubline
-        agent={activeAgents.lineup.find((a) => a.agentId === (activeAgents.currentAgentId ?? DEFAULT_ASSISTANT_ID))?.persona}
+      {/* ADR 1284 — on a compact window the header above states the agent; the model and
+          cost are in its ⋮. The subline still serves 600–640px. */}
+      {compact ? null : <TabSubline
+        agent={currentAgentName}
         // A model is named only once one is actually in force: an explicit
         // per-exchange pick, or a stored provider. `config.model` alone is the
         // DEFAULT of a provider the user has not chosen yet — the composer chip
         // says "not chosen" in that state, and the subline must not contradict it.
         model={selectedModel?.model ?? (byokStored ? config.model : undefined)}
         costUsd={sessionCostUsd(session)}
-      />
+      />}
       <div className="u-flex u-flex-1 u-minh-0">
       <div className="u-flex-1 u-minw-0 u-flex u-flex-col">
       {draftRecovery ? <StateCard announce={isActive}

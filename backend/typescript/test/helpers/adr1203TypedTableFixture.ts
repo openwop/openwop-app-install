@@ -45,6 +45,9 @@ export const TEST_TABLE_SPEC: TypedTableSpec<TestEventRow> = {
   name: TEST_TABLE,
   owner: 'test',
   description: 'ADR 1203 P1 test-only typed table. Exists only in tests.',
+  pii: [],
+  erasure: 'not-subject-keyed',
+  retention: { kind: 'permanent', reason: 'test-only table' },
   columns: {
     orgId: { type: 'text' },
     ts: { type: 'timestamp', ordered: true },
@@ -125,6 +128,9 @@ export const TEST_NOTE_SPEC: TypedTableSpec<TestNoteRow> = {
   name: TEST_NOTE_TABLE,
   owner: 'test',
   description: 'ADR 1203 test-only typed table with a declared keep-destination fold policy.',
+  pii: [],
+  erasure: 'not-subject-keyed',
+  retention: { kind: 'permanent', reason: 'test-only table' },
   columns: { note: { type: 'text' } },
   foldConflict: 'keep-destination',
 };
@@ -150,6 +156,101 @@ export const TEST_NOTE_DDL: Readonly<Record<TableDialect, readonly string[]>> = 
 
 export function testNoteTable(storage: Storage): TypedTable<TestNoteRow> {
   return defineTable<TestNoteRow>(TEST_NOTE_SPEC, { storage: () => storage });
+}
+
+/** ADR 1222 D6 (REF-6) — two test-only tables joined by declared references:
+ *  the child's `parentId` cascades and its `linkId` unlinks (each a database
+ *  foreign key), its `keepId` is a `keep` reference to the parent and its
+ *  `contactId` points at a catalog namespace (neither has a key). */
+export interface TestParentRow { tenantId: string; id: string; label: string }
+export interface TestChildRow { tenantId: string; id: string; parentId: string; linkId?: string | null; keepId?: string | null; contactId?: string | null }
+
+export const TEST_PARENT_TABLE = 'typed_test_parent';
+export const TEST_CHILD_TABLE = 'typed_test_child';
+
+export const TEST_PARENT_SPEC: TypedTableSpec<TestParentRow> = {
+  name: TEST_PARENT_TABLE,
+  owner: 'test',
+  description: 'ADR 1222 D6 test-only parent of typed_test_child.',
+  pii: [],
+  erasure: 'not-subject-keyed',
+  retention: { kind: 'permanent', reason: 'test-only table' },
+  columns: { label: { type: 'text' } },
+};
+
+export const TEST_CHILD_SPEC: TypedTableSpec<TestChildRow> = {
+  name: TEST_CHILD_TABLE,
+  owner: 'test',
+  description: 'ADR 1222 D6 test-only child: one cascade key, one unlink key, a keep reference and a catalog reference.',
+  pii: [],
+  erasure: 'not-subject-keyed',
+  retention: { kind: 'permanent', reason: 'test-only table' },
+  columns: {
+    parentId: { type: 'text' },
+    linkId: { type: 'text', nullable: true },
+    keepId: { type: 'text', nullable: true },
+    contactId: { type: 'text', nullable: true },
+  },
+  indexes: { typed_test_child_parent: ['parentId', 'id'], typed_test_child_link: ['linkId', 'id'] },
+  references: {
+    parentId: { target: 'table:typed_test_parent', onDelete: 'cascade' },
+    linkId: { target: 'table:typed_test_parent', onDelete: 'unlink' },
+    keepId: { target: 'table:typed_test_parent', onDelete: 'keep' },
+    contactId: { target: 'crm:contact', onDelete: 'unlink' },
+  },
+};
+
+const CHILD_FKS = `,
+       CONSTRAINT typed_test_child_parent_id_fk FOREIGN KEY (tenant_id, parent_id) REFERENCES typed_test_parent (tenant_id, id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+       CONSTRAINT typed_test_child_link_id_fk FOREIGN KEY (tenant_id, link_id) REFERENCES typed_test_parent (tenant_id, id) DEFERRABLE INITIALLY DEFERRED`;
+
+/** The creating migrations a production pair would ship (D2), keys included (D6).
+ *  pg-mem cannot parse `DEFERRABLE INITIALLY DEFERRED`; {@link forPgMem} drops it. */
+export const TEST_REF_DDL: Readonly<Record<TableDialect, readonly string[]>> = {
+  postgres: [
+    `CREATE SEQUENCE typed_test_parent_version_seq`,
+    `CREATE TABLE typed_test_parent (
+       tenant_id TEXT NOT NULL, id TEXT NOT NULL, version BIGINT NOT NULL,
+       created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL,
+       label TEXT NOT NULL, PRIMARY KEY (tenant_id, id)
+     )`,
+    `CREATE SEQUENCE typed_test_child_version_seq`,
+    `CREATE TABLE typed_test_child (
+       tenant_id TEXT NOT NULL, id TEXT NOT NULL, version BIGINT NOT NULL,
+       created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL,
+       parent_id TEXT NOT NULL, link_id TEXT, keep_id TEXT, contact_id TEXT,
+       PRIMARY KEY (tenant_id, id)${CHILD_FKS}
+     )`,
+    `CREATE INDEX typed_test_child_parent ON typed_test_child (tenant_id, parent_id, id)`,
+    `CREATE INDEX typed_test_child_link ON typed_test_child (tenant_id, link_id, id)`,
+  ],
+  sqlite: [
+    `CREATE TABLE IF NOT EXISTS typed_table_seq (table_name TEXT PRIMARY KEY, last_version INTEGER NOT NULL)`,
+    `CREATE TABLE typed_test_parent (
+       tenant_id TEXT NOT NULL, id TEXT NOT NULL, version INTEGER NOT NULL,
+       created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+       label TEXT NOT NULL, PRIMARY KEY (tenant_id, id)
+     )`,
+    `CREATE TABLE typed_test_child (
+       tenant_id TEXT NOT NULL, id TEXT NOT NULL, version INTEGER NOT NULL,
+       created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+       parent_id TEXT NOT NULL, link_id TEXT, keep_id TEXT, contact_id TEXT,
+       PRIMARY KEY (tenant_id, id)${CHILD_FKS}
+     )`,
+    `CREATE INDEX typed_test_child_parent ON typed_test_child (tenant_id, parent_id, id)`,
+    `CREATE INDEX typed_test_child_link ON typed_test_child (tenant_id, link_id, id)`,
+  ],
+};
+
+/** pg-mem's parser refuses `DEFERRABLE INITIALLY DEFERRED`: the keys go in
+ *  without it there, and the deferral is checked on SQLite and real Postgres. */
+export const forPgMem = (sql: string): string => sql.replace(/ DEFERRABLE INITIALLY DEFERRED/g, '');
+
+export function testParentTable(storage: Storage): TypedTable<TestParentRow> {
+  return defineTable<TestParentRow>(TEST_PARENT_SPEC, { storage: () => storage });
+}
+export function testChildTable(storage: Storage): TypedTable<TestChildRow> {
+  return defineTable<TestChildRow>(TEST_CHILD_SPEC, { storage: () => storage });
 }
 
 const iso = (min: number): string => new Date(Date.UTC(2026, 0, 1, 0, min)).toISOString();
@@ -375,6 +476,16 @@ export function typedTableContract(name: string, getStorage: () => Storage, uniq
       expect(seen).toEqual([`${T('hook')}/h`]);
     });
 
+    it('grade-data T-8: onDeleted belongs to the table, so a second handle without it still fires it', async () => {
+      const seen: string[] = [];
+      const s = getStorage();
+      defineTable<TestEventRow>({ ...TEST_TABLE_SPEC, onDeleted: async (tn, id) => { seen.push(`${tn}/${id}`); } }, { storage: () => s });
+      const other = defineTable<TestEventRow>(TEST_TABLE_SPEC, { storage: () => s }); // identical declaration, no hook
+      await other.insert({ tenantId: T('hook2'), id: 'h2', orgId: 'o', ts: iso(0), kind: 'k' });
+      expect(await other.delete(T('hook2'), 'h2')).toBe(true);
+      expect(seen).toEqual([`${T('hook2')}/h2`]);
+    });
+
     it('tenant teardown and the tenant fold reach the table through introspection (D5)', async () => {
       const s = getStorage();
       const t = testTable(s);
@@ -390,6 +501,40 @@ export function typedTableContract(name: string, getStorage: () => Storage, uniq
       await s.deleteAllTenantData(T('fold-to'));
       expect(await t.count(T('fold-to'))).toBe(0);
       expect(await t.count(T('fold-keep'))).toBe(1);
+    });
+
+    it('ADR 1222 D6: a typed-table key refuses a cross-tenant reference, cascades and unlinks as declared, and the fold moves parent and child together', async () => {
+      const s = getStorage();
+      const parent = testParentTable(s);
+      const child = testChildTable(s);
+      await parent.insert({ tenantId: T('fk-a'), id: 'p1', label: 'a' });
+      await parent.insert({ tenantId: T('fk-a'), id: 'p2', label: 'b' });
+      // pg-mem raises a key refusal with no SQLSTATE or constraint name, so the
+      // adapter (strict: 23503 on a known key) passes it through unmapped there.
+      const refused = name === 'pg-mem' ? /violates foreign key constraint/ : /table_reference_violated/;
+      // The key is (tenant_id, parent_id): another tenant cannot name this parent.
+      await expect(child.insert({ tenantId: T('fk-b'), id: 'c0', parentId: 'p1' })).rejects.toThrow(refused);
+      expect(await child.count(T('fk-b'))).toBe(0);
+      // keep and catalog references have no key: a dangling keepId is accepted.
+      await child.insert({ tenantId: T('fk-a'), id: 'c1', parentId: 'p1', linkId: 'p2', keepId: 'gone', contactId: 'crm-x' });
+      // unlink is NO ACTION: p2 cannot go while c1 links it ...
+      await expect(parent.delete(T('fk-a'), 'p2')).rejects.toThrow(refused);
+      expect(await parent.get(T('fk-a'), 'p2')).not.toBeNull();
+      // ... and can once the link is cleared, which the delete engine does first.
+      await child.put({ tenantId: T('fk-a'), id: 'c1', parentId: 'p1', linkId: null, keepId: 'gone', contactId: 'crm-x' });
+      expect(await parent.delete(T('fk-a'), 'p2')).toBe(true);
+      // cascade: the parent's delete takes the child with it.
+      expect(await parent.delete(T('fk-a'), 'p1')).toBe(true);
+      expect(await child.get(T('fk-a'), 'c1')).toBeNull();
+      // pg-mem cannot hold a deferred key, so either table order breaks a key
+      // mid-fold there; SQLite and real Postgres run the fold half.
+      if (name === 'pg-mem') return;
+      await parent.insert({ tenantId: T('fkf-from'), id: 'p', label: 'x' });
+      await child.insert({ tenantId: T('fkf-from'), id: 'c', parentId: 'p' });
+      await s.reassignTenant(T('fkf-from'), T('fkf-to'));
+      expect(await parent.count(T('fkf-to'))).toBe(1);
+      expect(await child.get(T('fkf-to'), 'c')).toMatchObject({ parentId: 'p' });
+      expect(await child.count(T('fkf-from'))).toBe(0);
     });
 
     it('a fold id collision never silently deletes the source row: the default refuses and moves nothing (T-4/TT-1, D5)', async () => {

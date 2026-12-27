@@ -126,7 +126,14 @@ describe('ADR 1185 — every method on a tenant table has a scope decision', () 
     // `scopeStorageMethods` calls it directly while its table is unbound. ADR
     // 0566's two retention methods on `notifications` are classified that way
     // (`host('notification-retention')`), so the ceiling stays at 153.
-    expect(Object.keys(RLS_UNCLASSIFIED_METHODS).length).toBeLessThanOrEqual(153);
+    // RAISED to 155 on 2026-12-26 (ADR 1186 ANA-7a), on the ADR 1223 P1 terms: two
+    // NEW tenant-argument methods, `listAnalyticsOutboxForSubject` and
+    // `deleteAnalyticsOutboxForSubject`, on `analytics_event_outbox`, a table outside
+    // rollout group 1 whose other nine methods are all listed here. A tenant-arg
+    // method cannot be classified while none of its tables is bound; declaring them
+    // host-scoped would be false (the DSAR eraser calls them for one tenant). No
+    // existing method lost its classification.
+    expect(Object.keys(RLS_UNCLASSIFIED_METHODS).length).toBeLessThanOrEqual(155);
   });
 
   it('every group-1 table has classified methods, and no unclassified one', () => {
@@ -142,9 +149,9 @@ describe('ADR 1185 — the cross-tenant statements are a reviewed, named set', (
   it('pins every host reason a storage method declares', () => {
     // A new reason is a new way to read across tenants: it is added here on purpose.
     expect(storageHostReasons()).toEqual([
-      'agent-activity-orphan-sweep', 'dispatch-outbox-admin', 'dispatch-outbox-drain', 'dispatch-outbox-stats',
-      'idempotency-prune', 'notification-retention', 'retention-prune', 'run-admission-count', 'run-child-integrity-gauge', 'run-dispatch-recovery', 'run-removal-sweep',
-      'tenant-activity-report', 'tenant-fold', 'tenant-key-conversion', 'tenant-teardown', 'workflow-in-use-check',
+      'agent-activity-orphan-sweep', 'analytics-reconcile', 'dispatch-outbox-admin', 'dispatch-outbox-drain', 'dispatch-outbox-stats',
+      'hostext-index-reconciler', 'idempotency-prune', 'kv-expiry-stamp', 'notification-retention', 'orphan-cleanup', 'retention-class-sweep', 'retention-prune', 'run-admission-count', 'run-child-integrity-gauge', 'run-dispatch-recovery', 'run-removal-sweep',
+      'tenant-activity-report', 'tenant-fold', 'tenant-index-agreement', 'tenant-key-conversion', 'tenant-teardown', 'webhook-registrant', 'workflow-in-use-check',
     ]);
   });
 
@@ -156,11 +163,16 @@ describe('ADR 1185 — the cross-tenant statements are a reviewed, named set', (
     }
     expect(byReason).toEqual({
       'agent-activity-orphan-sweep': ['deleteOrphanAgentRunActivity'],
+      'analytics-reconcile': ['listRunsCompletedBetween'],
       'dispatch-outbox-admin': ['listDispatchOutbox', 'redriveDispatchOutbox'],
       'dispatch-outbox-drain': ['claimDispatchOutbox'],
       'dispatch-outbox-stats': ['dispatchOutboxStats'],
+      'hostext-index-reconciler': ['buildHostExtIndex', 'dropHostExtIndex', 'listHostExtIndexes'],
       'idempotency-prune': ['pruneIdempotentResponses'],
+      'kv-expiry-stamp': ['kvClearExpiryBatch', 'kvCountExpiryUnstamped', 'kvListExpiryUnstamped', 'kvStampExpiryBatch'],
       'notification-retention': ['deleteNotificationsForRetention', 'listNotificationRetentionCandidates'],
+      'retention-class-sweep': ['kvCountExpired', 'kvExpiredPage'],
+      'orphan-cleanup': ['cleanRunChildOrphans'],
       'retention-prune': ['countPrunableEngineRows', 'pruneTerminalRuns'],
       'run-admission-count': ['countAdmissionHolding'],
       'run-child-integrity-gauge': ['walkRunChildRuns'],
@@ -168,8 +180,10 @@ describe('ADR 1185 — the cross-tenant statements are a reviewed, named set', (
       'run-removal-sweep': ['listRunIdsWithLiveDependents', 'listRunsPastRemoval'],
       'tenant-activity-report': ['listHostExtTenantActivity', 'listTenantActivity'],
       'tenant-fold': ['reassignTenant'],
+      'tenant-index-agreement': ['kvTenantCounts'],
       'tenant-key-conversion': ['backfillParentTenant', 'backfillRunChildrenTenant', 'countRowsMissingTenant'],
       'tenant-teardown': ['deleteAllTenantData'],
+      'webhook-registrant': ['listTenantsWithUnknownWebhookCreators', 'setWebhookCreator'],
       'workflow-in-use-check': ['hasRunForWorkflow'],
     });
   });

@@ -61,7 +61,7 @@ import { redactNamesInDealTitles, eraseStageHistoryActors } from './entities/dea
 import { redactCompaniesNamedAfter } from './entities/companies.js';
 import { createLogger } from '../../observability/logger.js';
 import { resolveContactIdByIdentifier, resolveContactIdsByIdentifier, normalizeIdentifierValue, type ContactIdentifier } from './contactIdentityService.js';
-import { claimAddressOf, resolveContactSurvivor, type Contact, type ContactKeyClaim } from './contactsService.js';
+import { claimAddressOf, contactWithoutRun, resolveContactSurvivor, type Contact, type ContactKeyClaim } from './contactsService.js';
 import type { Booking } from './entities/bookings.js';
 import type { SignRequest, SignatureRecord } from './entities/signRequests.js';
 import { listScopedSuppressions, type SuppressionEntry } from './suppressionService.js';
@@ -644,9 +644,10 @@ export async function eraseCrmSubject(tenantId: string, subjectKey: string): Pro
       const byId = !!b.contactId && chainIds.has(b.contactId);
       const byAddress = !!b.inviteeEmail && values.has(normalizeIdentifierValue('email', b.inviteeEmail));
       if (!byId && !byAddress) return;
-      if (b.inviteeName === ERASED_VALUE && b.inviteeEmail === ERASED_VALUE && b.inviteeNote === undefined && b.cancelReason === undefined) return;
+      if (b.inviteeName === ERASED_VALUE && b.inviteeEmail === ERASED_VALUE && b.inviteeNote === undefined && b.inviteeTimezone === undefined && b.cancelReason === undefined) return;
       const next: Booking = { ...b, inviteeName: ERASED_VALUE, inviteeEmail: ERASED_VALUE, updatedAt: new Date().toISOString() };
       delete next.inviteeNote;
+      delete next.inviteeTimezone;
       delete next.cancelReason; // ADR 0837 D4
       await bookings.put(next);
       touched += 1;
@@ -982,8 +983,8 @@ export async function exportCrmSubject(tenantId: string, subjectKey: string): Pr
   for (const v of values) { const row = await suppressions.get(`${tenantId}::${v}`); if (row) suppressionRows.push(row); }
   for (const row of await listScopedSuppressions(tenantId)) if (values.has(row.address ?? row.email)) suppressionRows.push(row);
   return {
-    contact: [contact],
-    ...(tombstones.length ? { mergedContacts: tombstones } : {}),
+    contact: [contactWithoutRun(contact)],
+    ...(tombstones.length ? { mergedContacts: tombstones.map(contactWithoutRun) } : {}),
     ...(identRows.length ? { identifiers: identRows } : {}),
     ...(bookingRows.length ? { bookings: bookingRows } : {}),
     ...(signRows.length ? { signatureRequests: signRows } : {}),

@@ -22,7 +22,9 @@ import type { AiToolCallRequest, AiToolCallResult } from '../src/executor/types.
 
 const tool = (name: string): CompiledTool => ({ def: { name, description: name, inputSchema: { type: 'object' } }, validate: () => ({ ok: true }) });
 const EFFECT: Record<string, 'read' | 'write'> = { 'kanban.add-todo': 'write', 'notify-me': 'write', 'runs.list': 'read' };
+// ADR 1009 P2b — these fixture tools are the workspace's own (no label of their own), so the untrusted-write hold, which has its own cases (adr1009-approval-trust), does not apply.
 const opts = {
+  toolOrigin: (): 'workspace' => 'workspace',
   provider: 'p', model: 'm', credentialRef: 'r', systemPrompt: 'sp',
   messages: [{ role: 'user' as const, content: 'what is waiting on me? do not change anything' }],
   tools: [tool('kanban.add-todo'), tool('notify-me'), tool('runs.list')], agentId: 'a', persona: 'Riley', maxRounds: 6,

@@ -28,6 +28,7 @@ import type { Scope } from '../../host/accessControlService.js';
 import { OpenwopError } from '../../types.js';
 import { listProductsPage, getProduct, listOrdersPage, orderCount, getOrder, listCoupons } from './commerceService.js';
 import { resolvePrice } from './pricing.js';
+import { contactViewerForRun } from '../crm/contactVisibility.js';
 import { createQuote, getQuote, listQuotes, type QuoteLineInput } from './quotes.js';
 import { untrustedToolError, resolveFeatureToggle, type ToolAccessScope } from '../../host/agentToolKit.js';
 
@@ -82,7 +83,7 @@ async function commerceEnabled(scope: ToolAccessScope): Promise<boolean> {
 }
 
 /** The model-facing projection the workflow surface uses — strips internal keys. */
-const INTERNAL = new Set(['tenantId', 'createdBy', 'source']); // `source` holds the shopper's visitor key
+const INTERNAL = new Set(['tenantId', 'createdBy', 'source', 'priceHistory']); // `source` holds the shopper's visitor key; `priceHistory` is evidence for `deriveValueClaims`, not a claim
 function project<T extends object>(o: T): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(o)) if (!INTERNAL.has(k)) out[k] = v;
@@ -116,10 +117,13 @@ function readTool(
   contentTrust: BuiltinTool['contentTrust'],
   // ADR 0784 — threaded as a PARAMETER for the same reason as `contentTrust`.
   effect: BuiltinTool['effect'],
+  // ADR 1009 P2 — threaded as a PARAMETER for the same reason.
+  contentOrigin: BuiltinTool['contentOrigin'],
 ): BuiltinTool {
   return {
     contentTrust,
     effect,
+    contentOrigin,
     def,
     async run(input, scope) {
       if (!scope.actingUserId) return empty('No acting user on this turn — commerce access is resolved per signed-in user.');
@@ -170,6 +174,7 @@ export function registerCommerceAgentTools(): void {
     },
     'untrusted',   // customer-authored names, addresses, order notes
     'read',
+    'workspace', // ADR 1009 P2 — the store's own rows
   ));
 
   registerFeatureAgentTool(readTool(
@@ -193,6 +198,7 @@ export function registerCommerceAgentTools(): void {
     },
     'untrusted',   // customer-authored names, addresses, order notes
     'read',
+    'workspace', // ADR 1009 P2 — the store's own rows
   ));
 
   registerFeatureAgentTool(readTool(
@@ -218,6 +224,7 @@ export function registerCommerceAgentTools(): void {
     },
     'untrusted',   // customer-authored names, addresses, order notes
     'read',
+    'workspace', // ADR 1009 P2 — the store's own rows
   ));
 
   registerFeatureAgentTool(readTool(
@@ -236,6 +243,7 @@ export function registerCommerceAgentTools(): void {
     },
     'untrusted',   // customer-authored names, addresses, order notes
     'read',
+    'workspace', // ADR 1009 P2 — the store's own rows
   ));
 
   registerFeatureAgentTool(readTool(
@@ -254,6 +262,7 @@ export function registerCommerceAgentTools(): void {
     },
     'untrusted',   // customer-authored names, addresses, order notes
     'read',
+    'workspace', // ADR 1009 P2 — the store's own rows
   ));
 
   registerFeatureAgentTool(readTool(
@@ -277,6 +286,7 @@ export function registerCommerceAgentTools(): void {
     },
     'untrusted',   // customer-authored names, addresses, order notes
     'read',
+    'workspace', // ADR 1009 P2 — the store's own rows
   ));
 
   registerFeatureAgentTool(readTool(
@@ -309,13 +319,14 @@ export function registerCommerceAgentTools(): void {
     },
     'untrusted',   // customer-authored names, addresses, order notes
     'read',
+    'workspace', // ADR 1009 P2 — the store's own rows
   ));
 
   // ── DRAFT-GRADE ACTION ───────────────────────────────────────────────────────
   // Drafts a quote in `draft` status through the owning service (no money moves,
   // no send). The human reviews/sends/accepts it on the governed QuotesTab path.
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: COMMERCE_CREATE_QUOTE_TOOL_ID,
@@ -366,6 +377,7 @@ export function registerCommerceAgentTools(): void {
           tenantId: scope.tenantId,
           orgId: org.orgId,
           createdBy: scope.actingUserId,
+          viewer: () => contactViewerForRun(scope),
           lines,
           ...(optStr(input.contactId) ? { contactId: str(input.contactId) } : {}),
           ...(optStr(input.companyId) ? { companyId: str(input.companyId) } : {}),

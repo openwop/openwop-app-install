@@ -44,7 +44,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-const calls: Array<{ toolScope?: { mode: string; allowlist: readonly string[] } }> = [];
+const calls: Array<{ toolScope?: { mode: string; allowlist: readonly string[] }; personalTenant?: unknown }> = [];
 const composed: Array<boolean | undefined> = [];
 vi.mock('../src/host/chatContext.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/host/chatContext.js')>();
@@ -61,8 +61,8 @@ vi.mock('../src/host/conversationToolLoop.js', async (importOriginal) => {
   return {
     ...actual,
     conversationToolTurnEligible: () => true,
-    runConversationAgentToolTurn: vi.fn(async (p: { toolScope?: { mode: string; allowlist: readonly string[] } }) => {
-      calls.push({ ...(p.toolScope ? { toolScope: p.toolScope } : {}) });
+    runConversationAgentToolTurn: vi.fn(async (p: { run: { metadata?: Record<string, unknown> }; toolScope?: { mode: string; allowlist: readonly string[] } }) => {
+      calls.push({ ...(p.toolScope ? { toolScope: p.toolScope } : {}), personalTenant: p.run.metadata?.personalTenant });
       return { text: 'stubbed reply', events: [] };
     }),
   };
@@ -93,7 +93,7 @@ describe('the allowlist a channel turn compiles from', () => {
     registerCrmAgentTools();
     // A read tool that declares a safe-mode approval, through the real registration seam.
     registerFeatureAgentTool({
-      contentTrust: 'trusted',
+      contentTrust: 'trusted', contentOrigin: 'workspace',
       effect: 'read',
       safeModeApproval: { reason: 'test: a read safe mode still holds for approval' },
       def: { name: HELD_READ, description: 'Test read held by safe mode.', inputSchema: { type: 'object', properties: {} } },
@@ -226,6 +226,7 @@ describe('ingress hands each turn its scope (real app, loop stubbed)', () => {
     const n2 = calls.length; // captured BEFORE the send: the turn can land before it returns
     expect((await deliver(id, dm(2, 702))).status).toBe(202);
     expect((await waitForCall(n2 + 1)).toolScope).toBeUndefined();
+    expect(calls[n2]!.personalTenant, 'a shared workspace is nobody\'s own').toBeUndefined();
     expect(composed[composed.length - 1]).toBeUndefined();
     // Even a group row that somehow carries `self` (written past the route's refusal)
     // never makes a group message self.
@@ -233,6 +234,24 @@ describe('ingress hands each turn its scope (real app, loop stubbed)', () => {
     const n3 = calls.length; // captured BEFORE the send: the turn can land before it returns
     expect((await deliver(id, group(3, -900, 702))).status).toBe(202);
     expect((await waitForCall(n3 + 1)).toolScope).toEqual({ mode: 'narrow' });
+  }, 60_000);
+
+  it('in the owner\'s own workspace, only their self conversation runs with it stamped', async () => {
+    const me = await h.outsider(); // signed in to their own personal workspace
+    const id = await connection(me);
+    expect((await h.call(`${CONN}/${encodeURIComponent(id)}/channel`, me, 'PUT', { agentId: AGENT, provider: 'mock', model: 'mock-1' })).status).toBe(200);
+    for (const s of ['711', '712']) expect((await h.call(`${CONN}/${encodeURIComponent(id)}/senders`, me, 'POST', { senderId: s })).status).toBe(201);
+    expect((await h.call(`${CONN}/${encodeURIComponent(id)}/senders/712/self`, me, 'PUT', { self: true })).status).toBe(200);
+    const n1 = calls.length;
+    expect((await deliver(id, dm(11, 711))).status).toBe(202);
+    const outside = await waitForCall(n1 + 1);
+    expect(outside.toolScope).toEqual({ mode: 'narrow' });
+    expect(outside.personalTenant).toBeUndefined();
+    const n2 = calls.length;
+    expect((await deliver(id, dm(12, 712))).status).toBe(202);
+    const own = await waitForCall(n2 + 1);
+    expect(own.toolScope).toBeUndefined();
+    expect(own.personalTenant).toBe('user:c1042sc-outsider-home');
   }, 60_000);
 
   it('N1: one chat that turns self later gets a NEW conversation; the full one never holds the narrow text', async () => {

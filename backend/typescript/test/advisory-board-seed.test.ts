@@ -24,6 +24,7 @@ import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { __hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { seedAdvisoryBoards, countAdvisors, clearAdvisoryBoards, mergeDuplicateSeededAdvisors } from '../src/features/advisory-board/advisoryBoardSeed.js';
 import { createRosterEntry, listRoster } from '../src/host/rosterService.js';
+import { deactivateAgentCapability, getAgentProfile, setAgentKnowledge, upsertAgentProfile } from '../src/host/agentProfileService.js';
 import { createBoard } from '../src/features/advisory-board/service.js';
 import { exampleDataStatus } from '../src/host/exampleDataSeeders.js';
 import { listBoards } from '../src/features/advisory-board/service.js';
@@ -106,6 +107,34 @@ describe('advisory-board seed', () => {
     expect(retrieve, 'advisor has the knowledge capability + a memory binding').toBeDefined();
     const chunks = await retrieve!('How should I weigh a hard decision with strong pros and cons?');
     expect(chunks.some((c) => c.kind === 'memory')).toBe(true);
+  });
+
+  it('a heal keeps the settings an advisor was given', async () => {
+    const { tenantId } = await ownerTenant();
+    await seedAdvisoryBoards(tenantId, __hostExtStorage()!, {});
+    const id = (await listRoster(tenantId)).find((e) => e.agentRef.agentId.includes('advisor-'))!.rosterId;
+    const set = await upsertAgentProfile(tenantId, id, {
+      roleKey: 'finance', permissions: { read: [], write: [], never: ['wf.pay'] }, capabilities: ['knowledge', 'advisor'],
+      autonomy: { specLevel: 'execute-with-approval', withinPolicyActions: ['wf.report'] },
+    });
+    await seedAdvisoryBoards(tenantId, __hostExtStorage()!, { heal: true });
+    const { updatedAt: _healed, ...after } = (await getAgentProfile(tenantId, id))!;
+    const { updatedAt: _set, ...before } = set;
+    expect(after).toEqual(before);
+    expect(after.knowledge?.memoryWritable).toBe(true);
+  });
+
+  it('a heal keeps memory writing, retrieval and the knowledge capability off once someone turned them off', async () => {
+    const { tenantId } = await ownerTenant();
+    await seedAdvisoryBoards(tenantId, __hostExtStorage()!, {});
+    const id = (await listRoster(tenantId)).find((e) => e.agentRef.agentId.includes('advisor-'))!.rosterId;
+    const init = { roleKey: 'advisor', autonomy: { specLevel: 'recommend' as const } };
+    await setAgentKnowledge(tenantId, id, { memoryWritable: false, retrieval: { sources: ['kb'], topK: 2 } }, init);
+    await deactivateAgentCapability(tenantId, id, 'knowledge');
+    await seedAdvisoryBoards(tenantId, __hostExtStorage()!, { heal: true });
+    const after = await getAgentProfile(tenantId, id);
+    expect(after?.knowledge).toEqual({ memoryWritable: false, retrieval: { sources: ['kb'], topK: 2 } });
+    expect(after?.capabilities ?? []).not.toContain('knowledge');
   });
 
   it('surfaces advisors in the demo-data status registry, and clears them', async () => {

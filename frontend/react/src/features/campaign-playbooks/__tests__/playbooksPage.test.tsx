@@ -1,7 +1,9 @@
 /** ADR 0959 recovery: a superseded preview cannot authorize another selection;
  * partial writes must be shown as requiring attention, never as all-success.
  * Sabotage: drop the preview ticket or `invalidatePlan` → the old preview enables
- * the request; drop the `failed` check in the ring or the client → "applied" shows. */
+ * the request; drop the `failed` check in the ring or the client → "applied" shows.
+ * A switched-off feature (404 naming `details.feature`) shows the not-enabled card, not
+ * a failed read; a 404 that names no feature stays a failed read. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { t } from 'i18next';
@@ -64,5 +66,26 @@ describe('PlaybooksPage recovery', () => {
     const [url, init] = fetchMock.mock.calls[0]!;
     expect(url).toBe(`${config.baseUrl}/host/openwop-app/campaign-playbooks/rollouts/rollout/targets/client-a/apply`);
     expect(init).toMatchObject({ method: 'POST', body: '{}' });
+  });
+
+  it('a workspace with Playbooks switched off is told so, not shown a failed read with Retry', async () => {
+    // The real client, so the 404 body the server sends is what decides the card.
+    const api = await vi.importActual<typeof import('../playbooksClient.js')>('../playbooksClient.js');
+    const off = { error: 'not_found', message: 'Campaign playbooks is not enabled for this tenant.', details: { feature: 'campaign-playbooks' } };
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify(off), { status: 404, headers: { 'content-type': 'application/json' } })));
+    h.listPlaybooks.mockImplementation(api.listPlaybooks);
+    render(<PlaybooksPage />);
+    expect(await screen.findByText(copy('notEnabledTitle'))).toBeTruthy();
+    expect(screen.queryByText(copy('loadFailedTitle'))).toBeNull();
+    expect(screen.queryByRole('button', { name: copy('retry') })).toBeNull();
+  });
+
+  it('a 404 that names no feature is still a failed read, with Retry', async () => {
+    const api = await vi.importActual<typeof import('../playbooksClient.js')>('../playbooksClient.js');
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ error: 'not_found', message: 'No such route.' }), { status: 404, headers: { 'content-type': 'application/json' } })));
+    h.listPlaybooks.mockImplementation(api.listPlaybooks);
+    render(<PlaybooksPage />);
+    expect(await screen.findByText(copy('loadFailedTitle'))).toBeTruthy();
+    expect(screen.queryByText(copy('notEnabledTitle'))).toBeNull();
   });
 });

@@ -33,3 +33,6 @@ The BYOK and managed guards sit inside the `live` callback, so a recorded round 
 | Phase | Result | Witness |
 | --- | --- | --- |
 | P1 | `aiProviders/aiProvidersHost.ts`, `host/exchange/dispatchTurn.ts`, `host/effectSeamManifest.ts` | `test/adr1002-managed-and-tools-round-replay.test.ts`, `test/adr1012-chat-native-search-replay.test.ts`, `test/effect-seam-manifest.test.ts`, sabotage-witnessed |
+| RFC 0256 P2e (2026-12-22) | `host/effectSeamManifest.ts`: the `provider.native-web-search` row carries `providerExecuted: true` (RFC 0256 §F) and names the three dispatch points | `test/adr1011-tool-admission-order.test.ts`; `v2-provider-tool-suppressed` passes (`conformance.md` § RFC 0256 phase 2e) |
+
+> **ADDED 2026-12-22 (RFC 0256 phase 2e):** the row this ADR made true is now also marked `providerExecuted: true`, which is how the manifest tells a client which seams a provider runs inside its own call. No dispatch point changed.

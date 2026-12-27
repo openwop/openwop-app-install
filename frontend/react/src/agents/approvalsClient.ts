@@ -107,6 +107,8 @@ export interface PendingApproval {
   reviewHash?: string;
   pageId?: string;
   pageTitle?: string;
+  /** ADR 1366 — the review is of a whole site release, not of one page. */
+  releaseId?: string;
   /** ADR 0593 D4 (CMSAU-1/CMSAU-18) — the page version the review is PINNED to.
    *  The backend has always carried it; the client type never declared it, so
    *  the reviewer could not be told which version they were signing off on. */

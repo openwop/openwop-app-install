@@ -44,6 +44,7 @@ import { OpenwopError } from '../types.js';
 import { DurableCollection } from './hostExtPersistence.js';
 import { declareCollection } from './dataCatalog.js';
 import { registerKvAgeOut } from './kvAgeOut.js';
+import { foldAgeOutIntoClassSweep } from './retentionClassSweep.js';
 import { cleanString } from './boundedStrings.js';
 import { declarePiiFields } from './dataClassification.js';
 import { MIME_SIGNATURES, sniffImageType } from './allowedUploadMime.js';
@@ -176,7 +177,8 @@ declareCollection('collab:attach:day', {
     },
   },
 });
-registerKvAgeOut({ id: 'collab:attach:day', prefix: 'hostext:collab:attach:day:', ttlDays: 2, timestampField: 'updatedAt' });
+// ADR 1221 D7 / P7a — folded from kvAgeOut (2 days on `updatedAt`, which every write sets).
+foldAgeOutIntoClassSweep('collab:attach:day', { hours: 48 });
 
 export const viewOf = (a: CollabAttachment): AttachmentView => ({ attachmentId: a.attachmentId, name: a.name, mime: a.mime, bytes: a.bytes });
 

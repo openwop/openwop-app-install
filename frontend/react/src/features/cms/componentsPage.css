@@ -1,0 +1,10 @@
+/* ADR 1365 P2 — the component editor: parts, preview, the chosen part. */
+.cmp-fieldset { display: grid; gap: var(--space-4); min-inline-size: 0; margin: 0; padding: 0; border: 0; }
+.cmp-editor { display: grid; gap: var(--space-4); align-items: start; }
+.cmp-preview { min-block-size: 320px; block-size: 60vh; border: 1px solid var(--rule); border-radius: var(--radius); overflow: hidden; }
+.cmp-preview iframe { inline-size: 100%; block-size: 100%; border: 0; }
+.cmp-tree { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-1); }
+.cmp-tree [data-depth="2"] { padding-inline-start: var(--space-3); }
+.cmp-tree [data-depth="3"] { padding-inline-start: var(--space-5); }
+.cmp-tree [data-depth="4"], .cmp-tree [data-depth="5"], .cmp-tree [data-depth="6"] { padding-inline-start: var(--space-6); }
+@media (min-width: 1200px) { .cmp-editor { grid-template-columns: minmax(220px, 280px) minmax(0, 1fr) minmax(220px, 280px); } }

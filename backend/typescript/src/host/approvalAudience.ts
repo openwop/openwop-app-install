@@ -75,7 +75,7 @@ export type Audience =
  */
 export const APPROVAL_AUDIENCE: Record<HostApprovalKind, Audience> = {
   // ── scoped to the row's org ───────────────────────────────────────────────
-  'content-publish': { orgScope: 'host:members:manage' },
+  'content-publish': { orgScope: 'host:content:publish' }, // ADR 0942 D13: whoever may decide a page review
   'strategy-activation': { orgScope: 'host:members:manage' }, // ADR 0230 §B3 — same decide bar
   'strategy-checkin': { orgScope: 'workspace:write' },
   'pm-scenario-select': { orgScope: 'workspace:write' },

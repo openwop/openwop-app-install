@@ -24,13 +24,15 @@
 import type { BackendFeature } from '../types.js';
 import { registerUsersRoutes } from './routes.js';
 import { registerUsersAuthRoutes } from './authRoutes.js';
-import { getUser, getUserByPrincipal, liveRevokedFamilies, resolveCanonicalUserReadOnly, sessionEpochOf } from './usersService.js';
+import { getUser, getUserByPrincipal, liveRevokedFamilies, ownOidcIdOf, resolveCanonicalUserReadOnly, sessionEpochOf } from './usersService.js';
 import { setOperatorDisplayResolver, setUserDisplayResolver } from '../../host/subjectDisplay.js';
 import { listedSuperadminTenants } from '../../host/superadmin.js';
 import { isPersonalTenantId } from '../../host/requestSubject.js';
+import { registerOwnOidcIdLookup } from '../../host/approvalIdentity.js';
 import { registerSubjectToUserIdResolver } from '../../host/approverResolution.js';
 import { registerPersonalTenantSessionAuthority, registerSessionAuthority, type PersonalTenantSessionAuthority, type SessionAuthority } from '../../host/sessionAuthority.js';
 import { buildUsersSurface } from './surface.js';
+import { personalTenantForSubject } from '../../host/oidcSubjectHome.js';
 
 /**
  * ADR 0621 § Boundaries — the users feature IS the session authority: a keyed
@@ -94,8 +96,23 @@ export const usersFeature: BackendFeature = {
         if (canonical) return canonical.userId;
       }
       const user = await getUserByPrincipal(tenantId, subject);
-      return user?.userId ?? null;
+      if (user) return user.userId;
+      // ADR 1009 P2b / RFC 0256 §C (2026-12-24) — an unbound OIDC person's row
+      // lives in their PERSONAL tenant, not in the workspace asking. The one
+      // configured issuer makes `oidc:<sub>` one person everywhere (the bind's
+      // own rekey reads it the same way), so read that person's canonical user
+      // through the same read-only resolution the middleware uses. An erased
+      // person (dangling pointer) and an unknown one map to nobody.
+      if (subject.startsWith('oidc:')) {
+        const home = personalTenantForSubject(subject);
+        if (!home) return null;
+        const found = await resolveCanonicalUserReadOnly(home, subject);
+        return found && 'user' in found && found.user.status === 'active' ? found.user.userId : null;
+      }
+      return null;
     });
+    // ADR 1355 — one key per person when votes are counted or a submitter is refused.
+    registerOwnOidcIdLookup(async (userId) => ownOidcIdOf(await getUser(userId)));
     // ADR 0192 D2 — the users feature is the `user:*` display-identity owner
     // (User.displayName, ADR 0002/0003). POINT lookups by the durable userId
     // (the id `user:<id>` refs carry), tenant-guarded; ids that don't resolve

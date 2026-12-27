@@ -24,6 +24,7 @@ import { deleteKey, getActiveConfig, listStoredRefs, putActiveConfig, storeKey, 
 import { duplicateKeysNotice } from './lib/duplicateKeysNotice.js';
 import { PROVIDERS, getDefaultModel, type ProviderConfig } from './lib/providers.js';
 import { AiDefaultCard } from './AiDefaultCard.js';
+import { RetiredModelNotice } from './RetiredModelNotice.js';
 import { CompatEndpointsCard } from './CompatEndpointsCard.js';
 import { PageHeader } from '../ui/PageHeader.js';
 import { useHub } from '../chrome/hubContext.js';
@@ -236,6 +237,23 @@ export function KeysPage(): JSX.Element {
     }
   }
 
+  /** The chat's saved model left the catalog and a person picked a current one: same
+   *  provider, same key, only the model changes. */
+  async function pickChatModel(model: string): Promise<void> {
+    if (!activeConfig) return;
+    setError(null);
+    setBinding(true);
+    try {
+      const next = { ...activeConfig, model };
+      const saved = await putActiveConfig(next);
+      setActiveConfig(saved.config ?? next);
+    } catch (err) {
+      setError(byokErrorMessage(t, err));
+    } finally {
+      setBinding(false);
+    }
+  }
+
   function requestDelete(ref: string): void {
     setPendingDelete(ref);
   }
@@ -322,6 +340,14 @@ export function KeysPage(): JSX.Element {
       {/* Ambient state, not an event: plain text, so it is not announced on
           every visit (DESIGN §4.6 reserves announcing for failures). */}
       {!canManage && <p className="muted">{t('readOnlyNotice')}</p>}
+      {activeConfig && (
+        <RetiredModelNotice
+          provider={activeConfig.provider}
+          model={activeConfig.model}
+          busy={binding}
+          {...(canManage ? { onPick: (m: string) => { void pickChatModel(m); } } : {})}
+        />
+      )}
 
       {!loading && totalKeys > 0 && (
         <KeyFigureBand

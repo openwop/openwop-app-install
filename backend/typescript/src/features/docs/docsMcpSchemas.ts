@@ -2,7 +2,7 @@
  * Docs MCP tool schemas (ADR 0392 Phase 3) — the SINGLE source of truth for the
  * `docs.search` / `docs.get` tool contracts. This const feeds BOTH the MCP
  * manifest `inputSchema` (via the expose-tool workflow) AND the backing node's
- * input validation, so the two cannot drift (pinned by `docs-mcp-tool-ids.test.ts`,
+ * input validation, so the two cannot drift (pinned by `docs-mcp-tools.test.ts`,
  * the `agent-prompt-tool-ids` precedent).
  */
 

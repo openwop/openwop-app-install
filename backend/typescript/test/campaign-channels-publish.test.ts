@@ -20,6 +20,11 @@
  * keys on node + brief + content. Red witness: put `ctx.runId` back into
  * `publishIdemBase` (the fork case below mints a second page), or drop the content
  * hash from it (the "different approved draft" case returns the old page).
+ *
+ * ADR 1347 D9 (GEN-02) — publish-sms saves the approved texts as SMS templates and sends
+ * nothing. Red witnesses: drop the `format: 'sms'` (the format case), stop stripping
+ * the [src_N] markers (the body case), drop `assertSmsBody` from `createTemplate` (the
+ * no-STOP text is saved), key the ids on the runId (the replay case).
  */
 import { describe, it, expect, beforeEach, beforeAll, afterAll } from 'vitest';
 import { nodes as nodePack } from '../../../packs/feature.campaign-channels.nodes/index.mjs';
@@ -60,6 +65,7 @@ const pageIdOf = (out: { outputs?: Record<string, unknown> }): string => {
 
 const briefSurface = (orgId = 'o1') => ({
   assembleContext: async () => ({ found: true, brief: { id: 'b1', orgId }, kernel: { headline: 'H' } }),
+  draftVerdicts: async (a: { draft: unknown }) => ({ draft: a.draft, leftOut: [], kept: 1 }), // ADR-1347: nothing rejected
 });
 
 const landingDraft = {
@@ -280,6 +286,59 @@ describe('real email surface delegation — one draft template+campaign per step
   });
 });
 
+
+describe('publish-sms — the approved texts become SMS templates, nothing is sent (ADR 1347 D9)', () => {
+  beforeEach(async () => { await __resetEmailStore(); });
+  const publishSms = nodePack['feature.campaign-channels.nodes.publish-sms'];
+  const draft = { channel: 'sms', briefId: 'brief-S', messages: [
+    { body: 'FlashPick: pick 40% faster [src_1]. Reply STOP to opt out.', segments: 1 },
+    { body: 'FlashPick: book a demo this week. Reply STOP to opt out.' },
+  ] };
+
+  it('fails closed without the email surface', async () => {
+    const out = await publishSms({ features: {}, inputs: { orgId: 'o1', draft } });
+    expect(out.error?.code).toBe('host_capability_missing');
+  });
+
+  it('saves one sms template per text, markers removed, and no campaign', async () => {
+    const email = buildEmailSurface({ tenantId: 't1', runId: 'run-S' });
+    const out = await publishSms({ features: { email }, nodeId: 'publish', inputs: { orgId: 'o1', draft } });
+    expect(out.status, JSON.stringify(out.error)).toBe('success');
+    const tpls = (await listTemplates('t1', 'o1')).sort((a, b) => a.name.localeCompare(b.name));
+    expect(tpls.map((t) => [t.format, t.subject, t.body])).toEqual([
+      ['sms', '', 'FlashPick: pick 40% faster. Reply STOP to opt out.'],
+      ['sms', '', 'FlashPick: book a demo this week. Reply STOP to opt out.'],
+    ]);
+    expect(tpls.map((t) => t.name)).toEqual(['Campaign text · Text 1', 'Campaign text · Text 2']);
+    expect(await listCampaigns('t1', 'o1')).toEqual([]); // nothing to send, nothing sent
+  });
+
+  it('a replay on another run reuses the templates; a different text gets its own', async () => {
+    const first = await publishSms({ features: { email: buildEmailSurface({ tenantId: 't1', runId: 'run-1' }) }, nodeId: 'publish', inputs: { orgId: 'o1', draft } });
+    const again = await publishSms({ features: { email: buildEmailSurface({ tenantId: 't1', runId: 'run-2' }) }, nodeId: 'publish', inputs: { orgId: 'o1', draft } });
+    expect((again.outputs?.templates as { templateIds: string[] }).templateIds).toEqual((first.outputs?.templates as { templateIds: string[] }).templateIds);
+    expect(await listTemplates('t1', 'o1')).toHaveLength(2);
+    const changed = { ...draft, messages: [{ body: 'FlashPick: last day. Reply STOP to opt out.' }] };
+    await publishSms({ features: { email: buildEmailSurface({ tenantId: 't1', runId: 'run-3' }) }, nodeId: 'publish', inputs: { orgId: 'o1', draft: changed } });
+    expect(await listTemplates('t1', 'o1')).toHaveLength(3);
+  });
+
+  it('a text without the opt-out word is refused by the template store, and the node says so', async () => {
+    const email = buildEmailSurface({ tenantId: 't1', runId: 'run-X' });
+    const out = await publishSms({ features: { email }, nodeId: 'publish', inputs: { orgId: 'o1', draft: { channel: 'sms', messages: [{ body: 'FlashPick: 20% off today.' }] } } });
+    expect(out.status).toBe('failed');
+    expect(out.error?.code).toBe('publish_failed');
+    expect(await listTemplates('t1', 'o1')).toEqual([]);
+  });
+
+  it('an empty draft and a fourth text are refused', async () => {
+    const email = buildEmailSurface({ tenantId: 't1', runId: 'run-E' });
+    expect((await publishSms({ features: { email }, inputs: { orgId: 'o1', draft: { messages: [{ body: '  ' }] } } })).error?.code).toBe('empty_texts');
+    const four = { messages: Array.from({ length: 4 }, (_x, k) => ({ body: `Text ${k}. Reply STOP to opt out.` })) };
+    expect((await publishSms({ features: { email }, inputs: { orgId: 'o1', draft: four } })).error?.code).toBe('publish_failed');
+    expect(await listTemplates('t1', 'o1')).toEqual([]);
+  });
+});
 
 describe('publishAdVariants — platform + UTM safety (grade-code AUDIT-9/10)', () => {
   // ADR 0956 D5 — the pack's appendUtm moved to the host (buildTrackedUrl); the

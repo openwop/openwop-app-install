@@ -23,6 +23,8 @@ import type { PublicPage, PublicPageResult } from '../siteClient.js';
 const fetchBlog = vi.fn<() => Promise<BlogPost[] | null>>();
 const pageResult = vi.fn<() => Promise<PublicPageResult>>();
 
+// ADR 1276 — the page view is not under test here (visitorSignal.test.tsx owns it).
+vi.mock('../visitorSignal.js', async (importOriginal) => ({ ...(await importOriginal<Record<string, unknown>>()), trackPageview: () => () => {} }));
 vi.mock('../blogClient.js', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   fetchBlog: () => fetchBlog(),
@@ -33,6 +35,14 @@ vi.mock('../siteClient.js', async (importOriginal) => ({
   // The page consumers read the discriminated result (R2-G2).
   fetchPublicPageResult: () => pageResult(),
 }));
+
+// BEH-01 (ADR 1288) — which page key the page measures under, read through the hook.
+const heatCalls = vi.fn<(orgId: unknown, page: unknown, experimentId?: unknown) => void>();
+vi.mock('../usePublicHeat.js', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  usePublicHeat: (orgId: unknown, page: unknown, experimentId?: unknown) => heatCalls(orgId, page, experimentId),
+}));
+const lastHeat = (): unknown[] | undefined => heatCalls.mock.calls.at(-1);
 
 const { BlogPage } = await import('../BlogPage.js');
 const { BlogPostPage } = await import('../BlogPostPage.js');
@@ -174,3 +184,20 @@ describe('blog post — copy link (G6)', () => {
     }
   });
 });
+
+describe('BEH-01 — the blog measures its clicks', () => {
+  it('the index under `/blog` once its list loads; a post under its own slug once it loads', async () => {
+    fetchBlog.mockResolvedValue(posts(2));
+    render(<MemoryRouter><BlogPage orgId="org-1" route={{ kind: 'index' }} /></MemoryRouter>);
+    expect(lastHeat()).toEqual(['org-1', null, undefined]);
+    await screen.findByText('Post 0');
+    expect(lastHeat()).toEqual(['org-1', '/blog', undefined]);
+    cleanup();
+    pageResult.mockResolvedValue({ status: 'ok', page: { slug: 'post-1', title: 'Post 1', sections: [], updatedAt: '2026-07-18T00:00:00.000Z', seo: { title: 'Post 1', description: '', canonicalUrl: '', ogTitle: 'Post 1', ogDescription: '', ogImage: '', noindex: false } } as unknown as PublicPage });
+    fetchBlog.mockResolvedValue(posts(2));
+    render(<MemoryRouter><BlogPostPage orgId="org-1" slug="post-1" /></MemoryRouter>);
+    await screen.findByRole('heading', { level: 1, name: 'Post 1' });
+    expect(lastHeat()).toEqual(['org-1', 'post-1', undefined]);
+  });
+});
+

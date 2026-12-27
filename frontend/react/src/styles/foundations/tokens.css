@@ -290,8 +290,10 @@
    * clearance) reserves this much inline space instead of hard-coding 38px. */
   --launcher-safe-inline: calc(38px + 2 * var(--space-2));
   /* DSA-023 — the coarse-pointer EFFECTIVE hit-area floor (WCAG 2.5.8 mobile
-   * benchmark). Consumed by the (pointer: coarse) block near the end. */
-  --hit-target: 44px;
+   * benchmark). Consumed by the (pointer: coarse) block near the end.
+   * 48px since 2026-12-22 (ADR 1267, LAYOUT-1): Material 3's minimum touch
+   * target, and the height ADR 1267's nav and list rows already use. */
+  --hit-target: 48px;
   /* #5779 B5 — how far below the viewport top in-page sticky content sits so the
    * public site's sticky header (.public-shell-header) does not cover it. A site
    * with a taller header overrides it. */
@@ -304,10 +306,11 @@
   --app-mobile-nav-reserve: 0px;
   --tutorial-hint-occupied-bottom: 0px;
   --sidebar-w: 248px;
-  --sidebar-w-collapsed: 64px;
+  --sidebar-w-collapsed: 80px; /* Material 3 navigation rail (ADR 1350 D2) */
   --leftrail-w: 320px;      /* chat left-rail total width (mode rail + list column) */
   --leftrail-rail-w: 48px;  /* skinny vertical mode rail — icon-only; the label is sr-only + shown as the button `title` tooltip on hover (never overflows) */
   --workbench-w: 440px;     /* chat right-hand Workbench pane (ADR 0768 P2): runs + artifacts */
+  --chat-pane-w: 400px;     /* the chat as a side pane beside the page, 840px and up (ADR 1267 CHAT-7) */
 
   /* Chat-specific tokens — seated on the warm palette.
    * User bubble uses clay-soft (10% alpha) instead of full clay so the chat
@@ -418,11 +421,80 @@
   --app-ease: cubic-bezier(0.2, 0, 0, 1);
   --app-dur-short: 150ms;
   --app-dur-medium: 250ms;
+  --app-ease-emphasized-decelerate: cubic-bezier(0.05, 0.7, 0.1, 1);
+  --app-dur-emphasized: 400ms;
+  --app-dur-pulse: 2s;
   --app-nav-item-height: 48px;
   --app-list-item-height: 56px;
   --app-top-bar-height: 64px;
   --app-dialog-radius: var(--app-shape-xl);
   --app-card-radius: var(--app-shape-md);
+
+  /* ── Material 3 role names (ADR 1352). Nothing in the stock app reads the
+   * type roles, tertiary or elevation 4–5 yet, so a stock install does not
+   * change; adopters read them in place of their own stand-ins. Type: the 15
+   * M3 roles at the stock M3 sizes and line heights, in the documented
+   * font-scale form. Where the shared scale already has the size, the step
+   * and the role are equal (--text-display 28 = headline-medium, --text-title
+   * 22 = title-large, --text-lg 16 = title-medium/body-large, --text-body 14 =
+   * body-medium, --text-eyebrow 11 = label-small); --text-subtitle 18 and
+   * --text-sm 13 have no M3 role. Tertiary: neutral defaults derived from the
+   * palette, so they follow the dark theme; a brand sets its own hue. */
+  --app-display-large:                calc(57px * var(--font-scale, 1));
+  --app-display-large-line:           calc(64px * var(--font-scale, 1));
+  --app-display-medium:               calc(45px * var(--font-scale, 1));
+  --app-display-medium-line:          calc(52px * var(--font-scale, 1));
+  --app-display-small:                calc(36px * var(--font-scale, 1));
+  --app-display-small-line:           calc(44px * var(--font-scale, 1));
+  --app-headline-large:               calc(32px * var(--font-scale, 1));
+  --app-headline-large-line:          calc(40px * var(--font-scale, 1));
+  --app-headline-medium:              calc(28px * var(--font-scale, 1));
+  --app-headline-medium-line:         calc(36px * var(--font-scale, 1));
+  --app-headline-small:               calc(24px * var(--font-scale, 1));
+  --app-headline-small-line:          calc(32px * var(--font-scale, 1));
+  --app-title-large:                  calc(22px * var(--font-scale, 1));
+  --app-title-large-line:             calc(28px * var(--font-scale, 1));
+  --app-title-medium:                 calc(16px * var(--font-scale, 1));
+  --app-title-medium-line:            calc(24px * var(--font-scale, 1));
+  --app-title-small:                  calc(14px * var(--font-scale, 1));
+  --app-title-small-line:             calc(20px * var(--font-scale, 1));
+  --app-body-large:                   calc(16px * var(--font-scale, 1));
+  --app-body-large-line:              calc(24px * var(--font-scale, 1));
+  --app-body-medium:                  calc(14px * var(--font-scale, 1));
+  --app-body-medium-line:             calc(20px * var(--font-scale, 1));
+  --app-body-small:                   calc(12px * var(--font-scale, 1));
+  --app-body-small-line:              calc(16px * var(--font-scale, 1));
+  --app-label-large:                  calc(14px * var(--font-scale, 1));
+  --app-label-large-line:             calc(20px * var(--font-scale, 1));
+  --app-label-medium:                 calc(12px * var(--font-scale, 1));
+  --app-label-medium-line:            calc(16px * var(--font-scale, 1));
+  --app-label-small:                  calc(11px * var(--font-scale, 1));
+  --app-label-small-line:             calc(16px * var(--font-scale, 1));
+
+  --app-tertiary:                     var(--ink-2);
+  --app-on-tertiary:                  var(--paper);
+  --app-tertiary-container:           color-mix(in oklab, var(--ink) 12%, var(--paper));
+  --app-on-tertiary-container:        var(--ink);
+
+  --app-elev-4:                       0 2px 3px var(--ink-shadow), 0 6px 10px 4px color-mix(in oklab, var(--ink-shadow) 50%, transparent);
+  --app-elev-5:                       0 4px 4px var(--ink-shadow), 0 8px 12px 6px color-mix(in oklab, var(--ink-shadow) 50%, transparent);
+
+  /* ── Material 3 roles, second batch (ADR 1352 § "Second batch", COLOR-2 and
+   * STATE-2). Error container: a quiet danger fill and its text, for refusals
+   * and error banners. Inverse: the snackbar and plain-tooltip surface (the
+   * stock values are what those rules already drew, so nothing moves).
+   * Surface dim / bright: the darkest and brightest surface steps; their
+   * order flips in the dark theme, so the two dark blocks set them again.
+   * Disabled: Material 3's 38% content opacity, which every disabled control
+   * in the app reads; a brand that wants a lighter fade sets it once. */
+  --app-error-container:              color-mix(in oklab, var(--color-danger) 14%, var(--paper));
+  --app-on-error-container:           color-mix(in oklab, var(--color-danger-text) 60%, var(--ink));
+  --app-inverse-surface:              var(--ink);
+  --app-inverse-on-surface:           var(--paper);
+  --app-inverse-primary:              color-mix(in oklab, var(--clay) 45%, var(--paper));
+  --app-surface-dim:                  color-mix(in oklab, var(--ink) 12%, var(--paper));
+  --app-surface-bright:               var(--paper);
+  --app-disabled-opacity:             0.38;
 }
 
 /* ── Warm-dark mode (DESIGN.md §3, DESIGN.md §3 rule 2) ───────────────
@@ -470,6 +542,8 @@
     --avatar-ink-l:  85%;
     --avatar-ink-c:  0.06;
     --app-scrim: color-mix(in oklab, var(--paper) 64%, transparent); /* ADR 1267 wave 2: --ink is light in dark */
+    --app-surface-dim: var(--paper);                                 /* ADR 1352: the darkest surface in dark */
+    --app-surface-bright: color-mix(in oklab, var(--ink) 12%, var(--paper));
   }
 }
 :root.theme-dark {
@@ -506,5 +580,7 @@
   --avatar-ink-l:  85%;
   --avatar-ink-c:  0.06;
   --app-scrim: color-mix(in oklab, var(--paper) 64%, transparent); /* ADR 1267 wave 2: --ink is light in dark */
+  --app-surface-dim: var(--paper);                                 /* ADR 1352: the darkest surface in dark */
+  --app-surface-bright: color-mix(in oklab, var(--ink) 12%, var(--paper));
 }
 

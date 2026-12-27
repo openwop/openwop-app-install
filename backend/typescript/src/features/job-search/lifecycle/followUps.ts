@@ -74,7 +74,7 @@ export const followUps = new DurableCollection<FollowUp>(
   (f) => f.tenantId,
 );
 declareCollection('job-search:followup', { // ADR 1169 P2
-  owner: 'job-search', description: 'One scheduled follow-up for one person\'s application at one pipeline stage: due time and completion', tenantKey: 'indexed', pii: ['subjectId', 'dealId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it' }, references: [{ field: 'dealId', target: 'crm:deal', onDelete: 'cascade' }],
+  owner: 'job-search', description: 'One scheduled follow-up for one person\'s application at one pipeline stage: due time and completion', tenantKey: 'indexed', pii: ['subjectId', 'dealId'], erasure: 'eraser', eraser: 'eraseSubjectFollowUps', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it' }, references: [{ field: 'dealId', target: 'crm:deal', onDelete: 'cascade' }],
 });
 
 declarePiiFields('job-search.followup', ['dealId']);

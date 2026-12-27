@@ -17,7 +17,8 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { render, screen, cleanup, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { RenderSection } from '../SectionRenderer.js';
+import { RenderSection, RenderSections } from '../SectionRenderer.js';
+import { fillDynamicDeep, safeDynamicValue, scanDynamicText } from '../dynamicText.js';
 import type { Section } from '../cmsClient.js';
 
 /** A public `richText` section whose prose is the given markdown string. */
@@ -94,5 +95,62 @@ describe('SectionRenderer markdown safe-href guard (ADR 0009 / FP-5)', () => {
     expect(links).toHaveLength(1);
     expect(links[0]!.getAttribute('href')).toBe('https://ok.example');
     expect(screen.getByText(/unsafe/)).toBeTruthy();
+  });
+});
+
+// ADR 1351 (PAG-10) — dynamic text is visitor-supplied, so it belongs to the same
+// content-safety posture: plain words only, rendered as text, default otherwise.
+describe('dynamic text from the link (ADR 1351 / PAG-10)', () => {
+  const hero = (heading: string): Section[] => [{ sectionId: 'h1', type: 'hero', data: { heading } }];
+  const show = (sections: Section[], mode: 'public' | 'editor' = 'public', dynamicValues?: Record<string, string>) => render(
+    <MemoryRouter><RenderSections sections={sections} mode={mode} {...(dynamicValues ? { dynamicValues } : {})} /></MemoryRouter>,
+  );
+  afterEach(() => { window.history.replaceState(null, '', '/'); });
+
+  it('fills a token from a plain-words link value, and shows the default otherwise', () => {
+    window.history.replaceState(null, '', '/?utm_term=Trail+shoes');
+    show(hero('{{utm_term|Running shoes}} for every run'));
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Trail shoes for every run');
+    cleanup();
+    window.history.replaceState(null, '', '/');
+    show(hero('{{utm_term|Running shoes}} for every run'));
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Running shoes for every run');
+  });
+
+  it('never shows markup, an address or a long value: the default stands, and markup stays text', () => {
+    for (const bad of ['<b>x</b>', 'https://evil.example', 'evil.example', 'paypal.c0m', '10.0.0.1', 'www.evil', 'me@evil.example', 'a'.repeat(41), 'Free {{x}}', 'Call 555|now', 'x\u202Eyz', 'zero\u200Bwidth']) {
+      expect(safeDynamicValue(bad), bad).toBeNull();
+    }
+    expect(safeDynamicValue("  Men's  trail & road, St. Louis ")).toBe("Men's trail & road, St. Louis");
+    window.history.replaceState(null, '', `/?utm_term=${encodeURIComponent('<img src=x onerror=alert(1)>')}`);
+    const { container } = show(hero('{{utm_term|Running shoes}}'));
+    expect(container.querySelector('img')).toBeNull();
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Running shoes');
+  });
+
+  // Security review F1: only display text is filled; a link can never choose a
+  // video, an image, a link target or an id.
+  it('fills display text only: addresses, ids and settings keep their token as written', () => {
+    const values = { utm_term: 'Trail shoes', utm_content: 'dQw4w9WgXcQ' };
+    const filled = fillDynamicDeep([{ sectionId: 'a', type: 'hero', data: {
+      heading: '{{utm_term|A}}', youtubeUrl: 'https://youtu.be/{{utm_content|abc}}', imageToken: '{{utm_term|tok}}', target: '{{utm_term|_self}}',
+      items: ['{{utm_term|B}}', { text: '{{utm_term|C}}', href: '/{{utm_term|/evil.com}}' }],
+    } }], values);
+    expect(filled[0]!.data).toEqual({
+      heading: 'Trail shoes', youtubeUrl: 'https://youtu.be/{{utm_content|abc}}', imageToken: '{{utm_term|tok}}', target: '{{utm_term|_self}}',
+      items: ['Trail shoes', { text: 'Trail shoes', href: '/{{utm_term|/evil.com}}' }],
+    });
+    expect(scanDynamicText({ title: '{{utm_term|T}}', sections: [{ youtubeUrl: 'x{{utm_content|y}}', heading: '{{utm_source|S}}' }] }))
+      .toEqual({ used: ['utm_source', 'utm_term'], invalid: ['{{utm_content|y}}'] });
+  });
+
+  it('the editor canvas shows the token as written; the preview takes its own values', () => {
+    window.history.replaceState(null, '', '/?utm_term=Trail+shoes');
+    show(hero('{{utm_term|Running shoes}}'), 'editor');
+    expect(screen.getByText('{{utm_term|Running shoes}}')).toBeTruthy();
+    expect(screen.queryByText('Trail shoes')).toBeNull();
+    cleanup();
+    show(hero('{{utm_term|Running shoes}}'), 'public', { utm_term: 'Walking shoes' });
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Walking shoes');
   });
 });

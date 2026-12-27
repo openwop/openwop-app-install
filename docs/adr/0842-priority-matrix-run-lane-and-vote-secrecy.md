@@ -55,6 +55,12 @@ red, one control green):
   `scope.actingUserId` and keeps `true` for a subjectless run; documents (`documents/surface.ts:47`)
   does the same with `actingUserId ?? orgScopeSubject`. This ADR follows strategy (actor only):
   `orgScopeSubject` is "membership only, never a grant" (ADR 0832 D3) and a write gate is a grant.
+
+  > **Correction (2026-12-24): sub-workflows.** A sub-workflow has no acting user of its own, so
+  > it now asks as the person the run that started it acts for (`actingPersonBehind`,
+  > `host/actingRun.ts`; ADR 1256 D2), and so does a run started by hand from a board card. The
+  > check only takes reach away. A run that acts for nobody (the `forms-intake` bridge) and its
+  > sub-workflow keep every list. Case: `test/adr0842-priority-matrix-access.test.ts`.
 - **Documents already model project ownership** (`ownerSubject: {kind:'project'}` validated
   against the derived org, `documentsService.ts:271-290`); the cascade is ADR 0839's.
 - **Config authority** is `requireListConfigAuthority` (`routes.ts:99-104`); D2 needs its boolean

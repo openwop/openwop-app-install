@@ -30,7 +30,7 @@ interface StoredRuleSet { tenantId: string; rules: CapabilityRule[]; unknownTool
 
 const store = new DurableCollection<StoredRuleSet>('capability-firewall:rules', (r) => r.tenantId);
 declareCollection('capability-firewall:rules', { // ADR 1169 P2
-  owner: 'capability-firewall', description: 'The one capability-firewall rule set of a tenant: rules, unknown-tool policy, mode, default deny verdict and the last editor', tenantKey: 'field', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'tenant security configuration, one row per tenant, replaced on each save' },
+  owner: 'capability-firewall', description: 'The one capability-firewall rule set of a tenant: rules, unknown-tool policy, mode, default deny verdict and the last editor', tenantKey: 'field', pii: ['updatedBy'], erasure: 'eraser', eraser: 'eraseCapabilityFirewallSubject', retention: { kind: 'permanent', reason: 'tenant security configuration, one row per tenant, replaced on each save' },
 });
 // Census wave G — `updatedBy` is the member who last saved the tenant's rule set; eraseCapabilityFirewallSubject re-attributes it.
 declarePiiFields('capability-firewall:rules', ['updatedBy'], { maskGloballyByFieldName: false });

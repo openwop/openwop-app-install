@@ -81,7 +81,7 @@ beforeAll(async () => {
   initHostExtPersistence(await openStorage('memory://'));
   reset = __resetHostExtPersistence;
   registerFeatureAgentTool({
-    contentTrust: 'trusted', effect: 'write',
+    contentTrust: 'trusted', contentOrigin: 'workspace', effect: 'write',
     def: { name: PROBE, description: 'ADR 1156 P2 probe', inputSchema: { type: 'object' } },
     run: async (input: Record<string, unknown>) => {
       if (refuse) return { content: JSON.stringify({ message: 'The board changed since this was proposed.' }), isError: true };

@@ -24,6 +24,7 @@
  */
 import { hostDefaultLocale } from './i18n/index.js';
 import { emailHeaderFieldProblem } from './emailHeaderFields.js';
+import { emailAttachmentProblem, type EmailAttachment } from './emailAttachments.js';
 
 export interface TransactionalEmail {
   to: string;
@@ -43,8 +44,11 @@ export interface TransactionalEmail {
   /** #6135 / ADR 0848 D7 — the feature's own RFC 8058 one-click opt-out. The adapter
    *  accepts only an `https:` URL on this deployment (see `listUnsubscribeHeaders`). */
   listUnsubscribe?: { url: string };
+  /** At most one calendar file (`emailAttachments.ts`): a booking's invite. Anything
+   *  else is refused, never sent without it. */
+  attachments?: EmailAttachment[];
 }
-export type TransactionalSendReason = 'no_recipient' | 'no_transport' | 'invalid_header';
+export type TransactionalSendReason = 'no_recipient' | 'no_transport' | 'invalid_header' | 'invalid_attachment';
 export type EmailTransport = (email: TransactionalEmail) => Promise<boolean>;
 
 /** Could a send with this context be delivered (a sender address and an email
@@ -69,10 +73,11 @@ export async function transactionalEmailReady(context?: TransactionalEmail['cont
 /** Send a transactional email. Returns `sent` (false when no recipient or no transport —
  *  an honest no-op, never a throw; a failure must never block the order flow). A
  *  `fromName` or `replyTo` that could break a header line is refused as `invalid_header`
- *  before any transport sees it. */
+ *  before any transport sees it, and an unacceptable attachment as `invalid_attachment`. */
 export async function sendTransactionalEmail(email: TransactionalEmail): Promise<{ sent: boolean; reason?: TransactionalSendReason }> {
   if (!email.to || !email.to.includes('@')) return { sent: false, reason: 'no_recipient' };
   if (emailHeaderFieldProblem(email)) return { sent: false, reason: 'invalid_header' };
+  if (emailAttachmentProblem(email.attachments)) return { sent: false, reason: 'invalid_attachment' };
   if (!transport) return { sent: false, reason: 'no_transport' };
   try { return { sent: await transport(email) }; } catch { return { sent: false, reason: 'no_transport' }; }
 }
@@ -184,7 +189,7 @@ export function renderTransactional<D>(kind: string, data: D, opts: { locale?: s
  *  seam's honest no-op); a render error does throw — it is a code defect, not an outage. */
 export async function sendTransactional<D>(
   kind: string,
-  input: { to: string; data: D; locale?: string } & Pick<TransactionalEmail, 'context' | 'fromName' | 'replyTo' | 'listUnsubscribe'>,
+  input: { to: string; data: D; locale?: string } & Pick<TransactionalEmail, 'context' | 'fromName' | 'replyTo' | 'listUnsubscribe' | 'attachments'>,
 ): Promise<{ sent: boolean; reason?: TransactionalSendReason }> {
   const { subject, text } = renderTransactional(kind, input.data, input.locale !== undefined ? { locale: input.locale } : {});
   return sendTransactionalEmail({
@@ -193,5 +198,6 @@ export async function sendTransactional<D>(
     ...(input.fromName !== undefined ? { fromName: input.fromName } : {}),
     ...(input.replyTo !== undefined ? { replyTo: input.replyTo } : {}),
     ...(input.listUnsubscribe ? { listUnsubscribe: input.listUnsubscribe } : {}),
+    ...(input.attachments ? { attachments: input.attachments } : {}),
   });
 }

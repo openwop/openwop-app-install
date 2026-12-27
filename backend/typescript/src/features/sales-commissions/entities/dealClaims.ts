@@ -31,7 +31,7 @@ export interface DealClaim {
 
 const claims = new DurableCollection<DealClaim>('commissions:deal-claim', (c) => c.claimId, validateDealClaim, (c) => c.tenantId);
 declareCollection('commissions:deal-claim', { // ADR 1169 P2
-  owner: 'sales-commissions', description: 'The claim of one won deal by the one statement of a plan that committed it, so a deal pays at most once per plan; the statement id embeds the rep', tenantKey: 'indexed', pii: ['statementId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept while its statement holds the deal; released when a draft is recomputed, rejected or deleted with its plan' },
+  owner: 'sales-commissions', description: 'The claim of one won deal by the one statement of a plan that committed it, so a deal pays at most once per plan; the statement id embeds the rep', tenantKey: 'indexed', pii: ['statementId'], erasure: 'eraser', eraser: 'eraseSalesCommissionsSubject', retention: { kind: 'permanent', reason: 'kept while its statement holds the deal; released when a draft is recomputed, rejected or deleted with its plan' },
   references: [{ field: 'statementId', target: 'commissions:commission-statement', onDelete: 'cascade' }, { field: 'planId', target: 'commissions:commission-plan', onDelete: 'keep' }, { field: 'dealId', target: 'crm:deal', onDelete: 'keep' }],
 });
 // CHAN-F19 follow-up C (ADR 0464 §9) — the rep's id sits inside statementId; eraseSubjectCommissions re-points or rewrites it.

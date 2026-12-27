@@ -1,6 +1,6 @@
 # ADR 0172 — Production Intelligence (Vendor Directory + AI production planning)
 
-**Status:** implemented (Phases 1–5 + extension surface — 2026-07-01)
+**Status:** implemented (Phases 1–5 + extension surface — 2026-07-01) · **Addition 2026-12-22: accepted, phases open** (production plan completion)
 **Date:** 2026-06-30
 **Track:** A (Software & App Architecture) — a host feature-package under
 `/v1/host/openwop-app/*`. **Nothing touches the OpenWOP wire** (no run-event field,
@@ -478,3 +478,149 @@ with the team's profiles directly, not through the plan's own list; a budget
 set aside for production, as distinct from the campaign's whole budget; the same
 warnings at the moment a plan is approved.
 
+---
+
+## Addition 2026-12-22 — finish the production plan: who does it, what it really cost, who else could
+
+> Status: Accepted (2026-12-22, user direction: build all planned work).
+> Requirements: PRO-01, PRO-02 (past-work files only), PRO-03, PRO-07 (R2), PRO-08 (R3), PRO-09 (R4). PRO-04 and PRO-06 are
+> already on main (`PlanEstimate.tsx`, `PlanScope.tsx`), as are vendor contacts and past projects.
+
+### Context and boundaries audit
+
+| Need | Owner today | Evidence |
+|---|---|---|
+| People, skills, growth interests | profiles (`profiles:profile`) | `backend/typescript/src/features/profiles/profilesService.ts:93`; edited at `frontend/react/src/features/profiles/ProfilePage.tsx:584` |
+| Ranking people and vendors | production | `backend/typescript/src/features/production/productionContext.ts` `rankMember`, `rankVendor`, `gaps` |
+| Saving a plan | production (`production:plan`) | `productionService.ts` `savePlan`, `cleanRecommendations`, `transitionPlan` |
+| Writing a plan | pack node, one repair | `packs/feature.production.nodes/index.mjs:198` |
+| Route warnings on screen | production page | `frontend/react/src/features/production/PlanMatches.tsx` `routeConcerns` |
+| Web search with a vendor key | host | `backend/typescript/src/host/webResearchSurface.ts` (`suitability: 'durable'`, ADR 0502) |
+
+What is missing, read from code:
+
+- The save accepts an in-house route when the category has nobody on file. Only the page warns.
+- A growth interest adds 1 to a hidden score. `RankedMember` has no reason field, so nobody can see it.
+- Nothing records what an item really cost or how long it took.
+- `growthInterests` can be edited, but nothing asks a person to keep the profile current.
+- Vendors can only come from what the team typed in.
+- A vendor's past-work files have a route (`routes.ts:220`, `setVendorPortfolio`) and no screen.
+
+### Decision
+
+#### D1 — A route the team cannot staff is not saved as in-house (PRO-03)
+
+`checkRoutes(plan, context)` in `productionContext.ts`, pure. For each recommendation it infers the
+category with the existing `inferCategory`. When that category is in the context's `gaps` **and** no
+ranked member matches it, `internal` is invalid; `contractor`, `agency` and `hybrid` are allowed.
+
+- The plan-generate node calls the check through the surface before `savePlan`. A violation feeds the
+  node's **existing** one repair, with the asset and the missing skill named. A second violation is a
+  typed failure `route_not_staffed`. The host never rewrites the model's route: that would show a
+  reason the model did not give.
+- `savePlan` runs the same check for run-written plans, so another writer cannot skip it.
+- A person editing a draft may keep an in-house route by adding `routeOverride: { reason }`. The page
+  shows the reason. A person may know about a skill nobody recorded.
+- An asset whose category cannot be inferred is not judged, and the page says "not checked".
+
+#### D2 — Growth matches are named (PRO-07)
+
+`RankedMember` gains `growthMatches: string[]`, filled only from `growthInterests`, never from the
+`interests` fallback. The prompt section adds "wants to grow in: …". A suggested member in a saved plan
+gains optional `stretch?: { interest: string }`, kept by `cleanRecommendations` only when the ranked
+context holds that interest for that person. The page shows a "Stretch assignment" chip with the interest.
+
+Suggested members also gain optional `userId`, kept only when it is a ranked member's. The page then
+shows the real name from profiles at read time and stores no name. This closes the residual noted in
+`productionService.ts`: `eraseProductionSubject` can now clear a suggestion by id.
+
+#### D3 — Actual cost and time (PRO-08)
+
+`ProductionRecommendation` gains a stable `itemId`, assigned at save. Actuals are a new field on the plan,
+not a new store:
+
+```ts
+actuals?: Array<{ itemId: string; cost?: number; currency?: string; hours?: number;
+                  deliveredOn?: string; vendorId?: string; note?: string; by: string; at: string }>
+```
+
+- Written by `PUT …/plans/:planId/actuals/:itemId`, allowed while the plan is approved, in production or
+  completed. It is a CAS write that changes no approved content, so the ADR 0728 `plan_not_draft` guard
+  and the approval hash stay as they are.
+- `cost` is read and written only with `canSeeVendorPricing`. Others see hours and dates.
+- Variance is arithmetic on one currency. A different currency shows both amounts and no percentage.
+- `priorActuals(tenantId, orgId, categories)` gives the planner at most 20 past items per category as
+  count, median cost and median hours. Under 3 items it returns nothing, and the plan says "no history".
+  The priced half goes only into the prompt-only section, as `vendorSectionPriced` does today.
+
+#### D4 — Keep profiles current (PRO-01)
+
+`profiles` adds `isStale(profile)`: skills or availability confirmed over 180 days ago. "Confirm" on the
+person's own profile stamps `capabilitiesConfirmedAt`. The production page shows "3 of 8 profiles are over
+six months old". A person sees the prompt on their own profile page. No email, and no one is named to
+colleagues.
+
+#### D5 — Look outside for a vendor (PRO-09)
+
+A "Search outside" button on the vendor directory, plus `openwop:production.find-vendors` on the existing
+planner agent. Both call the host web search with `suitability: 'durable'`, so without a configured search
+key the answer is a plain "not set up", never made-up results.
+
+- Results are not vendors. Each shows its title, its address and "Found on the web, not checked".
+- "Add to directory" opens the existing vendor form with name and website filled in. A person saves it.
+  The row records `source: { kind: 'web', url, foundAt }`.
+- The query is category and region only. No client name, brief text or budget leaves the app.
+- Page text is fenced as untrusted before any model reads it (`host/untrustedContent.ts`).
+
+Why one more agent tool: `openwop:production.get-vendors` reads the directory and must keep meaning that.
+Mixing web results into it would present strangers as the team's vendors.
+
+#### D6 — Past-work files on the vendor (PRO-02)
+
+The vendor form gains "Past work files", using the app's existing media picker and the existing portfolio route. The vendor card shows
+the pictures and file names, each opened through the media library's own access check. The route keeps only tokens the caller can read
+in this org, so a guessed token from another client is refused.
+
+### Matrix
+
+| # | Item | Answer |
+|---|---|---|
+| 1 | Package | `features/production`, one field in `features/profiles` |
+| 2 | Toggle | `production`, unchanged |
+| 3 | Workflow surface | `ctx.features.production` gains `checkRoutes` and `priorActuals` |
+| 4 | Node pack | `feature.production.nodes`, minor bump |
+| 5 | Chat | the existing planner agent; one read tool (D5) |
+| 6 | Agent pack | `vendor.openwop-app.production.agents`, allowlist only |
+| 7 | Public surface | none |
+| 8 | Access | `workspace:read` / `workspace:write`; money needs `canSeeVendorPricing` |
+| 9 | Replay | the node records the context it used, so a fork reads the recorded one; search results are recorded run events |
+| 10 | Frontend | `ProductionPage.tsx`, `PlanMatches.tsx`, `PlanEstimate.tsx`, `ProfilePage.tsx`; 4 locales |
+
+**RFC verdict:** none. Host routes and packs only.
+
+**Erasure and export.** `actuals.by` and `suggestedMembers.userId` join the `production:plan` PII list and both
+subject functions. No new collection.
+
+### Alternatives
+
+- *Rewrite a bad route in code.* Rejected: the shown reason would then be false.
+- *A separate actuals store.* Rejected: it would need its own erasure, export and cascade for one list.
+- *A paid vendor marketplace API.* Rejected as a first step: no account exists. D5 leaves room for one.
+
+### Phases (each one PR)
+
+| Phase | Files | Accept when | Tests and sabotage |
+|---|---|---|---|
+| P1 routes and growth (D1, D2) | `productionContext.ts`, `productionService.ts`, `surface.ts`, the node pack, `PlanMatches.tsx` | an uncovered skill can only be saved with outside help or a person's reason; a stretch chip names a real interest | `production-context.test.ts`, `production-plan-reject-invalid.test.ts`, `planMatches.test.tsx`. Sabotage: skip the check in `savePlan`; take `stretch` from the model unchecked |
+| P2 actuals (D3) | `productionService.ts`, `routes.ts`, `PlanEstimate.tsx` | variance shows; approved content and its hash do not move; a caller without pricing sees no cost | `production-route.test.ts`, `production-plan-approval-attests-content.test.ts`, `planEstimate.test.tsx`. Sabotage: return cost without the pricing check |
+| P3 profile freshness and past work (D4, D6) | `profilesService.ts`, `profiles/routes.ts`, `ProfilePage.tsx`, `ProductionPage.tsx`, `production/routes.ts` | confirm clears the prompt; the production page shows a count and no names; files show on the vendor; another org's token is refused | `profiles-route.test.ts`, `production-route.test.ts`, `vendorContactPastWork.test.tsx`. Sabotage: any edit counts as a confirm; skip the token check |
+| P4 outside search (D5) | `agentTools.ts`, `routes.ts`, `ProductionPage.tsx`, the agent pack | no key gives "not set up"; nothing is added without a person | `production-agent-tools.test.ts`. Sabotage: use `answer-only` suitability |
+
+**Overlaps.** P1 and P2 both edit `productionService.ts`: run in order. The brief that goes to a contractor is
+the ADR 0353 addition (brief terms and send). Vendor task cards are ADR 0958 P4.
+
+### Open questions, with the default taken
+
+- Stale after how long? **180 days.**
+- May hours be recorded without cost? **Yes.**
+- Convert currencies? **No.** Show both amounts.

@@ -80,6 +80,7 @@ const HOST_CLASSIFICATION: ReadonlyArray<readonly [string, boolean]> = [
   ['openwop:campaign-intel.forecast', false],
   ['openwop:campaign-intel.pacing', false],
   ['openwop:campaign-intel.plan-budget', false],
+  ['openwop:campaign-intel.compare-splits', false],
   ['openwop:campaign-orchestration.get-campaign', false], // ADR 0941 P5: a campaign projection, not a schema
   ['openwop:campaign-orchestration.get-autonomy', false],
   ['openwop:campaign-orchestration.run', false],
@@ -89,10 +90,16 @@ const HOST_CLASSIFICATION: ReadonlyArray<readonly [string, boolean]> = [
   ['openwop:cdp.identity.resolve', false],
   ['openwop:channels.list', false],
   ['openwop:ask-user', false], // ADR 1001 D7: returns {ok, asked}; the questions end the turn as its text
+  ['openwop:cms.add-to-release', false],
+  ['openwop:cms.create-release', false],
   ['openwop:cms.get-draft-page', true],
   ['openwop:cms.get-page', false],
+  ['openwop:cms.get-release', false], // where a release stands; nothing is sent back from it but its id
   ['openwop:cms.list-pages', false],
+  ['openwop:cms.list-section-fields', true],
+  ['openwop:cms.propose-page-changes', false],
   ['openwop:cms.submit-page', false],
+  ['openwop:cms.submit-release', false],
   ['openwop:cms.translate-section', true], // ADR 0999 D3.1 — category (c); was false
   ['openwop:cms.update-section-draft', false],
   ['openwop:comments.list', false],
@@ -135,6 +142,7 @@ const HOST_CLASSIFICATION: ReadonlyArray<readonly [string, boolean]> = [
   ['openwop:email.get-campaign', false],
   ['openwop:email.save-draft', false],
   ['openwop:email.submit-for-review', false], // review mutation; returns no schema
+  ['openwop:email.schedule', false], // schedule mutation; returns the schedule row, no schema
   ['openwop:entities.describe-type', true],
   ['openwop:entities.query', false],
   ['openwop:feature.agent-author.nodes.draft', false],
@@ -353,6 +361,12 @@ const HOST_ADJUDICATED: Record<string, { schemaCarrying: boolean; why: string }>
       '(b)+(c) "the read-before-write for editing", and `surface.updateSectionDraft` returns '
       + '{updated:false, reason:"section_not_found"} — a typed refusal, no write — for any sectionId not '
       + 'in the `sections[]` it returns. A page over five sections elides its middle.',
+  },
+  'openwop:cms.list-section-fields': {
+    schemaCarrying: true,
+    why:
+      '(a) The closed list of a section type\'s fields, kinds, limits and allowed values. '
+      + '`cms.propose-page-changes` refuses any path or value outside it.',
   },
   'openwop:interactive-artifacts.get': {
     schemaCarrying: true,

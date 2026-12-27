@@ -34,10 +34,10 @@ const briefKey = (b: CampaignBrief): string => `${b.tenantId}::${b.id}`;
 const briefVersionKey = (v: BriefVersion): string => v.versionId;
 const briefs = new DurableCollection<CampaignBrief>('campaign-brief:brief', (b) => `${b.tenantId}::${b.id}`);
 declareCollection('campaign-brief:briefversion', { // ADR 1169 P2
-  owner: 'campaign-brief', description: 'An immutable revision snapshot of a campaign brief with the acting user and time', tenantKey: 'id-prefix', pii: ['actor'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest 50 revisions per brief are kept; older ones and every revision of a deleted brief are deleted' }, references: [{ field: 'briefId', target: 'campaign-brief:brief', onDelete: 'cascade' }],
+  owner: 'campaign-brief', description: 'An immutable revision snapshot of a campaign brief with the acting user and time', tenantKey: 'id-prefix', pii: ['actor'], erasure: 'eraser', eraser: 'eraseCampaignBriefSubject', retention: { kind: 'permanent', reason: 'the newest 50 revisions per brief are kept; older ones and every revision of a deleted brief are deleted' }, references: [{ field: 'briefId', target: 'campaign-brief:brief', onDelete: 'cascade' }],
 });
 declareCollection('campaign-brief:brief', { // ADR 1169 P2
-  owner: 'campaign-brief', description: 'A campaign brief of an org: name, objective, brand, persona ids, knowledge collection, competitors, product, channels, messaging, budget, UTM schema, status, kernel and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the brief, which also deletes its revisions, evidence, angles and targeting packs' },
+  owner: 'campaign-brief', description: 'A campaign brief of an org: name, objective, brand, persona ids, knowledge collection, competitors, product, channels, messaging, budget, UTM schema, status, kernel and the creating user', tenantKey: 'id-prefix', rowKey: { kind: 'tenant-id', separator: '::' }, pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseCampaignBriefSubject', retention: { kind: 'permanent', reason: 'kept until a user deletes the brief, which also deletes its revisions, evidence, angles and targeting packs' },
 });
 const briefVersions = new DurableCollection<BriefVersion>('campaign-brief:briefversion', (v) => v.versionId);
 
@@ -292,14 +292,26 @@ export function cleanKernel(raw: unknown): MessagingKernel {
     sourceDocIds: list(k.sourceDocIds, NAME_MAX).slice(0, 50),
     generatedAt: typeof k.generatedAt === 'string' && k.generatedAt ? k.generatedAt : new Date().toISOString(),
   };
+  // CMP-06 (ADR 1274) — objections, each a pair with both halves; an empty pair is dropped.
+  if (Array.isArray(k.objections)) {
+    const pairs = k.objections
+      .filter((o): o is Record<string, unknown> => !!o && typeof o === 'object' && !Array.isArray(o))
+      .map((o) => ({ objection: text(o.objection, KERNEL_OBJECTION_MAX), response: text(o.response, KERNEL_TEXT_MAX) }))
+      .filter((o) => o.objection && o.response)
+      .slice(0, KERNEL_OBJECTIONS_MAX);
+    if (pairs.length > 0) kernel.objections = pairs;
+  }
+  if (typeof k.editedBy === 'string' && k.editedBy.trim()) kernel.editedBy = k.editedBy.trim().slice(0, NAME_MAX);
   const missing = (['headline', 'supportingStatement', 'primaryCta', 'tone'] as const).filter((f) => !kernel[f]);
   if (missing.length > 0 || kernel.proofPoints.length === 0) {
     const all = [...missing, ...(kernel.proofPoints.length === 0 ? ['proofPoints' as const] : [])];
-    throw new OpenwopError('validation_error', `A messaging kernel needs a headline, a supporting statement, a primary call to action, a tone and at least one proof point. Missing: ${all.map((f) => KERNEL_FIELD_LABEL[f]).join(', ')}.`, 422, { reason: 'kernel_invalid', missing: all });
+    throw new OpenwopError('validation_error', `A core message needs a headline, a supporting statement, a primary call to action, a tone and at least one proof point. Missing: ${all.map((f) => KERNEL_FIELD_LABEL[f]).join(', ')}.`, 422, { reason: 'kernel_invalid', missing: all });
   }
   return kernel;
 }
 const KERNEL_TEXT_MAX = 2000;
+const KERNEL_OBJECTION_MAX = 300;
+export const KERNEL_OBJECTIONS_MAX = 6;
 const KERNEL_FIELD_LABEL = { headline: 'headline', supportingStatement: 'supporting statement', primaryCta: 'primary call to action', tone: 'tone', proofPoints: 'proof points' } as const;
 
 /** ADR 1020 D8 — record that a generated kernel is waiting for approval in `runId`
@@ -653,7 +665,7 @@ export async function setKernel(
     const existing = await getBrief(tenantId, briefId);
     if (!existing) return null;
     if (opts.expectedVersion !== undefined && (existing.version ?? 1) !== opts.expectedVersion) {
-      throw new OpenwopError('conflict', 'The brief changed after this messaging kernel was generated (it was edited, or another kernel was approved), so this kernel no longer matches it. Generate the kernel again.', 409, { reason: 'brief_changed', briefId, expectedVersion: opts.expectedVersion, version: existing.version ?? 1 });
+      throw new OpenwopError('conflict', 'The brief changed after this core message was generated (it was edited, or another core message was approved), so this one no longer matches it. Generate the core message again.', 409, { reason: 'brief_changed', briefId, expectedVersion: opts.expectedVersion, version: existing.version ?? 1 });
     }
     // ADR 1020 (grade-code M3) — and on the kernel it would REPLACE: two kernels
     // generated from the same revision cannot both be approved; the second one
@@ -661,7 +673,7 @@ export async function setKernel(
     // kernel's `generatedAt` (null = none), not the content revision, so the
     // brief's version history keeps meaning "a content edit".
     if (opts.expectedPriorKernelAt !== undefined && (existing.kernel?.generatedAt ?? null) !== opts.expectedPriorKernelAt) {
-      throw new OpenwopError('conflict', 'The brief changed after this messaging kernel was generated (it was edited, or another kernel was approved), so this kernel no longer matches it. Generate the kernel again.', 409, { reason: 'brief_changed', briefId });
+      throw new OpenwopError('conflict', 'The brief changed after this core message was generated (it was edited, or another core message was approved), so this one no longer matches it. Generate the core message again.', 409, { reason: 'brief_changed', briefId });
     }
     const validates = validateBrief(existing).valid;
     const next: CampaignBrief = { ...existing, kernel: cleanKernel(kernel), kernelStale: false, ...(validates ? { status: 'validated' as const } : {}), updatedAt: new Date().toISOString() };

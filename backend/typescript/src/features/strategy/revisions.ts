@@ -45,7 +45,7 @@ const revisions = new DurableCollection<StrategyRevision>(
   (r) => r.tenantId,
 );
 declareCollection('strategy:revision', { // ADR 1169 P2
-  owner: 'strategy', description: 'A full snapshot of a strategy after a content change, with its content hash and the acting principal', tenantKey: 'indexed', pii: ['actor', 'snapshot'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest 50 per strategy are kept; deleted when the strategy is hard-deleted' }, references: [{ field: 'strategyId', target: 'strategy:record', onDelete: 'cascade' }],
+  owner: 'strategy', description: 'A full snapshot of a strategy after a content change, with its content hash and the acting principal', tenantKey: 'indexed', pii: ['actor', 'snapshot'], erasure: 'eraser', eraser: 'eraseSubjectStrategy', retention: { kind: 'permanent', reason: 'the newest 50 per strategy are kept; deleted when the strategy is hard-deleted' }, references: [{ field: 'strategyId', target: 'strategy:record', onDelete: 'cascade' }],
 });
 
 export const STRATEGY_REVISION_CAP = 50;

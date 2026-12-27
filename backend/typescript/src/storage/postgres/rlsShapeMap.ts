@@ -103,6 +103,7 @@ export const RLS_SHAPE_MAP: Readonly<Record<string, RlsTableEntry>> = Object.fre
   messaging_turns: { shape: 'tenant-private', tenantKey: 'not-null', group: 3, backends: BOTH, reason: 'Messaging, per tenant.' },
   messaging_pairings: { shape: 'tenant-private', tenantKey: 'not-null', group: 3, backends: BOTH, reason: 'Messaging, per tenant.' },
   messaging_allowlist: { shape: 'tenant-private', tenantKey: 'not-null', group: 3, backends: BOTH, reason: 'Messaging, per tenant.' },
+  media_bytes: { shape: 'tenant-private', tenantKey: 'not-null', group: 3, backends: BOTH, reason: 'Media bytes for installs with no object store (ADR 1219 D3); every read and write names the tenant.' },
 
   // ── group 4 ──
   host_ext_kv: { shape: 'tenant-or-shared-read', tenantKey: 'nullable', group: 4, backends: BOTH, reason: 'The feature store; shared-read per named namespace only; waits for ADR 1180 P8 (list by ns =, leakproof).' },

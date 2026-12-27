@@ -26,7 +26,7 @@ const SHARE_MS = 30_000;
 let shared: { at: number; names: Promise<Names | null> } | null = null;
 
 /** The caller's own workflow names, read once per short window; null when the read failed. */
-export function loadWorkflowNames(read: () => Promise<ReadonlyArray<{ workflowId: string; name?: string }>> = () => listWorkflowSummaries({ includeArchived: true })): Promise<Names | null> {
+export function loadWorkflowNames(read: () => Promise<ReadonlyArray<{ workflowId: string; name?: string }>> = () => listWorkflowSummaries({ includeArchived: true, includeManaged: true })): Promise<Names | null> {
   if (shared && Date.now() - shared.at < SHARE_MS) return shared.names;
   const names = read().then(
     (rows) => new Map(rows.filter((w) => typeof w.name === 'string' && w.name.trim() !== '').map((w) => [w.workflowId, w.name as string])) as Names,

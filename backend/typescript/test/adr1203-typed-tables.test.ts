@@ -29,10 +29,11 @@ vi.mock('pg', () => ({ default: pgMemAdapters, ...pgMemAdapters }));
 import { openSqliteStorage } from '../src/storage/sqlite/index.js';
 import { openPostgresStorage } from '../src/storage/postgres/index.js';
 import type { Storage } from '../src/storage/storage.js';
-import { compileTableDef, type TableSpec } from '../src/storage/typedTable.js';
+import { compileTableDef, registerTypedTableFold, tableForeignKeys, type TableSpec } from '../src/storage/typedTable.js';
 import { defineTable, registeredTypedTables } from '../src/host/typedTables.js';
+import { buildDataCatalog, __undeclareTableForTests } from '../src/host/dataCatalog.js';
 import { __resetHostExtPersistence } from '../src/host/hostExtPersistence.js';
-import { TEST_NOTE_DDL, TEST_TABLE, TEST_TABLE_DDL, TEST_TABLE_SPEC, typedTableContract } from './helpers/adr1203TypedTableFixture.js';
+import { TEST_CHILD_SPEC, TEST_NOTE_DDL, TEST_REF_DDL, TEST_TABLE, TEST_TABLE_DDL, TEST_TABLE_SPEC, forPgMem, typedTableContract } from './helpers/adr1203TypedTableFixture.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'adr1203-'));
 const storages: Record<'sqlite' | 'pg-mem', Storage | null> = { sqlite: null, 'pg-mem': null };
@@ -42,10 +43,10 @@ beforeAll(async () => {
   // adapters cache their `tenant_id` table list on first use.
   const file = join(dir, 'typed.db');
   const raw = new Database(file);
-  for (const sql of [...TEST_TABLE_DDL.sqlite, ...TEST_NOTE_DDL.sqlite]) raw.exec(sql);
+  for (const sql of [...TEST_TABLE_DDL.sqlite, ...TEST_NOTE_DDL.sqlite, ...TEST_REF_DDL.sqlite]) raw.exec(sql);
   raw.close();
   storages.sqlite = openSqliteStorage(file);
-  for (const sql of [...TEST_TABLE_DDL.postgres, ...TEST_NOTE_DDL.postgres]) pgMemDb.public.none(sql);
+  for (const sql of [...TEST_TABLE_DDL.postgres, ...TEST_NOTE_DDL.postgres, ...TEST_REF_DDL.postgres]) pgMemDb.public.none(forPgMem(sql));
   storages['pg-mem'] = await openPostgresStorage('postgres://test/test');
 });
 
@@ -115,6 +116,75 @@ describe('defineTable declaration rules (ADR 1203 D2–D5)', () => {
     refused({ orgColumn: 'ts' }, /orgColumn/);
     refused({ orgColumn: 'tenantId' }, /orgColumn/);
     expect(compileTableDef({ ...base, timeColumn: 'ts', indexes: { ix: ['ts', 'id'] } }).timeColumn).toBe('ts');
+  });
+
+  it('references: a declared text column; unlink only on a nullable one; a key leads an index; keys only for non-keep table targets (ADR 1222 D6)', () => {
+    const cols = { ts: { type: 'timestamp' as const, ordered: true }, ownerId: { type: 'text' as const }, maybeId: { type: 'text' as const, nullable: true } };
+    const ix = { indexes: { by_owner: ['ownerId', 'id'], by_maybe: ['maybeId', 'id'] } };
+    refused({ columns: cols, references: { nope: { target: 'table:x', onDelete: 'cascade' } } }, /names no declared column/);
+    refused({ columns: cols, references: { tenantId: { target: 'table:x', onDelete: 'cascade' } } }, /names no declared column/);
+    refused({ columns: cols, ...ix, references: { ts: { target: 'table:x', onDelete: 'cascade' } } }, /must be a text column/);
+    refused({ columns: cols, ...ix, references: { ownerId: { target: 'table:x', onDelete: 'unlink' } } }, /must be nullable/);
+    refused({ columns: cols, ...ix, references: { ownerId: { target: 'table:x', onDelete: 'drop' as never } } }, /onDelete/);
+    refused({ columns: cols, ...ix, references: { ownerId: { target: 'table:Bad-Name', onDelete: 'cascade' } } }, /not a table name/);
+    refused({ columns: cols, ...ix, references: { ownerId: { target: '', onDelete: 'cascade' } } }, /needs a target/);
+    refused({ columns: cols, references: { ownerId: { target: 'table:x', onDelete: 'cascade' } } }, /must lead an index/);
+    // keep, and a non-table target, need no key and so no index.
+    expect(() => compileTableDef({ ...base, columns: cols, references: { ownerId: { target: 'table:x', onDelete: 'keep' }, maybeId: { target: 'crm:contact', onDelete: 'unlink' } } })).not.toThrow();
+    // The rule itself: cascade -> CASCADE, unlink -> NO ACTION; keep and catalog targets -> none.
+    expect(tableForeignKeys(compileTableDef(TEST_CHILD_SPEC)).map((k) => [k.name, k.columns.join(','), k.refTable, k.onDelete])).toEqual([
+      ['typed_test_child_parent_id_fk', 'tenant_id,parent_id', 'typed_test_parent', 'CASCADE'],
+      ['typed_test_child_link_id_fk', 'tenant_id,link_id', 'typed_test_parent', 'NO ACTION'],
+    ]);
+  });
+
+  it('a cascade reference to a keep-destination parent is refused, whichever is defined first (ADR 1203 D5; review of #7443)', () => {
+    const parent = (name: string, foldConflict: 'refuse' | 'keep-destination') => compileTableDef({ ...base, name, foldConflict });
+    const child = (name: string, target: string, onDelete: 'cascade' | 'unlink' = 'cascade') => compileTableDef({
+      ...base, name, columns: { ts: { type: 'timestamp', ordered: true }, parentId: { type: 'text', nullable: true } },
+      indexes: { by_parent: ['parentId', 'id'] }, references: { parentId: { target: `table:${target}`, onDelete } },
+    });
+    // Parent first: the cascading child is refused.
+    registerTypedTableFold(parent('kd_parent_a', 'keep-destination'));
+    expect(() => registerTypedTableFold(child('kd_child_a', 'kd_parent_a'))).toThrow(/cascades from 'kd_parent_a'.*keep-destination/);
+    // Child first: the keep-destination parent is refused.
+    registerTypedTableFold(child('kd_child_b', 'kd_parent_b'));
+    expect(() => registerTypedTableFold(parent('kd_parent_b', 'keep-destination'))).toThrow(/'kd_child_b'.'parentId' cascades from it/);
+    // A refuse parent, or an unlink child (NO ACTION, which the fold reports), is fine.
+    registerTypedTableFold(parent('kd_parent_c', 'refuse'));
+    expect(() => registerTypedTableFold(child('kd_child_c', 'kd_parent_c'))).not.toThrow();
+    registerTypedTableFold(parent('kd_parent_d', 'keep-destination'));
+    expect(() => registerTypedTableFold(child('kd_child_d', 'kd_parent_d', 'unlink'))).not.toThrow();
+    // A keep-destination table cascading to itself is the same fold hazard inside one table.
+    const selfRef = (name: string, foldConflict: 'refuse' | 'keep-destination') => compileTableDef({
+      ...base, name, foldConflict, columns: { ts: { type: 'timestamp', ordered: true }, parentId: { type: 'text', nullable: true } },
+      indexes: { by_parent: ['parentId', 'id'] }, references: { parentId: { target: `table:${name}`, onDelete: 'cascade' } },
+    });
+    expect(() => registerTypedTableFold(selfRef('kd_self_a', 'keep-destination'))).toThrow(/cascades from the table itself/);
+    expect(() => registerTypedTableFold(selfRef('kd_self_b', 'refuse'))).not.toThrow();
+    // defineTable registers a table only after the check passes: a refused one is not listed.
+    expect(() => defineTable({ ...base, pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'test-only table' }, name: 'kd_child_e', columns: { ts: { type: 'timestamp', ordered: true }, parentId: { type: 'text', nullable: true } },
+      indexes: { by_parent: ['parentId', 'id'] }, references: { parentId: { target: 'table:kd_parent_a', onDelete: 'cascade' } } } as never)).toThrow(/keep-destination/);
+    expect(registeredTypedTables().some((d) => d.name === 'kd_child_e')).toBe(false);
+  });
+
+  it('grade-data T-6: a typed table declares its catalog facts, listed under tables and never in entries', () => {
+    const spec = { ...TEST_TABLE_SPEC, name: 't6_catalog', pii: ['kind'], erasure: 'tenant-only' as const };
+    try {
+      defineTable(spec);
+      const cat = buildDataCatalog();
+      const t = cat.tables?.find((e) => e.namespace === 'table:t6_catalog');
+      expect(t).toMatchObject({ declared: true, owner: 'test', store: 'table', indexed: false });
+      expect(t?.declaration).toMatchObject({ tenantKey: 'field', pii: ['kind'], erasure: 'tenant-only', retention: { kind: 'permanent' } });
+      expect(cat.entries.some((e) => e.namespace === 'table:t6_catalog')).toBe(false);
+      // Different facts under the same table name are refused.
+      expect(() => defineTable({ ...spec, pii: [] })).toThrow(/different facts/);
+      // A PII field must be a declared column.
+      expect(() => defineTable({ ...spec, name: 't6_bad_pii', pii: ['nope'] })).toThrow(/not a declared column/);
+      expect(registeredTypedTables().some((d) => d.name === 't6_bad_pii')).toBe(false);
+    } finally {
+      __undeclareTableForTests('t6_catalog');
+    }
   });
 
   it('registers each table once; a different declaration under the same name is refused', () => {

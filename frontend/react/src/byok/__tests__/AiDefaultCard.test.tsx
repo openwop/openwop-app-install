@@ -69,6 +69,28 @@ describe('AiDefaultCard (ADR 0110)', () => {
     expect(saveButton().disabled).toBe(true);
   });
 
+  it('a saved model that left the catalog is shown as not in our list; picking a current one fills the field and saves nothing by itself', async () => {
+    vi.mocked(getAiDefault).mockResolvedValue({ provider: 'google', model: 'gemini-3.5-flash', credentialRef: 'g:prod' });
+    render(<AiDefaultCard refs={['g:prod']} />);
+    expect(await screen.findByText('Gemini 3.5 Flash is no longer in our list')).toBeTruthy();
+    const field = screen.getByLabelText<HTMLInputElement>('Model');
+    expect(field.value, 'the saved choice is kept').toBe('gemini-3.5-flash');
+    fireEvent.change(screen.getByLabelText('Choose a model from our list'), { target: { value: 'gemini-3.6-flash' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Fill in this model' }));
+    expect(field.value).toBe('gemini-3.6-flash');
+    expect(screen.queryByText('Gemini 3.5 Flash is no longer in our list')).toBeNull();
+    expect(setAiDefault).not.toHaveBeenCalled();
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(setAiDefault).toHaveBeenCalledWith(expect.objectContaining({ model: 'gemini-3.6-flash', credentialRef: 'g:prod' })));
+  });
+
+  it('an id the user typed is not marked', async () => {
+    vi.mocked(getAiDefault).mockResolvedValue({ provider: 'google', model: 'my-tuned-model', credentialRef: 'g:prod' });
+    render(<AiDefaultCard refs={['g:prod']} />);
+    await waitFor(() => expect(screen.getByLabelText<HTMLInputElement>('Model').value).toBe('my-tuned-model'));
+    expect(screen.queryByText(/no longer in our list/)).toBeNull();
+  });
+
   describe('ADR 0821 D5 — "use this key for background AI"', () => {
     const SWITCH = /Use this key for background AI/;
 

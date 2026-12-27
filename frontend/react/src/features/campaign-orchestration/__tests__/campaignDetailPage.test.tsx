@@ -23,6 +23,17 @@
  * dropped brief/org id reds it (a `/^\/\?agent=/` prefix passed any agent).
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+// ADR 1154 D9 (correction 2026-12-22): the campaign page is always guided, so it
+// reads where the campaign stands (and the brief's personas) on every open.
+vi.mock('../progressClient.js', async (orig) => ({
+  ...(await orig<Record<string, unknown>>()),
+  getCampaignProgress: async (campaignId: string) => ({
+    campaignId, status: 'draft', current: 'plan', next: 'set-goal',
+    steps: ['brief', 'plan', 'create', 'review', 'launch', 'measure'].map((step) => ({ step, state: 'not-started' })),
+    detail: { preflight: { status: 'unknown' }, plans: { status: 'unavailable' }, reviewWindows: { status: 'ok', value: { count: 0 } }, runs: { status: 'ok', value: { count: 0 } } },
+  }),
+  listCampaignLabelOptions: async () => ({ personas: [], stages: [], tones: [] }),
+}));
 vi.mock('../CampaignLedgerSection.js', () => ({ CampaignLedgerSection: () => null })); // own tests: campaignLedgerSection.test.tsx
 vi.mock('../autonomy/AutonomyPolicyPanel.js', () => ({ default: () => null })); // own tests: autonomyPolicyPanel.test.tsx
 vi.mock('../autonomy/VetoWindowsSection.js', () => ({ default: () => null })); // own tests: vetoWindowsSection.test.tsx
@@ -43,6 +54,12 @@ const h = vi.hoisted(() => ({
 vi.mock('../campaignStudioClient.js', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
   getCampaignOwner: vi.fn(async () => ({ owner: null, canAssign: false })),
+  // ADR 1154 D9 (correction 2026-12-22): the always-guided overview reads the campaign workspace ("Decided so far").
+  getCampaignWorkspace: vi.fn(async (id: string) => ({
+    // A neutral row: no budget, goal or channels, so nothing here repeats a fact the case asserts.
+    campaign: { id, tenantId: 't1', orgId: 'org-a', briefId: 'b1', name: 'Workspace row', status: 'draft', channels: [], personaIds: [], createdBy: 'u1', createdAt: '2026-10-01T08:00:00.000Z', updatedAt: '2026-10-01T08:00:00.000Z' },
+    brief: null, productionPlan: null,
+  })),
   getCampaign: h.getCampaign,
   getCampaignLinks: h.getCampaignLinks,
   updateCampaign: h.updateCampaign,
@@ -75,11 +92,18 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   return { promise, resolve };
 }
 
-function open(): void {
+/** ADR 1154 D9 (correction 2026-12-22): the page is always guided, so a section
+ *  is on its step: the facts, attention and linked work on the overview, the
+ *  products on Plan. `step` opens that step; "Next campaign" opens the same one. */
+function open(step?: 'plan'): void {
+  const at = (id: string): string => `/campaign-studio/campaigns/${id}${step ? `/${step}` : ''}`;
   render(
-    <MemoryRouter initialEntries={['/campaign-studio/campaigns/cmp_a']}>
-      <Link to="/campaign-studio/campaigns/cmp_b">Next campaign</Link>
-      <Routes><Route path="/campaign-studio/campaigns/:campaignId" element={<CampaignDetailPage />} /></Routes>
+    <MemoryRouter initialEntries={[at('cmp_a')]}>
+      <Link to={at('cmp_b')}>Next campaign</Link>
+      <Routes>
+        <Route path="/campaign-studio/campaigns/:campaignId" element={<CampaignDetailPage />} />
+        <Route path="/campaign-studio/campaigns/:campaignId/:step" element={<CampaignDetailPage />} />
+      </Routes>
     </MemoryRouter>,
   );
 }
@@ -131,14 +155,25 @@ describe('ADR 0941 P3 — campaign detail', () => {
       : id === 'parent-a' ? { ...CAMPAIGN, id, name: 'Previous parent' }
       : { ...CAMPAIGN, id: 'cmp_b', name: 'Autumn launch' }));
     h.getCampaignLinks.mockImplementation((id: string) => id === 'cmp_a' ? oldLinks.promise : Promise.resolve(LINKS));
+    // The parent is an overview fact.
     open();
     expect(await screen.findByText(/Previous parent/)).toBeTruthy();
     fireEvent.click(screen.getByRole('link', { name: 'Next campaign' }));
     expect(await screen.findByRole('heading', { name: 'Autumn launch' })).toBeTruthy();
+    expect(screen.queryByText(/Previous parent/)).toBeNull();
+    cleanup();
+    // The linked products are on Plan: the previous campaign's late response
+    // must not paint the next campaign's products.
+    // A step page is titled by its step; the breadcrumb link names the campaign.
+    open('plan');
+    expect(await screen.findByRole('link', { name: 'Spring push' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('link', { name: 'Next campaign' }));
+    expect(await screen.findByRole('link', { name: 'Autumn launch' })).toBeTruthy();
+    expect(await screen.findByText(/No catalog products are linked yet/)).toBeTruthy();
     await act(async () => { oldLinks.resolve({ ...LINKS, products: { status: 'ok', items: [{ productId: 'old-product', role: 'primary', state: 'linked', name: 'Previous product' }] } }); await oldLinks.promise; });
     expect(screen.queryByText(/Previous parent/)).toBeNull();
     expect(screen.queryByText('Previous product')).toBeNull();
-    expect(screen.getByRole('heading', { name: 'Autumn launch' })).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Autumn launch' })).toBeTruthy();
   });
 
   it('a missing campaign says not found', async () => {
@@ -153,26 +188,34 @@ describe('ADR 0941 P3 — campaign detail', () => {
 
   it('commerce off says so instead of offering a picker', async () => {
     h.getCampaignLinks.mockResolvedValue({ ...LINKS, products: { status: 'unavailable', reason: 'feature_off' } });
-    open();
+    open('plan');
     expect(await screen.findByText(/Commerce is off/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Choose products' })).toBeNull();
   });
 
   it('a failed links read is a failure, never "no products" or "0 linked"', async () => {
     h.getCampaignLinks.mockRejectedValue(new Error('boom'));
-    open();
-    expect(await screen.findByRole('heading', { name: 'Spring push' })).toBeTruthy();
+    // Plan holds the products; the overview holds the linked work. Both read the
+    // same links call, and both must say it failed.
+    open('plan');
+    expect(await screen.findByRole('link', { name: 'Spring push' })).toBeTruthy();
     await waitFor(() => expect(h.getCampaignLinks).toHaveBeenCalledTimes(1));
     await act(async () => {}); // the rejected read has been handled
     // Absence first, after the read settled: an empty-sections mapping reds here on a value.
     expect(screen.queryByText(/No catalog products are linked yet/)).toBeNull();
     expect(screen.queryByText(/0 linked/)).toBeNull();
     expect(screen.getByText(/Couldn't load the linked products/)).toBeTruthy();
+    cleanup();
+    open();
+    expect(await screen.findByRole('heading', { name: 'Spring push' })).toBeTruthy();
+    await waitFor(() => expect(h.getCampaignLinks).toHaveBeenCalledTimes(2));
+    await act(async () => {});
+    expect(screen.queryByText(/0 linked/)).toBeNull();
     expect(screen.getByText(/Couldn't load this campaign's linked work/)).toBeTruthy();
   });
 
   it('the picker reads the campaign org\'s catalog, refuses two primaries, and saves the refs', async () => {
-    open();
+    open('plan');
     fireEvent.click(await screen.findByRole('button', { name: 'Choose products' }));
     const dialog = await screen.findByRole('dialog');
     await waitFor(() => expect(h.listProductsPage).toHaveBeenCalledWith('org-a', { limit: 20 }));

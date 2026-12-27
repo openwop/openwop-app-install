@@ -71,7 +71,7 @@ export function registerAgentAuthorAgentTools(): void {
   // personas, whose names/descriptions are user-authored (and pack-authored for
   // installed agent packs). The ids alone would be trusted; the personas are not.
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     // ADR 0604 (TOCC-2) — closed world: an elided enum/id list here makes the
     // model author against a catalog that is not this host's.
@@ -98,7 +98,7 @@ export function registerAgentAuthorAgentTools(): void {
   // validation READS the roster/registry ⇒ same fail-empty guard. ────────────
   registerFeatureAgentTool({
     // TRUSTED: returns the CLOSED WORLD (legal ids + autonomy enums) — host-authored.
-    contentTrust: 'trusted',
+    contentTrust: 'trusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: AGENT_AUTHOR_DRAFT_TOOL_ID,
@@ -121,7 +121,7 @@ export function registerAgentAuthorAgentTools(): void {
   // Architect trio precedent: draft → validate → persist reads as a pipeline).
   registerFeatureAgentTool({
     // TRUSTED: verdicts over the model's OWN draft; echoes no stored text.
-    contentTrust: 'trusted',
+    contentTrust: 'trusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: AGENT_AUTHOR_VALIDATE_TOOL_ID,
@@ -143,7 +143,7 @@ export function registerAgentAuthorAgentTools(): void {
   // roster write) — used when the user wants to finish in the wizard. ────────
   registerFeatureAgentTool({
     // TRUSTED: host-minted id + ack.
-    contentTrust: 'trusted',
+    contentTrust: 'trusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: AGENT_AUTHOR_PERSIST_TOOL_ID,

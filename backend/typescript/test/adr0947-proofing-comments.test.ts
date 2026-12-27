@@ -5,7 +5,8 @@
  *     org's asset is the uniform 404;
  *   - a root comment may carry a version-stamped `anchor`, an `intent` and a
  *     `visibility`; the anchor is checked closed-world against the subject at its
- *     CURRENT version (out-of-range geometry, a stale version, a timecode on an
+ *     CURRENT version, except that a page pin may name an older version of the same
+ *     page (ADR-1317 D6) (out-of-range geometry, a stale version, a timecode on an
  *     image, an unknown page section, an unknown key, an anchor on a type that
  *     takes none, an anchor on a reply) → 400 and nothing stored;
  *   - `host:comments:write` (a delegable host scope, not RFC 0049 wire): a custom
@@ -28,19 +29,23 @@
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
-import { createPage } from '../src/features/cms/cmsService.js';
+import { createPage, getPage, openLiveDraft, publishLiveDraft, transitionPage, updatePage } from '../src/features/cms/cmsService.js';
 import { createAsset, deleteAsset } from '../src/features/media/mediaService.js';
 import { createMember, resolveEffectiveAccess, createCustomRole } from '../src/host/accessControlService.js';
 import { buildCommentsSurface } from '../src/features/comments/surface.js';
 import { issueApiKey } from '../src/features/developer-keys/apiKeyService.js';
 import { createComment, __commentsForTenant, type Comment } from '../src/features/comments/commentsService.js';
 import { createCollection } from '../src/features/kb/kbService.js';
+import { DurableCollection } from '../src/host/hostExtPersistence.js';
 
 const listThreadRaw = async (tenantId: string, assetId: string) => (await __commentsForTenant(tenantId)).filter((c) => c.resourceType === 'media_asset' && c.resourceId === assetId);
+
+/** Two writes can share a millisecond, so a list of several is compared by text. */
+const byBody = (rows: Comment[]): Comment[] => [...rows].sort((a, b) => a.body.localeCompare(b.body));
 
 let BASE: string;
 let server: http.Server;
@@ -166,7 +171,7 @@ describe('ADR 0947 D2 — anchors, intent, visibility', () => {
     expect((await w.owner.get<{ comments: Comment[] }>(`${w.C}?resourceType=media_asset&resourceId=${w.image.assetId}`)).body.comments).toEqual([]);
   });
 
-  it('a page takes element pins on a section of its current version only', async () => {
+  it('a page takes element pins on its own sections only', async () => {
     const w = await workspace();
     const sectionId = w.page.sections[0]?.sectionId ?? '';
     const ok = await w.owner.post<Comment>(w.C, { resourceType: 'cms_page', resourceId: w.page.pageId, body: 'Headline.', anchor: { subjectVersion: String(w.page.version), target: { kind: 'element', sectionId, field: 'heading' } } });
@@ -175,6 +180,164 @@ describe('ADR 0947 D2 — anchors, intent, visibility', () => {
     expect(ghost.body.details?.reason).toBe('unknown_section');
     const region = await w.owner.post<ErrBody>(w.C, { resourceType: 'cms_page', resourceId: w.page.pageId, body: 'x', anchor: { subjectVersion: String(w.page.version), target: { kind: 'point', x: 0.1, y: 0.1 } } });
     expect(region.body.details?.reason).toBe('kind_not_allowed');
+  });
+
+  // ADR-1317 D6 (PAG-16) — pages only: a draft saves itself while someone types, so a pin
+  // may name an older version. Media keeps the strict rule ('a stale version' above).
+  it('a page pin survives later edits, and one made on an older version is still accepted', async () => {
+    const w = await workspace();
+    const sectionId = w.page.sections[0]?.sectionId ?? '';
+    const pin = (subjectVersion: string, body: string) => w.owner.post<Comment & ErrBody>(w.C, { resourceType: 'cms_page', resourceId: w.page.pageId, body, anchor: { subjectVersion, target: { kind: 'element', sectionId } } });
+    const v1 = String(w.page.version);
+    expect((await pin(v1, 'Before the edit.')).status).toBe(201);
+    const edited = await updatePage(w.tenantId, w.orgId, w.page.pageId, { sections: [{ sectionId, type: 'hero', data: { heading: 'Hello' } }] }, w.ownerId);
+    expect(edited?.version).toBeGreaterThan(w.page.version);
+    const late = await pin(v1, 'Typed while the page saved.');
+    expect(late.status, JSON.stringify(late.body)).toBe(201);
+    for (const bad of [String((edited?.version ?? 0) + 1), '0', '01', '1.5', '-1', 'latest']) {
+      const r = await pin(bad, 'x');
+      expect([bad, r.status, r.body.details?.reason]).toEqual([bad, 400, 'unknown_subject_version']);
+    }
+    const thread = await w.owner.get<{ comments: Comment[] }>(`${w.C}?resourceType=cms_page&resourceId=${w.page.pageId}`);
+    expect(byBody(thread.body.comments).map((c) => [c.body, c.anchor])).toEqual([
+      ['Before the edit.', { subjectVersion: v1, target: { kind: 'element', sectionId } }],
+      ['Typed while the page saved.', { subjectVersion: v1, target: { kind: 'element', sectionId } }],
+    ]);
+  });
+
+  it('publishing a draft of a live page takes its comments to the live page', async () => {
+    const w = await workspace();
+    const live = w.page.pageId;
+    const sectionId = w.page.sections[0]?.sectionId ?? '';
+    await transitionPage(w.tenantId, w.orgId, live, 'publish', w.ownerId);
+    const post = async (resourceId: string, body: string, extra: Record<string, unknown> = {}) => {
+      const r = await w.owner.post<Comment>(w.C, { resourceType: 'cms_page', resourceId, body, ...extra });
+      expect(r.status, JSON.stringify(r.body)).toBe(201);
+      return r.body;
+    };
+    const target = { kind: 'element', sectionId };
+    const old = await post(live, 'Already on the live page.', { anchor: { subjectVersion: '1', target } });
+    const { draft } = await openLiveDraft(w.tenantId, w.orgId, live, w.ownerId);
+    expect(draft.sections.map((x) => x.sectionId)).toEqual([sectionId]);
+    const root = await post(draft.pageId, 'On the draft.', { anchor: { subjectVersion: '1', target }, visibility: 'shared' });
+    const reply = await post(draft.pageId, 'Reply on the draft.', { parentId: root.commentId });
+    const onPage = async (pageId: string) => byBody((await __commentsForTenant(w.tenantId)).filter((c) => c.resourceId === pageId));
+
+    // The comments cannot be moved: the changes are live, and nobody's comment is lost.
+    const real = DurableCollection.prototype.compareAndSwap;
+    const down = vi.spyOn(DurableCollection.prototype, 'compareAndSwap').mockImplementation(async function (this: DurableCollection<unknown>, ...args: Parameters<typeof real>) {
+      if ((args[1] as { commentId?: unknown }).commentId) throw new Error('comments down');
+      return real.apply(this, args);
+    });
+    try {
+      const kept = await w.owner.post<{ pageId: string; status: string; draftKept?: boolean }>(`/host/openwop-app/cms/orgs/${w.orgId}/pages/${encodeURIComponent(draft.pageId)}/publish-draft`, {});
+      expect([kept.status, kept.body.pageId, kept.body.status, kept.body.draftKept]).toEqual([200, live, 'published', true]);
+    } finally { down.mockRestore(); }
+    expect(await getPage(w.tenantId, w.orgId, draft.pageId)).not.toBeNull();
+    expect((await onPage(draft.pageId)).map((c) => c.commentId)).toEqual([root.commentId, reply.commentId]);
+
+    // An edit that lands while the thread moves is kept.
+    let edited = false;
+    const raced = vi.spyOn(DurableCollection.prototype, 'compareAndSwap').mockImplementation(async function (this: DurableCollection<unknown>, ...args: Parameters<typeof real>) {
+      if (!edited && (args[1] as { commentId?: unknown }).commentId === root.commentId) {
+        edited = true;
+        expect((await w.owner.patch(`${w.C}/${root.commentId}`, { body: 'On the draft, reworded.' })).status).toBe(200);
+      }
+      return real.apply(this, args);
+    });
+    let published;
+    try { published = await publishLiveDraft(w.tenantId, w.orgId, draft.pageId, w.ownerId); } finally { raced.mockRestore(); }
+    expect(edited).toBe(true);
+    expect(published).not.toHaveProperty('draftKept');
+    const version = String(published?.version);
+    expect(await getPage(w.tenantId, w.orgId, draft.pageId)).toBeNull();
+    expect(await onPage(draft.pageId)).toEqual([]);
+    const thread = await w.owner.get<{ comments: Comment[] }>(`${w.C}?resourceType=cms_page&resourceId=${live}`);
+    expect(byBody(thread.body.comments).map((c) => [c.commentId, c.body, c.parentId, c.visibility, c.anchor])).toEqual([
+      [old.commentId, 'Already on the live page.', undefined, undefined, { subjectVersion: '1', target }],
+      [root.commentId, 'On the draft, reworded.', undefined, 'shared', { subjectVersion: version, target }],
+      [reply.commentId, 'Reply on the draft.', root.commentId, undefined, undefined],
+    ]);
+  });
+
+  it('a comment posted while the published draft is being deleted is kept', async () => {
+    const w = await workspace();
+    const live = w.page.pageId;
+    await transitionPage(w.tenantId, w.orgId, live, 'publish', w.ownerId);
+    const { draft } = await openLiveDraft(w.tenantId, w.orgId, live, w.ownerId);
+    const real = DurableCollection.prototype.delete;
+    let posted = false;
+    const late = vi.spyOn(DurableCollection.prototype, 'delete').mockImplementation(async function (this: DurableCollection<unknown>, ...args: Parameters<typeof real>) {
+      if (!posted && args[0].includes(draft.pageId)) {
+        posted = true; // the page is still there, and its threads were already moved
+        const r = await w.owner.post<Comment>(w.C, { resourceType: 'cms_page', resourceId: draft.pageId, body: 'Just in time.' });
+        expect(r.status, JSON.stringify(r.body)).toBe(201);
+      }
+      return real.apply(this, args);
+    });
+    try { await publishLiveDraft(w.tenantId, w.orgId, draft.pageId, w.ownerId); } finally { late.mockRestore(); }
+    expect(posted).toBe(true);
+    expect(await getPage(w.tenantId, w.orgId, draft.pageId)).toBeNull();
+    const rows = (await __commentsForTenant(w.tenantId)).map((c) => [c.resourceId, c.body]);
+    expect(rows).toEqual([[live, 'Just in time.']]);
+  });
+
+  it('a section of another page is refused exactly as one that does not exist', async () => {
+    const w = await workspace();
+    const second = await createPage({ tenantId: w.tenantId, orgId: w.orgId, title: 'Pricing', createdBy: 'seed', sections: [{ type: 'hero', data: { heading: 'Plans' } }] });
+    const foreignId = second.sections[0]?.sectionId ?? '';
+    expect(foreignId).toMatch(/^sec:/);
+    const pin = (pageId: string, sectionId: string) => w.owner.post<ErrBody>(w.C, { resourceType: 'cms_page', resourceId: pageId, body: 'x', anchor: { subjectVersion: '1', target: { kind: 'element', sectionId } } });
+    const foreign = await pin(w.page.pageId, foreignId);
+    const ghost = await pin(w.page.pageId, 'sec:ghost');
+    expect([ghost.status, ghost.body.details?.reason]).toEqual([400, 'unknown_section']);
+    expect(foreign).toEqual(ghost);
+    // CONTROL: that id is a real section, on its own page.
+    expect((await pin(second.pageId, foreignId)).status).toBe(201);
+  });
+
+  it('a thread whose section was removed is still read, answered and resolved; nothing new is pinned there', async () => {
+    const w = await workspace();
+    const sectionId = w.page.sections[0]?.sectionId ?? '';
+    const anchor = { subjectVersion: String(w.page.version), target: { kind: 'element', sectionId } };
+    const root = await w.owner.post<Comment>(w.C, { resourceType: 'cms_page', resourceId: w.page.pageId, body: 'Shorten this.', anchor });
+    expect(root.status, JSON.stringify(root.body)).toBe(201);
+    const edited = await updatePage(w.tenantId, w.orgId, w.page.pageId, { sections: [{ type: 'hero', data: { heading: 'New section' } }] }, w.ownerId);
+    expect(edited?.sections.map((x) => x.sectionId)).not.toContain(sectionId);
+    expect((await w.owner.post<Comment>(w.C, { resourceType: 'cms_page', resourceId: w.page.pageId, parentId: root.body.commentId, body: 'Section dropped.' })).status).toBe(201);
+    expect((await w.owner.patch<Comment>(`${w.C}/${root.body.commentId}`, { status: 'resolved' })).status).toBe(200);
+    const thread = await w.owner.get<{ comments: Comment[] }>(`${w.C}?resourceType=cms_page&resourceId=${w.page.pageId}`);
+    expect(byBody(thread.body.comments).map((c) => [c.body, c.status, c.anchor])).toEqual([['Section dropped.', 'open', undefined], ['Shorten this.', 'resolved', anchor]]);
+    const again = await w.owner.post<ErrBody>(w.C, { resourceType: 'cms_page', resourceId: w.page.pageId, body: 'x', anchor });
+    expect([again.status, again.body.details?.reason]).toEqual([400, 'unknown_section']);
+  });
+
+  it('someone who works only for another client can neither read nor write a page\'s pins', async () => {
+    const w = await workspace();
+    const sectionId = w.page.sections[0]?.sectionId ?? '';
+    const anchor = { subjectVersion: String(w.page.version), target: { kind: 'element', sectionId } };
+    const root = await w.owner.post<Comment>(w.C, { resourceType: 'cms_page', resourceId: w.page.pageId, body: 'Client A only.', anchor });
+    expect(root.status).toBe(201);
+    const outsider = client();
+    const login = await outsider.post<{ user: { userId: string } }>('/host/openwop-app/test/login', { email: `proof-client-b-${n}@acme.test`, tenantId: w.tenantId });
+    await createMember({ tenantId: w.tenantId, orgId: w.orgB, subject: login.body.user.userId, displayName: 'Client B editor', roles: ['editor'] });
+    const CB = `/host/openwop-app/comments/orgs/${w.orgB}/comments`;
+    const q = `?resourceType=cms_page&resourceId=${w.page.pageId}`;
+    const pin = { resourceType: 'cms_page', resourceId: w.page.pageId, body: 'x', anchor };
+    // CONTROL: this person comments freely in their own client.
+    const ownPage = await createPage({ tenantId: w.tenantId, orgId: w.orgB, title: 'B', createdBy: 'seed', sections: [{ type: 'hero', data: { heading: 'B' } }] });
+    expect((await outsider.post<Comment>(CB, { resourceType: 'cms_page', resourceId: ownPage.pageId, body: 'Ours.', anchor: { subjectVersion: '1', target: { kind: 'element', sectionId: ownPage.sections[0]?.sectionId ?? '' } } })).status).toBe(201);
+    // Through client A's door: no scope there.
+    for (const r of [await outsider.get<ErrBody>(`${w.C}${q}`), await outsider.post<ErrBody>(w.C, pin), await outsider.patch<ErrBody>(`${w.C}/${root.body.commentId}`, { status: 'resolved' })]) {
+      expect([r.status, r.body.error]).toEqual([403, 'forbidden_scope']);
+      expect(JSON.stringify(r.body)).not.toContain('Client A only.');
+    }
+    // Through their own client's door: client A's page is not there.
+    for (const r of [await outsider.get<ErrBody>(`${CB}${q}`), await outsider.post<ErrBody>(CB, pin), await outsider.patch<ErrBody>(`${CB}/${root.body.commentId}`, { status: 'resolved' })]) {
+      expect([r.status, r.body.error]).toEqual([404, 'not_found']);
+    }
+    const thread = await w.owner.get<{ comments: Comment[] }>(`${w.C}${q}`);
+    expect(thread.body.comments.map((c) => [c.body, c.status])).toEqual([['Client A only.', 'open']]);
   });
 
   it('a type that takes no anchor, and a reply, refuse one', async () => {

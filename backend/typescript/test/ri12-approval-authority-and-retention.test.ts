@@ -55,7 +55,7 @@ beforeAll(async () => {
   initHostExtPersistence(await openStorage('memory://'));
   reset = __resetHostExtPersistence;
   registerFeatureAgentTool({
-    contentTrust: 'trusted', effect: 'write',
+    contentTrust: 'trusted', contentOrigin: 'workspace', effect: 'write',
     def: { name: PROBE, description: 'RI-12 probe', inputSchema: { type: 'object' } },
     run: async (input: Record<string, unknown>) => { ran.push(input); return { content: 'done' }; },
   });

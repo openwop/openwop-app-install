@@ -23,11 +23,16 @@ export interface WorkspaceSummary {
 export interface MyWorkspaces {
   workspaces: WorkspaceSummary[];
   active: string;
-  personal: string;
+  /** Absent for someone who came through a workspace's own sign-on (ADR-1345):
+   *  they have no personal workspace. */
+  personal?: string;
   /** ADR 1158 — present when a shared workspace is active: send it as
    *  {@link WORKSPACE_SELECTION_HEADER} on a request that goes straight to the
    *  backend host, where this origin's session cookie does not travel. */
   selectionToken?: string;
+  /** ADR-1345 — true for a session that came through the workspace's own sign-on
+   *  (read it with `useWorkspaceOnlySession`). */
+  workspaceOnly?: boolean;
 }
 
 /** ADR 1158 — the header a direct-to-host request carries the active workspace on. */
@@ -42,7 +47,7 @@ export type WorkspacePhase = 'unverified' | 'pending' | 'ready' | 'failed' | 'un
 export type AcceptedWorkspace = Readonly<Omit<WorkspaceSummary, 'roles'> & { roles: readonly string[] }>;
 export type AcceptedWorkspaces = Readonly<{
   active: string;
-  personal: string;
+  personal?: string;
   workspaces: readonly AcceptedWorkspace[];
 }>;
 export interface WorkspaceTransitionSnapshot {
@@ -436,7 +441,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function invalidWorkspaceRead(): never { throw new Error('workspace_read_response_invalid'); }
 function normalizeWorkspaces(value: unknown): AcceptedWorkspaces {
   if (!isRecord(value) || typeof value.active !== 'string' || !value.active
-    || typeof value.personal !== 'string' || !value.personal || !Array.isArray(value.workspaces)) {
+    || (value.personal !== undefined && (typeof value.personal !== 'string' || !value.personal))
+    || !Array.isArray(value.workspaces)) {
     return invalidWorkspaceRead();
   }
   const active = value.active;
@@ -461,7 +467,9 @@ function normalizeWorkspaces(value: unknown): AcceptedWorkspaces {
     return accepted;
   });
   if (!ids.has(active)) return invalidWorkspaceRead();
-  return Object.freeze({ active, personal: value.personal, workspaces: Object.freeze(workspaces) });
+  return Object.freeze({
+    active, ...(value.personal === undefined ? {} : { personal: value.personal }), workspaces: Object.freeze(workspaces),
+  });
 }
 /** Fresh server data under the currently observed lifetime, not a credential. */
 export async function revalidateWorkspace(): Promise<WorkspaceReadProof> {

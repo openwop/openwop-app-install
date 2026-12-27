@@ -1,6 +1,12 @@
 # ADR 1255 — Film program: the refined, browser-first plan and its UX
 
-Status: Proposed (2026-12-19). Planning only; no code. Refines ADRs 1126, 1127, 1128, 1129
+Status: Accepted (2026-12-20). Planning only; no code. · **Addition 2026-12-22: accepted, phases open** (film formats and release checks)
+
+> **DECIDED 2026-12-20 (user):** Accepted. It sequences ADRs 1126–1130, which the user
+> accepted on 2026-12-18/19, and its one question (Q1, batch render) was answered on
+> 2026-12-19. Prior Status line, kept for the record: "Proposed (2026-12-19)."
+
+The original status paragraph, kept as written: Refines ADRs 1126, 1127, 1128, 1129
 and 1130, which the user accepted on 2026-12-18/19, as one sequenced program on ADR 1240
 (browser-first). It composes ADRs 1207–1209 (film contract, already largely built), 1246
 (Campaign Studio guided flow), 1131 (sole-admin self-approval), 1134 (run admission
@@ -484,3 +490,62 @@ called complete.
 3. Muxer library (1127 OQ3): licence review in W4.
 4. The scene library per workspace or per client org (1129 OQ2). Assumed per client org (ADR 0944).
 5. A series across personas (1130 OQ1). Assumed per persona.
+
+---
+
+## Addition: a version for each platform, and one set of release checks (CRV-08, CRV-09) — 2026-12-22
+
+Status: Accepted (2026-12-22, user direction: build all planned work). Requirements: CRV-08 (R2, owned by
+this ADR's waves W0 to W7), CRV-09 (R3, the film side).
+
+### State on `origin/main` `f3d6e28813`
+
+No wave has started: there is no `film-creative` package in `backend/typescript/src/features` and no
+`examples/workflow-chain-packs/film-creative`. **W0 to W7 stay the plan and are accepted for building as
+written.** Two things are missing: a 4:5 version, and one definition of "checked".
+
+### F1 — Versions come from the placement table
+
+A film's formats become **placements**: ids from `channelSpecs.json` (`channelSpec(id)`), not a fixed list of
+three shapes. The renderer still draws an aspect. It draws each needed aspect once.
+
+- Aspects: 16:9, 9:16 and 1:1 as planned, plus **4:5**. The render contract's aspect list gains `4:5` in W1∥,
+  before any film is stored, so nothing migrates.
+- `placementsFor(film)` returns, per placement: aspect, longest allowed length, safe areas and file limits, each
+  from its spec row and the row's dates (ADR 0946 addition, D12). The Shape step preselects from the channels of
+  the campaign brief.
+- A film longer than a placement allows is refused **before rendering**, with "Make a shorter version" (W6
+  derivatives). A film is never cut automatically.
+- Captions and headlines are laid out inside the placement's safe area by the fit diagnostics of W2.
+- Export groups files by aspect and lists the placements each one serves.
+
+### F2 — Release calls the shared video check
+
+The Release step (UX §6) calls `checkVideo` from ADR 1313 for each file with its
+placements, and shows the result beside this ADR's own checks. Captions come from the film's narration, so they
+count as reviewed when gate 1 approved the script. The transcript for the claim check is that script. A
+`needs_review` result is decided by the same approver in the same action, and the release approval stores the
+check's digest. A later publish of the same bytes to the same placements accepts it and does not ask again.
+
+A film that uses an AI voice, picture or clip is stored with `aiOrigin`, so the file carries the mark and every
+publish edge labels it. A film made only of drawn scenes and recorded voices is not labelled AI.
+
+### Matrix, RFC, privacy
+
+No change to the package, toggles, RBAC, replay or RFC verdict. No new store.
+
+### Phases
+
+| P | Where | Acceptance | Tests | Sabotage |
+|---|---|---|---|---|
+| F1a | inside W1∥ | 4:5 frames are deterministic and in the parity fixtures | W1∥'s evaluator tests | Drop 4:5 from one evaluator |
+| F1b | inside W2 and W0's Shape step | A 95 s film for a 60 s placement is refused before a render meter is charged | W0's route tests | Check length after the reservation |
+| F2 | inside W4 | Release refuses a file whose captions run past its end; publishing the same bytes does not ask twice | W4's release tests, `adr0945-p3-publish-gate.test.ts` | Bind to the asset id, not the bytes |
+
+F2 needs P1 to P3 of ADR 1313. If W4 is ready first, it ships with its own checks and F2
+follows as its own PR.
+
+### Defaults
+
+1. 4:5 on by default? **Only when the brief has a Meta channel.**
+2. Alternative refused: crop 4:5 out of 9:16 after export. It cuts captions.

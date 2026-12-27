@@ -8,6 +8,7 @@
 export const messages = {
   failureCheckUnavailable: 'Impossible de vérifier les échecs récents : aucun agent n’est donc marqué en erreur. Ce n’est PAS un feu vert — un agent a pu échouer.',
   // ADR 0138 voice mode (AgentVoicePanel)
+  voiceLoadFailed: "Impossible de charger les paramètres de voix",
   voiceTitle: "Voix",
   voiceDesc: "La voix avec laquelle cet agent parle en mode vocal. Enregistrée dans le profil de l’agent ; utilisée par la réponse vocale (synthèse vocale en streaming).",
   voiceProvider: "Fournisseur",
@@ -404,6 +405,7 @@ export const messages = {
   guardrailsHeading: 'Garde-fous',
   guardrailsSubhead: 'Limites sur ce que {{persona}} peut faire de lui-même.',
   guardrailsLede: 'Limites sur ce que {{persona}} peut faire de lui-même. L’autonomie se règle dans Modifier.',
+  guardrailsLoadFailed: 'Impossible de charger les garde-fous',
   guardrailsNoneTitle: 'Aucun garde-fou pour l’instant',
   guardrailsNoneBody: '{{persona}} n’a aucun garde-fou. Ajoutez des actions interdites, des approbations, des contacts d’escalade, des connexions requises et des métriques de réussite.',
   guardrailsAdd: 'Ajouter des garde-fous',
@@ -430,7 +432,7 @@ export const messages = {
   profileProviders: 'Fournisseurs',
   profileSectionMetrics: 'Métriques de réussite',
   profileMetrics: 'Métriques',
-  profileWithinPolicyHelp: 'Actions autorisées permises sans approbation. Tout ce qui n’est pas dans la liste revient en révision.',
+  profileWithinPolicyHelp: 'Actions permises sans approbation. Toute action absente de la liste demande une approbation. Laissez vide pour autoriser toutes les actions.',
   profileListHelp: 'Une par ligne (ou séparées par des virgules).',
 
   // Create agent page (raw form)

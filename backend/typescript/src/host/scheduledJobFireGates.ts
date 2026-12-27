@@ -32,6 +32,14 @@ export interface ScheduledJobFireGate {
    *  scheduler route before it applies a `cronExpr`/`timezone` edit. Returns a
    *  message to refuse with, or `null` to accept. The fire gate stays the backstop. */
   cadenceRefusal?: (cronExpr: string, timezone: string | undefined, now: number) => string | null;
+  /** A person paused this job through the scheduler route (the one change that
+   *  route allows on a reserved job). For a feature whose own row also says
+   *  whether it is running, so the two agree. */
+  onPaused?: (job: ScheduledJob) => Promise<void>;
+  /** ADR 0908 D2 — a job that names only the person who CAUSED it
+   *  pauses when they leave and skips while they are deactivated, like a job that acts
+   *  as them. A feature that asks about that person in its own `gate` leaves this out. */
+  pausesWithCauser?: true;
 }
 
 const gates = new Map<string, ScheduledJobFireGate>();
@@ -45,6 +53,24 @@ export function isFeatureReservedJobId(jobId: string): boolean {
   for (const g of gates.values()) {
     if (g.reservedJobIdPrefix && jobId.startsWith(g.reservedJobIdPrefix)) return true;
   }
+  return false;
+}
+
+/**
+ * Ids a service derives for jobs whose owner still manages them on the generic
+ * scheduler route (an assistant loop, an imported or a personal schedule). The route
+ * will not CREATE a job under a caller-chosen id of this shape; edits to one that
+ * exists are unchanged, which is what `reservedJobIdPrefix` above would forbid.
+ */
+const derivedIds = new Map<string, (jobId: string) => boolean>();
+
+export function registerDerivedScheduledJobIds(name: string, matches: (jobId: string) => boolean): void {
+  derivedIds.set(name, matches);
+}
+
+/** Is `jobId` of a shape only a host service or feature derives? */
+export function isDerivedScheduledJobId(jobId: string): boolean {
+  for (const matches of derivedIds.values()) if (matches(jobId)) return true;
   return false;
 }
 
@@ -66,6 +92,25 @@ export function scheduledJobCadenceRefusal(job: ScheduledJob, cronExpr: string, 
     return g.cadenceRefusal(cronExpr, timezone, now);
   }
   return null;
+}
+
+/** Tell the feature that owns `job` a person paused it. The job is already off,
+ *  so a failure here is logged and never undoes or fails the pause. */
+export async function scheduledJobPaused(job: ScheduledJob): Promise<void> {
+  for (const g of gates.values()) {
+    if (!g.onPaused || !g.owns(job)) continue;
+    try {
+      await g.onPaused(job);
+    } catch (err) {
+      log.warn('schedule_pause_notify_failed', { jobId: job.jobId, tenantId: job.tenantId, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+}
+
+/** Does the feature that owns `job` pause it with the person who caused it (ADR 0908 D2)? */
+export function pausesWithCauser(job: ScheduledJob): boolean {
+  for (const g of gates.values()) if (g.pausesWithCauser && g.owns(job)) return true;
+  return false;
 }
 
 /** The skip reason a registered gate answers for `job`, or `null` to fire. */

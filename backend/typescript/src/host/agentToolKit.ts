@@ -195,6 +195,8 @@ export function launchRefusalResult(err: unknown): ToolResult | null {
       return toolError('rate_limited', 'This workflow\'s daily budget is spent and its hard cap is on, so new runs are paused until tomorrow (UTC).', { reason });
     case 'plan_run_limit_reached':
       return toolError('rate_limited', 'This workspace has used all the runs its plan includes this month, so the workflow was not started.', { reason });
+    case 'plan_limit_reached': // ADR-1346
+      return toolError('forbidden', 'This workspace already has as many of these as its plan includes, so nothing was created. The person can archive one, or an admin can change the plan on the Billing page.', { reason, limitKey: err.details?.limitKey, limit: err.details?.limit, count: err.details?.count });
     case 'plan_run_limit_contention':
       return toolError('rate_limited', 'Too many runs were starting at once, so this one was not started. Try again in a few seconds.', { reason });
     case 'plan_run_limit_unavailable':

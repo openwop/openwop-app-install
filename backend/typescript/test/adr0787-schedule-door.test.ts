@@ -40,17 +40,24 @@
 
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { getSetCookies } from './headerCookies.js';
 import { createApp } from '../src/index.js';
 import { createMember, createWorkspace } from '../src/host/accessControlService.js';
-import { registerJob, getJob, eraseSubjectSchedules, ONE_SHOT_CRON, type ScheduledJob } from '../src/host/schedulingService.js';
+import { registerJob, getJob, updateJob, eraseSubjectSchedules, ONE_SHOT_CRON, type ScheduledJob } from '../src/host/schedulingService.js';
+import { createRosterEntry } from '../src/host/rosterService.js';
 import { eraseSubject } from '../src/host/subjectErasure.js';
-import { upsertFromPrincipal, userIdFor, legacyPrincipalOf, type User } from '../src/features/users/usersService.js';
+import { fireJob } from '../src/host/scheduleDaemon.js';
+import { hasWorkflowScope } from '../src/host/workflowWriteAuthority.js';
+import type { StartRunDeps } from '../src/host/runStarter.js';
+import type { HostAdapterSuite } from '../src/host/index.js';
+import type { Storage } from '../src/storage/storage.js';
+import { createUser, resolveCanonicalUserForTenant, upsertFromPrincipal, userIdFor, legacyPrincipalOf, type User } from '../src/features/users/usersService.js';
 import { DurableCollection } from '../src/host/hostExtPersistence.js';
 
 let BASE: string;
 let server: http.Server;
+let deps: StartRunDeps;
 let n = 0;
 
 beforeAll(async () => {
@@ -60,7 +67,9 @@ beforeAll(async () => {
   // The RFC 0052 tick seam is what makes discovery advertise `scheduling` at all.
   process.env.OPENWOP_TEST_SEAM_ENABLED = 'true';
   delete process.env.OPENWOP_AUTH_DISABLE_COOKIES;
+  delete process.env.OPENWOP_DEMO_MODE;
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
+  deps = { storage: app.locals.storage as Storage, hostSuite: app.locals.hostSuite as HostAdapterSuite };
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
 });
 afterAll(async () => { await new Promise<void>((res) => server.close(() => res())); });
@@ -198,6 +207,113 @@ describe('ADR 0787 D3 — one write gate', () => {
     expect(job?.metadata?.actingUserId).toBe(writer2Id);
   });
 
+  it('a job in the caller\'s own workspace says so; a shared one does not, and a new actor never inherits it', async () => {
+    const me = client();
+    await me.post('/host/openwop-app/test/login', { email: `${uniq('me')}@acme.test` });
+    const mine = await me.post(S, { cronExpr: '0 9 * * *', workflowId: 'wf.a', metadata: { personalTenant: 'user:forged' } });
+    const id = idOf(mine);
+    const home = (await getJob(id))?.tenantId;
+    expect(home).toMatch(/^user:/);
+    expect((await getJob(id))?.metadata?.personalTenant).toBe(home);
+    // A retarget by the same person keeps it…
+    expect((await me.patch(`${S}/${id}`, { workflowId: 'wf.b' })).status).toBe(200);
+    expect((await getJob(id))?.metadata?.personalTenant).toBe(home);
+    // …and an actor with no workspace of their own (an API key) does not take it over.
+    await updateJob(id, { actingUserId: 'apikey:k1' });
+    expect((await getJob(id))?.metadata?.actingUserId).toBe('apikey:k1');
+    expect((await getJob(id))?.metadata?.personalTenant).toBeUndefined();
+
+    const { writer } = await workspace();
+    const shared = idOf(await writer.post(S, { cronExpr: '0 9 * * *', workflowId: 'wf.a', metadata: { personalTenant: 'user:forged' } }));
+    expect((await getJob(shared))?.metadata?.personalTenant).toBeUndefined();
+  });
+
+  it('a personal schedule made and retargeted from a shared workspace still says whose it is', async () => {
+    const { writer, tenantId } = await workspace();
+    const made = await writer.post(S, { owner: 'me', cronExpr: '0 9 * * *', workflowId: 'wf.a' });
+    const id = idOf(made);
+    const home = (await getJob(id))?.tenantId;
+    expect(home).toMatch(/^user:/);
+    expect(home).not.toBe(tenantId);
+    expect((await getJob(id))?.metadata?.personalTenant).toBe(home);
+    expect((await writer.patch(`${S}/${id}`, { workflowId: 'wf.b' })).status).toBe(200);
+    expect((await getJob(id))?.metadata?.personalTenant).toBe(home);
+    // A new workflow chosen by nobody named (the project door) does not keep it; a label edit does.
+    await updateJob(id, { cronExpr: '0 10 * * *', workflowId: 'wf.b' });
+    expect((await getJob(id))?.metadata?.personalTenant).toBe(home);
+    await updateJob(id, { workflowId: 'wf.c' });
+    expect((await getJob(id))?.metadata?.personalTenant).toBeUndefined();
+  });
+
+  // Jobs saved before a job recorded its workspace: worked out when they fire.
+  const OLD = 'openwop-app.uppercase';
+  /** Someone with an account and a personal workspace that has no member row yet. */
+  async function personAtHome() {
+    const home = `user:${uniq('home')}`;
+    const principalId = `oidc:${uniq('person')}`;
+    const user = await resolveCanonicalUserForTenant({ homeTenant: home, principalId, source: 'oidc' });
+    return { home, principalId, userId: user.userId };
+  }
+  /** Register an unstamped job, fire it, and return what its run recorded. */
+  async function fireOld(input: Omit<Parameters<typeof registerJob>[0], 'jobId' | 'cronExpr' | 'workflowId'>) {
+    const r = await registerJob({ ...input, jobId: uniq('old'), cronExpr: '0 9 * * *', workflowId: OLD });
+    if (!r.ok) throw new Error(r.error.message);
+    expect(r.job.metadata?.personalTenant, 'the fixture is an old job').toBeUndefined();
+    const outcome = await fireJob(deps, r.job, { trigger: 'schedule', applyBudget: false });
+    if (!('runId' in outcome) || !outcome.runId) throw new Error(`no run: ${JSON.stringify(outcome)}`);
+    const stamp = (await deps.storage.getRun(outcome.runId))?.metadata?.personalTenant;
+    return typeof stamp === 'string' ? stamp : undefined;
+  }
+
+  it('an old job in its owner\'s personal workspace runs with it, without being saved again', async () => {
+    const me = await personAtHome();
+    const may = (personalTenant?: string) => hasWorkflowScope({ tenantId: me.home, actingUserId: me.userId, personalTenant }, 'workspace:write');
+    expect(await may(), 'CONTROL: without the stamp this person is refused').toBe(false);
+    const stamp = await fireOld({ tenantId: me.home, metadata: { actingUserId: me.userId } });
+    expect(stamp).toBe(me.home);
+    expect(await may(stamp)).toBe(true);
+    // Either spelling of the same person, as the actor or as the owner.
+    expect(await fireOld({ tenantId: me.home, ownerUserId: me.principalId, metadata: { actingUserId: me.userId } })).toBe(me.home);
+    expect(await fireOld({ tenantId: me.home, ownerUserId: me.userId, metadata: { actingUserId: me.principalId } })).toBe(me.home);
+  });
+
+  it('an old job in a shared workspace still runs without one', async () => {
+    const { tenantId, viewerId } = await workspace();
+    const stamp = await fireOld({ tenantId, metadata: { actingUserId: viewerId } });
+    expect(stamp).toBeUndefined();
+    expect(await hasWorkflowScope({ tenantId, actingUserId: viewerId, personalTenant: stamp }, 'workspace:write')).toBe(false);
+  });
+
+  it('an old job of someone else in a personal workspace runs without one', async () => {
+    const me = await personAtHome();
+    const other = await personAtHome();
+    // A second user row in MY workspace: its tenant matches, the person does not.
+    const guest = await createUser({ tenantId: me.home, principalId: `oidc:${uniq('guest')}` });
+    for (const actor of [other.userId, guest.userId]) {
+      const stamp = await fireOld({ tenantId: me.home, metadata: { actingUserId: actor } });
+      expect(stamp, actor).toBeUndefined();
+      expect(await hasWorkflowScope({ tenantId: me.home, actingUserId: actor, personalTenant: stamp }, 'workspace:write')).toBe(false);
+    }
+  });
+
+  it('an old job in a workspace whose person is not on record runs without one', async () => {
+    const home = `user:${uniq('home')}`;
+    const principalId = `oidc:${uniq('guest')}`;
+    await createUser({ tenantId: home, principalId });
+    expect(await fireOld({ tenantId: home, metadata: { actingUserId: principalId } })).toBeUndefined();
+  });
+
+  it('an old job with a mixed, missing, key or project owner runs without one', async () => {
+    const me = await personAtHome();
+    const other = await personAtHome();
+    const mine = { actingUserId: me.userId };
+    expect(await fireOld({ tenantId: me.home, ownerUserId: other.userId, metadata: mine }), 'two people').toBeUndefined();
+    expect(await fireOld({ tenantId: me.home }), 'nobody').toBeUndefined();
+    // Never from the person behind a key, even when the job names them.
+    expect(await fireOld({ tenantId: me.home, metadata: { actingUserId: 'apikey:k1', orgScopeSubject: me.userId } }), 'a key').toBeUndefined();
+    expect(await fireOld({ tenantId: me.home, ownerSubject: { kind: 'project', id: uniq('project') }, metadata: mine }), 'a project').toBeUndefined();
+  });
+
   it('a feature-configured job cannot be retargeted through the generic door', async () => {
     const { tenantId, writer } = await workspace();
     const r = await registerJob({ jobId: uniq('feat'), tenantId, cronExpr: '0 9 * * *', workflowId: 'wf.feature', configurable: { credentialRef: 'platform:managed' } });
@@ -221,6 +337,9 @@ describe('ADR 0787 D3 — one write gate', () => {
     expect(refused.status).toBe(409);
     expect(refused.body.message).toBe(ERASED_JOB);
     expect((await getJob(id))?.enabled).toBe(false);
+    // Nobody paused it, so someone else posting it again as theirs does start it.
+    expect((await writer.post(S, { jobId: id, cronExpr: '0 9 * * *', workflowId: 'wf.a' })).status).toBe(201);
+    expect((await getJob(id))?.enabled).toBe(true);
   });
 
   it('a user-owned job in a SHARED tenant is judged by the tenant arm — its Viewer-owner cannot retarget it', async () => {
@@ -229,6 +348,173 @@ describe('ADR 0787 D3 — one write gate', () => {
     const id = r.ok ? r.job.jobId : '';
     expectForbidden(await viewer.patch(`${S}/${id}`, { workflowId: 'wf.anything' }));
     expect((await getJob(id))?.workflowId).toBe('wf.convene');
+  });
+});
+
+describe('a replace keeps who the schedule belongs to', () => {
+  it('posting over an agent\'s schedule keeps the agent, and its rules with it', async () => {
+    const { tenantId, writer } = await workspace();
+    const r = await registerJob({ jobId: uniq('agent'), tenantId, cronExpr: '0 9 * * *', workflowId: 'wf.a', rosterId: 'ros-1', agentId: 'agent-1' });
+    const id = r.ok ? r.job.jobId : '';
+    expect((await writer.post(S, { jobId: id, cronExpr: '0 7 * * *', workflowId: 'wf.a' })).status).toBe(201);
+    expect(await getJob(id)).toMatchObject({ cronExpr: '0 7 * * *', rosterId: 'ros-1', agentId: 'agent-1' });
+    expect(idsOf(await writer.get(`${S}?rosterId=ros-1`))).toContain(id);
+  });
+
+  it('a job that names only an agent keeps it, also when a project owns the job', async () => {
+    const { tenantId, writer } = await workspace();
+    const r = await registerJob({ jobId: uniq('agent-only'), tenantId, cronExpr: '0 9 * * *', workflowId: 'wf.a', agentId: 'agent-1' });
+    const id = r.ok ? r.job.jobId : '';
+    expect((await writer.post(S, { jobId: id, cronExpr: '0 7 * * *', workflowId: 'wf.a', agentId: '' })).status).toBe(201);
+    expect(await getJob(id)).toMatchObject({ cronExpr: '0 7 * * *', agentId: 'agent-1' });
+    const jobId = uniq('project-agent');
+    const ownerSubject = { kind: 'project' as const, id: 'p-1' };
+    await registerJob({ jobId, tenantId, cronExpr: '0 9 * * *', workflowId: 'wf.a', ownerSubject, agentId: 'agent-1' });
+    await registerJob({ jobId, tenantId, cronExpr: '0 7 * * *', workflowId: 'wf.a', ownerSubject });
+    expect(await getJob(jobId)).toMatchObject({ cronExpr: '0 7 * * *', ownerSubject, agentId: 'agent-1' });
+  });
+
+  it('one agent\'s roster entry is never stored with another agent\'s id', async () => {
+    const { tenantId, writer } = await workspace();
+    const member = await createRosterEntry({ tenantId, persona: 'Door Tester', agentRef: { agentId: 'agent-1' } });
+    const r = await registerJob({ jobId: uniq('bound'), tenantId, cronExpr: '0 9 * * *', workflowId: 'wf.a', rosterId: member.rosterId, agentId: 'agent-1' });
+    const id = r.ok ? r.job.jobId : '';
+    // The roster entry it keeps, then the one the request names.
+    const kept = await writer.post(S, { jobId: id, cronExpr: '0 7 * * *', workflowId: 'wf.a', agentId: 'agent-2' });
+    const named = await writer.post(S, { jobId: id, cronExpr: '0 7 * * *', workflowId: 'wf.a', rosterId: member.rosterId, agentId: 'agent-2' });
+    for (const [res, message] of [[kept, /belongs to another agent\. Drop `agentId`/], [named, /is not the agent `rosterId` names\. Drop `agentId`/]] as const) {
+      expect(res.status, JSON.stringify(res.body)).toBe(400);
+      expect(res.body.message).toMatch(message);
+      expect(res.body.details?.field).toBe('agentId');
+    }
+    expect(await getJob(id)).toMatchObject({ cronExpr: '0 9 * * *', agentId: 'agent-1' });
+    expect((await writer.post(S, { jobId: id, cronExpr: '0 7 * * *', workflowId: 'wf.a', agentId: 'agent-1' })).status).toBe(201);
+  });
+
+  it('the old and the new spelling of one agent id are the same agent', async () => {
+    const { tenantId, writer } = await workspace();
+    const [legacy, canonical] = ['feature.crm.agents.assistant', 'vendor.openwop-app.crm.agents.assistant'];
+    const member = await createRosterEntry({ tenantId, persona: 'Door Speller', agentRef: { agentId: legacy } });
+    const job = { cronExpr: '0 7 * * *', workflowId: 'wf.a', agentId: canonical };
+    // The member the request names, then the one a replace keeps.
+    const named = await writer.post(S, { ...job, rosterId: member.rosterId });
+    expect(named.status, JSON.stringify(named.body)).toBe(201);
+    const r = await registerJob({ jobId: uniq('spelling'), tenantId, cronExpr: '0 9 * * *', workflowId: 'wf.a', rosterId: member.rosterId, agentId: legacy });
+    const id = r.ok ? r.job.jobId : '';
+    const kept = await writer.post(S, { ...job, jobId: id });
+    expect(kept.status, JSON.stringify(kept.body)).toBe(201);
+    expect((await getJob(id))?.rosterId).toBe(member.rosterId);
+  });
+
+  it('in a shared workspace a sign-in name is nobody\'s proof: only the account id is', async () => {
+    const { tenantId } = await workspace();
+    const subject = `oidc:${uniq('twin')}`;
+    const me = client();
+    const login = await me.post('/host/openwop-app/test/login', { subject, email: `${uniq('twin')}@acme.test` });
+    const id = login.body.user?.userId ?? '';
+    await createMember({ orgId: tenantId, tenantId, displayName: 'editor', subject: id, roles: ['editor'] });
+    expect((await me.post(`/host/openwop-app/workspaces/${encodeURIComponent(tenantId)}/switch`)).status).toBe(200);
+    const owned = async (ownerUserId: string) => {
+      const r = await registerJob({ jobId: uniq('twin'), tenantId, cronExpr: '0 9 * * *', workflowId: 'wf.a', ownerUserId });
+      return (await me.post(S, { jobId: r.ok ? r.job.jobId : '', cronExpr: '0 7 * * *', workflowId: 'wf.a' })).status;
+    };
+    expect(await owned(subject), 'the same string may be somebody else here').toBe(403);
+    expect(await owned(id)).toBe(201);
+  });
+
+  it('an erased helper does not free a schedule whose owner is still here; an erased owner does', async () => {
+    const { tenantId, writer, writer2Id } = await workspace();
+    const post = async (owner: string, actingUserId: string, erase: string) => {
+      const r = await registerJob({ jobId: uniq('part'), tenantId, cronExpr: '0 9 * * *', workflowId: 'wf.a', ownerUserId: owner, metadata: { actingUserId } });
+      await eraseSubjectSchedules(tenantId, erase);
+      return (await writer.post(S, { jobId: r.ok ? r.job.jobId : '', cronExpr: '0 7 * * *', workflowId: 'wf.b' })).status;
+    };
+    expect(await post(writer2Id, 'user:helper', 'user:helper')).toBe(403);
+    expect(await post('user:owner-gone', 'user:owner-gone', 'user:owner-gone')).toBe(201);
+  });
+
+  /** Run `first` right after the next request reads `jobId`, so its own write lands
+   *  between that request's check and its swap. The read is hooked, not the swap: the
+   *  scheduler wraps `jobs.compareAndSwap` on the instance at load (ADR 0803's job-set
+   *  token), so a prototype spy on the swap never sees the call. */
+  const before = (jobId: string, first: () => Promise<unknown>) => {
+    const real = DurableCollection.prototype.get;
+    const spy = vi.spyOn(DurableCollection.prototype, 'get').mockImplementation(async function (this: DurableCollection<unknown>, id: string) {
+      const row = await real.call(this, id);
+      if (id === jobId && row !== null) { spy.mockRestore(); await first(); }
+      return row;
+    });
+    return spy;
+  };
+  const leftJob = async (tenantId: string, owner: { ownerUserId?: string; rosterId?: string }) => {
+    const r = await registerJob({ jobId: uniq('left'), tenantId, cronExpr: '0 9 * * *', workflowId: 'wf.a', enabled: false, ...owner, metadata: { actingUserId: 'user:left', disabledReason: 'acting_member_removed' } });
+    return r.ok ? r.job.jobId : '';
+  };
+
+  it('resuming a removed member\'s schedule may change its workflow in the same request', async () => {
+    const { tenantId, writer, writerId } = await workspace();
+    const id = await leftJob(tenantId, { ownerUserId: 'user:left' });
+    expect((await writer.patch(`${S}/${id}`, { workflowId: 'wf.b' })).status, 'a retarget alone is not a take-over').toBe(403);
+    expect((await writer.patch(`${S}/${id}`, { enabled: true, workflowId: 'wf.b' })).status).toBe(200);
+    expect(await getJob(id)).toMatchObject({ enabled: true, workflowId: 'wf.b', ownerUserId: writerId, metadata: { actingUserId: writerId } });
+  });
+
+  it.each([
+    ['a person\'s job', { ownerUserId: 'user:left' }],
+    ['a roster job', { rosterId: 'ros-left' }],
+  ])('two people take over %s at once: the first one keeps it, whichever names a workflow', async (_what, owner) => {
+    const { tenantId, writer, writer2, writer2Id } = await workspace();
+    for (const [first, second, runs] of [
+      [{ enabled: true, workflowId: 'wf.b' }, { enabled: true }, 'wf.b'],
+      [{ enabled: true }, { enabled: true, workflowId: 'wf.b' }, 'wf.a'],
+    ] as const) {
+      const id = await leftJob(tenantId, owner);
+      const spy = before(id, async () => expect((await writer2.patch(`${S}/${id}`, first)).status).toBe(200));
+      try {
+        const late = await writer.patch(`${S}/${id}`, second);
+        expect(late.status, JSON.stringify(late.body)).toBe(409);
+      } finally { spy.mockRestore(); }
+      expect(await getJob(id), 'one person\'s workflow runs as the other').toMatchObject({ workflowId: runs, metadata: { actingUserId: writer2Id } });
+    }
+  });
+
+  it('a new workflow is refused when the schedule changed owner after the check', async () => {
+    const { tenantId, writer, writer2Id, writerId } = await workspace();
+    const row = { jobId: uniq('moved'), tenantId, cronExpr: '0 9 * * *', workflowId: 'wf.a' };
+    await registerJob({ ...row, ownerUserId: writerId });
+    const spy = before(row.jobId, () => registerJob({ ...row, ownerUserId: writer2Id }));
+    try { expect((await writer.patch(`${S}/${row.jobId}`, { workflowId: 'wf.b' })).status).toBe(409); } finally { spy.mockRestore(); }
+    expect(await getJob(row.jobId)).toMatchObject({ workflowId: 'wf.a', ownerUserId: writer2Id });
+  });
+
+  it('only the owner changes what a person\'s schedule runs; its time, pause and delete stay open to writers', async () => {
+    const { tenantId, writer, writer2, writer2Id } = await workspace();
+    const r = await registerJob({ jobId: uniq('own'), tenantId, cronExpr: '0 9 * * *', workflowId: 'wf.a', ownerUserId: writer2Id });
+    const id = r.ok ? r.job.jobId : '';
+    const refused = await writer.patch(`${S}/${id}`, { workflowId: 'wf.b', cronExpr: '0 7 * * *' });
+    expect(refused.status, JSON.stringify(refused.body)).toBe(403);
+    expect(refused.body.message).toBe('This schedule belongs to someone else. Only they can change what it runs.');
+    expect(await getJob(id)).toMatchObject({ workflowId: 'wf.a', cronExpr: '0 9 * * *' });
+    expect((await writer.patch(`${S}/${id}`, { workflowId: 'wf.a', cronExpr: '0 7 * * *', enabled: false })).status).toBe(200);
+    expect((await writer.patch(`${S}/${id}`, { enabled: true })).status).toBe(200);
+    expect((await writer2.patch(`${S}/${id}`, { workflowId: 'wf.b' })).status).toBe(200);
+    expect((await getJob(id))?.workflowId).toBe('wf.b');
+    expect((await writer.del(`${S}/${id}`)).status).toBe(200);
+  });
+
+  it.each([
+    ['ownerUserId', (id: string) => ({ ownerUserId: id })],
+    ['ownerSubject', (id: string) => ({ ownerSubject: { kind: 'user' as const, id } })],
+  ])('a person\'s schedule (%s) is replaced by that person only, and stays theirs', async (_field, ownedBy) => {
+    const { tenantId, writer, writer2, writer2Id } = await workspace();
+    const r = await registerJob({ jobId: uniq('person'), tenantId, cronExpr: '0 9 * * *', workflowId: 'wf.a', ...ownedBy(writer2Id) });
+    const id = r.ok ? r.job.jobId : '';
+    const taken = await writer.post(S, { jobId: id, cronExpr: '0 7 * * *', workflowId: 'wf.b' });
+    expect(taken.status).toBe(403);
+    expect(taken.body.message).toBe('This schedule belongs to someone else. Create a new one instead.');
+    expect((await getJob(id))?.workflowId).toBe('wf.a');
+    expect((await writer2.post(S, { jobId: id, cronExpr: '0 7 * * *', workflowId: 'wf.a' })).status).toBe(201);
+    expect(await getJob(id)).toMatchObject({ cronExpr: '0 7 * * *', ...ownedBy(writer2Id) });
   });
 });
 

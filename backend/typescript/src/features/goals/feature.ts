@@ -25,10 +25,13 @@ import { registerGoalsAgentTools } from './agentTools.js';
 import { GOAL_CONTINUATION_JOB_PREFIX, eraseGoalsForSubject, exportGoalsForSubject, goalContinuationFireGate, ownsGoalContinuationJob } from './goalsService.js';
 import { registerGoalsRoutes } from './routes.js';
 import { buildGoalsSurface } from './surface.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportGoalsData } from './goalsService.js';
 
 export const goalsFeature: BackendFeature = {
   id: 'goals',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('goals', exportGoalsData); // ADR 1227 P5 — read-only workspace export
     // Core-shrink S6 (ADR 1241) — discovery advertises `agents.goals` only from this registration.
     registerDiscoveryFacet('agents.goals', 'goals', goalsFacet);
     registerGoalsRoutes(deps);
@@ -37,7 +40,7 @@ export const goalsFeature: BackendFeature = {
     registerSubjectEraser(eraseGoalsForSubject);
     registerSubjectExporter(exportGoalsForSubject, { mirrors: ['eraseGoalsForSubject'] });
     // ADR 0908 D8 — bounds stop the continuation, not only the judge.
-    registerScheduledJobFireGate('goals', { owns: ownsGoalContinuationJob, gate: goalContinuationFireGate, refusal: 'dispatch-error', reservedJobIdPrefix: GOAL_CONTINUATION_JOB_PREFIX,
+    registerScheduledJobFireGate('goals', { owns: ownsGoalContinuationJob, gate: goalContinuationFireGate, refusal: 'dispatch-error', reservedJobIdPrefix: GOAL_CONTINUATION_JOB_PREFIX, pausesWithCauser: true,
       managedBy: { id: 'goal', message: 'This schedule belongs to a standing goal. Pause, resume or re-arm it through the goal.' } });
   },
   // ADR 0412 P1 — the `ctx.features.goals` consumption seam (create/get/

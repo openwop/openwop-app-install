@@ -7,7 +7,10 @@
  * reached the provider could not be told from the logs.
  *
  * Red when: the timeout is silent, or the line carries anything but ids and codes
- * (the credential or the upstream text).
+ * (the credential or the upstream text); a chat call's line does not say the
+ * provider, model, structured mode and phase, with the chunks and the time since the
+ * last one (campaign-brief "Read and propose", prod 2026-12-23: two lines that named
+ * none of them).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Storage } from '../src/storage/index.js';
@@ -59,7 +62,44 @@ describe('ADR 1238 — the provider timeout is logged', () => {
     await expect(adapter.callAIWithTools(req())).rejects.toMatchObject({ code: 'provider_timed_out' });
     const timedOut = lines.filter((l) => l.msg === 'provider_call_timed_out');
     expect(timedOut).toHaveLength(1);
-    expect(timedOut[0]).toMatchObject({ runId, nodeId: 'n', attempt: 1, timeoutMs: 50, code: 'provider_timed_out' });
+    expect(timedOut[0]).toMatchObject({ runId, nodeId: 'n', attempt: 1, timeoutMs: 50, provider: 'anthropic', model: 'claude-sonnet-4-5', code: 'provider_timed_out' });
+    const all = JSON.stringify(lines);
+    expect(all).not.toContain(CREDENTIAL);
+    expect(all).not.toContain(UPSTREAM_TEXT);
+  });
+
+  // The request extract-seeds makes: a responseSchema, no maxTokens, no temperature.
+  const enc = new TextEncoder();
+  const PARTIAL = { candidates: [{ content: { parts: [{ text: UPSTREAM_TEXT }] } }] };
+  /** Never answers (null), or answers 200, sends the events and then goes silent. */
+  const stall = (events: unknown[] | null) => vi.fn((_url: string, init?: RequestInit) => new Promise<Response>((resolve, reject) => {
+    const onAbort = (fn: (reason: unknown) => void): void => init?.signal?.addEventListener('abort', () => fn(init.signal!.reason));
+    if (events === null) { onAbort(reject); return; }
+    resolve(new Response(new ReadableStream<Uint8Array>({
+      start(c) { for (const ev of events) c.enqueue(enc.encode(`data: ${JSON.stringify(ev)}\n\n`)); onAbort((r) => c.error(r)); },
+    }), { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+  }));
+  it.each([
+    ['google', 'gemini-3.8-flash', null, { phase: 'awaiting_response', structuredMode: 'schema', chunks: 0 }],
+    ['google', 'gemini-3.8-flash', [], { phase: 'awaiting_first_chunk', structuredMode: 'schema', status: 200, chunks: 0 }],
+    ['google', 'gemini-3.8-flash', [PARTIAL, PARTIAL], { phase: 'streaming', structuredMode: 'schema', status: 200, chunks: 2, msSinceLastChunk: expect.any(Number) }],
+    ['openai', 'gpt-test', [{ choices: [{ delta: { content: UPSTREAM_TEXT } }] }], { phase: 'streaming', structuredMode: 'json_schema', status: 200, chunks: 1, msSinceLastChunk: expect.any(Number) }],
+    ['anthropic', 'claude-sonnet-4-5', [{ type: 'ping' }], { phase: 'streaming', structuredMode: 'tool', status: 200, chunks: 1, msSinceLastChunk: expect.any(Number) }],
+  ])('a structured %s call (%s) that stalls says where', async (provider, model, events, facts) => {
+    vi.stubGlobal('fetch', stall(events));
+    const runId = `structured-timeout-${provider}-${facts.phase}`;
+    beginNodeActivity(runId, 'n', 1);
+    const adapter = createAiProvidersAdapter({
+      runId, nodeId: 'n', tenantId: 'adr1238-provider-timeout', attempt: 1, secrets: { [provider]: CREDENTIAL },
+      policyResolver: { resolveForRun: async () => [] }, timeoutMs: 50,
+    });
+    await expect(adapter.callAI({ provider, model, messages: [{ role: 'user', content: 'read' }], responseSchema: { type: 'object', properties: { ok: { type: 'string' } } } }))
+      .rejects.toMatchObject({ code: 'provider_timed_out' });
+    const line = lines.find((l) => l.msg === 'provider_call_timed_out');
+    expect(line).toMatchObject({ runId, provider, model, timeoutMs: 50, ...facts });
+    if (events === null) expect(line).not.toHaveProperty('status');
+    // The floor's own line is for calls without a signal: one deadline, one line.
+    expect(lines.filter((l) => l.msg === 'provider_dispatch_timed_out')).toHaveLength(0);
     const all = JSON.stringify(lines);
     expect(all).not.toContain(CREDENTIAL);
     expect(all).not.toContain(UPSTREAM_TEXT);

@@ -24,6 +24,7 @@ import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { eraseSubjectConnections, setConnectionChildPurge } from './connectionsService.js';
 import { registerSubjectExporter } from '../../host/subjectExport.js';
 import { exportSubjectConnections } from './subjectExport.js';
+import { registerConnectionsClientSetupCheck } from './clientSetupCheck.js';
 
 // Connections graduated off its feature toggle on 2026-06-11 (ADR 0024
 // § Correction): it is a permanent admin surface, always-on, so it registers
@@ -33,6 +34,8 @@ export const connectionsFeature: BackendFeature = {
   id: 'connections',
   registerRoutes: (deps) => {
     registerConnectionsRoutes(deps);
+    // ADR 1278 (PLT-01) — this feature's area of the client guided setup.
+    registerConnectionsClientSetupCheck();
     // ADR 0285 — the feature's OWN revoke consumer: a revoked credential
     // DISABLES its inbound-webhook config (never deletes it) and pauses the
     // trigger-bridge subscription. Keyed + idempotent registration.

@@ -17,6 +17,13 @@
  * long-link and fit cases); the fixed length applied on every network; the finding not
  * saying how many links were counted; the node not telling `fitPost` the platform; a cut leaving
  * part of a link; trailing punctuation counted as part of the link.
+ *
+ * GEN-02 (ADR 1347 D9) — an SMS draft is checked against the host's own SMS rules
+ * (`checkSms` → host/smsText.ts `smsBodyProblem`), on the text without citation
+ * markers, with ONE error-fed repair, else a typed `sms_body_invalid`. Sabotages, each
+ * red: skip the check in generate (the no-STOP draft succeeds); count the markers (the
+ * marker case reads two segments); allow a second repair (calls is 3); treat a missing
+ * check answer as a pass; let a fourth text through the closed-world check.
  */
 import { describe, expect, it } from 'vitest';
 import {
@@ -26,6 +33,7 @@ import { SOCIAL_LINK_LENGTH } from '../../../packs/feature.campaign-channels.nod
 import { contentQualityCheck } from '../../../packs/feature.campaign-channels.nodes/index.mjs';
 import { channelSpec } from '../src/host/contentRules/channelSpecs.js';
 import { nodes as channelNodes } from '../../../packs/feature.campaign-channels.nodes/index.mjs';
+import { buildEmailSurface } from '../src/features/email/surface.js';
 
 const briefFeature = () => ({
   assembleContext: async () => ({ found: true, brief: { id: 'b1', orgId: 'o1', productName: 'FlashPick' }, contextText: 'CONTEXT', valid: true, enabledChannels: ['landing_page', 'ad_variants', 'email_sequence', 'creative_briefs', 'social_posts'], kernel: { headline: 'H', primaryCta: 'C', proofPoints: [] } }),
@@ -146,6 +154,81 @@ describe('the generate node enforces both', () => {
     expect(draft.platformSets[0]!.variants[0]!.cta).toBe('Start your free thirty day');
     expect(draft.truncated).toEqual([{ platform: 'meta', index: 0, field: 'cta' }]);
     expect(validateAdVariants(draft)).toEqual([]);
+  });
+});
+
+describe('GEN-02 (ADR 1347 D9) — SMS texts pass the host\'s SMS rules before anyone approves them', () => {
+  const generate = channelNodes['feature.campaign-channels.nodes.generate'];
+  const email = () => buildEmailSurface({ tenantId: 't1', runId: 'run-sms' });
+  const ok = 'FlashPick: pick 40% faster. Reply STOP to opt out.';
+  const noStop = 'FlashPick: pick 40% faster today.';
+  const run = (replies: unknown[], features: Record<string, unknown> = { email: email() }) => {
+    let calls = 0;
+    const p = generate({
+      features: { 'campaign-brief': briefFeature(), ...features },
+      callAI: async () => { const r = replies[Math.min(calls, replies.length - 1)]; calls += 1; return { data: structuredClone(r) }; },
+      inputs: { briefId: 'b1', channel: 'sms' },
+    });
+    return p.then((out) => ({ out, calls }));
+  };
+
+  it('compliant texts pass with no repair, each with its segment count', async () => {
+    const { out, calls } = await run([{ messages: [{ body: ok, angle: 'speed' }, { body: `${'FlashPick picks faster. '.repeat(7)}Reply STOP to opt out.` }] }]);
+    expect(out.status, JSON.stringify(out.error)).toBe('success');
+    expect(calls).toBe(1);
+    const draft = out.outputs!.draft as { messages: Array<{ body: string; segments?: number }> };
+    expect(draft.messages.map((m) => m.segments)).toEqual([1, 2]);
+  });
+
+  it('a text without STOP gets one repair that names it, then passes', async () => {
+    const asked: string[] = [];
+    let calls = 0;
+    const out = await generate({
+      features: { 'campaign-brief': briefFeature(), email: email() },
+      callAI: async (req: { messages: Array<{ content: string }> }) => {
+        calls += 1; asked.push(req.messages[req.messages.length - 1]!.content);
+        return { data: { messages: [{ body: calls === 1 ? noStop : ok }] } };
+      },
+      inputs: { briefId: 'b1', channel: 'sms' },
+    });
+    expect(out.status, JSON.stringify(out.error)).toBe('success');
+    expect(calls).toBe(2);
+    expect(asked[1]).toMatch(/text 1: .*STOP/);
+    expect((out.outputs!.draft as { messages: Array<{ body: string }> }).messages[0]!.body).toBe(ok);
+  });
+
+  it('still failing after the one repair is a typed failure, never a draft for approval', async () => {
+    const { out, calls } = await run([{ messages: [{ body: noStop }] }]);
+    expect(calls).toBe(2);
+    expect(out.status).toBe('failed');
+    expect(out.error?.code).toBe('sms_body_invalid');
+    expect(out.error?.message).toMatch(/text 1: .*STOP/);
+  });
+
+  it('citation markers are not counted: 160 characters as sent is one segment', async () => {
+    const body = `${'x'.repeat(160 - ' Reply STOP'.length)} Reply STOP`;
+    expect(body).toHaveLength(160);
+    // The marker sits between two words, where a citation goes; inside a word the
+    // stripper rightly leaves a word break, which is a real character.
+    const cited = body.replace(' Reply STOP', ' [src_1] Reply STOP');
+    expect(cited).not.toBe(body);
+    const { out } = await run([{ messages: [{ body: cited }] }]);
+    expect(out.status, JSON.stringify(out.error)).toBe('success');
+    expect((out.outputs!.draft as { messages: Array<{ segments?: number }> }).messages[0]!.segments).toBe(1);
+  });
+
+  it('a missing check is a failure, never a pass', async () => {
+    const { out } = await run([{ messages: [{ body: ok }] }], {});
+    expect(out.error?.code).toBe('host_capability_missing');
+    const { out: blank } = await run([{ messages: [{ body: ok }] }], { email: { checkSms: async () => ({ results: [] }) } });
+    expect(blank.error?.code).toBe('sms_body_invalid');
+  });
+
+  it('a fourth text is outside the closed world', async () => {
+    const four = { messages: Array.from({ length: 4 }, () => ({ body: ok })) };
+    const { out } = await run([four]);
+    expect(out.status).toBe('failed');
+    expect(JSON.stringify(out.error)).toMatch(/at most 3/);
   });
 });
 

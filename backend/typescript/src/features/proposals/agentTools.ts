@@ -21,7 +21,7 @@ const KINDS: ReadonlySet<string> = new Set(PROPOSAL_KINDS);
 
 export function registerProposalsAgentTools(): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: PROPOSALS_LIST_TOOL_ID,

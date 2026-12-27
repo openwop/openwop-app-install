@@ -32,6 +32,7 @@ import { listTenantMembers } from './accessControlService.js';
 import { vendorPublicBase } from '../features/featureRoute.js';
 import { renderTransactional } from './transactionalEmail.js';
 import { APPROVAL_NOTICE_KIND, type ApprovalNoticeData } from './approvalNoticeTemplates.js';
+import { FORM_RESPONSE_NOTICE_KIND, FORM_ALERT_EMAILS_PER_HOUR, type FormResponseNoticeData } from './formResponseNoticeTemplates.js';
 
 const log = createLogger('host.emailApprovalDelivery');
 
@@ -123,6 +124,9 @@ export interface ApprovalEmailInput {
   /** ADR 1120 — an in-app path the Review link opens instead of `/inbox` (a
    *  signed-in gate's `/inbox?notification=<id>`). Absent ⇒ `/inbox`, as before. */
   reviewPath?: string;
+  /** ADR 0330 addition A1 — a form's new-response alert: sent with the
+   *  `form.response-notice` copy and a link to the form instead of the review copy. */
+  formResponse?: { formTitle: string; formPath: string; lastMax?: number };
 }
 
 /** Boot-time storage injection (the setEventLogBackend pattern) so the
@@ -137,13 +141,31 @@ export function installEmailApprovalDelivery(storage: Storage): void {
 export function deliverEmailForNotificationRecord(record: {
   tenantId: string; recipientUserId?: string; notificationId: string;
   type: string; title: string; message: string; interruptId?: string;
-}): void {
+  actionUrl?: string; metadata?: unknown;
+}): Promise<void> | undefined {
   if (!storageRef) return;
   if (record.interruptId) return; // the interrupt lane owns token emails
   if (!record.recipientUserId) return; // addressed only — never email-blast broadcasts
+  // ADR 0330 addition A1 — a form's new-response alert, only when the form asked for
+  // email (`metadata.email`, set by the forms producer from `FormDef.alertEmail`).
+  // The person's own preference and saved address still decide, below.
+  if (record.type === 'form.submitted') {
+    const meta = (record.metadata ?? {}) as { email?: unknown; formTitle?: unknown; emailLast?: unknown };
+    const formPath = record.actionUrl ?? '';
+    if (meta.email !== true || !formPath.startsWith('/forms/') || typeof meta.formTitle !== 'string') return;
+    const formTitle = meta.formTitle;
+    return deliverApprovalEmail(storageRef, {
+      tenantId: record.tenantId,
+      recipientUserId: record.recipientUserId,
+      notificationId: record.notificationId,
+      title: record.title,
+      message: record.message,
+      formResponse: { formTitle, formPath, ...(meta.emailLast === true ? { lastMax: FORM_ALERT_EMAILS_PER_HOUR } : {}) },
+    });
+  }
   if (record.type !== 'openwop-app.workflow.approval-needed' && record.type !== 'workflow.input_needed'
     && record.type !== 'approval.sla-reminder' && record.type !== 'approval.sla-escalated') return;
-  void deliverApprovalEmail(storageRef, {
+  return deliverApprovalEmail(storageRef, {
     tenantId: record.tenantId,
     recipientUserId: record.recipientUserId,
     notificationId: record.notificationId,
@@ -194,7 +216,9 @@ export async function deliverApprovalEmail(storage: Storage, input: ApprovalEmai
         rejectUrl: `${vendorPublicBase(base)}/interrupt-action?token=${encodeURIComponent(input.interruptToken)}&action=reject&voter=${encodeURIComponent(input.recipientUserId)}&sig=${sig}`,
       };
     }
-    const notice = renderTransactional<ApprovalNoticeData>(APPROVAL_NOTICE_KIND, { title: input.title, message: input.message, inboxUrl, ...(links ?? {}) });
+    const notice = input.formResponse
+      ? renderTransactional<FormResponseNoticeData>(FORM_RESPONSE_NOTICE_KIND, { formTitle: input.formResponse.formTitle, formUrl: `${base}${input.formResponse.formPath}`, ...(input.formResponse.lastMax ? { last: { max: input.formResponse.lastMax } } : {}) })
+      : renderTransactional<ApprovalNoticeData>(APPROVAL_NOTICE_KIND, { title: input.title, message: input.message, inboxUrl, ...(links ?? {}) });
     const text = notice.text;
 
     // ADR 0655 D1 (review B1) — this was the FOURTH egress path, calling

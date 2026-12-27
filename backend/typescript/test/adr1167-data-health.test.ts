@@ -24,10 +24,12 @@
  * 25 hours stop coming from the tier; a non-superadmin tenant owner can post a
  * report; or the route accepts an extra, missing or mistyped field.
  */
+// proofline-kit: asserts the data-health routes over HTTP (superadmin-only reads, the pause route's shape and audit, the doctor script's exit code); the undeclared-collections case reads the catalog as one check of that report.
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
+import { buildRetentionClassReport } from '../src/host/retentionClassReport.js';
 import { openStorage } from '../src/storage/index.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import type { Storage } from '../src/storage/storage.js';
@@ -37,9 +39,15 @@ import { formatReport, exitCodeFor, parseArgs } from '../../../scripts/doctor.mj
 import { seedAdr1180 } from './helpers/adr1180StoreShapeFixture.js';
 import { TEARDOWN_SUMMARY_KEY, TEARDOWN_PROGRESS_PREFIX, TEARDOWN_MAX_ATTEMPTS } from '../src/host/tenantTeardownWalk.js';
 import { ORPHAN_SCAN_REPORT_KEY } from '../src/host/orphanScan.js';
+import { recordVectorScan } from '../src/host/durable/vectorScanLimit.js';
 import { DELETE_ENGINE_SUMMARY_KEY, readDeleteEngineSummary, recordDeleteCompare, type DeleteCompareResult } from '../src/host/deleteEngine.js';
 import { probeTenantTxContext, resetTenantContextLatchForTests } from '../src/storage/tenantTxContext.js';
-import { backupsCheck, restoreDrillCheck } from '../src/features/data-health/service.js';
+import { backupsCheck, restoreDrillCheck, undeclaredCollectionsCheck, UNDECLARED_COLLECTIONS_SHOWN } from '../src/features/data-health/service.js';
+import { DurableCollection } from '../src/host/hostExtPersistence.js';
+import { withTenantOpLock, TenantOpLockLostError, __resetTenantOpFenceStats } from '../src/host/tenantOpLock.js';
+import { buildDataCatalog } from '../src/host/dataCatalog.js';
+import { runTenantIndexAgreement, TENANT_INDEX_AGREEMENT_KEY } from '../src/host/tenantIndexAgreement.js';
+import { tenantIndexAgreementCheck } from '../src/features/data-health/service.js';
 import { parseRecoveryObservation, readRecoveryObservations, writeRecoveryObservation, type RecoveryObservations } from '../src/features/data-health/recoveryObservations.js';
 import { resolveRecoveryTier } from '../src/host/recoveryTier.js';
 
@@ -70,7 +78,14 @@ describe('ADR 1167 — the report follows what the install has', () => {
     // Every check carries a stable code the page localizes from.
     for (const c of r.checks) expect(c.code, c.id).toMatch(/^[a-z][a-z-]*$/);
     expect(byId(r, 'database').code).toBe('sqlite');
+    expect(byId(r, 'database').params?.memory).toBeUndefined();
     expect(byId(r, 'backups').code).toBe('unobservable');
+    // RT-10 — an in-memory database is named as one: nothing survives a restart.
+    for (const dsn of ['memory://', ':memory:']) {
+      const mem = byId(await buildDataHealthReport({ storage, env: { OPENWOP_STORAGE_DSN: dsn } }), 'database');
+      expect(mem, dsn).toMatchObject({ status: 'attention', code: 'sqlite', params: { memory: 1 } });
+      expect(mem.detail, dsn).toContain('everything is lost when the process stops');
+    }
     // The summary is the count of the checks, not a separate tally.
     expect(Object.values(r.summary).reduce((a, b) => a + b, 0)).toBe(r.checks.length);
   });
@@ -113,6 +128,18 @@ describe('ADR 1167 — the report follows what the install has', () => {
     const deep = await buildDataHealthReport({ storage, env: {} }, { deep: true });
     expect(byId(deep, 'tenant-keys').status).toBe('ok');
     expect(byId(deep, 'media-bytes')).toBeDefined();
+
+    // TK-W3-2 — rows no conversion can fill are counted apart: never "complete",
+    // never "still being tagged".
+    const real = storage.countRowsMissingTenant.bind(storage);
+    storage.countRowsMissingTenant = async () => ({ ...(await real()), 'events.unfillable': 2, 'run_budget.unfillable': 1 });
+    const stuck = byId(await buildDataHealthReport({ storage, env: {} }, { deep: true }), 'tenant-keys');
+    expect(stuck).toMatchObject({ status: 'info', code: 'unfillable', params: { unfillable: 3, tables: 'events, run_budget' } });
+    expect(stuck.detail).toContain('cannot be made required');
+    storage.countRowsMissingTenant = async () => ({ ...(await real()), events: 4, 'events.unfillable': 2 });
+    expect(byId(await buildDataHealthReport({ storage, env: {} }, { deep: true }), 'tenant-keys'))
+      .toMatchObject({ code: 'filling', params: { total: 4, unfillable: 2 } });
+    storage.countRowsMissingTenant = real;
   });
 
   it('7. the doctor script renders the same report, and exits 1 only when something needs attention', async () => {
@@ -128,6 +155,43 @@ describe('ADR 1167 — the report follows what the install has', () => {
     expect(exitCodeFor(clean)).toBe(0); // `unknown` and `info` never fail the run
     expect(parseArgs(['--url', 'http://x', '--token', 't', '--deep', '--json'])).toMatchObject({ url: 'http://x', token: 't', deep: true, json: true });
     expect(() => parseArgs(['--nope'])).toThrow(/unknown argument/);
+  });
+});
+
+describe('ADR 1225 D5 (VEC-10) — vector search and the search embedder', () => {
+  const ENV = ['OPENWOP_SURFACE_VECTOR', 'OPENWOP_SURFACE_BACKEND', 'OPENWOP_VECTOR_SCAN_WARN_ROWS'] as const;
+  const saved = Object.fromEntries(ENV.map((k) => [k, process.env[k]]));
+  afterEach(() => { for (const k of ENV) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; } });
+
+  it('V1. the in-memory backend is a scan: info on one instance, attention on a scaling host, scan-large past the warn size', async () => {
+    const storage = await openStorage('memory://');
+    delete process.env.OPENWOP_SURFACE_VECTOR; delete process.env.OPENWOP_SURFACE_BACKEND;
+    expect(byId(await buildDataHealthReport({ storage, env: {} }), 'vector-search')).toMatchObject({ status: 'info', code: 'scan', params: { backend: 'memory' } });
+    const scaling = byId(await buildDataHealthReport({ storage, env: { K_SERVICE: 'svc' } }), 'vector-search');
+    expect(scaling).toMatchObject({ status: 'attention', code: 'process-local' });
+    expect(scaling.action).toMatch(/OPENWOP_SURFACE_VECTOR=pgvector/);
+    recordVectorScan('t-vec', 'ns-big', 12);
+    process.env.OPENWOP_VECTOR_SCAN_WARN_ROWS = '10';
+    const large = byId(await buildDataHealthReport({ storage, env: {} }), 'vector-search');
+    expect(large).toMatchObject({ status: 'attention', code: 'scan-large', params: { backend: 'memory', warnRows: 10 } });
+    expect(Number(large.params!.rows)).toBeGreaterThanOrEqual(12);
+  });
+
+  it('V2. pgvector selected but not registered here reads unreadable, never a guessed ok', async () => {
+    const storage = await openStorage('memory://');
+    process.env.OPENWOP_SURFACE_VECTOR = 'pgvector';
+    const c = byId(await buildDataHealthReport({ storage, env: {} }), 'vector-search');
+    expect(c).toMatchObject({ status: 'unknown', code: 'unreadable' });
+    expect(c.action).toBeTruthy();
+  });
+
+  it('V3. the search embedder: keyword without an operator provider, operator with one', async () => {
+    const storage = await openStorage('memory://');
+    expect(byId(await buildDataHealthReport({ storage, env: {} }), 'search-embedder')).toMatchObject({ status: 'info', code: 'keyword' });
+    const env = { OPENWOP_KB_HOST_EMBEDDER: 'vertex:gemini-embedding-001' };
+    expect(byId(await buildDataHealthReport({ storage, env }), 'search-embedder')).toMatchObject({ status: 'ok', code: 'operator' });
+    // An unsupported value never breaks the report.
+    expect(byId(await buildDataHealthReport({ storage, env: { OPENWOP_KB_HOST_EMBEDDER: 'nope' } }), 'search-embedder')).toMatchObject({ code: 'keyword' });
   });
 });
 
@@ -190,6 +254,19 @@ describe('ADR 1167 — routes (superadmin, HTTP)', () => {
     expect(await isBackfillPaused(storage)).toBe(false);
   });
 
+  it('ADR 1222 P7b: the orphan cleanup routes refuse a non-superadmin, and a confirm without a preview is a 409', async () => {
+    for (const [method, path] of [['GET', '/orphan-cleanup'], ['POST', '/orphan-cleanup/preview'], ['POST', '/orphan-cleanup/confirm']] as const) {
+      const r = await fetch(`${BASE}${PATH}${path}`, { method, headers: { 'content-type': 'application/json' }, ...(method === 'POST' ? { body: JSON.stringify({ planId: 'x', total: 1, backup: true }) } : {}) });
+      expect(r.status, `${method} ${path}`).toBe(403);
+    }
+    expect(await storage.kvGet('orphan-cleanup:confirmed')).toBeNull();
+    const c = await fetch(`${BASE}${PATH}/orphan-cleanup/confirm`, { method: 'POST', headers: admin, body: JSON.stringify({ planId: 'x', total: 1, backup: true }) });
+    expect(c.status).toBe(409);
+    expect(((await c.json()) as { details?: { reason?: string } }).details?.reason).toBe('orphan_cleanup_no_plan');
+    const g = (await (await fetch(`${BASE}${PATH}/orphan-cleanup`, { headers: admin })).json()) as { enabled: boolean; plan: unknown; confirmation: unknown };
+    expect(g).toMatchObject({ enabled: true, plan: null, confirmation: null });
+  });
+
   it('a superadmin reads the report; ?deep=true adds the table-scan checks', async () => {
     const shallow = (await (await fetch(`${BASE}${PATH}`, { headers: admin })).json()) as DataHealthReport;
     expect(shallow.checks.map((c) => c.id)).toEqual(expect.arrayContaining(['database', 'backups', 'object-storage', 'secret-wrapping', 'run-retention', 'conversions', 'media-bytes']));
@@ -221,6 +298,45 @@ describe('ADR 1167 — routes (superadmin, HTTP)', () => {
 
     const audit = await storage.listAudit({ actionPrefix: 'data_health.' });
     expect(audit.map((a) => a.action).sort()).toEqual(['data_health.conversions_paused', 'data_health.conversions_resumed']);
+  });
+
+  it('6b. ADR 1221 P4: the retention routes are superadmin-only, take closed bodies, refuse a changed count, and audit every action', async () => {
+    const R = `${BASE}${PATH}/retention`;
+    const post = (path: string, body: unknown, headers: Record<string, string> = admin) => fetch(`${R}${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
+    expect((await fetch(R)).status).toBe(403);
+    expect((await post('/pause', { paused: true }, { 'content-type': 'application/json' })).status).toBe(403);
+    expect((await post('/classes/operational/confirm', { wouldDelete: 0 }, { 'content-type': 'application/json' })).status).toBe(403);
+    for (const body of [{}, { wouldDelete: -1 }, { wouldDelete: 1.5 }, { wouldDelete: 0, extra: 1 }]) {
+      expect((await post('/classes/operational/confirm', body)).status, JSON.stringify(body)).toBe(400);
+    }
+    expect((await post('/classes/permanent/confirm', { wouldDelete: 0 })).status).toBe(404);
+    const noReport = await post('/classes/operational/confirm', { wouldDelete: 0 });
+    expect(noReport.status).toBe(409);
+    expect(await noReport.json()).toMatchObject({ details: { reason: 'no_report' } });
+    // A report, with a long enough history for an install that predates the release.
+    const now = Date.now();
+    const report = await buildRetentionClassReport(storage, now);
+    await storage.kvSet('retention-class-report:latest', JSON.stringify(report));
+    await storage.kvSet('retention-class-report:first', new Date(now - 30 * 86_400_000).toISOString());
+    const view = (await (await fetch(R, { headers: admin })).json()) as { wouldDelete: Record<string, number>; paused: boolean; namespaces: { namespace: string; class: string }[] };
+    expect(view.paused).toBe(false);
+    const n = view.wouldDelete.operational!;
+    const changed = await post('/classes/operational/confirm', { wouldDelete: n + 1 });
+    expect(changed.status).toBe(409);
+    expect(await changed.json()).toMatchObject({ details: { reason: 'would_delete_mismatch', wouldDelete: n } });
+    expect((await post('/classes/operational/confirm', { wouldDelete: n })).status).toBe(200);
+    expect(await (await post('/classes/operational/revoke', {})).json()).toEqual({ class: 'operational', revoked: true });
+    const swept = view.namespaces[0]!.namespace;
+    expect((await post('/namespaces/not-a-namespace/keep', { keep: true })).status).toBe(404);
+    expect((await post(`/namespaces/${encodeURIComponent(swept)}/keep`, { keep: 'yes' })).status).toBe(400);
+    expect(await (await post(`/namespaces/${encodeURIComponent(swept)}/keep`, { keep: true })).json()).toEqual({ namespace: swept, keep: true });
+    expect((await post('/pause', { paused: 1 })).status).toBe(400);
+    expect(await (await post('/pause', { paused: true })).json()).toEqual({ paused: true });
+    expect(await (await post('/pause', { paused: false })).json()).toEqual({ paused: false });
+    const audit = await storage.listAudit({ actionPrefix: 'retention.class.' });
+    expect(audit.map((a) => a.action).sort()).toEqual([
+      'retention.class.confirmed', 'retention.class.override_set', 'retention.class.paused', 'retention.class.resumed', 'retention.class.revoked',
+    ]);
   });
 });
 
@@ -322,6 +438,11 @@ describe('ADR 1188/1189/1191 grade fixes — the new Data Health codes', () => {
       resetTenantContextLatchForTests();
     }
     expect(tenantContextCheck('postgres', {}).code).toBe('counting');
+    // TXC-5 — on Cloud Run the counters name the revision they were counted on.
+    const onRun = tenantContextCheck('postgres', { K_REVISION: 'openwop-app-backend-00999-abc' });
+    expect(onRun.params).toMatchObject({ revision: 'openwop-app-backend-00999-abc' });
+    expect(onRun.detail).toContain('Counted on revision openwop-app-backend-00999-abc, on this instance only.');
+    expect(tenantContextCheck('postgres', {}).params).not.toHaveProperty('revision');
   });
 
   it('delete-engine: compares with unverified references are counted and explained (ADR 1188 grade fix)', async () => {
@@ -367,6 +488,49 @@ describe('grade KEY-2 — stored secrets under a key this server no longer has',
     const c = secretKeysCheck({}, ['k1']);
     expect(c).toMatchObject({ status: 'info', code: 'none', params: { rows: 0 } });
     expect(c.detail).not.toContain('All 0');
+  });
+});
+
+describe('ADR 1220 D5 / P10 — tenant-index markers against the rows\' tenant_id', () => {
+  it('a missing marker, a stale one and a stray tenant\'s marker are each counted; a clean pass starts the streak', async () => {
+    const storage = await openStorage('memory://');
+    initHostExtPersistence(storage);
+    const ns = 't1220p10:notes';
+    const col = new DurableCollection<{ id: string; tenantId: string }>(ns, (r) => r.id, undefined, (r) => r.tenantId);
+    for (const [id, tenantId] of [['a', 't1'], ['b', 't1'], ['c', 't2']] as const) await col.put({ id, tenantId });
+    expect(await tenantIndexAgreementCheck(storage)).toMatchObject({ id: 'tenant-index-agreement', status: 'info', code: 'not-run' });
+
+    const day = (d: number) => () => new Date(Date.UTC(2026, 11, d, 3));
+    expect(await runTenantIndexAgreement(storage, { namespaces: [ns], now: day(1) })).toMatchObject({ collections: 1, tenantsDiffering: 0, strayMarkers: 0 });
+    await runTenantIndexAgreement(storage, { namespaces: [ns], now: day(3) });
+    expect(await tenantIndexAgreementCheck(storage)).toMatchObject({ status: 'ok', code: 'agree', params: { zeroSince: '2026-12-01T03:00:00.000Z', cleanDays: 2 } });
+
+    await storage.kvDelete(`hostextidx:${ns}:t1:a`);               // a row with no marker
+    await storage.kvSet(`hostextidx:${ns}:t2:ghost`, '{"id":"ghost"}'); // a stale marker
+    await storage.kvSet(`hostextidx:${ns}:t9:x`, '{"id":"x"}');       // a tenant with no rows
+    const counts = await runTenantIndexAgreement(storage, { namespaces: [ns], now: day(4) });
+    expect(counts).toMatchObject({ tenantsDiffering: 2, missingMarkers: 1, extraMarkers: 1, strayMarkers: 1, unstampedRows: 0 });
+    const c = await tenantIndexAgreementCheck(storage);
+    expect(c).toMatchObject({ status: 'info', code: 'differ', params: { tenantsDiffering: 2, zeroSince: '', cleanDays: 0 } });
+    expect(JSON.stringify(c)).not.toMatch(/t1|t2|t9|ghost/);
+    expect(await storage.kvGet(TENANT_INDEX_AGREEMENT_KEY)).not.toMatch(/t1|t2|t9/);
+  });
+});
+
+describe('ADR 1217 D3 (WL-11) — an operator\'s own collection is reported, never red', () => {
+  it('one undeclared store is info with its name, never attention', () => {
+    new DurableCollection<{ id: string }>('t1217:operator-widgets', (w) => w.id);
+    const c = undeclaredCollectionsCheck(buildDataCatalog().entries);
+    expect(c).toMatchObject({ id: 'undeclared-collections', status: 'info', code: 'found' });
+    const names = Array.from({ length: Number(c.params!.shown) }, (_, i) => c.params![`ns${i}`]);
+    expect(names).toContain('t1217:operator-widgets');
+  });
+  it('no undeclared store is ok, and a long list is capped with the full count', () => {
+    expect(undeclaredCollectionsCheck([{ namespace: 'a:b', declared: true }])).toMatchObject({ status: 'ok', code: 'none', params: { count: 0 } });
+    const many = Array.from({ length: UNDECLARED_COLLECTIONS_SHOWN + 5 }, (_, i) => ({ namespace: `op:n${String(i).padStart(2, '0')}`, declared: false }));
+    const c = undeclaredCollectionsCheck(many);
+    expect(c).toMatchObject({ status: 'info', params: { count: UNDECLARED_COLLECTIONS_SHOWN + 5, shown: UNDECLARED_COLLECTIONS_SHOWN } });
+    expect(c.params![`ns${UNDECLARED_COLLECTIONS_SHOWN}`]).toBeUndefined();
   });
 });
 
@@ -563,5 +727,29 @@ describe('ADR 1218 D4 — the recovery-observations route (superadmin, HTTP, coo
       expect(((await res.json()) as { error?: string }).error).toBe('validation_error');
     }
     expect(await readRecoveryObservations(storage)).toEqual(before);
+  });
+});
+
+describe('ADR 1223 P5 — the lock-fence check reads this process\'s refusals', () => {
+  afterEach(() => { __resetTenantOpFenceStats(); });
+  it('F1. none is ok; a refusal is info with its count and an action, never attention', async () => {
+    const storage = await openStorage('memory://');
+    initHostExtPersistence(storage);
+    __resetTenantOpFenceStats();
+    expect(byId(await buildDataHealthReport({ storage, env: {} }), 'lock-fence')).toMatchObject({ status: 'ok', code: 'none' });
+    // The ADR 1173 case 5 pause: another holder takes the lock and its
+    // generation between this holder's check and its write; the fence refuses it.
+    const rows = new DurableCollection<{ id: string }>('adr1223p5:probe', (r) => r.id);
+    const run = withTenantOpLock(storage, 'f:p5', 60_000, async () => {
+      const cur = await storage.kvGet('f:p5');
+      await storage.kvCompareAndSwap('f:p5', cur, `${Date.now()}:someone-else`);
+      const gen = await storage.kvGet('f:p5:generation');
+      await storage.kvCompareAndSwap('f:p5:generation', gen, `${Number((gen ?? '0').split(':')[0]) + 1}:thief`);
+      await rows.put({ id: 'r' });
+    }, { fenced: true });
+    await expect(run).rejects.toBeInstanceOf(TenantOpLockLostError);
+    const check = byId(await buildDataHealthReport({ storage, env: {} }), 'lock-fence');
+    expect(check).toMatchObject({ status: 'info', code: 'refused', params: { refused: 1 } });
+    expect(check.action).toMatch(/merge_lock_lost/);
   });
 });

@@ -47,7 +47,7 @@ vi.mock('../src/host/featureToggles/service.js', async () => {
 });
 vi.mock('../src/features/connections/connectionsService.js', () => ({ getConnection: vi.fn() }));
 vi.mock('../src/host/knowledgeSourceFetch.js', () => ({ listFolder: vi.fn(), fetchKnowledgeSource: vi.fn(), fetchKnowledgeSourceBytes: vi.fn() }));
-vi.mock('../src/features/kb/kbService.js', () => ({ upsertDocument: vi.fn(), deleteDocument: vi.fn(), getCollection: vi.fn(async () => ({ collectionId: 'col' })) })); // `getCollection` (ADR 0643 R4 Should 3): the runner resolves the target collection as the connection owner BEFORE listing/fetching — a readable stub here, so these tests keep exercising the per-file lanes
+vi.mock('../src/features/kb/kbService.js', () => ({ KB_MAINTENANCE_CALLER: { preAuthorized: true }, upsertDocument: vi.fn(), deleteDocument: vi.fn(), getCollection: vi.fn(async () => ({ collectionId: 'col' })) })); // `getCollection` (ADR 0643 R4 Should 3): the runner resolves the target collection as the connection owner BEFORE listing/fetching — a readable stub here, so these tests keep exercising the per-file lanes
 // ADR 1101 D3 — the pass-time org-write check, held open here (its own witness is
 // `knowledge-sync-pass-integrity.test.ts`); these cases are about the surface's gates.
 vi.mock('../src/features/knowledge-sync/knowledgeSyncAccess.js', () => ({ passActorMayWrite: vi.fn(async () => true), holdsOrgScope: vi.fn(async () => true) }));
@@ -57,13 +57,14 @@ import { listFolder, fetchKnowledgeSource, type SyncFolderListing } from '../src
 import { upsertDocument, deleteDocument, type KnowledgeDocument } from '../src/features/kb/kbService.js';
 import { buildKnowledgeSyncSurface } from '../src/features/knowledge-sync/surface.js';
 import {
-  createSyncSource, setSyncStatus, syncDocumentId,
+  createSyncSource, deleteSyncSource, ensureKnowledgeSyncWorkflow, getSyncSource, setSyncStatus, syncDocumentId,
   knowledgeSyncWorkflowId, knowledgeSyncJobId, backfillKnowledgeSyncJobs,
 } from '../src/features/knowledge-sync/knowledgeSyncService.js';
 import { knowledgeSyncFeature } from '../src/features/knowledge-sync/feature.js';
 import { getRegisteredWorkflowAsync } from '../src/host/workflowsRegistry.js';
-import { getOwned } from '../src/host/workflowOwnership.js';
-import { getJob } from '../src/host/schedulingService.js';
+import { getOwned, recordOwnership, removeOwnership } from '../src/host/workflowOwnership.js';
+import { lifecycleOf } from '../src/host/workflowLifecycle.js';
+import { getJob, setJobEnabled, updateJob } from '../src/host/schedulingService.js';
 
 const mConn = vi.mocked(getConnection);
 const mList = vi.mocked(listFolder);
@@ -132,6 +133,24 @@ describe('createSyncSource registers an owned workflow + scheduler job (WF-KB-3)
     expect(job, 'a scheduler job must exist for the source').toBeTruthy();
     expect(job?.workflowId).toBe(workflowId);
     expect(job?.enabled).toBe(true);
+  });
+
+  it('an id another workspace also holds is refused, and neither the refusal nor a delete writes the definition', async () => {
+    const t = 'wf-reg-taken';
+    await enable(t);
+    const source = await newSource(t);
+    const workflowId = knowledgeSyncWorkflowId(source.id);
+    await removeOwnership(t, workflowId);
+    await recordOwnership('wf-reg-other', workflowId, { name: 'other', nodeCount: 1 });
+    const before = await getRegisteredWorkflowAsync(workflowId);
+
+    await expect(ensureKnowledgeSyncWorkflow(t, source.id, 'renamed')).rejects.toMatchObject({ code: 'conflict', httpStatus: 409 });
+    expect(await getRegisteredWorkflowAsync(workflowId)).toEqual(before);
+    expect(await getOwned(t, workflowId), 'no second ownership row').toBeNull();
+
+    expect(await deleteSyncSource(t, source.id)).toBe(true);
+    expect(lifecycleOf((await getRegisteredWorkflowAsync(workflowId))!).archivedAt).toBeUndefined();
+    expect(await getOwned(t, workflowId)).toBeNull();
   });
 });
 
@@ -361,5 +380,52 @@ describe('boot backfill (WF-KB-3)', () => {
     // proven by the registration test above.
     const n = await backfillKnowledgeSyncJobs();
     expect(n).toBe(0);
+  });
+
+  it('a job paused in Schedules stays paused through a server start, and the source says so', async () => {
+    const t = 'wf-backfill-paused';
+    await enable(t);
+    const [paused, running] = [await newSource(t), await newSource(t)];
+    // Paused before the source was told about such pauses: the two rows disagree.
+    await setJobEnabled(knowledgeSyncJobId(paused.id), false);
+    await backfillKnowledgeSyncJobs();
+    expect((await getJob(knowledgeSyncJobId(paused.id)))?.enabled).toBe(false);
+    expect(await getSyncSource(t, paused.id)).toMatchObject({ status: 'paused', pausedReason: 'user' });
+    expect((await getJob(knowledgeSyncJobId(running.id)))?.enabled).toBe(true);
+    expect((await getSyncSource(t, running.id))?.status).toBe('active');
+  });
+
+  it('a source whose resume did not finish is started at the next start, not read as paused by someone', async () => {
+    const t = 'wf-backfill-resume';
+    await enable(t);
+    const source = await newSource(t);
+    // The job is off because this feature turned it off; the source has since been resumed.
+    await updateJob(knowledgeSyncJobId(source.id), { enabled: false, pausedBy: 'feature' });
+    await backfillKnowledgeSyncJobs();
+    expect((await getSyncSource(t, source.id))?.status).toBe('active');
+    expect((await getJob(knowledgeSyncJobId(source.id)))?.enabled).toBe(true);
+  });
+
+  it('a paused source marks its job as turned off by the feature, also one from before the mark', async () => {
+    const t = 'wf-backfill-mark';
+    await enable(t);
+    const [now, old] = [await newSource(t), await newSource(t)];
+    await setSyncStatus(t, now.id, 'paused', NOW, { pausedReason: 'user' });
+    expect((await getJob(knowledgeSyncJobId(now.id)))?.pausedBy).toBe('feature');
+    await setSyncStatus(t, old.id, 'paused', NOW, { pausedReason: 'user' });
+    await setJobEnabled(knowledgeSyncJobId(old.id), true);
+    await setJobEnabled(knowledgeSyncJobId(old.id), false); // off, unmarked: the old shape
+    await backfillKnowledgeSyncJobs();
+    expect((await getJob(knowledgeSyncJobId(old.id)))?.pausedBy).toBe('feature');
+  });
+
+  it('a paused source whose job is still on has the job switched off at the next start', async () => {
+    const t = 'wf-backfill-off';
+    await enable(t);
+    const source = await newSource(t);
+    await setSyncStatus(t, source.id, 'paused', NOW, { pausedReason: 'user' });
+    await setJobEnabled(knowledgeSyncJobId(source.id), true);
+    await backfillKnowledgeSyncJobs();
+    expect((await getJob(knowledgeSyncJobId(source.id)))?.enabled).toBe(false);
   });
 });

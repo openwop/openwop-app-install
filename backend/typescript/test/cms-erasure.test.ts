@@ -18,7 +18,7 @@ import { describe, it, expect, beforeAll } from 'vitest';
 import { createApp } from '../src/index.js';
 import { createOrg } from '../src/host/accessControlService.js';
 import {
-  createPage, getPage, putLocaleGrant, getLocaleGrant, createSharedSection, listSharedSections, transitionPage,
+  createPage, exportCmsSubject, getPage, updatePage, putLocaleGrant, getLocaleGrant, createSharedSection, listSharedSections, listVersionsForOrg, transitionPage,
 } from '../src/features/cms/cmsService.js';
 import { updateContentLanguageSettings, getContentLanguageSettings } from '../src/host/contentLocales.js';
 import { createExperiment, listExperiments } from '../src/features/cms/pageExperimentsService.js';
@@ -27,6 +27,13 @@ import {
   createApproval, findPendingContentApprovalForPage, resolveApproval, eraseApprovalSubject, listApprovals,
 } from '../src/host/approvalService.js';
 import { eraseCmsSubject, ERASED_SUBJECT } from '../src/features/cms/erasure.js';
+import { addToRelease, createRelease, submitRelease } from '../src/features/cms/releaseService.js';
+import { frozenItems } from '../src/features/cms/releaseStore.js';
+import { hashItems } from '../src/features/cms/releaseSwitch.js';
+import { propose } from '../src/features/cms/proposalService.js';
+import { proposals } from '../src/features/cms/proposalStore.js';
+import { createRedirect } from '../src/features/cms/redirectService.js';
+import { orgRedirects } from '../src/features/cms/redirectStore.js';
 
 const T = 'org:cms-erase';
 let ORG = '';
@@ -43,6 +50,49 @@ beforeAll(async () => {
 });
 
 describe('R3 — CMS is erasable: attributions anonymize, the grant deletes, others untouched', () => {
+  // ADR 1368 D4. Sabotage: skip `acceptedBy`, or the suggestions.
+  it('forgets who accepted a suggestion, and deletes the suggestions made to them', async () => {
+    const page = await createPage({ tenantId: T, orgId: ORG, title: 'Suggested', sections: [{ type: 'hero', data: { heading: 'Old' } }], createdBy: 'u-keeper' });
+    const at = page.sections[0]!.sectionId;
+    const suggest = (userId: string) => propose(page, { summary: 'S', changes: [{ sectionId: at, path: 'heading', expected: 'Old', value: `For ${userId}` }] }, { userId });
+    const mine = await suggest('u-accepts');
+    const theirs = await suggest('u-keeper');
+    await updatePage(T, ORG, page.pageId, { sections: [{ ...page.sections[0]!, data: { heading: 'New' } }] }, 'u-keeper', { agent: { source: 'accepted', acceptedBy: 'u-accepts' } });
+    expect((await getPage(T, ORG, page.pageId))!.sections[0]!.agentEdits).toMatchObject([{ acceptedBy: 'u-accepts' }]);
+    expect(JSON.stringify(await exportCmsSubject(T, 'u-accepts'))).toContain(mine.proposalId);
+
+    await eraseCmsSubject(T, 'u-accepts');
+
+    expect((await getPage(T, ORG, page.pageId))!.sections[0]!.agentEdits).toMatchObject([{ acceptedBy: ERASED_SUBJECT }]);
+    expect(await proposals.get(mine.proposalId)).toBeNull();
+    expect(await proposals.get(theirs.proposalId)).not.toBeNull();
+  });
+
+  // Sabotage: clean the page only; or let `hashItems` read the marks, and the release cannot go live.
+  it('forgets them in kept versions and in a waiting release, which can still go live', async () => {
+    const page = await createPage({ tenantId: T, orgId: ORG, title: 'Launch', sections: [{ type: 'hero', data: { heading: 'Old' } }], createdBy: 'u-keeper' });
+    await updatePage(T, ORG, page.pageId, { sections: [{ ...page.sections[0]!, data: { heading: 'New' } }] }, 'u-keeper', { agent: { source: 'accepted', acceptedBy: 'u-taker' } });
+    await transitionPage(T, ORG, page.pageId, 'publish', 'u-keeper');
+    const next = await createPage({ tenantId: T, orgId: ORG, title: 'Next', sections: [{ type: 'hero', data: { heading: 'Old' } }], createdBy: 'u-keeper' });
+    await updatePage(T, ORG, next.pageId, { sections: [{ ...next.sections[0]!, data: { heading: 'New' } }] }, 'u-keeper', { agent: { source: 'accepted', acceptedBy: 'u-taker' } });
+    const { releaseId } = await createRelease(T, ORG, { name: 'Spring' }, 'u-keeper');
+    await addToRelease(T, ORG, releaseId, { pageId: next.pageId, kind: 'new-page' }, 'u-keeper');
+    const sent = await submitRelease(T, ORG, releaseId, 'u-keeper', { at: new Date(Date.now() + 3_600_000).toISOString() });
+    const held = async (): Promise<string> => JSON.stringify([await listVersionsForOrg(T, ORG), await frozenItems.list()]);
+    expect(await held()).toContain('u-taker');
+    expect(await exportCmsSubject(T, 'u-taker')).toMatchObject({
+      cmsPagesAttributed: expect.arrayContaining([expect.objectContaining({ pageId: page.pageId, acceptedSuggestions: true })]),
+      cmsVersionsPublished: [expect.objectContaining({ pageId: page.pageId, acceptedSuggestions: true, publishedBy: 'other-participant' })],
+    });
+
+    await eraseCmsSubject(T, 'u-taker');
+
+    expect(await held()).not.toContain('u-taker');
+    expect(await held()).toContain(ERASED_SUBJECT);
+    const items = (await frozenItems.list()).filter((f) => f.releaseId === releaseId);
+    expect(hashItems(items)).toBe(sent.contentHash);
+  });
+
   it('erases page attributions and deletes the subject grant; the keeper subject is untouched', async () => {
     const mine = await createPage({ tenantId: T, orgId: ORG, title: 'Mine', createdBy: 'u-erase-me', authorId: 'u-erase-me' });
     const theirs = await createPage({ tenantId: T, orgId: ORG, title: 'Theirs', createdBy: 'u-keeper' });
@@ -59,6 +109,18 @@ describe('R3 — CMS is erasable: attributions anonymize, the grant deletes, oth
     expect(theirsAfter!.createdBy).toBe('u-keeper');                    // untouched polarity
     expect(await getLocaleGrant(T, ORG, 'u-erase-me')).toBeNull();      // the grant DELETES
     expect((await getLocaleGrant(T, ORG, 'u-keeper'))!.locales).toEqual(['es']); // …only theirs
+  });
+
+  it('ADR-1320: export shows, then erasure anonymizes, who confirmed the rights to an imported page', async () => {
+    const importedFrom = { url: 'https://site.example/a', confirmedBy: 'u-importer', at: '2026-12-22T00:00:00.000Z' };
+    const page = await createPage({ tenantId: T, orgId: ORG, title: 'Imported', createdBy: 'u-keeper', importedFrom });
+    const mineOf = async (): Promise<unknown> => ((await exportCmsSubject(T, 'u-importer')).cmsPagesAttributed as Array<{ pageId: string }> | undefined)?.find((r) => r.pageId === page.pageId);
+    expect(await mineOf()).toMatchObject({ importedFrom, createdBy: 'other-participant' });
+    await eraseCmsSubject(T, 'u-importer');
+    const after = await getPage(T, ORG, page.pageId);
+    expect(after!.importedFrom).toEqual({ ...importedFrom, confirmedBy: ERASED_SUBJECT });
+    expect(after!.createdBy).toBe('u-keeper');
+    expect(await mineOf()).toBeUndefined();
   });
 
   it('a grant the subject merely UPDATED anonymizes updatedBy and keeps granting', async () => {
@@ -109,6 +171,20 @@ describe('ADR 0592 §8 — shared sections, language settings, experiments, rows
     await eraseCmsSubject(T, 'u-exp-erase');
     const after = await listExperiments(T, ORG, page.pageId);
     expect(after[0]!.createdBy).toBe(ERASED_SUBJECT);
+  });
+
+  it('exports, then anonymizes, cms:redirect.createdBy; the redirect keeps working (ADR-1315)', async () => {
+    const add = (fromPath: string, createdBy: string) => createRedirect({ tenantId: T, orgId: ORG, createdBy, approvalGateOn: false, fromPath, target: { path: '/new' } });
+    await add('/erase-mine', 'u-redir-erase');
+    await add('/erase-theirs', 'u-redir-keeper');
+    expect((await exportCmsSubject(T, 'u-redir-erase')).cmsRedirects).toMatchObject([{ fromPath: '/erase-mine', createdBy: 'u-redir-erase' }]);
+
+    expect((await eraseCmsSubject(T, 'u-redir-erase')).rowsTouched).toBe(1);
+
+    const rows = await orgRedirects(T, ORG);
+    expect(rows.find((r) => r.kind === 'path' && r.fromPath === '/erase-mine')).toMatchObject({ createdBy: ERASED_SUBJECT, target: { path: '/new' } });
+    expect(rows.find((r) => r.kind === 'path' && r.fromPath === '/erase-theirs')).toMatchObject({ createdBy: 'u-redir-keeper' });
+    expect((await exportCmsSubject(T, 'u-redir-erase')).cmsRedirects).toBeUndefined();
   });
 
   it('matches every subject-key FORM (a scoped `user:` DSAR key reaches raw-stored rows)', async () => {

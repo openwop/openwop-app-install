@@ -124,7 +124,15 @@ function getLoopDef(loopId: string): AssistantLoopDef | null {
   return ASSISTANT_LOOPS.find((l) => l.loopId === loopId) ?? null;
 }
 
-const jobIdOf = (tenantId: string, loopId: string): string => `assistant:${loopId}:${tenantId}`;
+/** The loop ids are derived, so `feature.ts` stops the scheduler route creating one. */
+export const LOOP_JOB_PREFIX = 'assistant:';
+const jobIdOf = (tenantId: string, loopId: string): string => `${LOOP_JOB_PREFIX}${loopId}:${tenantId}`;
+
+/** The tenant's own job for a loop: `getJob` is keyed by jobId alone. */
+async function loopJob(tenantId: string, loopId: string): Promise<ScheduledJob | null> {
+  const job = await getJob(jobIdOf(tenantId, loopId));
+  return job?.tenantId === tenantId ? job : null;
+}
 
 export interface AssistantLoopStatus extends AssistantLoopDef {
   enabled: boolean;
@@ -171,7 +179,7 @@ async function lastRunStatusOf(runId: string | undefined): Promise<{ lastRunStat
 export async function listLoopStatuses(tenantId: string): Promise<AssistantLoopStatus[]> {
   return Promise.all(
     ASSISTANT_LOOPS.map(async (loop) => {
-      const job = await getJob(jobIdOf(tenantId, loop.loopId));
+      const job = await loopJob(tenantId, loop.loopId);
       return {
         ...loop,
         enabled: job?.enabled === true,
@@ -208,7 +216,7 @@ export async function enableLoop(
   if (opts.cronExpr !== undefined && !parseCron(opts.cronExpr)) {
     throw new OpenwopError('validation_error', `Invalid cron expression: \`${opts.cronExpr}\`.`, 400, { loopId, cronExpr: opts.cronExpr });
   }
-  const existing = await getJob(jobIdOf(tenantId, loopId));
+  const existing = await loopJob(tenantId, loopId);
   if (existing) {
     // Re-enable in place, preserving cadence + attribution.
     // ADR 0862 — a person re-enabling is the "I fixed the connection" signal: the
@@ -263,7 +271,8 @@ export async function enableLoop(
 
 export async function disableLoop(tenantId: string, loopId: string): Promise<ScheduledJob | null> {
   if (!getLoopDef(loopId)) return null;
-  const job = await setJobEnabled(jobIdOf(tenantId, loopId), false);
+  const existing = await loopJob(tenantId, loopId);
+  const job = existing ? await setJobEnabled(existing.jobId, false) : null;
   if (job) log.info('assistant_loop_disabled', { tenantId, loopId, jobId: job.jobId });
   return job;
 }

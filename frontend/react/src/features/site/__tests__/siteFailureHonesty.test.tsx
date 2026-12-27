@@ -45,6 +45,9 @@ vi.mock('../blogClient.js', async (importOriginal) => ({
   blogFeedUrl: () => 'https://example.test/feed.xml',
 }));
 // ADR 0860 — the consent banner and posture read are covered by visitorConsent.test.tsx.
+// BEH-01 (ADR 1288): heat capture is not under test here (its own cases are in
+// heatCapture.test.ts), and it would read the consent posture over the network.
+vi.mock('../usePublicHeat.js', async (importOriginal) => ({ ...(await importOriginal<Record<string, unknown>>()), usePublicHeat: () => undefined }));
 vi.mock('../visitorConsent.js', () => ({ consentTokenFor: () => undefined, loadPosture: async () => null }));
 vi.mock('../VisitorConsentBanner.js', () => ({ VisitorConsentBanner: () => null }));
 vi.mock('../visitorBeacon.js', () => ({

@@ -400,7 +400,7 @@ export function registerUsersRoutes(deps: RouteDeps): void {
       if (erasure.failed > 0) {
         throw new OpenwopError(
           'internal_error',
-          `Subject-data cleanup failed for: ${erasure.failedFeatures.join(', ')} — the user was NOT deleted; retry.`,
+          `Subject-data cleanup failed for: ${erasure.failedFeatures.join(', ')} — the user was NOT deleted; ${erasure.stores.some((s) => s.needsOperator === 'stripe') ? 'they have a subscription in a Stripe account this host cannot reach, which may still be charging them. Ask the operator of this host to check it in Stripe and confirm that it has ended, then retry.' : 'retry.'}`,
           500,
           { failedFeatures: erasure.failedFeatures },
         );

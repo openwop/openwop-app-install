@@ -54,6 +54,9 @@ describe('ADR 0410 Phase 3 — commerce.product must never be anonymously public
     const rec = await getSystemEntity(T, 'commerce.product', p.productId);
     expect(rec?.values.cost).toBe(90);
     expect(rec?.values.inventory).toBe(12);
+    // ADR-1329 — the price record stays inside the opaque `ext`, never a public-shaped value.
+    expect(rec?.values).not.toHaveProperty('priceHistory');
+    expect(p.priceHistory).toHaveLength(1);
 
     // (3) The enforcement: the anonymous read refuses the type (publicRead unset).
     // POSITIVE CONTROL first: in this same tenant a published system type WITH publicRead

@@ -44,6 +44,7 @@ import type { Storage } from '../storage/storage.js';
 import { createLogger } from '../observability/logger.js';
 import { hostExtCollectionForPrefix } from './hostExtPersistence.js';
 import { listHeldTenantsFrom } from './retentionHold.js';
+import { noteTestWipe, restoreMapUnion } from './testWipes.js';
 
 const log = createLogger('host.kvAgeOut');
 
@@ -196,6 +197,10 @@ export function registerKvAgeOut(reg: KvAgeOutRegistration): void {
 }
 
 export function __clearKvAgeOutForTest(): void {
+  // ADR 1237 P2 class 9: the shipping registrations run once, at module import, so a
+  // warm worker would never get them back (heatmaps / plan counters stopped ageing out).
+  const saved = new Map(registrations);
+  noteTestWipe('kvAgeOut', () => restoreMapUnion(registrations, saved));
   registrations.clear();
 }
 

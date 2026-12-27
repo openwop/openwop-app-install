@@ -84,7 +84,7 @@ const seat = async (principalId: string, roles: string[]): Promise<string> => {
   return craftCookie(user.userId, `ws:home-${principalId}`);
 };
 /** The fields these cases read off a response; everything else is ignored. */
-type Body = { createTicket?: boolean; released?: boolean; submissionId?: string; details?: { reason?: string } };
+type Body = { createTicket?: boolean; released?: boolean; submissionId?: string; details?: { reason?: string; fields?: string[] } };
 const call = async (method: string, path: string, cookie: string | null, body?: unknown): Promise<{ status: number; body: Body | null }> => {
   const res = await fetch(`${BASE}${path}`, {
     method, headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -389,5 +389,78 @@ describe('ADR 0850 D6 — the agent reads a bounded page and is told so', () => 
     const named = line![1]!.split(',').map((k) => k.trim().replace(/\?$/, '')).filter(Boolean);
     expect(named.length).toBeGreaterThan(0);
     for (const k of named) expect(Object.keys(Object(props)), `prompt names \`${k}\``).toContain(k);
+  });
+});
+
+describe('ADR 1323 D2 — consent words are versioned, and each response keeps the words it was shown', () => {
+  const WORDS = 'We may email you about events. Unsubscribe at any time.';
+  const consentForm = (orgId: string, extra: Record<string, unknown> = {}) => publishedForm(orgId, { fields: [
+    { key: 'name', label: 'Name', type: 'text', required: true },
+    { key: 'email', label: 'Email', type: 'email', required: true },
+    { key: 'news', label: 'Email me news', type: 'checkbox', required: false, consent: { text: `  ${WORDS}  `, version: 99, textHash: 'forged' } },
+  ], ...extra });
+  const submitUrl = (form: FormDef) => `/host/openwop-app/public-forms/${encodeURIComponent(form.formId)}/submit`;
+
+  it('the server numbers the words; unchanged words keep their number, and a number is never reused', async () => {
+    const form = await consentForm(orgA);
+    const hash = (await import('node:crypto')).createHash('sha256').update(WORDS).digest('hex');
+    expect(form.fields[2]!.consent).toEqual({ text: WORDS, version: 1, textHash: hash });
+    const same = await updateForm(ws, orgA, form.formId, { title: 'Renamed', fields: form.fields.map((f) => (f.key === 'news' ? { ...f, consent: { text: WORDS } } : f)) });
+    expect(same!.fields[2]!.consent?.version).toBe(1);
+    const changed = await updateForm(ws, orgA, form.formId, { fields: form.fields.map((f) => (f.key === 'news' ? { ...f, consent: { text: 'New words.', version: 1 } } : f)) });
+    expect(changed!.fields[2]!.consent?.version).toBe(2);
+    const removed = await updateForm(ws, orgA, form.formId, { fields: form.fields.map((f) => (f.key === 'news' ? { ...f, consent: undefined } : f)) });
+    expect(removed!.fields[2]!.consent).toBeUndefined();
+    const back = await updateForm(ws, orgA, form.formId, { fields: form.fields.map((f) => (f.key === 'news' ? { ...f, consent: { text: WORDS } } : f)) });
+    expect(back!.fields[2]!.consent?.version, 'the first words again are a new version, never 1 or 2 again').toBe(3);
+    await expect(createForm({ tenantId: ws, orgId: orgA, title: 'x', createdBy: 'own', fields: [{ key: 'n', label: 'N', type: 'text', required: false, consent: { text: 'x' } }] }))
+      .rejects.toMatchObject({ httpStatus: 400, details: { reason: 'consent_kind' } });
+    await expect(createForm({ tenantId: ws, orgId: orgA, title: 'x', createdBy: 'own', fields: [{ key: 'c', label: 'C', type: 'checkbox', required: false, consent: { text: 'x'.repeat(2001) } }] }))
+      .rejects.toMatchObject({ httpStatus: 400, details: { reason: 'too_long' } });
+  });
+
+  it('a ticked box must name the version it showed; a stale or missing one is refused and nothing is stored', async () => {
+    const form = await consentForm(orgA);
+    const before = (await submissionStatsOf(form.formId)).count;
+    const post = (extra: Record<string, unknown>) => call('POST', submitUrl(form), null, { values: { name: 'Ana', email: 'ana@x.test', news: true }, ...extra });
+    for (const extra of [{}, { consentVersions: { news: 2 } }, { consentVersions: { news: '1' } }, { consentVersions: [1] }]) {
+      const refused = await post(extra);
+      expect(refused.status, JSON.stringify(extra)).toBe(409);
+      expect(refused.body?.details).toMatchObject({ reason: 'consent_text_changed', fields: ['news'] });
+    }
+    expect((await submissionStatsOf(form.formId)).count).toBe(before);
+    const ok = await post({ consentVersions: { news: 1 }, consents: [{ field: 'news', text: 'Words the visitor never saw', version: 1, given: true }] });
+    expect(ok.status).toBe(201);
+    const row = await getSubmission(ws, orgA, form.formId, ok.body!.submissionId!);
+    expect(row?.consents).toEqual([{ field: 'news', text: WORDS, textHash: form.fields[2]!.consent!.textHash, version: 1, given: true, at: row!.createdAt }]);
+  });
+
+  it('an unticked box needs no version and is recorded as not given; a box a condition hid is not recorded', async () => {
+    const form = await publishedForm(orgA, { fields: [
+      { key: 'name', label: 'Name', type: 'text', required: true },
+      { key: 'news', label: 'Email me news', type: 'checkbox', required: false, consent: { text: WORDS } },
+      { key: 'sms', label: 'Text me', type: 'checkbox', required: false, consent: { text: 'Texts.' }, when: { type: 'equals', left: 'fields.name', right: 'Texter' } },
+    ] });
+    const ok = await call('POST', submitUrl(form), null, { values: { name: 'Bo' } });
+    expect(ok.status).toBe(201);
+    const row = await getSubmission(ws, orgA, form.formId, ok.body!.submissionId!);
+    expect(row?.consents?.map((c) => [c.field, c.version, c.given])).toEqual([['news', 1, false]]);
+  });
+
+  it('an erasure keeps which words, the answer and the time, and drops the copy of the words', async () => {
+    const form = await consentForm(orgA);
+    const ok = await call('POST', submitUrl(form), null, { values: { name: 'Eve', email: 'eve.consent@x.test', news: true }, consentVersions: { news: 1 } });
+    expect(ok.status).toBe(201);
+    await eraseFormsSubject(ws, 'eve.consent@x.test');
+    const row = await getSubmission(ws, orgA, form.formId, ok.body!.submissionId!);
+    expect(row?.values.email).toBe(ERASED_VALUE);
+    expect(row?.consents).toEqual([{ field: 'news', textHash: form.fields[2]!.consent!.textHash, version: 1, given: true, at: row!.createdAt }]);
+  });
+
+  it('ADR 1323 D1 follow-up: a field filled from the link never names the requester of an intake idea', async () => {
+    await expect(createForm({ tenantId: ws, orgId: orgA, title: 'Ideas', createdBy: 'own',
+      fields: [{ key: 'title', label: 'Idea', type: 'text', required: true }, { key: 'who', label: 'Who', type: 'hidden', required: false, hidden: { param: 'who' } }],
+      intakeBinding: { listId: 'list-1', titleField: 'title', requesterField: 'who' } }))
+      .rejects.toMatchObject({ httpStatus: 400, details: { reason: 'hidden_requester' } });
   });
 });

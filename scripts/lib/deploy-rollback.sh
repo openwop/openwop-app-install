@@ -79,7 +79,10 @@ RB_OUR_REVISION=""; RB_OUR_HOSTING_VERSION=""
 RB_BACKEND_RESULT=""
 
 rb_on() { [ "${OPENWOP_DEPLOY_AUTO_ROLLBACK:-0}" = "1" ]; }
-rb_log() { echo "  rollback  $*"; }
+# Each rollback line carries its UTC time, so the time from the canary verdict
+# to traffic back on the previous revision reads from the deploy log alone.
+rb_ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+rb_log() { echo "  rollback  $*  [$(rb_ts)]"; }
 
 # The Hosting REST origin. Production is googleapis; the test harness points it
 # at a loopback stub. Nothing else is accepted, because a bearer token goes there.
@@ -367,7 +370,7 @@ rollback_backend() {
 rollback_run() {
   local reason="$1" ok=1 halves=""
   echo
-  echo "▶ AUTO-ROLLBACK ($reason)"
+  echo "▶ AUTO-ROLLBACK ($reason)  [$(rb_ts)]"
   if [ "$DO_FRONTEND" -eq 1 ] && [ "$RB_RECORDED_FRONTEND" -eq 1 ]; then
     halves="frontend"; rollback_frontend || ok=0
   fi
@@ -398,7 +401,7 @@ rollback_run() {
     echo "        A person decides: fix forward, or restore the backup (printed above, never run). Restoring loses every write since it was taken." >&2
   fi
   if [ "$ok" -eq 1 ]; then
-    echo "deploy: ROLLED BACK — $SHA failed ($reason); the previous release is serving and re-verified." >&2
+    echo "deploy: ROLLED BACK — $SHA failed ($reason); the previous release is serving and re-verified.  [$(rb_ts)]" >&2
     return 3
   fi
   echo "deploy: ROLLBACK NOT CONFIRMED — $SHA failed ($reason) and the rollback did not verify. Production state is UNKNOWN; a human must look now." >&2

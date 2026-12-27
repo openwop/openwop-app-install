@@ -7,6 +7,9 @@ import { noteRequestStatus } from '../../client/entitlementRefresh.js';
 
 export interface Org { orgId: string; name: string }
 
+export type VitalRating = 'good' | 'needs-improvement' | 'poor';
+export interface PageVitals { path: string; device: string; visits: number; metrics: Record<'LCP' | 'INP' | 'CLS', { p75: number; rating: VitalRating } | null> }
+
 export interface AnalyticsSummary {
   total: number;
   byType: { pageview: number; event: number; conversion: number };
@@ -28,6 +31,8 @@ export interface AnalyticsSummary {
   answerEngines?: { engine: string; name: string; count: number }[];
   /** ADR 0018 CWV fold-in — real-user Core Web Vitals p75 per metric. */
   vitals?: { metric: string; p75: number; rating: 'good' | 'needs-improvement' | 'poor'; count: number }[];
+  /** ADR 1370 D4 — by page and device; a null metric has too few visits to report. */
+  pageVitals?: PageVitals[];
 }
 
 export interface AnalyticsEvent {
@@ -81,6 +86,21 @@ export interface AnalyticsComparison { days: number; total: number; sessions?: n
  *  backend predates the field", and reading the second as the first shows a
  *  "not installed" page to a tenant with real history. */
 export interface AnalyticsLifetime { firstEventAt?: string; uniqueVisitorsSince?: string }
+
+/** ADR 1276 D3 (ANL-03) — one page's views broken down. */
+export interface BreakdownRow { value: string; views: number; visitors: number; experimentId?: string }
+export interface BreakdownDimension { rows: BreakdownRow[]; otherViews: number }
+export interface PageBreakdown {
+  path: string; views: number; visitors: number; viewsWithoutVisitor: number;
+  source: BreakdownDimension; device: BreakdownDimension; location: BreakdownDimension;
+  variant: BreakdownDimension; visitorType: BreakdownDimension;
+}
+
+export async function getPageBreakdown(orgId: string, path: string, days?: AnalyticsWindow): Promise<PageBreakdown> {
+  const q = new URLSearchParams({ path, ...(days ? { days: String(days) } : {}) });
+  const res = await fetch(`${base(orgId)}/pages/breakdown?${q.toString()}`, fetchOpts({ headers: authedHeaders() }));
+  return asJson<PageBreakdown>(res, 'getPageBreakdown');
+}
 
 export async function getSummary(
   orgId: string,
@@ -190,6 +210,9 @@ export interface HeatmapView {
   foldByDevice?: Array<HeatFold & { device: Exclude<HeatDevice, 'all'> }>;
   attention: Array<{ section: string; avgMs: number; views: number }>;
   arms: Array<{ arm: string; views: number; suppressed: boolean }>;
+  /** BEH-01 — the sources seen, each with its views; one under the floor is
+   *  suppressed. Absent from an older host. */
+  sources?: Array<{ source: HeatSource; views: number; suppressed: boolean }>;
   /** BEH-18 — false when the page has fewer page views than `minViews`: the counts
    *  above are real and the shapes (clicks, scrollReach, attention) are empty. Both
    *  are absent from an older host, which is read as enough. */
@@ -197,13 +220,27 @@ export interface HeatmapView {
   minViews?: number;
   /** Names for the section ids above. Absent from an older host. */
   sections?: HeatSectionLabel[];
+  /** ADR 1279 (BEH-09) — page views per page layout (version) in the window, newest
+   *  first, with the CMS row its sections are read from (`versionId`, absent once the
+   *  page no longer stores it) and when it went live (absent for a test variant's).
+   *  Absent from an older host. */
+  versions?: HeatLayoutRef[];
+  /** The layout asked for, when one was. */
+  version?: number;
+  /** The CMS page the heat page key names, when there is one. */
+  cmsPageId?: string;
 }
+export interface HeatLayoutRef { version: number; views: number; versionId?: string; publishedAt?: string }
 export async function getHeatPages(orgId: string): Promise<HeatPageRef[]> {
   const res = await fetch(`${base(orgId)}/heatmap/pages`, fetchOpts({ headers: authedHeaders() }));
   return (await asJson<{ pages: HeatPageRef[] }>(res, 'getHeatPages')).pages;
 }
-export async function getHeatmap(orgId: string, q: { page: string; device: HeatDevice; days: 7 | 30 | 90; arm?: string }): Promise<HeatmapView> {
-  const params = new URLSearchParams({ page: q.page, device: q.device, days: String(q.days), ...(q.arm ? { arm: q.arm } : {}) });
+/** BEH-01 (ADR 1288) — where visits came from, as the server classifies them. */
+export const HEAT_SOURCES = ['direct', 'search', 'social', 'email', 'paid', 'campaign', 'referral', 'ai'] as const;
+export type HeatSource = (typeof HEAT_SOURCES)[number];
+
+export async function getHeatmap(orgId: string, q: { page: string; device: HeatDevice; days: 7 | 30 | 90; arm?: string; source?: HeatSource; version?: number }): Promise<HeatmapView> {
+  const params = new URLSearchParams({ page: q.page, device: q.device, days: String(q.days), ...(q.arm ? { arm: q.arm } : {}), ...(q.source ? { source: q.source } : {}), ...(q.version !== undefined ? { version: String(q.version) } : {}) });
   const res = await fetch(`${base(orgId)}/heatmap?${params.toString()}`, fetchOpts({ headers: authedHeaders() }));
   return asJson<HeatmapView>(res, 'getHeatmap');
 }
@@ -248,4 +285,66 @@ export async function getReplayChunk(orgId: string, sessionId: string, index: nu
   return (await replayJson<{ events: ReplayEvent[] }>(
     `${base(orgId)}/replay/sessions/${encodeURIComponent(sessionId)}/chunks/${index}`,
   )).events;
+}
+
+// ── ADR 1282 (Campaign Studio ANL-01) — the event list ────────────────────────
+export type EventCategory = 'page' | 'form' | 'purchase' | 'ad' | 'customer-data' | 'custom';
+export const EVENT_CATEGORIES: readonly EventCategory[] = ['page', 'form', 'purchase', 'ad', 'customer-data', 'custom'];
+export type EventPropType = 'string' | 'number' | 'boolean';
+export interface EventPropDef { name: string; type: EventPropType; required: boolean }
+export interface EventDefinition {
+  nameKey: string; name: string; category: EventCategory; description?: string;
+  props: EventPropDef[]; version: number; status: 'active' | 'retired'; createdAt: string;
+}
+export interface BuiltInEvent { nameKey: string; name: string; category: EventCategory; description: string; props: EventPropDef[]; note: 'server' | 'beacon' }
+export interface EventProblem {
+  nameKey: string; name: string; unlisted: number; retired: number; mismatch: number; refused: number; lastSeen: string;
+  lastMissing?: string[]; lastWrongType?: string[];
+}
+export interface EventDefinitionsView {
+  definitions: EventDefinition[];
+  builtIn: BuiltInEvent[];
+  customerData: Array<{ eventType: string; version: number }>;
+  customerDataUnavailable: boolean;
+  strict: boolean;
+  problems: EventProblem[];
+  limits: { name: number; description: number; props: number; propName: number; definitions: number; versions: number };
+}
+export interface EventDefinitionDraft { name: string; category: EventCategory; description?: string; props: EventPropDef[] }
+
+/** A refused event-list request, with what the server said: a 409's reason and the
+ *  current version, a 400's field, a 403. */
+export class EventDefinitionError extends Error {
+  constructor(readonly status: number, message: string, readonly reason?: string, readonly field?: string, readonly currentVersion?: number) { super(message); }
+}
+async function evdefJson<T>(res: Response): Promise<T> {
+  noteRequestStatus(res.status);
+  if (!res.ok) {
+    let body: { message?: string; details?: { reason?: string; field?: string; currentVersion?: number } } = {};
+    try { body = (await res.json()) as typeof body; } catch { /* non-JSON */ }
+    throw new EventDefinitionError(res.status, body.message ?? `event definitions returned ${res.status}`, body.details?.reason, body.details?.field, body.details?.currentVersion);
+  }
+  return (await res.json()) as T;
+}
+const evdefs = (orgId: string): string => `${base(orgId)}/event-definitions`;
+const jsonInit = (method: string, body: unknown): RequestInit => fetchOpts({ method, headers: { ...authedHeaders(), 'content-type': 'application/json' }, body: JSON.stringify(body) });
+
+export async function getEventDefinitions(orgId: string): Promise<EventDefinitionsView> {
+  return evdefJson(await fetch(evdefs(orgId), fetchOpts({ headers: authedHeaders() })));
+}
+export async function getEventDefinitionVersions(orgId: string, nameKey: string): Promise<EventDefinition[]> {
+  return (await evdefJson<{ versions: EventDefinition[] }>(await fetch(`${evdefs(orgId)}/${encodeURIComponent(nameKey)}/versions`, fetchOpts({ headers: authedHeaders() })))).versions;
+}
+/** Add (expectedVersion 0) or save a new version of a definition. */
+export async function saveEventDefinition(orgId: string, draft: EventDefinitionDraft, expectedVersion: number, nameKey?: string): Promise<EventDefinition> {
+  const res = nameKey
+    ? await fetch(`${evdefs(orgId)}/${encodeURIComponent(nameKey)}`, jsonInit('PUT', { ...draft, expectedVersion }))
+    : await fetch(evdefs(orgId), jsonInit('POST', { ...draft, expectedVersion }));
+  return (await evdefJson<{ definition: EventDefinition }>(res)).definition;
+}
+export async function retireEventDefinition(orgId: string, nameKey: string, expectedVersion: number): Promise<EventDefinition> {
+  return (await evdefJson<{ definition: EventDefinition }>(await fetch(`${evdefs(orgId)}/${encodeURIComponent(nameKey)}/retire`, jsonInit('POST', { expectedVersion })))).definition;
+}
+export async function setEventListStrict(orgId: string, strict: boolean): Promise<boolean> {
+  return (await evdefJson<{ strict: boolean }>(await fetch(`${base(orgId)}/event-definition-settings`, jsonInit('PUT', { strict })))).strict;
 }

@@ -17,6 +17,7 @@
  * persuasive possible argument for destroying a `ref` that may be on every page
  * in the org. Recovery is version history.
  */
+import { designFor, type ComponentSet } from './componentClient.js';
 import type { Section, SharedSection } from './cmsClient.js';
 
 export function resolveSharedRefs(
@@ -24,6 +25,8 @@ export function resolveSharedRefs(
   sharedSections: readonly SharedSection[],
   /** The shared-section LIST READ failed — unresolvable means "unknown", not "deleted". */
   sharedFailed: boolean,
+  /** ADR 1365 — the published component designs, drawn in place of a component's reference. */
+  designs: ComponentSet['designs'] = {},
 ): Section[] {
   return sections
     .map((s) => {
@@ -32,5 +35,9 @@ export function resolveSharedRefs(
       if (sh) return { ...s, type: sh.type, data: sh.data, ...(sh.localizations ? { localizations: sh.localizations } : {}) };
       return sharedFailed ? s : null;
     })
-    .filter((s): s is Section => s !== null);
+    .filter((s): s is Section => s !== null)
+    .map((s) => {
+      const design = s.type === 'component' ? designFor(designs, s.data) : undefined;
+      return design ? { ...s, data: { ...s.data, design } } : s;
+    });
 }

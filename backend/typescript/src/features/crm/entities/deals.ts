@@ -29,8 +29,9 @@ import { OpenwopError } from '../../../types.js';
 import { MAX, MAX_PER_ORG_ENTITIES, assertUnderCap, cleanStr, isStrictDate, nowIso, optStr } from './shared.js';
 import { getOrCreateDefaultPipeline, getPipeline, stageOutcomeOf, type StageOutcome } from './pipelines.js';
 import {
-  mintSystemType, type EntityRecord,
+  mintSystemType, systemEntityTargetResolver, type EntityRecord,
 } from '../../../host/contentKernel/entitiesService.js';
+import { registerReferenceTargetResolver } from '../../../host/referenceTargetResolvers.js';
 import { makeKernelAdapter } from '../../../host/contentKernel/kernelAdapter.js';
 import { changedFields, crmMutated, emitOptsOf, type CrmEmitOptions } from '../emit.js';
 
@@ -104,6 +105,8 @@ const legacyDeals = new DurableCollection<Deal>('crm:deal', (d) => d.dealId, und
 declareCollection('crm:deal', { // ADR 1169 P2
   owner: 'crm', description: 'A legacy deal row kept read-dark after the move to the content kernel; read only by the migration', tenantKey: 'indexed', pii: ['title', 'owner', 'createdBy'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'legacy rows are never deleted; the erasers act on the kernel copy, not on this store' },
 });
+// ADR 1222 D8 — the live rows are kernel `crm.deal` records; the scan and the delete engine resolve ids there.
+registerReferenceTargetResolver('crm:deal', systemEntityTargetResolver(CRM_DEAL_TYPE));
 
 /** The kernel-backed deal store (KERNEL-5 shared factory). `cas` (byte-identical
  *  over ext.deal) is present for parity with company/product — a capability the
@@ -174,7 +177,7 @@ export interface StageHistoryRow {
 
 const stageHistory = new DurableCollection<StageHistoryRow>('crm:stagehistory', (r) => r.historyId, undefined, (r) => r.tenantId);
 declareCollection('crm:stagehistory', { // ADR 1169 P2
-  owner: 'crm', description: 'One deal stage move: from and to stage, amount at move, position and the acting user', tenantKey: 'indexed', pii: ['actor'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'append-only history; kept when the deal is deleted' },
+  owner: 'crm', description: 'One deal stage move: from and to stage, amount at move, position and the acting user', tenantKey: 'indexed', pii: ['actor'], erasure: 'eraser', eraser: 'eraseCrmTaskAssignees', retention: { kind: 'permanent', reason: 'append-only history; kept when the deal is deleted' },
   references: [{ field: 'pipelineId', target: 'crm:pipeline', onDelete: 'keep' }],
 });
 
@@ -479,7 +482,8 @@ export async function updateDeal(
     if (patch.contactId !== undefined) {
       if (patch.contactId === null) delete next.contactId;
       else {
-        if (!(await validators.validateContact(patch.contactId))) throw new OpenwopError('not_found', 'Linked contact not found in this tenant.', 404, { contactId: patch.contactId });
+        // A save that keeps the linked contact is not a new link, so it is not asked again.
+        if (patch.contactId !== d.contactId && !(await validators.validateContact(patch.contactId))) throw new OpenwopError('not_found', 'Linked contact not found in this tenant.', 404, { contactId: patch.contactId });
         next.contactId = patch.contactId;
       }
     }
@@ -530,6 +534,42 @@ async function commitDealUpdate(
   if (stageMoved) crmMutated({ entity: 'deal', verb: 'stage-changed', ...emit });
   if (next.status !== d.status && (next.status === 'won' || next.status === 'lost')) crmMutated({ entity: 'deal', verb: next.status, ...emit });
   return next;
+}
+
+/**
+ * Merge keys into a deal's custom fields, keeping every key the patch does not name (`null` removes a key). The
+ * merge is applied to the row read INSIDE each compare-and-swap attempt, so a key another writer set between the
+ * caller's read and the swap is kept, however many attempts that takes. `updateDeal`'s `customFields` replaces the
+ * whole map, which suits a form that sends the full set; a host feature that owns only some keys uses this.
+ *
+ * Values are not checked against the org's field definitions (the HTTP routes do that for people); the caller
+ * owns its keys. Emits `updated` when a value changed. Null when the deal is not in this org.
+ */
+export async function mergeDealCustomFields(
+  tenantId: string,
+  orgId: string,
+  dealId: string,
+  merge: Readonly<Record<string, string | number | boolean | null>>,
+  actor: string,
+  opts: Omit<CrmEmitOptions, 'actor'> = {},
+): Promise<Deal | null> {
+  for (const k of Object.keys(merge)) {
+    if (!k.trim()) throw new OpenwopError('validation_error', 'A custom field key must not be empty.', 400, { field: 'customFields' });
+  }
+  for (let attempt = 0; attempt < MAX_DEAL_UPDATE_ATTEMPTS; attempt++) {
+    const raw = await deals.get(tenantId, dealId);
+    if (!raw || raw.tenantId !== tenantId || raw.orgId !== orgId) return null;
+    const d = projectDeal(raw);
+    const customFields: Record<string, string | number | boolean> = { ...(d.customFields ?? {}) };
+    for (const [k, v] of Object.entries(merge)) {
+      if (v === null) delete customFields[k];
+      else customFields[k] = v;
+    }
+    const next: Deal = { ...d, customFields, updatedAt: nowIso() };
+    if (!(await deals.cas(raw, next))) continue; // lost the race: re-read, merge again
+    return await commitDealUpdate(d, next, { stageMoved: false, movedToPosition: -1, actor, opts });
+  }
+  throw new OpenwopError('conflict', 'Deal was updated concurrently — retry.', 409, { dealId });
 }
 
 export async function deleteDeal(tenantId: string, orgId: string, dealId: string, opts: CrmEmitOptions = {}): Promise<boolean> {

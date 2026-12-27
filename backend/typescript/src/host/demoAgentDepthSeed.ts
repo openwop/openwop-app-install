@@ -20,7 +20,7 @@ import { rosterSubject } from './subject.js';
 import { addSubjectNote, countSubjectNotes } from './subjectMemory.js';
 import { listOrgs } from './accessControlService.js';
 import { PREAUTHORIZED_CALLER } from './subjectAccess.js'; // ADR 0643 R4 Blocker 2 — the one non-HTTP reader of getAgentKnowledge, by name
-import { createBoundCollection, ingestDocToAgent, getAgentKnowledge } from '../features/agent-knowledge/service.js';
+import { bindOrCreateOwnCollection, ingestDocToAgent, getAgentKnowledge } from '../features/agent-knowledge/service.js';
 
 const log = createLogger('seed.demoAgentDepth');
 const ACTOR = 'demo:agent-depth';
@@ -67,9 +67,11 @@ export async function seedAgentDepth(
       let docTitles = existingCols.get(col.name);
       let collectionId: string | undefined;
       if (!docTitles) {
-        const bound = await createBoundCollection(tenantId, orgId, ACTOR, rosterId, { name: col.name, description: col.description });
+        // Re-binds the collection an earlier seed made (deleting an agent keeps its
+        // collections), so clear-and-reload no longer adds a copy each time.
+        const bound = await bindOrCreateOwnCollection(tenantId, orgId, ACTOR, rosterId, { name: col.name, description: col.description });
         collectionId = bound.collectionId;
-        docTitles = new Set();
+        docTitles = new Set(bound.documentTitles);
       } else {
         // Find the existing collection's id for further ingests.
         collectionId = (existing?.collections ?? []).find((c) => c.name === col.name)?.collectionId;

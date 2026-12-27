@@ -69,7 +69,11 @@ export function BookingTab({ orgId }: Props): JSX.Element {
   const [location, setLocation] = useState('');
   const [videoLink, setVideoLink] = useState('');
 
+  // The board leads with the booking pages; the availability form opens from
+  // "New booking page" or Edit, and is open from the start when there are none.
+  const [formOpen, setFormOpen] = useState(false);
   const resetForm = (): void => {
+    setFormOpen(false);
     setEditingId(''); setTitle(''); setTz(browserTz());
     setDays(new Set([1, 2, 3, 4, 5])); setStart('09:00'); setEnd('17:00'); setDuration(30);
     setBufferBefore(0); setBufferAfter(0);
@@ -81,6 +85,7 @@ export function BookingTab({ orgId }: Props): JSX.Element {
   // USER moved a control since beginEdit, never "differs from the original".
   const editBaseline = useRef<{ days: string; start: string; end: string; duration: number; bufferBefore: number; bufferAfter: number } | null>(null);
   const beginEdit = (link: BookingLink): void => {
+    setFormOpen(true);
     setEditingId(link.bookingLinkId);
     setTitle(link.title);
     setTz(link.timezone);
@@ -259,10 +264,17 @@ export function BookingTab({ orgId }: Props): JSX.Element {
     ) : <span className="muted">—</span> },
   ];
 
+  const showForm = formOpen || editingId !== '' || (links !== null && !linksFailed && links.length === 0);
+
   return (
     <div className="u-grid u-gap-4">
+      {!showForm ? (
+        <div className="action-bar">
+          <Button variant="primary" onClick={() => setFormOpen(true)} aria-expanded={false}>{t('bookingNewPage')}</Button>
+        </div>
+      ) : null}
       {/* Availability editor + create */}
-      <form className="surface-card u-p-4 surface-form u-grid u-gap-3" onSubmit={(e) => { e.preventDefault(); void create(); }}>
+      {showForm ? <form className="surface-card u-p-4 surface-form u-grid u-gap-3" onSubmit={(e) => { e.preventDefault(); void create(); }}>
         <div className="u-flex u-items-center u-gap-2"><CalendarIcon size={16} /><strong>{editingId ? t('bookingEditTitle', { title }) : t('bookingNewTitle')}</strong></div>
         <label className="u-grid u-gap-1">
           <span className="u-label-sm">{t('bookingFieldTitle')}</span>
@@ -310,9 +322,9 @@ export function BookingTab({ orgId }: Props): JSX.Element {
         </div>
         <div className="action-bar">
           <Button variant="primary" type="submit" disabled={busy || !title.trim() || days.size === 0}>{editingId ? t('common:save') : t('bookingCreate')}</Button>
-          {editingId ? <Button variant="quiet" type="button" onClick={resetForm}>{t('common:cancel')}</Button> : null}
+          {editingId || (links?.length ?? 0) > 0 ? <Button variant="quiet" type="button" onClick={resetForm}>{t('common:cancel')}</Button> : null}
         </div>
-      </form>
+      </form> : null}
 
       {/* Link manager */}
       {links === null ? <Skeleton /> : linksFailed ? (
@@ -326,7 +338,7 @@ export function BookingTab({ orgId }: Props): JSX.Element {
       ) : links.length === 0 ? (
         <StateCard icon={<CalendarIcon />} title={t('bookingEmptyTitle')} body={t('bookingEmptyBody')} />
       ) : (
-        <ul className="u-grid u-gap-2 u-list-none u-p-0 u-m-0">
+        <ul className="u-grid u-gap-2 u-list-none u-p-0 u-m-0" role="list">
           {links.map((link) => (
             <li key={link.bookingLinkId} className="surface-card u-p-4 u-grid u-gap-2">
               <div className="u-flex u-items-center u-gap-2 u-flex-wrap">
@@ -345,6 +357,9 @@ export function BookingTab({ orgId }: Props): JSX.Element {
                 <Button variant="secondary" disabled={link.status !== 'published'} onClick={() => void copyUrl(link.slug)}>
                   <LinkIcon size={14} /> {t('bookingCopyUrl')}
                 </Button>
+                {link.status === 'published'
+                  ? <a className="btn-ghost" href={`/book/${encodeURIComponent(link.slug)}`} target="_blank" rel="noopener noreferrer">{t('bookingSeeAsVisitor')}</a>
+                  : null}
                 <Button variant="quiet" onClick={() => beginEdit(link)} aria-label={t('bookingEditLabel', { title: link.title })}>{t('common:edit')}</Button>
                 <Button variant="quiet" onClick={() => void openBookings(link)} aria-expanded={openLinkId === link.bookingLinkId}>
                   {openLinkId === link.bookingLinkId ? t('bookingHideBookings') : t('bookingViewBookings')}

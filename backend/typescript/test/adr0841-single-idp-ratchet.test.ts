@@ -1,6 +1,9 @@
 /**
  * ADR 0841 D2 — principals stay unqualified (`oidc:<sub>`, `saml:<NameID>`,
- * `scim:<userName>`) ONLY because each protocol has exactly one IdP per host.
+ * `scim:<userName>`) ONLY because each protocol has exactly one HOST-configured IdP.
+ * ADR-1345 added the one stored exception, `auth:workspace-sso` (a workspace's own
+ * SAML provider), and did D3 with it: every principal it asserts carries the
+ * connection id. The last case pins both halves.
  * This ratchet pins that invariant: the IdP configuration surface is exactly
  * these env names, and nothing stores per-tenant SSO / IdP connections. Adding
  * a second issuer or a stored IdP makes the same principal string able to name
@@ -15,6 +18,7 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { isWorkspaceSsoPrincipal, newWorkspaceSsoConnectionId, workspaceSsoSubject } from '../src/host/auth/workspaceSsoPrincipal.js';
 
 const SRC = join(import.meta.dirname, '../src');
 
@@ -50,13 +54,20 @@ describe('ADR 0841 D2 — one IdP per protocol per host', () => {
     ).toEqual(PINNED_IDP_ENV);
   });
 
-  it('no durable collection stores SSO / IdP connection settings', () => {
+  it('the only stored SSO / IdP connection is the connection-qualified workspace one (ADR-1345)', () => {
     const offenders: string[] = [];
     for (const { p, text } of files) {
       for (const m of text.matchAll(/new DurableCollection<[^>]*>\(\s*['"]([^'"]+)['"]/g)) {
-        if (/(sso|idp|saml|oidc)[-:_.]?(config|connection|setting|provider)/i.test(m[1]!)) offenders.push(`${p.slice(SRC.length + 1)}: ${m[1]}`);
+        if (/(sso|idp|saml|oidc)[-:_.]?(config|connection|setting|provider)|[-:_.](sso|idp|saml|oidc)$/i.test(m[1]!)) offenders.push(`${p.slice(SRC.length + 1)}: ${m[1]}`);
       }
     }
-    expect(offenders, 'A stored IdP/SSO connection makes per-tenant IdPs possible — ADR 0841 D3 first.').toEqual([]);
+    expect(offenders, 'A stored IdP/SSO connection makes per-tenant IdPs possible — ADR 0841 D3 first.').toEqual(['host/auth/workspaceSso.ts: auth:workspace-sso']);
+  });
+
+  it('two connections that assert one NameID name two principals, told apart from the host provider\'s', () => {
+    const [a, b] = [newWorkspaceSsoConnectionId(), newWorkspaceSsoConnectionId()];
+    const names = [`saml:${workspaceSsoSubject(a, 'sam')}`, `saml:${workspaceSsoSubject(b, 'sam')}`, 'saml:sam'];
+    expect(new Set(names).size).toBe(3);
+    expect(names.map(isWorkspaceSsoPrincipal)).toEqual([true, true, false]);
   });
 });

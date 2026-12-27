@@ -45,6 +45,9 @@ export interface GenerateFunnelInput {
   params?: Record<string, unknown>;
   /** Attribution for a chat-started run. */
   chatSessionId?: string;
+  /** ADR 1108 — `forwardedPlanExemption` of the authenticated request or tool scope,
+   *  never a caller's value. It lifts the plan only; toggle and role are checked before. */
+  exemption?: { planExempt?: true; personalTenant?: string };
 }
 
 export interface GenerateFunnelResult {
@@ -115,6 +118,7 @@ export async function generateFunnelFromBlueprint(deps: StartRunDeps, input: Gen
     runId = await startWorkflowRun(deps, {
       tenantId: input.tenantId,
       workflowId: input.blueprintId,
+      ...(input.exemption ?? {}),
       inputs,
       metadata: {
         actingUserId: input.actingUserId,

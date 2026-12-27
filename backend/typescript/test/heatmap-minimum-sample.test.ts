@@ -42,6 +42,7 @@ const VIEW = (views: number): HeatmapView => ({
   clicks: [{ cell: 'g3.4', count: 5 }, { cell: 's:cta-buy', count: 5 }], totalClicks: 5,
   scrollReach: [1, 0.5], attention: [{ section: 'hero', avgMs: 4000, views }],
   arms: [{ arm: 'exp/b', views: 3, suppressed: true }],
+  sources: [], versions: [],
 });
 
 describe('(pure) withholdSmallMap', () => {
@@ -73,6 +74,7 @@ describe('(pure) withholdSmallMap', () => {
       pageKey: '/pricing', device: 'all', days: 30, views: 29, bots: 2, totalClicks: 5,
       clicks: [], scrollReach: [], attention: [],
       arms: [{ arm: 'exp/b', views: 3, suppressed: true }],
+      sources: [], versions: [],
       minViews: 30, sufficient: false,
     });
     expect(withholdSmallMap(VIEW(1)).sufficient).toBe(false);

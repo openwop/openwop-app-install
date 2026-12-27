@@ -14,7 +14,7 @@ import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { createLogger } from '../../observability/logger.js';
-import { registerJob, deleteJob, getJob, listJobs, validateCadence, type ScheduledJob } from '../../host/schedulingService.js';
+import { registerJob, deleteJob, getJob, listJobs, pausedByPerson, updateJob, validateCadence, type ScheduledJob } from '../../host/schedulingService.js';
 import { deleteSubscription, listSubscriptions, setSubscriptionState } from '../../host/triggerBridgeService.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import type { SubjectEraseReport } from '../../host/subjectErasure.js';
@@ -71,7 +71,7 @@ export interface InsightsSuiteConfig {
 
 const configs = new DurableCollection<InsightsSuiteConfig>('insights:config', (c) => c.tenantId);
 declareCollection('insights:config', { // ADR 1169 P2
-  owner: 'insights-suite', description: 'The one insights suite setting of a tenant: the principal the weekly run acts as, business unit, weekly schedule, BigQuery project and the anniversary trigger switch', tenantKey: 'id-prefix', pii: ['principalUserId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per tenant, overwritten in place; deleted by subject erasure of its principal' },
+  owner: 'insights-suite', description: 'The one insights suite setting of a tenant: the principal the weekly run acts as, business unit, weekly schedule, BigQuery project and the anniversary trigger switch', tenantKey: 'id-prefix', pii: ['principalUserId'], erasure: 'eraser', eraser: 'eraseInsightsSuiteSubject', retention: { kind: 'permanent', reason: 'one row per tenant, overwritten in place; deleted by subject erasure of its principal' },
 });
 
 /** A stored row in today's shape: the legacy `businessUnits[0]` becomes
@@ -153,6 +153,65 @@ async function reconcileTenantRows(tenantId: string, keepJobId: string | null, c
   }
 }
 
+const weeklyInputs = (c: InsightsSuiteConfig): Record<string, unknown> => ({
+  ...(c.planSource?.projectId ? { projectId: c.planSource.projectId } : {}),
+  ...(c.businessUnit ? { businessUnit: c.businessUnit } : {}),
+});
+
+/** Write the weekly job `stored` describes. */
+async function armWeekly(stored: InsightsSuiteConfig, enabled: boolean, keepPause: boolean): Promise<void> {
+  const res = await registerJob({
+    jobId: weeklyScheduleJobId(stored),
+    tenantId: stored.tenantId,
+    cronExpr: stored.scheduleCron!,
+    workflowId: WEEKLY_VARIANCE_ID,
+    ownerUserId: stored.principalUserId,
+    // ADR 1102 D4 (architect B4) — "runs as" made TRUE. `ownerUserId` reaches the
+    // run as attribution only; `actingUserId` is what the Connections resolver keys
+    // the person's own credentials off, and what `jobActors` lists for the removal
+    // and erasure cascade. The shared-workspace scheduler lane stamps the same key
+    // (`routes/scheduler.ts`).
+    metadata: { actingUserId: stored.principalUserId },
+    enabled,
+    keepPause,
+    pausedBy: 'person',
+    // ADR 0599 §6 — the owning feature, resolved per tenant at FIRE time.
+    featureId: TOGGLE_ID,
+    // ADR 0599 §6 (ISWF-5) — the values the weekly-variance chain needs, forwarded
+    // by `scheduleDaemon` into `seedRunVariables`.
+    inputs: weeklyInputs(stored),
+    ...(stored.scheduleTimezone ? { timezone: stored.scheduleTimezone } : {}),
+  });
+  // ADR 0599 §6 (ISC-7) — `registerJob` reports failure BY VALUE; never dropped.
+  // The race backstop behind the pre-flight in `applyConfig`.
+  if (!res.ok) {
+    throw new OpenwopError('invalid_request', `The weekly variance schedule was refused: ${res.error.message}`, 400, {
+      field: 'scheduleCron', reason: res.error.code,
+    });
+  }
+}
+
+const sameTime = (a: InsightsSuiteConfig, b: InsightsSuiteConfig): boolean =>
+  a.scheduleCron === b.scheduleCron && a.scheduleTimezone === b.scheduleTimezone;
+
+/**
+ * Start the weekly run the caller read as `config`. Writes the job only, never the
+ * settings: writing them back would undo a save, or an erasure, that landed since.
+ * `false` when they changed meanwhile: the job is then made to match what is saved
+ * now, stopped as it was unless that save moved its time.
+ */
+export async function resumeWeeklySchedule(config: InsightsSuiteConfig): Promise<boolean> {
+  const jobId = weeklyScheduleJobId(config);
+  const before = await getJob(jobId);
+  await armWeekly(config, true, false);
+  const now = await getConfig(config.tenantId);
+  if (JSON.stringify(now) === JSON.stringify(config)) return true;
+  if (now?.scheduleCron && weeklyScheduleJobId(now) === jobId) {
+    await armWeekly(now, !sameTime(now, config) || before?.enabled === true, false);
+  } else await deleteJob(jobId);
+  return false;
+}
+
 /**
  * Persist the suite config AND reconcile it onto the engine:
  *   - schedule: a cron (re)registers the deterministic job that fires
@@ -160,6 +219,8 @@ async function reconcileTenantRows(tenantId: string, keepJobId: string | null, c
  *   - anniversary trigger: ADR 1102 D6 — refused while the lane cannot run; any
  *     existing subscription is paused.
  *   - every other `insights-*` row this tenant holds is removed (D5).
+ * A weekly run someone paused or deleted in Schedules stays stopped through a save that leaves its time alone,
+ * also when the save moves it to another person; `resumeWeeklySchedule` starts it again.
  * Idempotent on re-save, and self-healing on a retry after a part-way failure.
  */
 export async function applyConfig(config: InsightsSuiteConfig): Promise<InsightsSuiteConfig> {
@@ -216,37 +277,16 @@ export async function applyConfig(config: InsightsSuiteConfig): Promise<Insights
   // still produce (a write-contention loss) then leaves the stored row as it was,
   // instead of a row advertising a schedule that is not armed.
   let scheduleArmed = false;
+  let stopped = false;
   if (intendedSchedule) {
-    const res = await registerJob({
-      jobId,
-      tenantId: stored.tenantId,
-      cronExpr: stored.scheduleCron!,
-      workflowId: WEEKLY_VARIANCE_ID,
-      ownerUserId: stored.principalUserId,
-      // ADR 1102 D4 (architect B4) — "runs as" made TRUE. `ownerUserId` reaches the
-      // run as attribution only; `actingUserId` is what the Connections resolver keys
-      // the person's own credentials off, and what `jobActors` lists for the removal
-      // and erasure cascade. The shared-workspace scheduler lane stamps the same key
-      // (`routes/scheduler.ts`).
-      metadata: { actingUserId: stored.principalUserId },
-      enabled: true,
-      // ADR 0599 §6 — the owning feature, resolved per tenant at FIRE time.
-      featureId: TOGGLE_ID,
-      // ADR 0599 §6 (ISWF-5) — the values the weekly-variance chain needs, forwarded
-      // by `scheduleDaemon` into `seedRunVariables`.
-      inputs: {
-        ...(stored.planSource?.projectId ? { projectId: stored.planSource.projectId } : {}),
-        ...(stored.businessUnit ? { businessUnit: stored.businessUnit } : {}),
-      },
-      ...(stored.scheduleTimezone ? { timezone: stored.scheduleTimezone } : {}),
-    });
-    // ADR 0599 §6 (ISC-7) — `registerJob` reports failure BY VALUE; never dropped.
-    // The race backstop behind the pre-flight above.
-    if (!res.ok) {
-      throw new OpenwopError('invalid_request', `The weekly variance schedule was refused: ${res.error.message}`, 400, {
-        field: 'scheduleCron', reason: res.error.code,
-      });
-    }
+    // Was the saved run stopped in Schedules, and does this save leave its time alone?
+    // Asked of the job the SAVED row names: a take-over arms a new id, and a deleted
+    // job has no row of its own to carry the pause.
+    const before = await getConfig(stored.tenantId);
+    const beforeJob = before?.scheduleCron ? await getJob(weeklyScheduleJobId(before)) : null;
+    stopped = before?.scheduleCron !== undefined && sameTime(before, stored)
+      && (beforeJob === null || pausedByPerson(beforeJob));
+    await armWeekly(stored, !stopped, true); // keeps a pause that lands between the read above and this write
     scheduleArmed = true;
   }
   try {
@@ -258,6 +298,15 @@ export async function applyConfig(config: InsightsSuiteConfig): Promise<Insights
     if (scheduleArmed) await restoreJob(jobId, priorJob, stored.tenantId);
     throw err;
   }
+  // A Resume that ran between the two writes above read the settings this save has
+  // replaced, and put them on the job. Correct those fields only: a job paused or
+  // deleted meanwhile stays paused or deleted.
+  if (intendedSchedule) {
+    await updateJob(jobId, (now) => (now.cronExpr !== stored.scheduleCron || now.timezone !== stored.scheduleTimezone
+      || JSON.stringify(now.inputs) !== JSON.stringify(weeklyInputs(stored)))
+      ? { cronExpr: stored.scheduleCron!, timezone: stored.scheduleTimezone ?? null, inputs: weeklyInputs(stored) }
+      : null);
+  }
   // Not rolled back (the round-3 code re-grade): once the row is written, the row
   // and the armed job agree, and undoing the job would leave a saved schedule with
   // nothing behind it. A failure here leaves only leftovers this same reconcile
@@ -267,7 +316,7 @@ export async function applyConfig(config: InsightsSuiteConfig): Promise<Insights
   log.info('insights_suite_reconciled', {
     tenantId: stored.tenantId,
     hasBusinessUnit: stored.businessUnit !== undefined,
-    scheduleArmed, ...(scheduleArmed ? { jobId, cron: stored.scheduleCron } : {}),
+    scheduleArmed: scheduleArmed && !stopped, ...(scheduleArmed ? { jobId, cron: stored.scheduleCron } : {}),
     // ADR 1102 D6 — never armed (refused above); kept on the line so a dashboard
     // reading it sees a definite false, not an absent field.
     anniversaryArmed: false,
@@ -297,6 +346,7 @@ async function restoreJob(jobId: string, prior: ScheduledJob | null, tenantId: s
       ...(prior.inputs !== undefined ? { inputs: prior.inputs } : {}),
       ...(prior.timezone !== undefined ? { timezone: prior.timezone } : {}),
       enabled: prior.enabled,
+      ...(prior.pausedBy !== undefined ? { pausedBy: prior.pausedBy } : {}),
     });
     // `registerJob` refuses BY VALUE (ISC-7): a dropped result here is a silent
     // failed restore (the round-3 code re-grade).
@@ -337,14 +387,20 @@ export async function eraseInsightsSuiteSubject(tenantId: string, subjectKey: st
   if (!tenantId || !subjectKey) return { rowsTouched: 0 };
   if (!(await suiteConfigOfSubject(tenantId, subjectKey))) return { rowsTouched: 0 };
   let rowsTouched = 0;
-  for (const job of await listJobs(tenantId)) {
-    if (job.jobId.startsWith(weeklyPrefixFor(tenantId)) && await deleteJob(job.jobId)) rowsTouched++;
-  }
+  const eraseWeeklyJobs = async (): Promise<void> => {
+    for (const job of await listJobs(tenantId)) {
+      if (job.jobId.startsWith(weeklyPrefixFor(tenantId)) && await deleteJob(job.jobId)) rowsTouched++;
+    }
+  };
+  await eraseWeeklyJobs();
   for (const sub of await listSubscriptions(tenantId)) {
     if (sub.subscriptionId.startsWith(anniversaryPrefixFor(tenantId)) && await deleteSubscription(sub.subscriptionId)) rowsTouched++;
   }
   await configs.delete(tenantId);
   rowsTouched++;
+  // Again: a Resume that landed before the settings went made the job anew. The host
+  // scheduler eraser has already run by now, and leaves the person in the job's id.
+  await eraseWeeklyJobs();
   return { rowsTouched };
 }
 

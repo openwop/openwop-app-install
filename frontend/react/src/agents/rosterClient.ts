@@ -144,9 +144,10 @@ export async function getAgentProfile(rosterId: string): Promise<AgentProfile | 
 /** Save the agent profile. ADR 0775 P4: the PUT MERGES — an omitted field keeps
  *  its stored value; send `null` (or `[]` for a list) to clear one. Pass the
  *  profile's `etag` as `ifMatch` so an edit made elsewhere since it was loaded is
- *  refused rather than overwritten. Returns the persisted profile. */
-export async function putAgentProfile(rosterId: string, input: AgentProfileInput, opts: { ifMatch?: string | undefined } = {}): Promise<AgentProfile> {
-  const headers = jsonHeadersIfMatch(opts.ifMatch);
+ *  refused rather than overwritten, or `createOnly` when the agent had none: a
+ *  profile created since is then refused the same way. Returns the persisted profile. */
+export async function putAgentProfile(rosterId: string, input: AgentProfileInput, opts: { ifMatch?: string | undefined; createOnly?: boolean } = {}): Promise<AgentProfile> {
+  const headers = opts.createOnly ? authedHeaders({ 'content-type': 'application/json', 'If-None-Match': '*' }) : jsonHeadersIfMatch(opts.ifMatch);
   const res = await fetch(profileUrl(rosterId), fetchOpts({ method: 'PUT', headers, body: JSON.stringify(input) }));
   // ADR 0775 D1 — a typed `ApiError` (status + the server's message) so a
   // refusal is classified by STATUS, never by sniffing the message text.

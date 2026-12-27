@@ -25,6 +25,8 @@
  *           campaign on the change-set approval reds the waiting case.
  */
 import http from 'node:http';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -37,7 +39,7 @@ import { createMember, createOrg, createWorkspace } from '../src/host/accessCont
 import { upsertFromPrincipal } from '../src/features/users/usersService.js';
 import { createBrief, getBrief } from '../src/features/campaign-brief/briefService.js';
 import type { CampaignBrief } from '../src/features/campaign-brief/types.js';
-import { ensureDraftCampaign, getCampaign, mutateCampaign, recordChannelOutcome, updateCampaignStatus } from '../src/features/campaign-orchestration/campaignService.js';
+import { claimChannelRetry, claimChannelStart, ensureDraftCampaign, getCampaign, mutateCampaign, recordChannelOutcome, updateCampaignStatus } from '../src/features/campaign-orchestration/campaignService.js';
 import { stampCampaignRun } from '../src/features/campaign-orchestration/campaignRunTag.js';
 import { CAMPAIGN_STEPS, CHANNEL_OUTCOMES_RECORDED_SINCE, REASON_CODES, foldProgress, type CampaignProgress } from '../src/features/campaign-orchestration/progress.js';
 import { runStatusTool } from '../src/features/campaign-orchestration/agentTools.js';
@@ -191,6 +193,73 @@ describe('ADR 1154 D1 — the fold', () => {
     expect(p).toMatchObject({ current: 'measure', next: 'view-results' });
     expect(foldProgress({ campaign: { ...c, status: 'paused' }, brief: done, waiting: 0 }).next).toBe('resume');
     expect(stateOf(foldProgress({ campaign: { ...c, status: 'completed' }, brief: done, waiting: 0 }), 'measure')).toBe('done');
+  });
+
+  // CMP-06 (ADR 1274 D3) — a draft made from a core message the brief no longer holds
+  // is out of date: a different core, none, or one marked stale by a brief edit. With
+  // no record of the core it was made from, it is never called out of date.
+  it('CMP-06: a channel made from an older core message is out of date', async () => {
+    const { campaign, brief } = await campaignIn(orgA);
+    const done = finished(brief);
+    const at = done.kernel!.generatedAt;
+    const withState = (kernelAt?: string): MarketingCampaign => ({ ...campaign, goal: GOAL, productionPlanId: 'plan-1',
+      channelState: { email_sequence: { runId: 'r-1', state: 'approved', at: '2026-11-21T00:00:00.000Z', ...(kernelAt ? { kernelAt } : {}) } } });
+    const ch = (c: MarketingCampaign, b: CampaignBrief | null | 'unknown') => foldProgress({ campaign: c, brief: b, waiting: 0 }).steps[2]!.channels![0]!;
+    expect(ch(withState(at), done)).not.toHaveProperty('outOfDate');
+    expect(ch(withState('2026-01-01T00:00:00.000Z'), done)).toMatchObject({ outOfDate: true });
+    expect(ch(withState(at), { ...done, kernelStale: true })).toMatchObject({ outOfDate: true });
+    const noCore: CampaignBrief = { ...done };
+    delete noCore.kernel;
+    expect(ch(withState(at), noCore)).toMatchObject({ outOfDate: true });
+    // Unknown is never out of date: no record of the core, or no readable brief.
+    expect(ch(withState(), { ...done, kernelStale: true })).not.toHaveProperty('outOfDate');
+    expect(ch(withState('2026-01-01T00:00:00.000Z'), 'unknown')).not.toHaveProperty('outOfDate');
+  });
+
+  it('CMP-06: a run records the core at its first record and keeps it for its later ones', async () => {
+    const { campaign } = await campaignIn(orgA);
+    await recordChannelOutcome(TENANT, campaign.id, 'email_sequence', { runId: 'r-k', state: 'awaiting-review', kernelAt: 'core-1' });
+    // The core changed while the draft waited: the approval of THAT draft keeps core-1.
+    await recordChannelOutcome(TENANT, campaign.id, 'email_sequence', { runId: 'r-k', state: 'approved', kernelAt: 'core-2' });
+    expect((await getCampaign(TENANT, campaign.id))!.channelState!.email_sequence).toMatchObject({ runId: 'r-k', state: 'approved', kernelAt: 'core-1' });
+    // A new run of the channel records its own.
+    await recordChannelOutcome(TENANT, campaign.id, 'email_sequence', { runId: 'r-k2', state: 'awaiting-review', kernelAt: 'core-2' });
+    expect((await getCampaign(TENANT, campaign.id))!.channelState!.email_sequence).toMatchObject({ runId: 'r-k2', kernelAt: 'core-2' });
+  });
+
+  // Review of #7235: a later record must never fill in a core the run's first record
+  // did not have, or a draft made from an old core reads as current.
+  it('CMP-06: a run whose first record had no core stays unknown; a run under way before this existed is never filled in', async () => {
+    const { campaign } = await campaignIn(orgA);
+    const entry = async () => (await getCampaign(TENANT, campaign.id))!.channelState!.email_sequence!;
+    // The core was stale (or there was none) when the draft first recorded …
+    await recordChannelOutcome(TENANT, campaign.id, 'email_sequence', { runId: 'r-u', state: 'awaiting-review' });
+    expect((await entry()).kernelAt).toBeNull();
+    // … and a new core is current when the same draft is approved: still unknown.
+    await recordChannelOutcome(TENANT, campaign.id, 'email_sequence', { runId: 'r-u', state: 'approved', kernelAt: 'core-new' });
+    expect(await entry()).toMatchObject({ runId: 'r-u', state: 'approved', kernelAt: null });
+    // A record written before this field existed (no value at all, not a claim).
+    await mutateCampaign(TENANT, campaign.id, (c) => ({ ...c, channelState: { email_sequence: { runId: 'r-old', state: 'awaiting-review', at: '2026-12-01T00:00:00.000Z' } } }));
+    await recordChannelOutcome(TENANT, campaign.id, 'email_sequence', { runId: 'r-old', state: 'approved', kernelAt: 'core-new' });
+    expect(await entry()).toMatchObject({ runId: 'r-old', state: 'approved', kernelAt: null });
+  });
+
+  it('CMP-06: a retried or started run records its own core at its first record, not the claim\'s', async () => {
+    const { campaign } = await campaignIn(orgA);
+    const entry = async () => (await getCampaign(TENANT, campaign.id))!.channelState!.email_sequence!;
+    // A start claim, then the run's own first record.
+    expect(await claimChannelStart(TENANT, campaign.id, 'email_sequence', { newRunId: 'r-s' })).toBe(true);
+    expect(await entry()).toMatchObject({ runId: 'r-s', state: 'drafting', claimed: true });
+    await recordChannelOutcome(TENANT, campaign.id, 'email_sequence', { runId: 'r-s', state: 'drafting', kernelAt: 'core-1' });
+    expect(await entry()).toMatchObject({ runId: 'r-s', state: 'drafting', kernelAt: 'core-1' });
+    expect((await entry()).claimed).toBeUndefined();
+    // It ends, a retry claims the channel for a new run, and that run records the core it was made from.
+    await recordChannelOutcome(TENANT, campaign.id, 'email_sequence', { runId: 'r-s', state: 'rejected', kernelAt: 'core-1' });
+    expect(await claimChannelRetry(TENANT, campaign.id, 'email_sequence', { endedRunId: 'r-s', newRunId: 'r-r' })).toBe(true);
+    expect(await entry()).toMatchObject({ runId: 'r-r', state: 'drafting', claimed: true });
+    await recordChannelOutcome(TENANT, campaign.id, 'email_sequence', { runId: 'r-r', state: 'awaiting-review', kernelAt: 'core-2' });
+    await recordChannelOutcome(TENANT, campaign.id, 'email_sequence', { runId: 'r-r', state: 'approved', kernelAt: 'core-3' });
+    expect(await entry()).toMatchObject({ runId: 'r-r', state: 'approved', kernelAt: 'core-2' });
   });
 
   it('a live status alone is not a review: Review reads done only once every draft was decided (local walk, 2026-12-05)', async () => {
@@ -423,6 +492,59 @@ describe('ADR 1154 D1 — GET …/campaigns/:id/progress', () => {
     expect(pb.steps[3]).toMatchObject({ step: 'review', waiting: 0 });
   });
 
+  // ADR-1307 D7 — a chat start on a brief with no campaign leaves the run untagged.
+  // Sabotage: dropping `withBriefCampaign` from `listReviews` reds the first case;
+  // dropping its `mayReadClient` check reds the reader case; reading `inputs.briefId`
+  // reds the caller-chosen case.
+  describe('an untagged channel run', () => {
+    type Listed = { items: Array<{ runId?: string; campaignId?: string }> };
+    async function untaggedGate(briefId: string, over: Partial<RunRecord> = {}): Promise<string> {
+      const now = new Date().toISOString();
+      const run: RunRecord = {
+        runId: `r-1307d7-${n++}`, workflowId: 'campaign-studio.channel.email-sequence', tenantId: TENANT, status: 'running', inputs: { briefId },
+        metadata: { campaignChannel: { channel: 'email_sequence', briefId }, actingUserId: adminUser }, configurable: {}, createdAt: now, updatedAt: now, ...over,
+      };
+      await insertRunWithStartContext(storage, run, { admission: { plan: 'exempt:test-fixture' } });
+      await storage.insertInterrupt({ interruptId: `int-1307d7-${n++}`, runId: run.runId, nodeId: 'approve', kind: 'approval', token: randomBytes(8).toString('hex'), data: { prompt: 'Review the email sequence.' }, createdAt: now } as InterruptRecord);
+      return run.runId;
+    }
+    const reviewStep = async (id: string) => (await get<Body>(`${ORCH}/campaigns/${id}/progress`)).body.progress.steps[3];
+    const listed = async (cookie: string, campaignId: string): Promise<string[]> => {
+      const res = await fetch(`${BASE}/host/openwop-app/reviews?campaignId=${campaignId}`, { headers: { cookie } });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as Listed).items.map((i) => i.runId ?? '');
+    };
+
+    it('its open gate joins the brief\'s campaign, made after the run started', async () => {
+      const brief = await briefIn(orgA);
+      const runId = await untaggedGate(brief.id);
+      const other = (await campaignIn(orgA)).campaign;
+      const { campaign } = await ensureDraftCampaign(TENANT, brief, adminUser);
+      expect(await reviewStep(campaign.id)).toMatchObject({ step: 'review', state: 'needs-you', waiting: 1 });
+      expect(await listed(adminCookie, campaign.id)).toEqual([runId]);
+      expect(await reviewStep(other.id)).toMatchObject({ waiting: 0 });
+    });
+
+    it('names the campaign only to someone who may read its client', async () => {
+      const { campaign, brief } = await campaignIn(orgA);
+      const runId = await untaggedGate(brief.id);
+      const outsider = await upsertFromPrincipal({ tenantId: TENANT, principalId: 'oidc:d7-outsider', source: 'oidc' });
+      await createMember({ tenantId: TENANT, orgId: orgB, subject: outsider.userId, displayName: 'B only', roles: ['editor'] });
+      const cookie = cookieFor(outsider.userId, 'ws:home-d7-outsider');
+      expect(await listed(adminCookie, campaign.id)).toEqual([runId]);
+      expect(await listed(cookie, campaign.id)).toEqual([]);
+      const p = await fetch(`${BASE}${ORCH}/campaigns/${campaign.id}/progress`, { headers: { cookie } });
+      expect(p.status).toBe(404);
+    });
+
+    it('a brief id the caller chose, or a tag that names two clients, joins nothing', async () => {
+      const { campaign, brief } = await campaignIn(orgA);
+      await untaggedGate(brief.id, { metadata: { actingUserId: adminUser } });
+      await untaggedGate(brief.id, { metadata: { campaignChannel: { briefId: brief.id }, campaignOrchestration: stampCampaignRun(campaign, { role: 'stage' }), 'openwop-app.campaignOps': { orgId: orgB } } });
+      expect(await reviewStep(campaign.id)).toMatchObject({ waiting: 0 });
+    });
+  });
+
   it('404s for an unknown campaign, and when campaign-orchestration is off', async () => {
     const { campaign } = await campaignIn(orgA);
     expect((await get(`${ORCH}/campaigns/nope/progress`)).status).toBe(404);
@@ -433,6 +555,17 @@ describe('ADR 1154 D1 — GET …/campaigns/:id/progress', () => {
     } finally {
       await setToggle('campaign-orchestration', true);
     }
+  });
+});
+
+describe('ADR 1154 D9 (correction 2026-12-22) — campaigns.guided is retired', () => {
+  it('declares no default for it, keeps `campaigns`, and deletes its stored overrides at boot', () => {
+    expect(getToggleDefault('campaigns.guided')).toBeNull();
+    expect(getToggleDefault('campaigns')?.status).toBe('on');
+    const src = readFileSync(join(import.meta.dirname, '../src/features/index.ts'), 'utf8');
+    const list = /const RETIRED_TOGGLE_IDS = \[([\s\S]*?)\] as const;/.exec(src)?.[1] ?? '';
+    expect(list).toContain(`'campaigns.guided'`);
+    expect(list).not.toContain(`'campaigns',`);
   });
 });
 

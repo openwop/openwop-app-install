@@ -1,6 +1,6 @@
 # ADR 0957 — Client reporting and the client portal
 
-Status: Accepted (P0 implemented 2026-10-20; P1 code on main, security review done 2026-11-19, full gate pending; P2 first slice prepared 2026-11-19, gate pending; P3–P5 open)
+Status: Accepted (P0 implemented 2026-10-20; P1 code on main, security review done 2026-11-19, full gate pending; P2 first slice prepared 2026-11-19, gate pending; P3–P5 open) · **Additions 2026-12-22: accepted, phases open** (one client home; report schedule and link controls; weekly period figures)
 
 Date: 2026-10-19. Program: Campaign Studio (ADRs 0941–0962), Tier 4 — agency scale.
 Net-new feature planned with `/feature-refinement`; not a MyndHyve port.
@@ -141,6 +141,9 @@ interface ReportMetric { value: number | null; unit: 'count' | 'currency' | 'rat
 > - **Default periods** are the last complete calendar month or Monday–Sunday
 >   week in UTC. The definition's `timezone` is validated and stored, and P1
 >   scheduling applies it. `custom` takes explicit dates.
+>   **Corrected 2026-12-22 (PR #7330):** the dates are read in the report's own
+>   `timezone`, not UTC. In UTC, a Sydney report at 09:00 on the 1st covered the
+>   month before last.
 > - **Audience.** `audience` is refused (400) until P2. Collaborators are
 >   ADR 0958's (PR #5076), and nothing reaches a client before the portal.
 > - `snapshotHash` = sha256 of the canonical snapshot (the audit chain's
@@ -211,6 +214,13 @@ change bumps `version`. Scheduled runs pin the version they started with.
 >   org-scoped freeze). No stand-in or legacy gate ships. Until then a
 >   scheduled slot resolves no workflow and records
 >   `workflow-unresolved`, and the sub-toggle is OFF by default.
+
+> **Correction (2026-12-22): an edit keeps a pause.** Re-arming on every edit
+> also turned a paused schedule back on, even when only the title changed, and
+> an edit was the only way to resume one. An edit that leaves the cron and time
+> zone alone now moves the pin and keeps the pause; a new cron or time zone
+> starts it. The report has its own `schedule/pause` and `schedule/resume`
+> routes. Resuming pins the current version and acts for whoever resumed it.
 
 ### D3 — The narrative may not contain a number the snapshot does not
 
@@ -942,3 +952,288 @@ not classified as a flake or resolved by changing its expectation.
 > that report Revenue/ROAS/Conversions amounts now format missing data honestly.
 > New and strengthened service/HTTP/label controls are authored **NOT RUN**;
 > no canonical, deploy or live report qualification follows from source changes.
+
+---
+
+## Addition 2026-12-22 — P4 made concrete: one client home, in the agency's name, usable on a phone
+
+> > Status: Accepted (2026-12-22, user direction: build all planned work).
+> Requirements: PLT-05, PLT-19 (R2), PLT-04 (R3).
+
+### Correction to D5
+
+D5 planned a signed-in page at `/portal/:clientSlug`. Since then ADR 0958 and ADR 1099 shipped a signed-in
+place for outsiders at `/collab`, with its own grants, sections and project portal. A second address would be
+a third portal. **The client home is `/collab`.** Everything else in D5 stands.
+
+### Boundaries audit
+
+| Need | Owner | Evidence |
+|---|---|---|
+| Who the client is | `ExternalCollaborator`, kind `client-stakeholder`, mode `link-only` or `signed-in` | `backend/typescript/src/host/externalCollaborators.ts:56` |
+| Every use re-checked | `checkGrantUse`, `checkGrantLink` | same file `:865`, `:933` |
+| "Shared with me" | `GET /collab/shared` | `backend/typescript/src/routes/externalCollaborators.ts:90` |
+| Extra sections on a grant | `registerGrantViewSection` and `portalSections` | `host/grantViewSections.ts:55`, `frontend/react/src/features/registry.ts:339` |
+| Approve or ask for changes | `decideFromPortal`, then `castApprovalVote` | `features/campaign-ops/portal.ts:617` |
+| Published results | `client_report` link | `features/campaign-ops/reports/portalLinks.ts` |
+| Change requests | `createRequest`, status machine | `features/campaign-ops/requestService.ts:99` |
+| "Needs you" for the agency | campaign attention | `features/campaign-ops/campaignAttention.ts` |
+| A brand per org | site brand choice | `host/siteBrand.ts` `getSiteBrandId`, `siteBrandTokenCss` |
+| A domain per org | custom domains | `host/customDomains.ts` `isServingDomain`; `middleware/customDomain.ts` |
+
+What blocks a home today: both campaign grant kinds return `null` from `project`, so a signed-in client sees
+nothing; `isApprover` accepts link-only people only; a client cannot write a request; and the report view
+ignores `ReportDefinition.brand`.
+
+### Decision
+
+#### A1 — Decisions and results appear in `/collab`
+
+- The `change-set` and `client-report` kinds return a real projection to a `signed-in` stakeholder: the same
+  payload `approvalShareLoad` and `reportShareLoad` give a link. One loader each, two doors.
+- `sendApprovalLinks` and `sendReportLinks` treat a signed-in stakeholder as a recipient. They mint the same
+  system grant, and the email links to `/collab/:grantId`.
+- `decideFromPortal` is split into "find the approver from the link" and `decideAsApprover(ctx, body)`. The new
+  `POST /collab/grants/:grantId/decision` finds the approver from the session through `checkGrantUse` with
+  action `decide`, then calls the same function. All its rules carry over: the exact hash, the comment on a
+  rejection, the refusal of a member's own address, the rate limits, the stale answer.
+- `CollabHomePage` groups what it already lists: **To decide**, **Results**, **Projects and files**, by client.
+
+#### A2 — A client can ask for a change
+
+New grant kind `client-home` (resource id is the client's org id; actions `view` and `comment`), minted when a
+stakeholder is invited. A new kind is needed because no existing one names the client itself, and a request
+starts before any change set or campaign exists.
+
+- `POST /collab/grants/:grantId/requests { text, campaignId? }` needs `comment`.
+- It stores a `ChangeRequest` with the new status `submitted`, no assets,
+  `via: { protocol: 'portal', grantId, collaboratorId }` and `createdBy: 'collab:<collaboratorId>'`.
+  **No run starts.** Client text reaches no model until a member acts.
+- A member opens it from "Needs you", picks the pages it may touch, and accepts or declines with a reason.
+  Accepting calls the existing launch path as that member. The text stays marked as outside text.
+- The section `campaign-ops.requests` shows the client their own requests as: received, in progress, waiting
+  for you, done, declined. It never shows agency notes, questions or run ids.
+- The section `campaign-ops.history` shows that person's own past decisions.
+- Limits: 10 open requests per person, 2,000 characters, `takeShared` fail closed.
+
+#### A3 — The agency's name on it (PLT-04)
+
+- `presentationFor(tenantId, orgId, brand)` returns name, logo and token CSS. `agency` is the workspace root's
+  site brand, `client` is the client org's, `co-brand` is both. Unset means a plain page with the agency's
+  name, never the app's own logo passed off as theirs.
+- Reports use `ReportDefinition.brand`. Approvals and the home use a new `ClientAccount.presentation`
+  (default `agency`).
+- Emails set `fromName` to the agency's name. The sending address stays the connected, checked sender.
+- Colours go through `siteBrandTokenCss`, which already filters values. The logo is served from the media
+  library. No outside address is loaded.
+- A print stylesheet for the report page. "Print or save as PDF" uses the browser.
+
+#### A4 — Links on the agency's domain
+
+`CustomDomain` gains `use?: 'site' | 'client-links'` (absent means `site`). On a `client-links` domain the host
+guard admits exactly one path, `GET /r/:token`, and answers with a redirect to the app's `/shared/:token`.
+
+- It redirects only when the link belongs to the domain's own workspace. Anything else is the uniform 404.
+- `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
+- The app, sign-in and cookies never serve on a customer's domain. That rule in `middleware/customDomain.ts`
+  is a security boundary and stays. So the client sees the agency's domain in the email and the agency's brand
+  on the page, and the app's own address in the bar.
+- Sign-in: `/collab/accept/:token` and the sign-in step it leads to show the inviting agency's name and logo,
+  read from the invite. A general sign-in page stays the app's, because nothing there proves which agency.
+
+#### A5 — Phone (PLT-19)
+
+Two cases at 360 px in the existing e2e files: a client opens an approval, reads the change and approves it; a
+member opens a campaign's overview and results. Both assert that the page does not scroll sideways and that the
+decision buttons are at least 44 px high. Fix what they find.
+
+### Matrix
+
+| # | Item | Answer |
+|---|---|---|
+| 1 | Package | `features/campaign-ops`; small additions to `host/customDomains.ts` and `features/collab` |
+| 2 | Toggle | `campaign-ops-client-portal`, `campaign-ops.client-reports`, `campaign-ops.external-collab`; none added |
+| 3, 4 | Surface, node pack | none |
+| 5, 6 | Chat, agent pack | none; a client's words never start an agent turn here |
+| 7 | Public surface | `/shared/:token` as today, plus the redirect |
+| 8 | Access | every read and write through `checkGrantUse`; tenant and org come from the grant |
+| 9 | Replay | no run is started by a client; a member's accept starts the normal run |
+| 10 | Frontend | `CollabPages.tsx`, `PublicApprovalView.tsx`, `PublicClientReportView.tsx`, `OperationsPage.tsx` |
+
+**RFC verdict:** none. Collaborators never appear as a protocol subject (ADR 0958 D4).
+
+**Erasure and export.** `via.collaboratorId`, `createdBy` and the text of a portal request join the campaign-ops
+eraser and exporter: erasing the person tombstones the ids and clears the text of requests they wrote.
+
+### Alternatives
+
+- *`/portal/:clientSlug`.* Rejected: a third portal and a guessable client name in an address.
+- *Render the whole portal on the client's domain.* Rejected for now: it needs a session cookie there.
+- *Let a client request start the planner at once.* Rejected: outside text would spend the agency's credits.
+
+### Phases (each one PR)
+
+| Phase | Accept when | Tests and sabotage |
+|---|---|---|
+| P4a decisions and results in `/collab` (A1) | a signed-in stakeholder decides from the home; link-only people are unchanged | `adr0958-collab-router.test.ts`, `adr0957-p2-report-links.test.ts`, `collabPages.test.tsx`. Sabotage: skip the hash check on the new door |
+| P4b client requests (A2) | a request waits in "Needs you", no run exists until a member accepts, the client sees only their own | `adr0958-collab-router.test.ts`, `adr1099-p4-sections.test.ts`. Sabotage: launch on submit; list the org's requests unfiltered |
+| P4c brand and print (A3) | each brand choice shows the right name and logo; a client never sees another client's brand | `adr0957-client-reports.test.ts`, `publicClientReportView.test.tsx`, `publicApprovalView.test.tsx`. Sabotage: read the brand from the request instead of the grant |
+| P4d link domain (A4) | only `/r/:token` answers, only for the owner's links | `custom-domain-white-label.test.ts`, `custom-domain-fail-closed.test.ts`. Sabotage: drop the workspace check |
+| P4e phone (A5) | both cases pass at 360 px | `frontend/react/e2e/collab.spec.ts`, `viewport.spec.ts`. Sabotage: a fixed 480 px table |
+
+P4a, then P4b. P4c is independent. P4d needs P4c. P4e last.
+
+**Overlaps.** P4c touches the report page that the analytics area may extend. P4b touches `campaignAttention.ts`,
+which the core area reads. The Studio shell branch `feat/cs-m3-studio-shell` changes the campaign page P4e measures.
+
+### Open questions, with the default taken
+
+- Turn `campaign-ops.external-collab` on? It stays off until the operator runs the file scanner (ADR 0958 Q2).
+  P4a, P4c and P4e work without file uploads.
+- Several people at one client: do they see each other's requests? **No.**
+
+---
+
+## Addition: the schedule screen and one-link revocation (ANL-14) — 2026-12-22
+
+Status: Accepted (2026-12-22, user direction: build all planned work)
+
+Requirement: ANL-14 (R2). Owner: `features/campaign-ops/reports`. Page: Reports.
+
+### Boundaries audit (`origin/main` `f3d6e28813`)
+
+| Part | State |
+|---|---|
+| Schedule on a definition | Built: `ReportDefinition.schedule` (`reports/types.ts:38`), `syncReportSchedule` (`reports/schedule.ts`), `reportFireGate`, armed on create and on `PATCH …/report-definitions/:definitionId` (`reports/routes.ts:68`) |
+| The scheduled run | Built: compute, the client's review gate, then publish. A person still approves |
+| Send, copy and withdraw | Built in the page: `ClientReportsSection.tsx`, `reportsClient.ts` |
+| Schedule in the page | **Missing.** `createDefinition` sends no schedule and nothing calls the PATCH |
+| Which links are live | **Missing.** No list route |
+| Revoke one link | **Missing.** `dropLink` is private (`reports/portalLinks.ts:127`); only withdrawal and erasure reach it, and withdrawal ends every link |
+| Job state | `getJob` (`host/schedulingService.ts`) holds the next fire time and the last skip reason |
+
+### Decision
+
+**S1 — schedule by choice, not by cron text.** The report's settings offer Off, Weekly (day and
+hour) and Monthly (day 1 to 28 and hour), in the report's own time zone. The page builds the cron
+text; the server stays the validator (`report_schedule_invalid`). A schedule made elsewhere that
+does not fit these choices is shown as "Custom" and is kept unless the person changes it.
+Saving sends `expectedVersion`; a conflict reloads and says so.
+
+**S2 — say what will happen and what did.** `GET …/report-definitions` adds
+`scheduleState` from the job's own fields: `nextFireAt`, `lastRunAt`, `lastSkippedAt` and
+`lastSkipReason` (`host/schedulingService.ts:185-240`). A skip has plain words: the
+client is paused, the feature is off, or the member who set it no longer has access, with "Set it
+again in your name". Text beside the switch: "The report is prepared on this schedule. It goes to
+the client after it is approved."
+
+**S3 — links, one by one.** `GET …/reports/:reportId/links` returns the person, sent date and
+expiry of each live link. It never returns the address of the link, which is shown once at
+sending. `DELETE …/reports/:reportId/links/:collaboratorId` calls the existing `dropLink`. The
+next request to that link gets the uniform 404. The other links and the report stay.
+
+### Matrix
+
+| # | Dimension | Decision |
+|---|---|---|
+| 1 | Package | `campaign-ops`; no new store |
+| 2 | Toggle | `campaign-ops` with `campaign-ops.client-reports`, and the existing portal sub-toggle for links |
+| 3–6 | Surface, nodes, chat, agents | No change |
+| 7 | Public surface | No change; the existing link view |
+| 8 | RBAC | Schedule and list: `workspace:write`. Revoke: `workspace:write`, the scope that sends. Withdraw stays `host:members:manage` |
+| 9 | Replay / fork | The run is pinned to its definition version, as now |
+| 10 | Frontend | `ClientReportsSection.tsx`, `reportsClient.ts`, four languages |
+
+RFC verdict: none. Erasure: `eraseReportLinkSenders` and `dropReportLinksOfCollaborator` already
+cover the rows. Each revocation is written to the audit chain with the report and person ids.
+
+### Phase (one PR)
+
+| Phase | Files | Accept when | Tests extended | Sabotage |
+|---|---|---|---|---|
+| P6 | `reports/routes.ts`, `reports/portalLinks.ts`, `ClientReportsSection.tsx`, `reportsClient.ts` | Setting weekly arms one job and turning it off removes it; revoking one of two links ends only that one; the list holds no link address; another org gets 404 | backend `adr0957-client-reports`, `adr0957-p2-report-links`, `adr1185-iso10-cross-tenant-routes`; frontend `clientReportsSection`, `reportSendWithdraw` | Delete only the record and not the sharing row: the revoked link still opens, red |
+
+Alternative weighed: `SubjectSchedulesPanel`. It lists generic jobs by subject and lets people pick
+a workflow. Report jobs live under a reserved prefix that the generic routes refuse, so it cannot
+edit them. The page reuses its `cadenceLabel` and `LOCAL_TZ` only.
+
+Overlaps: the ADR 0957 addition (one client home) and the ADR 0951 addition P8 also edit the reports folder; INT-11 (weekly
+summary) adds a section and should use this schedule, not a second one.
+
+Open question: may a report go out with no approval? Default: no. It contacts a client.
+
+---
+
+## Addition — a weekly client summary (2026-12-22, INT-11)
+
+**Status:** accepted (user direction 2026-12-22: build all planned work). Not built.
+
+### What is true today
+
+Weekly periods, one scheduled job per report, the approval gate and the emailed link work.
+Three things stop the report being a weekly summary:
+
+- No section filters by date. Every lineage says `all-data-to-computedAt`
+  (`features/campaign-ops/reports/sectionSources.ts`), and `ReportMetric.previous` is
+  always null. So "this week" shows all-time totals.
+- `SectionContext` carries no period, although `resolvePeriod` (`reportService.ts:209`)
+  works it out and the run freezes it.
+- P3 (the narrative) is not built.
+
+### Decision
+
+1. **`SectionContext.period { start, end }` and `previous { start, end }`.** `previous` is
+   the period of the same length just before. For a calendar month it is the month before.
+   `computeSnapshot` takes both from the frozen period, never from the clock.
+2. **Each source says whether it can filter.** `REPORT_SECTION_SOURCES[kind].window` is
+   `'period'` or `'all-data'`. A period source fills `value` and `previous`, and its
+   lineage note is `period:start..end`. An all-data source keeps today's note and leaves
+   `previous` null. The page labels each section with its own window. A report never mixes
+   the two without saying so.
+   - `kpi`: `kpiSummary` gains an optional date window, through the window `listRecords`
+     gets in ADR 1304 D4.
+   - `attribution`: `buildAttribution` gains the same window on the conversion date.
+   - `email`: sends in the period, from the send date on the campaign's stats row.
+3. **New sections, only where a source exists:** `spend` (pacing and caps), `experiments`
+   (`results`), `leads` (CRM leads in the period) and `actions`. `actions` lists what was
+   done and by whom: approved budget changes, launches, pauses and published items, from the
+   reallocation plans and the campaign's run index. Names of staff show in the internal
+   view. The client view says "your team".
+4. **Missing days are said.** When a platform has no synced data for part of the period,
+   the metric is kept with the note `days-missing:N`, and `previous` is null if either
+   period has gaps. The change is then not shown, because it would be false.
+5. **The narrative is D3 as decided**: written by the existing `reporting-analyst` persona
+   after reading the snapshot, placeholders instead of digits, direction words only after a
+   placeholder whose sign agrees, no cause without an `experiments` or `attribution`
+   reference, one repair, then `narrative_ungrounded` and a report without it. It is at most
+   three short sections: what happened, what we did, what is next.
+6. **Default for a client:** the reports page offers "Weekly summary" as one click. It
+   creates an ordinary report definition (week, Monday 08:00 in the client's timezone, through
+   the schedule screen of the ADR 0957 addition (report schedule and link controls)) with
+   `kpi`, `spend`, `leads` and `actions`. Nothing reaches the client without the approval
+   and send steps that exist.
+
+Snapshots already stored keep their hash and their all-data label. New fields are optional.
+
+**Replay:** the period and the snapshot are frozen in the run, so a replay shows the same
+figures and publishes nothing. **Erasure:** action rows hold staff ids; the report's
+existing eraser covers `createdBy` and gains these. **RFC verdict:** host only.
+
+### Phases (each one PR)
+
+| Phase | Files | Done when | Tests to extend, and the sabotage |
+|---|---|---|---|
+| W1 | `sectionSources.ts`, `types.ts`, `reportService.ts`, `performanceService.ts`, `attribution.ts`, email stats read | a weekly report equals the seven days' rows, with the change; a gap removes the change | `adr0957-client-reports.test.ts`, `adr0957-p1-report-steps.test.ts`. Ignore the window: red |
+| W2 | `spend`, `leads`, `experiments`, `actions`; one-click weekly summary; report view | each section matches its owner's own page; the client view names no staff | the same files, `clientReportsSection.test.tsx`. Show the staff name to the client: red |
+| W3 (D3) | `validate-narrative`, narrative node, chain step, analyst prompt and suite | a digit, an unknown key, a wrong direction or an unsupported cause is refused | `adr0957-client-reports.test.ts`, `adr0943-team-pack-suites.test.ts`. Skip the direction check: red |
+
+Order: W1 (after the `listRecords` window lands), W2, W3. Phase letters avoid the P5 that
+the ADR 0957 addition (report schedule and link controls) uses.
+Overlap: `attribution.ts` with ADR-1296; report page with the reporting area.
+
+### Corrections from building P4c and P6 (2026-12-22, PRs #7329 and #7330)
+
+- The agency brand comes from the workspace-identity setting first. That setting can name a client's brand, so its owner is checked.
+- The edit route reset a report's brand when none was sent. Both PRs keep the stored one.
+- A link whose sender lost access is listed as "not working", because opening it is already refused.
+- Not built: brand colours, the approval page and the client home. Existing reports keep "Your brand" (question 11).

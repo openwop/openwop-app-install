@@ -69,6 +69,7 @@ const ERASED = new Map<string, string>([
   // "no-subject" although its row carries `updatedBy`.
   ['agent-toolallowlist-override', 'eraseOperatorAttributionSubject — `updatedBy` naming the subject → `[erased]`; the free-text `note` redacted when they wrote it or it mentions them; the override is KEPT'],
   ['governance:policy', 'eraseOperatorAttributionSubject — `updatedByUserId` → `[erased]`; the policy is KEPT'],
+  ['auth:workspace-sso', 'eraseOperatorAttributionSubject — `createdBy` → `[erased]` by CAS; the connection (the workspace\'s sign-in) is KEPT (ADR-1345)'],
   ['custom-domains:domain', 'eraseOperatorAttributionSubject — `createdBy` → `[erased]` by CAS; the domain (live routing) is KEPT'],
   ['hostevent:binding', 'eraseOperatorAttributionSubject — `createdBy` → `[erased]`; the binding is KEPT and its fires get the narrowest org scope (fail closed)'],
   ['host:headlessAiDefault', 'eraseOperatorAttributionSubject — `updatedBy` → `[erased]`; the default is KEPT'],
@@ -192,6 +193,8 @@ type Exemption = { reason: string; tenantTeardownClaim?: true };
  *  HONESTY assertion below requires an actual `tenantId` field to back (a purge keyed by
  *  tenantId can never reach a row that has none). */
 const REVIEWED_EXEMPT = new Map<string, Exemption>([
+  ['site:state', { reason: 'ADR 1370 D1 — the tenant, the org, how often its public site changed, the id of the last release that went live, and when; no subject, actor or content' }],
+  ['cms:designpolicy', { reason: 'ADR 1365 D5 — the tenant, the org, two switches and when they changed; no subject, actor or content (who changed them goes to the audit chain)' }],
   // RTE-07 — a client's serve-defaults switch: `{ tenantId, orgId, on, changedAt }`.
   ['experiments:serve-defaults', { reason: 'RTE-07 per-org serve-defaults switch — the tenant, the org, a boolean and when it changed; no subject, actor or content' }],
   ['experiments:split-watch', { reason: 'EXP-09 per-org split-watch choice — the tenant, the org, stop or notify, and when it changed; no subject, actor or contact (who changed it goes to the audit chain)' }],

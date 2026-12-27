@@ -35,7 +35,7 @@ import { describe, expect, it } from 'vitest';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { stripComments } from './helpers/stripComments.js';
+import { stripComments, stripIfNamed } from './helpers/stripComments.js';
 
 const SRC = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
 
@@ -60,7 +60,7 @@ describe('D1 — the session cookie is read only where its liveness is decided',
   it('outside middleware/, only the reviewed files touch COOKIE_NAME / readCookie / verifySession', () => {
     const offenders = FILES
       .filter((f) => !f.rel.startsWith('middleware/'))
-      .filter((f) => /\b(COOKIE_NAME|readCookie\(|verifySession\()/.test(code(f.text)))
+      .filter((f) => /\b(COOKIE_NAME|readCookie\(|verifySession\()/.test(stripIfNamed(f.text, ['COOKIE_NAME', 'readCookie', 'verifySession'])))
       .map((f) => f.rel)
       .filter((rel) => !(rel in ALLOWED));
     expect(offenders).toEqual([]);
@@ -73,7 +73,7 @@ describe('D1 — the session cookie is read only where its liveness is decided',
   it('no file hand-rolls the cookie HMAC (a second verifier the first’s hardening cannot reach)', () => {
     const rolled = FILES
       .filter((f) => f.rel !== 'middleware/cookieSession.ts')
-      .filter((f) => /createHmac\(\s*['"]sha256['"]\s*,\s*(readSessionSecret\(\)|sessionSecret\(\)|secret)\)\s*\.update\(\s*payloadB64/.test(code(f.text)))
+      .filter((f) => /createHmac\(\s*['"]sha256['"]\s*,\s*(readSessionSecret\(\)|sessionSecret\(\)|secret)\)\s*\.update\(\s*payloadB64/.test(stripIfNamed(f.text, ['createHmac'])))
       .map((f) => f.rel);
     expect(rolled).toEqual([]);
   });
@@ -82,7 +82,7 @@ describe('D1 — the session cookie is read only where its liveness is decided',
 describe('D2 — one session-payload builder', () => {
   const SIGNERS = ['middleware/cookieSession.ts', 'middleware/auth.ts', 'routes/authBreakGlass.ts'];
   it('signSession is called only by the files that mint through buildSessionPayload', () => {
-    const callers = FILES.filter((f) => /\bsignSession\(/.test(code(f.text))).map((f) => f.rel).sort();
+    const callers = FILES.filter((f) => /\bsignSession\(/.test(stripIfNamed(f.text, ['signSession']))).map((f) => f.rel).sort();
     expect(callers).toEqual([...SIGNERS].sort());
   });
   it('outside the builder, no signer sets a lifetime field by hand', () => {

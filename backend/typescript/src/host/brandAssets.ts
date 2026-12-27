@@ -27,8 +27,7 @@ import { DurableCollection } from './hostExtPersistence.js';
 import { declareCollection } from './dataCatalog.js';
 import { storeMediaAsset, deleteMediaAsset } from './inMemorySurfaces.js';
 import { MIME_SIGNATURES } from './allowedUploadMime.js';
-
-export const HOST_BRAND_TENANT = 'host:brand';
+import { HOST_BRAND_TENANT } from './assetAccess.js';
 
 export const BRAND_ASSET_SLOTS = ['mark', 'markDark', 'lockup', 'lockupDark', 'favicon'] as const;
 export type BrandAssetSlot = (typeof BRAND_ASSET_SLOTS)[number];

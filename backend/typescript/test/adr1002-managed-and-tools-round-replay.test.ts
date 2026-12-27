@@ -74,6 +74,7 @@ let runChatToolLoop: typeof import('../src/host/agentDispatch.js')['runChatToolL
 let runWithEffectContext: typeof import('../src/host/runEffectContext.js')['runWithEffectContext'];
 let assertEffectAllowed: typeof import('../src/host/runEffectContext.js')['assertEffectAllowed'];
 let ReplayEffectError: typeof import('../src/host/runEffectContext.js')['ReplayEffectError'];
+let LeaseLostError: typeof import('../src/host/runEffectContext.js')['LeaseLostError'];
 let replayTools: typeof import('../src/host/replayToolResults.js');
 let lastReplayLaneKey: typeof import('../src/aiProviders/aiProvidersHost.js')['__lastReplayLaneKeyForTests'];
 let invocationLog: () => ReturnType<typeof import('../src/executor/invocationLog.js')['getInvocationLog']>;
@@ -90,7 +91,7 @@ beforeAll(async () => {
   ({ createAiProvidersAdapter: createAdapter, __lastReplayLaneKeyForTests: lastReplayLaneKey } = await import('../src/aiProviders/aiProvidersHost.js'));
   ({ beginNodeActivity, logicalInvocationId, peekNodeActivityOrdinal } = await import('../src/host/effectIdentity.js'));
   ({ runChatToolLoop } = await import('../src/host/agentDispatch.js'));
-  ({ runWithEffectContext, assertEffectAllowed, ReplayEffectError } = await import('../src/host/runEffectContext.js'));
+  ({ runWithEffectContext, assertEffectAllowed, ReplayEffectError, LeaseLostError } = await import('../src/host/runEffectContext.js'));
   replayTools = await import('../src/host/replayToolResults.js');
   const { getInvocationLog } = await import('../src/executor/invocationLog.js');
   invocationLog = getInvocationLog;
@@ -178,6 +179,9 @@ async function agentTurn(l: Lane, byok: boolean, attempt = 1) {
       tools: TOOL_DEFS,
       agentId: 'demo-agent',
       persona: 'Demo',
+      // ADR 1009 P2b — the demo tools are the workspace's own; the untrusted-write
+      // hold has its own cases (adr1009-approval-trust) and is not this file's subject.
+      toolOrigin: (): 'workspace' => 'workspace',
     },
     { callAIWithTools: guard.guardModelRound(l.adapter.callAIWithTools), executeTool: guard.executeTool },
   ); }, attempt);
@@ -246,11 +250,18 @@ describe('ADR 1002 D4 — tool results on the replay lane', () => {
     expect(tools.raw).not.toHaveBeenCalled();
   });
 
-  it('a recorded result over the 1 MB cap is not recorded, so its replay fails closed', async () => {
+  // RFC 0256 §D (ADR 1011 phase 2f): over the cap the record is the digest plus a
+  // truncation marker, never the result. Before, nothing was recorded at all.
+  it('a result over the 1 MB cap is recorded as its digest with a truncation marker, and its replay fails closed', async () => {
     const src = lane('run-big-src');
     const big = vi.fn(async () => ({ content: 'x'.repeat(replayTools.MAX_RECORDED_TOOL_RESULT_BYTES + 1) }));
     beginNodeActivity(src.runId, NODE, 1);
     await inNode(src, () => replayTools.createReplayToolGuard(big).executeTool(call));
+    const invocationId = logicalInvocationId({ tenantId: TENANT, runId: src.runId, nodeId: NODE, logicalInvocationOrdinal: 0, providerKey: replayTools.toolCallKey(call.name, call.input) });
+    const rec = await invocationLog().get({ runId: src.runId, nodeId: NODE, attempt: 1, invocationId }) as Record<string, unknown>;
+    expect(rec).toMatchObject({ outcome: 'truncated', tenantId: TENANT, truncated: { sha256: expect.stringMatching(/^[0-9a-f]{64}$/) } });
+    expect((rec.truncated as { bytes: number }).bytes).toBeGreaterThan(replayTools.MAX_RECORDED_TOOL_RESULT_BYTES);
+    expect(rec).not.toHaveProperty('result');
     const fork = lane('run-big-fork', { replayFrom: src.runId });
     beginNodeActivity(fork.runId, NODE, 1);
     const out = await inNode(fork, () => replayTools.createReplayToolGuard(big).executeTool(call));
@@ -267,6 +278,34 @@ describe('ADR 1002 D4 — tool results on the replay lane', () => {
     const rec = await invocationLog().get({ runId: src.runId, nodeId: NODE, attempt: 1, invocationId }) as { result: { content: string } };
     expect(rec.result.content).toContain('<<redacted:credential-shape>>');
     expect(rec.result.content).not.toContain('sk-ant-');
+  });
+
+  // RFC 0256 §D (ADR 1011 phase 2f): a record failure fails the node unless the tool
+  // is deterministic; a tool with no declared replayPolicy counts as non-deterministic.
+  // Sabotage witnessed: restoring the best-effort `.catch` (warn and go on) reds this.
+  it('a failed record fails the node before the next model round, except for a deterministic tool', async () => {
+    const putSpy = vi.spyOn(storage, 'putInvocation').mockRejectedValue(new Error('storage down'));
+    try {
+      const policyOf = (name: string) => (name === TOOL_NAME ? 'deterministic' as const : undefined);
+      const det = lane('run-recfail-det');
+      beginNodeActivity(det.runId, NODE, 1);
+      const detGuard = replayTools.createReplayToolGuard(mockTools().raw, { replayPolicyOf: policyOf });
+      await inNode(det, () => detGuard.executeTool({ name: TOOL_NAME, input: { q: 'x' }, callId: 'd1' }));
+      expect(detGuard.miss()).toBeNull();
+
+      const nd = lane('run-recfail-nd');
+      beginNodeActivity(nd.runId, NODE, 1);
+      const guard = replayTools.createReplayToolGuard(mockTools().raw, { replayPolicyOf: policyOf });
+      const round = vi.fn(async () => ({ content: 'next' }));
+      const out = await inNode(nd, () => guard.executeTool(call));
+      expect(out).toMatchObject({ content: expect.stringContaining(TOOL_RESULT) });
+      expect(guard.miss()).toMatchObject({ code: 'tool_result_record_failed', tool: WRITE_TOOL });
+      await expect(inNode(nd, () => guard.guardModelRound(round)())).rejects.toThrow(/could not be recorded/);
+      expect(round).not.toHaveBeenCalled();
+      expect(replayTools.replayMissFailure(guard.miss()!)).toMatchObject({ status: 'failure', retryable: false, error: { code: 'tool_result_record_failed' } });
+    } finally {
+      putSpy.mockRestore();
+    }
   });
 });
 
@@ -375,17 +414,27 @@ describe('ADR 1002 — privacy: records stay in the tenant and die with the run'
 });
 
 describe('ADR 1002 — live-run behaviour is unchanged', () => {
-  it('B1: a live loop revisiting the node at the SAME attempt with an IDENTICAL request calls the provider twice', async () => {
-    // beginNodeActivity rewinds the ordinal to 0 on re-entry, so both visits
-    // compute the same identity. Only the replay-only read keeps the second visit live.
+  // CHANGED DELIBERATELY 2026-12-22 (ADR 1011 P2g, design D5, user decision (b)):
+  // this case used to say only "calls the provider twice". RFC 0256 §D now serves a
+  // same-attempt re-entry from the run's own record when, and only when, it is a
+  // lease-reclaim RECOVERY (`RunEffectContext.recovery`). A loop revisit, a HITL,
+  // pause or approval resume carries no recovery and stays live, as before.
+  it('B1: a live loop revisiting the node at the SAME attempt with an IDENTICAL request calls the provider twice; a reclaim recovery is served', async () => {
+    // beginNodeActivity rewinds the ordinal to 0 on re-entry, so every visit
+    // computes the same identity. A revisit is live; only a recovery reads its own record.
     const runId = 'run-revisit';
-    const { adapter } = lane(runId);
+    const l = lane(runId);
+    const { adapter } = l;
     beginNodeActivity(runId, NODE, 1);
-    const first = await adapter.callAIWithTools(TOOLS_REQ);
+    const first = await inNode(l, () => adapter.callAIWithTools(TOOLS_REQ));
     beginNodeActivity(runId, NODE, 1);
-    const second = await adapter.callAIWithTools(TOOLS_REQ);
+    const second = await inNode(l, () => adapter.callAIWithTools(TOOLS_REQ));
     expect(managedRound).toHaveBeenCalledTimes(2);
     for (const r of [first, second]) expect(r.toolCalls?.map((t) => t.name)).toEqual([TOOL_NAME, SEND_TOOL, WRITE_TOOL]);
+    beginNodeActivity(runId, NODE, 1);
+    const recovered = await runWithEffectContext({ runId, replaying: false, nodeId: NODE, tenantId: TENANT, attempt: 1, recovery: { active: true } }, () => adapter.callAIWithTools(TOOLS_REQ));
+    expect(managedRound, 'a reclaim recovery called the provider instead of serving its own record').toHaveBeenCalledTimes(2);
+    expect(recovered.toolCalls).toEqual(second.toolCalls);
 
     beginNodeActivity(runId, NODE, 1);
     const chat1 = await adapter.callAI({ provider: 'openwop-free', model: 'openwop-free', credentialRef: 'managed:openwop-free', messages: [{ role: 'user', content: 'hi' }] });
@@ -403,6 +452,121 @@ describe('ADR 1002 — live-run behaviour is unchanged', () => {
     const retried = await lane(runId, { attempt: 2 }).adapter.callAIWithTools(TOOLS_REQ);
     expect(managedRound).toHaveBeenCalledTimes(2);
     expect(retried.toolCalls?.map((t) => t.name)).toEqual([TOOL_NAME, SEND_TOOL, WRITE_TOOL]);
+  });
+});
+
+// RFC 0256 §D (ADR 1011 P2g) — same-attempt recovery after a lease reclaim, through the
+// real loop, the real guard and the real model-round lane. The crash is the fixture's:
+// the call is dispatched, then `LeaseLostError` is thrown before its result is
+// recorded. The recovering turn gets a fresh guard, fresh tools and a fresh loop
+// (nothing of the cut-off one's memory), and a recovery context the executor gives
+// only to a lease reclaim.
+// Sabotage witnessed: re-running an in-doubt call whatever its replayPolicy (the
+// `policy !== 'deterministic' && policy !== 'idempotent'` branch off) reds the first
+// case: the write runs a second time.
+describe('RFC 0256 §D — same-attempt recovery after a lease reclaim', () => {
+  const policyOf = (name: string) => (name === TOOL_NAME ? 'deterministic' as const : undefined);
+  async function turn(l: Lane, o: { crashAfter?: number; recovering?: boolean }) {
+    beginNodeActivity(l.runId, NODE, 1);
+    const tools = mockTools();
+    let dispatched = 0;
+    const dispatch = async (call: { name: string; input: Record<string, unknown>; callId?: string }) => {
+      const at = dispatched++;
+      const out = await tools.raw(call);
+      if (at === o.crashAfter) throw new LeaseLostError(l.runId, 'dispatch');
+      return out;
+    };
+    const guard = replayTools.createReplayToolGuard(dispatch, { replayPolicyOf: policyOf });
+    const out = await runWithEffectContext({
+      runId: l.runId, replaying: false, nodeId: NODE, tenantId: l.tenantId, attempt: 1,
+      ...(o.recovering ? { recovery: { active: true } } : {}),
+    }, () => runChatToolLoop(
+      {
+        provider: 'openwop-free', model: 'openwop-free', credentialRef: 'managed:openwop-free', systemPrompt: 'You answer questions.',
+        messages: [{ role: 'user', content: 'What is the meaning of life?' }], tools: TOOL_DEFS, agentId: 'demo-agent', persona: 'Demo',
+        toolOrigin: (): 'workspace' => 'workspace',
+      },
+      { callAIWithTools: guard.guardModelRound(l.adapter.callAIWithTools), executeTool: guard.executeTool },
+    )).catch((err: unknown) => err);
+    return { out, tools, guard };
+  }
+  const toolKey = (runId: string, ordinal: number, name: string, input: Record<string, unknown>) => ({
+    runId, nodeId: NODE, attempt: 1,
+    invocationId: logicalInvocationId({ tenantId: TENANT, runId, nodeId: NODE, logicalInvocationOrdinal: ordinal, providerKey: replayTools.toolCallKey(name, input) }),
+  });
+
+  it('a write in doubt fails tool_outcome_unknown, non-retryable; recorded calls and rounds are served, nothing runs twice', async () => {
+    const l = lane('run-recover-indoubt');
+    const writesBefore = writeStore.length;
+    const cut = await turn(l, { crashAfter: 2 });
+    expect(cut.out).toBeInstanceOf(LeaseLostError);
+    expect(writeStore.length).toBe(writesBefore + 1); // dispatched
+    // Condition 2: the cut-off execution wrote no late result for the call in doubt.
+    expect(await invocationLog().get(toolKey(l.runId, 3, WRITE_TOOL, { title: 'Follow up' }))).toBeNull();
+    expect(managedRound).toHaveBeenCalledTimes(1);
+
+    const rec = await turn(l, { recovering: true });
+    expect(managedRound, 'the recorded round was called again').toHaveBeenCalledTimes(1);
+    expect(rec.tools.read, 'a recorded call ran again').not.toHaveBeenCalled();
+    expect(rec.tools.send, 'a recorded call ran again').not.toHaveBeenCalled();
+    expect(rec.tools.write, 'the write in doubt ran again').not.toHaveBeenCalled();
+    expect(writeStore.length).toBe(writesBefore + 1);
+    expect(rec.guard.miss()).toMatchObject({ code: 'tool_outcome_unknown', tool: WRITE_TOOL });
+    expect(replayTools.replayMissFailure(rec.guard.miss()!)).toMatchObject({ status: 'failure', retryable: false, error: { code: 'tool_outcome_unknown' } });
+  });
+
+  it('a deterministic read in doubt re-runs, and the rest of the turn runs live once', async () => {
+    const l = lane('run-recover-rerun');
+    const writesBefore = writeStore.length;
+    const cut = await turn(l, { crashAfter: 0 });
+    expect(cut.out).toBeInstanceOf(LeaseLostError);
+    expect(cut.tools.send).not.toHaveBeenCalled();
+    const rec = await turn(l, { recovering: true });
+    expect(rec.guard.miss()).toBeNull();
+    expect(rec.tools.read, 'the deterministic read in doubt was not re-run').toHaveBeenCalledTimes(1);
+    expect(rec.tools.send).toHaveBeenCalledTimes(1);
+    expect(rec.tools.write).toHaveBeenCalledTimes(1);
+    expect(writeStore.length).toBe(writesBefore + 1);
+    // Round 1 served from its record; round 2 (after the results) live.
+    expect(managedRound).toHaveBeenCalledTimes(2);
+    expect((rec.out as { finalText?: string }).finalText).toBe('The answer is 42.');
+  });
+
+  it('control: the same re-entry WITHOUT a recovery (a revisit or a resume) runs everything live again', async () => {
+    const l = lane('run-recover-control');
+    await turn(l, { crashAfter: 2 });
+    const again = await turn(l, {});
+    expect(again.tools.read).toHaveBeenCalledTimes(1);
+    expect(again.tools.write).toHaveBeenCalledTimes(1);
+    expect(again.guard.miss()).toBeNull();
+  });
+
+  it('reclaimedOpenStarts: a start with no end and no open interrupt, at the attempt it was', async () => {
+    const { reclaimedOpenStarts } = await import('../src/executor/executor.js');
+    const ev = (type: string, nodeId?: string) => ({ type, ...(nodeId ? { nodeId } : {}) }) as unknown as import('../src/types.js').EventRecord;
+    const open = reclaimedOpenStarts([
+      ev('run.started'),
+      ev('node.started', 'done'), ev('node.completed', 'done'),
+      ev('node.started', 'cut'),
+      ev('node.started', 'retry'), ev('node.failed', 'retry'), ev('node.started', 'retry'),
+      ev('node.started', 'asking'), ev('interrupt.requested', 'asking'),
+      ev('node.started', 'answered'), ev('interrupt.requested', 'answered'), ev('interrupt.resolved', 'answered'),
+      ev('node.started', 'paused'), ev('node.suspended', 'paused'),
+    ]);
+    expect([...open.entries()].sort()).toEqual([['answered', 1], ['cut', 1], ['retry', 2]]);
+  });
+
+  it('only genuinely read-only builtins are labelled deterministic', async () => {
+    const { builtinAgentTool, builtinAgentToolIds } = await import('../src/host/agentToolProvider.js');
+    expect(builtinAgentTool('openwop:schema.lookup')?.replayPolicy).toBe('deterministic');
+    expect(builtinAgentTool('openwop:knowledge.search')?.replayPolicy).toBe('deterministic');
+    // Reads that reach outside the host, and every write, stay unlabelled (non-deterministic).
+    expect(builtinAgentTool('openwop:ai.research.web')?.replayPolicy).toBeUndefined();
+    expect(builtinAgentTool('openwop:core.openwop.http.fetch')?.replayPolicy).toBeUndefined();
+    for (const id of builtinAgentToolIds()) {
+      const t = builtinAgentTool(id)!;
+      if (t.replayPolicy !== undefined) expect(t.effect, `${id} is labelled ${t.replayPolicy} but can write`).toBe('read');
+    }
   });
 });
 
@@ -521,6 +685,7 @@ describe('ADR 1002 D4 — through the REAL agent-runner node and REAL write tool
       inputs: { agentId: AGENT, task: 'File the venue call', credentialRef: 'managed:openwop-free' },
       config: { offerTools: [TODO_TOOL] }, configurable: {},
       actingUserId: 'user:adr1002-human',
+      personalTenant: NODE_TENANT, // the run owner's own workspace: filing a todo needs workspace:write
       callAI: l.adapter.callAI,
       // Fixture-only observation/stop boundary AFTER the real adapter returns
       // and awaits its record write, BEFORE the loop receives that result.

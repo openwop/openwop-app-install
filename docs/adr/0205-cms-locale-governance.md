@@ -57,7 +57,21 @@ build, and re-checking the grant in `createDraftPage`/`updateSectionDraft`/
 no grant lookup ⇒ unchanged — the correct fail-closed signal, since no human
 is acting. Route-level regression: `cms-locale-governance.test.ts`.
 
+> **Correction (2026-12-24): sub-workflows.** A sub-workflow has no acting user of its own, so
+> the three verbs now ask for the grant of the person behind the run that started it
+> (`actingPersonBehind`, `host/actingRun.ts`). Run on a board card counts as the person who
+> pressed it. A run started by an approval, a trigger or a schedule has nobody behind it here,
+> and still looks up no grant. Case: `cms-locale-governance.test.ts`, in a real child run.
+
+> **Correction (2026-12-25): site releases (ADR 1366).** The release routes are writes of whole pages, so a
+> translator is refused on all of them, as on page submit. Case: `cms-locale-governance.test.ts`.
+> Still open: a translator can save or discard a site style **draft** (`custom-domains`), not publish it.
+
 ## The Phase-D scope record (the architect options-evaluation rulings)
+
+> **Reversed in part, 2026-12-23.** The owner reversed the rulings on D3 (releases) and D4 (structured
+> collections). ADR 1366 and ADR 1367 propose the designs. ADR 1370 also proposes image sizes (D7)
+> without a native library on the server. D5 and D6 stand. See ADR 1361 D2.
 
 | Item | Ruling | Rationale |
 |---|---|---|

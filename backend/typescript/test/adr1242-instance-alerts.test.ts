@@ -30,6 +30,7 @@ import { REMINDER_MS, type AlertTransition } from '../src/features/data-health/a
 import { INSTANCE_CHECK_IDS, instanceAlertTick, instanceChecks } from '../src/features/data-health/instanceAlerts.js';
 import { __resetInstanceAlertStateForTest, getInstanceAlertState, instanceAlertsReport } from '../src/features/data-health/instanceAlertState.js';
 import { __resetRequestTicksForTest, registerRequestTick, requestTickNames, runRequestTicks } from '../src/observability/requestTicks.js';
+import { __resetAlertSignalWindow, alertLogCount, countAlertLogEvent, ALERT_LOG_MAX_EVENTS } from '../src/observability/alertSignalWindow.js';
 
 const MIN = 60_000;
 const T0 = Date.UTC(2026, 11, 17, 12, 0, 0);
@@ -46,7 +47,7 @@ function tick(now: number, checks: AlertInputCheck[], env: NodeJS.ProcessEnv = E
 }
 
 describe('ADR 1242 P1c — instance alert tick', () => {
-  beforeEach(() => __resetInstanceAlertStateForTest());
+  beforeEach(() => { __resetInstanceAlertStateForTest(); __resetAlertSignalWindow(); });
 
   it('latched-off fires on the first evaluation, as a page on small-team', () => {
     const { r, lines } = tick(T0, [att('tenant-context', 'latched-off')]);
@@ -89,6 +90,42 @@ describe('ADR 1242 P1c — instance alert tick', () => {
 
     __resetInstanceAlertStateForTest();
     expect(tick(T0, [att('rls-shadow', 'failed')]).lines.map((l) => l.cond.signal)).toEqual(['data.rls.reconcile']);
+  });
+
+  it('P4: a counted tenant_scope_refused pages on the first evaluation, named by its message, never by a path', () => {
+    countAlertLogEvent('tenant_scope_refused', T0 - 5 * MIN);
+    const { lines } = tick(T0, clean());
+    expect(lines.map((l) => [l.cond.signal, l.cond.severity, l.cond.scope, l.cond.checkId, l.cond.code, l.cond.observed, l.state])).toEqual([
+      ['data.tenant.scope-refused', 'page', 'instance', 'log', 'tenant_scope_refused', 1, 'firing'],
+    ]);
+  });
+
+  it('P4: pool pressure needs 3 windows inside 15 minutes; older ones and 2 do not count', () => {
+    countAlertLogEvent('pg_pool_pressure', T0 - 20 * MIN); // outside the 15-minute window
+    countAlertLogEvent('pg_pool_pressure', T0 - 4 * MIN);
+    countAlertLogEvent('pg_pool_pressure', T0 - 2 * MIN);
+    expect(alertLogCount('pg_pool_pressure', '15m', T0)).toBe(2);
+    const quiet = [tick(T0, clean()), tick(T0 + 15 * MIN, clean()), tick(T0 + 30 * MIN, clean())].flatMap((t) => t.lines);
+    expect(quiet).toEqual([]);
+
+    __resetInstanceAlertStateForTest();
+    const t1 = T0 + 60 * MIN;
+    for (const ago of [1, 2, 3]) countAlertLogEvent('pg_pool_pressure', t1 - ago * MIN);
+    const fired: string[] = [];
+    for (let i = 0; i < 3 && fired.length === 0; i++) {
+      for (const k of [1, 2, 3]) countAlertLogEvent('pg_pool_pressure', t1 + i * 15 * MIN - k * MIN);
+      fired.push(...tick(t1 + i * 15 * MIN, clean()).lines.filter((l) => l.state === 'firing').map((l) => `${l.cond.signal}:${l.cond.severity}`));
+    }
+    expect(fired).toEqual(['data.pool.pressure:ticket']);
+  });
+
+  it('P4: the evaluation tier keeps pool pressure quiet; the window keeps at most its cap', () => {
+    for (const k of [1, 2, 3, 4]) countAlertLogEvent('pg_pool_pressure', T0 - k * MIN);
+    const env = { OPENWOP_RECOVERY_TIER: 'evaluation' };
+    expect([...tick(T0, clean(), env).lines, ...tick(T0 + 15 * MIN, clean(), env).lines]).toEqual([]);
+    for (let i = 0; i < ALERT_LOG_MAX_EVENTS + 50; i++) countAlertLogEvent('integrity_gauge_failed', T0);
+    expect(alertLogCount('integrity_gauge_failed', '1h', T0)).toBe(ALERT_LOG_MAX_EVENTS);
+    expect(alertLogCount('integrity_gauge_failed', '1h', T0 + 61 * MIN)).toBe(0);
   });
 
   it('install-scoped codes never fire here', () => {

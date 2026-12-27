@@ -226,6 +226,8 @@ export async function planBudgetNode(ctx) {
     orgId: str(i.orgId), totalBudgetMinor: Number(i.totalBudgetMinor), targetConversions: Number(i.targetConversions),
     horizonDays: Number(i.horizonDays) > 0 ? Number(i.horizonDays) : 90,
     ...(Array.isArray(i.platforms) ? { platforms: i.platforms } : {}),
+    // ADR 1305 D1 — per-platform limits; the host's one parser validates them.
+    ...(i.limits !== undefined ? { limits: i.limits } : {}),
   });
   let narrative;
   let narrativeError; // ADR 1022 (CP71WF-26) — see budgetOptimize

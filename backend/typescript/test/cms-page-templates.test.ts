@@ -10,7 +10,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { openSqliteStorage } from '../src/storage/sqlite/index.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
-import { createPage } from '../src/features/cms/cmsService.js';
+import { createPage, publishBlockers } from '../src/features/cms/cmsService.js';
 import { listPageTemplates, PAGE_TEMPLATES, PAGE_TEMPLATE_GOALS, PAGE_TEMPLATE_INDUSTRIES } from '../src/features/cms/pageTemplates.js';
 
 const T = 'tenant-pt'; const ORG = 'org:pt'; const USER = 'user:pt';
@@ -44,9 +44,14 @@ describe('PAG-06 — page templates', () => {
     const ALLOWED_PLAIN = new Set(['Questions', 'Book a demo', 'Book a call', 'Get a quote', 'Buy now', 'Start free trial', '']);
     for (const t of PAGE_TEMPLATES) {
       expect(t.sections.some((s) => s.type === 'quotes'), t.templateId).toBe(false);
-      for (const s of strings(t.sections.map((x) => x.data))) {
+      const looks = t.sections.map(({ type, data }) => (({ visual: _v, tone: _t, layout: _l, ...words }) => ({ type, words, visual: _v }))(data));
+      for (const h of looks) if (h.type === 'hero') expect(h.visual, t.templateId).toBe('none'); // never the host's own artwork
+      for (const s of strings(looks.map((x) => x.words))) {
         if (ALLOWED_PLAIN.has(s)) continue;
         expect(/\[[^\]]+\]/.test(s), `${t.templateId}: "${s}"`).toBe(true);
+        // Every placeholder is a to-do, so a page with one left in it cannot go live.
+        for (const piece of s.match(/\[[^\]]*/g) ?? []) expect(piece, `${t.templateId}: "${s}"`).toMatch(/^\[TODO: /);
+        expect(publishBlockers({ sections: [{ sectionId: 's', type: 'richText', data: { text: s } }] })).toHaveLength(1);
         expect(/\d+\s?%|\$\s?\d/.test(s), `${t.templateId}: "${s}"`).toBe(false); // no made-up figures
       }
     }

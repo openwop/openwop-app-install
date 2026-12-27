@@ -15,7 +15,7 @@
  * a fresh instance; the pre-existing `core.conformance.mock-agent` fixtures had
  * it already and are covered by the same predicate.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -202,24 +202,52 @@ describe('conformance fixture advert — covers BOTH conformance typeId prefixes
     }
   });
 
-  it('RFC 0256: conformance-tool-turn stays withheld while aiProviders.toolAdmission is not advertised, even with its node registered', async () => {
+  it('RFC 0256: aiProviders.toolAdmission and conformance-tool-turn are advertised while the untrusted-write hold is on, and both are withheld with it off', async () => {
     // fixtures.md: "A host that does not advertise `aiProviders.toolAdmission`
     // MUST NOT advertise this fixture." The node registers with the conformance
-    // nodes; the advert follows the ONE source discovery reads.
+    // nodes; the advert follows the ONE source discovery reads. Phase 2d
+    // (suite 2.51.4) measured every admission-order and trust-approver leg
+    // passing, so the advert is on; with the hold's kill switch a held write
+    // runs, so neither may be advertised then.
     const prev = process.env.OPENWOP_ENABLE_CONFORMANCE_NODES;
     process.env.OPENWOP_ENABLE_CONFORMANCE_NODES = 'true';
     try {
       const { listLoadedConformanceFixtures } = await import('../src/host/index.js');
       const { getNodeRegistry } = await import('../src/executor/nodeRegistry.js');
-      const { toolAdmissionAdvertised } = await import('../src/host/toolAdmission.js');
+      const { toolAdmissionAdvertised, UNTRUSTED_WRITE_HOLD_ENV } = await import('../src/host/toolAdmission.js');
       expect(getNodeRegistry().isResolvable('conformance.callai.tool-loop')).toBe(true);
-      expect(toolAdmissionAdvertised()).toBe(false);
+      vi.stubEnv(UNTRUSTED_WRITE_HOLD_ENV, '');
+      expect(toolAdmissionAdvertised()).toBe(true);
+      expect(listLoadedConformanceFixtures()).toContain('conformance-tool-turn');
+      vi.stubEnv(UNTRUSTED_WRITE_HOLD_ENV, 'off');
+      expect(toolAdmissionAdvertised(), 'advertised while a held write would run').toBe(false);
       expect(listLoadedConformanceFixtures()).not.toContain('conformance-tool-turn');
     } finally {
+      vi.unstubAllEnvs();
       if (prev === undefined) delete process.env.OPENWOP_ENABLE_CONFORMANCE_NODES;
       else process.env.OPENWOP_ENABLE_CONFORMANCE_NODES = prev;
     }
   });
+
+  // RFC 0256 §D (ADR 1011 P2g) — `toolHooks.turnReplay` covers replay AND same-attempt
+  // recovery, so it is advertised exactly while recovery is on, and withdrawn with the
+  // operator's kill switch (a reclaimed run then re-executes its cut-off node live).
+  // Pins both states so the flip is guarded (review note on #7337).
+  it('RFC 0256: toolHooks.turnReplay is advertised while turn recovery is on, and withdrawn with it off', async () => {
+    const { turnReplayAdvertised, TURN_RECOVERY_ENV } = await import('../src/host/toolAdmission.js');
+    const { buildV2Advertisement } = await import('../src/routes/discovery.js');
+    const cfg = { port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false };
+    try {
+      vi.stubEnv(TURN_RECOVERY_ENV, '');
+      expect(turnReplayAdvertised()).toBe(true);
+      expect((buildV2Advertisement(cfg) as Record<string, unknown>)['toolHooks']).toMatchObject({ turnReplay: true, witness: 'witnessable-gated' });
+      vi.stubEnv(TURN_RECOVERY_ENV, 'off');
+      expect(turnReplayAdvertised(), 'advertised while a reclaimed run re-executes live').toBe(false);
+      expect((buildV2Advertisement(cfg) as Record<string, unknown>)['toolHooks']).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }, 120_000);
 
   it('the six bare-prefix fixtures ARE advertised again once the nodes are enabled', async () => {
     // The filter must be conditional, not a blanket exclusion: with the nodes

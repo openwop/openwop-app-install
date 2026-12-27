@@ -429,3 +429,36 @@ Existing overlapping bookings are left as they are: both keep their time blocked
 cancelled or moved. The only stored changes are the optional `movedTo` and
 `unchecked`, which hold no personal data. External calendars are still not consulted
 (open question above).
+
+## Correction note: booking emails are delivered (2026-12-22)
+
+The audit table above names `activeProvider()` as the email owner. That function always
+returned a console stub, so no booking confirmation, reschedule or cancellation email ever
+left the host. The visitor was told the email could not be sent, which was true.
+This is phase P1 of ADR-1337.
+
+- **They ride `sendTransactional`**, as e-signature mail already did: the org's sender
+  address, and the email connection of the link's owner (or one shared with them). A
+  workspace without both still sends nothing, and the page still says so.
+- **The seam carries one attachment**: a `text/calendar` file of at most 64 KB, on a
+  transactional host send. Anything else refuses the send. Workflow nodes cannot attach.
+- **`confirmationEmailed` is the send's result**, so the claim waits for the provider's
+  answer. It is false when the provider refused, failed or timed out.
+- **Nothing is mailed twice.** The send ledger key names the visitor's claim, not the
+  booking id: that id is the slot, and a freed slot can be booked by someone else. A retried
+  claim mails only if the first attempt did not, and reports what happened to it.
+- **The manage link is emailed only when `OPENWOP_PUBLIC_BASE_URL` is set.** The claim is
+  public and takes any address, so a link built from request headers could point anywhere.
+- **The public calls have limits of their own.** Book, cancel, book again would otherwise
+  mail any address without end, and the daily cap counts only bookings that still stand.
+  Per visitor: 30 calls in 10 minutes. Per link: 3 times the daily cap in bookings and moves
+  a day, counted only when the time was free, so invalid requests cannot close a page;
+  cancelling is not counted. Per recipient and workspace: 8 emails a day, a `+tag`
+  being the same inbox. Over that the booking stands and `confirmationEmailed` is false; a retry
+  of an email that went out uses none of it.
+- **Times are in the visitor's zone**, sent by the page and kept on the booking
+  (`inviteeTimezone`, erased with the invitee), or in the link's zone. The language is still
+  the host's default: the visitor's is not stored.
+- **The cancellation's MIME type names its method over SMTP only.** SendGrid refuses a `;`
+  in an attachment type and Postmark documents bare types, so there `METHOD:CANCEL` is only
+  inside the file, and some calendar apps will not remove the event by themselves.

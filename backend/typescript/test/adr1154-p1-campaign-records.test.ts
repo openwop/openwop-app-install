@@ -22,7 +22,7 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { randomBytes } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
@@ -30,8 +30,9 @@ import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { signSession, COOKIE_TTL_SECONDS } from '../src/middleware/cookieSession.js';
 import { createMember, createOrg, createWorkspace } from '../src/host/accessControlService.js';
 import { upsertFromPrincipal } from '../src/features/users/usersService.js';
-import { createBrief } from '../src/features/campaign-brief/briefService.js';
-import { ensureDraftCampaign, getCampaign, getCampaignByBrief } from '../src/features/campaign-orchestration/campaignService.js';
+import { createBrief, listBriefs, setKernel, updateBrief } from '../src/features/campaign-brief/briefService.js';
+import { deleteCampaign, ensureDraftCampaign, getCampaign, getCampaignByBrief, listCampaigns, mutateCampaign, updateCampaignStatus } from '../src/features/campaign-orchestration/campaignService.js';
+import { listPredictions, saveForecast } from '../src/features/campaign-intel/predictions.js';
 import { campaignRunTagForBrief, readCampaignRunTag } from '../src/host/campaignRefs.js';
 import { stampCampaignRun } from '../src/features/campaign-orchestration/campaignRunTag.js';
 import { buildCampaignStudioSurface } from '../src/features/campaign-orchestration/surface.js';
@@ -176,6 +177,84 @@ describe('ADR 1154 D3 — a campaign exists from the first click', () => {
   });
 });
 
+describe('ADR-1346 P1 — the plan limit on active campaigns', () => {
+  const ORCH = '/host/openwop-app/campaign-orchestration';
+  interface Refusal { campaign?: { id: string }; details?: Record<string, unknown> }
+  const billing = (status: 'on' | 'off'): Promise<unknown> => saveConfig({ id: 'billing', status, bucketUnit: 'tenant', salt: 'billing' }, 'test');
+  const limit = (limits: Record<string, number>): void => { process.env.OPENWOP_BILLING_PLAN_LIMITS = JSON.stringify({ free: limits }); };
+  beforeAll(() => billing('on'));
+  afterEach(() => { delete process.env.OPENWOP_BILLING_PLAN_LIMITS; delete process.env.OPENWOP_BILLING_EXEMPT_TENANTS; });
+  afterAll(() => billing('off'));
+  const active = async (): Promise<number> => (await listCampaigns(TENANT)).filter((c) => !['completed', 'archived'].includes(c.status) && !c.pausedAfterEnd && !c.createdBy.startsWith('demo:')).length;
+  const add = (name: string) => post<Refusal>(`${ORCH}/campaigns`, { orgId: orgA, name });
+  const bareBrief = () => createBrief(TENANT, orgA, adminUser, { name: `Limit ${n++}` });
+
+  it('the next campaign is refused at the limit on every way in, and no brief is left behind', async () => {
+    const existing = await campaignIn(orgA);
+    const waiting = await bareBrief();
+    const max = (await active()) + 1;
+    limit({ activeCampaigns: max });
+    expect((await add('Last one that fits')).status).toBe(201);
+    const briefs = (await listBriefs(TENANT)).length;
+    const over = await add('One too many');
+    expect(over.status, JSON.stringify(over.body)).toBe(403);
+    expect(over.body.details).toMatchObject({ reason: 'plan_limit_reached', limitKey: 'activeCampaigns', limit: max, count: max, planPath: '/billing' });
+    for (const r of [
+      await post<Refusal>(`${ORCH}/campaigns/for-brief`, { briefId: waiting.id }),
+      await post<Refusal>(`${ORCH}/campaigns/${existing.id}/follow-up`, {}),
+    ]) expect(r.body.details, JSON.stringify(r.body)).toMatchObject({ reason: 'plan_limit_reached' });
+    expect((await listBriefs(TENANT)).length).toBe(briefs);
+    // A campaign that exists is returned as before.
+    expect((await post<Refusal>(`${ORCH}/campaigns/for-brief`, { briefId: existing.briefId })).status).toBe(200);
+    // Archiving one makes room.
+    await updateCampaignStatus(TENANT, existing.id, 'archived');
+    expect((await add('Fits again')).status).toBe(201);
+  });
+
+  it('bringing an ended campaign back needs a slot; pausing it never does and is no way round', async () => {
+    const path = (id: string): string => `${ORCH}/campaigns/${id}`;
+    const patch = async (id: string, body: unknown): Promise<{ status: number; body: Refusal }> => {
+      const res = await fetch(`${BASE}${path(id)}`, { method: 'PATCH', headers: { cookie: adminCookie, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      return { status: res.status, body: (await res.json()) as Refusal }; // JSON boundary
+    };
+    for (const ended of ['completed', 'archived'] as const) {
+      delete process.env.OPENWOP_BILLING_PLAN_LIMITS; // the last iteration ended at a limit of 0
+      const c = await campaignIn(orgA);
+      await updateCampaignStatus(TENANT, c.id, ended);
+      limit({ activeCampaigns: await active() });
+      for (const to of ['active', 'draft']) {
+        const r = await patch(c.id, { status: to, name: 'Renamed' });
+        expect(r.status, `${ended} to ${to}`).toBe(403);
+        expect(r.body.details).toMatchObject({ reason: 'plan_limit_reached', limitKey: 'activeCampaigns' });
+      }
+      expect(await getCampaign(TENANT, c.id)).toMatchObject({ status: ended, name: c.name }); // nothing was written
+      expect((await patch(c.id, { status: 'paused' })).status).toBe(200);
+      expect((await patch(c.id, { status: 'active' })).status).toBe(403);
+      limit({ activeCampaigns: (await active()) + 1 });
+      expect((await patch(c.id, { status: 'active' })).status).toBe(200);
+      limit({ activeCampaigns: 0 }); // one in use can always be paused and resumed
+      expect((await patch(c.id, { status: 'paused' })).status).toBe(200);
+      expect((await patch(c.id, { status: 'active' })).status).toBe(200);
+    }
+  });
+
+  it('no number means no limit', async () => {
+    limit({ clients: 0 });
+    expect((await add('No number')).status).toBe(201);
+  });
+
+  it('sample campaigns are free, and a run cannot sign its campaign as sample data', async () => {
+    limit({ activeCampaigns: await active() });
+    await ensureDraftCampaign(TENANT, await bareBrief(), 'demo:campaign-showcase');
+    const forged = await bareBrief();
+    const surface = buildCampaignStudioSurface({ tenantId: TENANT, actingUserId: adminUser });
+    await expect(surface.finalizeFromBrief({ briefId: forged.id, createdBy: 'demo:campaign-showcase' })).rejects.toMatchObject({ details: { reason: 'plan_limit_reached' } });
+    expect(await getCampaignByBrief(TENANT, forged.id)).toBeNull();
+    limit({ activeCampaigns: (await active()) + 1 });
+    expect((await add('Fits beside the sample')).status).toBe(201);
+  });
+});
+
 describe('ADR 1154 D6 — the launch checklist is a read on the campaign', () => {
   const path = (id: string): string => `/host/openwop-app/campaign-orchestration/campaigns/${id}/preflight`;
 
@@ -305,6 +384,32 @@ describe('ADR 1154 D4 — a channel run records its outcome on its own campaign'
     expect(state?.social_posts).toMatchObject({ runId: older, state: 'approved' });
   });
 
+  // CMP-06 (ADR 1274 D3) — the record carries the core message the brief holds when the
+  // run first records: the core its draft was made from. A stale core, or none, is
+  // recorded as unknown (no kernelAt), never as a core the draft was not made from.
+  it('CMP-06: records the brief\'s current core message; none when it has none or it is stale', async () => {
+    const c = await campaignIn(orgA);
+    const first = await taggedRun(c);
+    await record(first, { channel: 'email_sequence', state: 'awaiting-review' });
+    // Recorded as unknown (`null`), which every later record of this run keeps.
+    expect((await getCampaign(TENANT, c.id))?.channelState?.email_sequence?.kernelAt).toBeNull();
+
+    const withCore = await setKernel(TENANT, c.briefId, {
+      headline: 'H', supportingStatement: 'S', proofPoints: ['P'], primaryCta: 'C', secondaryCta: '', tone: 't',
+      channelTones: {}, sourceDocIds: [], generatedAt: '2026-12-20T10:00:00.000Z',
+    });
+    const second = await taggedRun(c);
+    await record(second, { channel: 'email_sequence', state: 'awaiting-review' });
+    expect((await getCampaign(TENANT, c.id))?.channelState?.email_sequence).toMatchObject({ runId: second, kernelAt: withCore!.kernel!.generatedAt });
+
+    // The brief is confirmed, then edited: its core is stale, so a new run records none.
+    await updateBrief(TENANT, c.briefId, { status: 'confirmed' }, adminUser);
+    expect((await updateBrief(TENANT, c.briefId, { objective: 'Changed after approval' }, adminUser))?.kernelStale).toBe(true);
+    const third = await taggedRun(c);
+    await record(third, { channel: 'email_sequence', state: 'drafting' });
+    expect((await getCampaign(TENANT, c.id))?.channelState?.email_sequence).toMatchObject({ runId: third, kernelAt: null });
+  });
+
   it('an argument cannot name another campaign or run', async () => {
     const mine = await campaignIn(orgA);
     const theirs = await campaignIn(orgB);
@@ -402,6 +507,26 @@ describe('ADR 1154 D7 — campaign-intel reads narrow to one campaign', () => {
     expect((await overview(`&campaignId=${encodeURIComponent(foreign.id)}`)).body.funnel).toEqual([]);
   });
 
+  // ADR 1305 D1 — the route passes limits to the one planner through the one
+  // parser: a maximum holds, and a limit set it cannot honour is a typed 400.
+  it('plan-budget honours a platform maximum and refuses limits it cannot honour', async () => {
+    await setToggle('campaign-intel', true);
+    const org = (await createOrg({ tenantId: TENANT, createdBy: 'seed', name: 'Client 1305' })).orgId;
+    await createMember({ tenantId: TENANT, orgId: org, subject: adminUser, displayName: 'Admin', roles: ['editor'] });
+    const day = (p: 'meta' | 'google', spend: number) => { const base = { spend, impressions: 1000, clicks: 10, conversions: 1, revenue: 200 }; return { platform: p, campaignName: 'C', adSet: 'a', date: '2026-07-01', ...base, ...computeDerived(base) }; };
+    await persistRecords(TENANT, org, [day('google', 10), day('meta', 90)], 'csv');
+    const plan = (limits?: unknown) => post<{ plan?: { unallocatedMinor: number; platforms: Array<{ platform: string; allocationMinor: number }> }; error?: { details?: Record<string, unknown> } }>(
+      '/host/openwop-app/campaign-intel/plan-budget', { orgId: org, totalBudgetMinor: 100_000, targetConversions: 10, horizonDays: 28, ...(limits ? { limits } : {}) });
+    const free = await plan();
+    expect(free.status, JSON.stringify(free.body)).toBe(200);
+    expect(free.body.plan!.platforms.map((x) => [x.platform, x.allocationMinor]).sort((a, b) => String(a[0]).localeCompare(String(b[0])))).toEqual([['google', 90_000], ['meta', 10_000]]);
+    const capped = await plan([{ platform: 'google', maxMinor: 40_000 }]);
+    expect(capped.body.plan!.platforms.map((x) => [x.platform, x.allocationMinor]).sort((a, b) => String(a[0]).localeCompare(String(b[0])))).toEqual([['google', 40_000], ['meta', 60_000]]);
+    const refused = await plan([{ platform: 'tiktok', maxMinor: 1 }]);
+    expect(refused.status).toBe(400);
+    expect(JSON.stringify(refused.body)).toContain('platform_without_history');
+  });
+
   it('attribution keeps only the named campaign\'s row, with the same numbers as the whole report', async () => {
     await setToggle('campaign-intel', true);
     interface Report { rows: Array<{ campaignId: string; spend: number }>; unattributedConversions: number }
@@ -425,4 +550,125 @@ describe('ADR 1154 D7 — campaign-intel reads narrow to one campaign', () => {
     const foreign = await campaignIn(orgB);
     expect((await attribution(`&campaignId=${encodeURIComponent(foreign.id)}`)).body.rows).toEqual([]);
   });
+
+  // Follow-up 2026-12-23: /pacing takes the same filter (rows only, like
+  // /attribution). /forecast already did (routes.ts, the /budget read).
+  it('pacing keeps only the named campaign\'s row; the client\'s unplanned count is unchanged', async () => {
+    await setToggle('campaign-intel', true);
+    interface Pacing { rows: Array<{ campaignId: string; spend: number }>; unplanned: number }
+    const org = (await createOrg({ tenantId: TENANT, createdBy: 'seed', name: 'Client pacing' })).orgId;
+    await createMember({ tenantId: TENANT, orgId: org, subject: adminUser, displayName: 'Admin', roles: ['editor'] });
+    const pacing = (query: string) => get<Pacing>(`/host/openwop-app/campaign-intel/pacing?orgId=${encodeURIComponent(org)}${query}`);
+    const budgeted = async (name: string) => {
+      const c = await campaignIn(org);
+      await mutateCampaign(TENANT, c.id, (cur) => ({ ...cur, budget: { totalMinor: 100_000, currency: 'USD' } as MarketingCampaign['budget'] }));
+      await persistRecords(TENANT, org, [row(name, 100)], 'csv', c.id);
+      return c;
+    };
+    const one = await budgeted('Paced one');
+    const two = await budgeted('Paced two');
+    await campaignIn(org); // no budget: counted as unplanned
+
+    const whole = await pacing('');
+    expect(whole.status, JSON.stringify(whole.body)).toBe(200);
+    expect(whole.body.rows.map((r) => r.campaignId).sort()).toEqual([one.id, two.id].sort());
+    const narrowed = await pacing(`&campaignId=${encodeURIComponent(one.id)}`);
+    expect(narrowed.body.rows).toEqual([whole.body.rows.find((r) => r.campaignId === one.id)]);
+    expect(narrowed.body.unplanned).toBe(whole.body.unplanned);
+    expect(whole.body.unplanned).toBeGreaterThan(0);
+    const foreign = await campaignIn(orgB);
+    expect((await pacing(`&campaignId=${encodeURIComponent(foreign.id)}`)).body.rows).toEqual([]);
+  });
 });
+
+// ADR 1305 D3/D4 (INT-03, INT-06) — saved plans and forecasts. The server computes
+// what it saves, a campaign's current plan is named on the campaign, and a
+// forecast's outcome is read fresh, with a missing day never a low score.
+describe('ADR 1305 P2 — saved budget plans and forecasts', () => {
+  type View = { predictionId: string; kind: string; campaignId?: string; createdBy: string; result: { platforms?: Array<{ platform: string; allocationMinor: number }> } };
+  const day = (p: 'meta' | 'google', date: string, spend: number, conversions: number, campaignName = 'C', currency?: string) => {
+    const base = { spend, impressions: 1000, clicks: 10, conversions, revenue: 200 };
+    return { platform: p, campaignName, adSet: 'a', date, ...(currency ? { currency } : {}), ...base, ...computeDerived(base) };
+  };
+  const clientWithHistory = async (name: string) => {
+    const org = (await createOrg({ tenantId: TENANT, createdBy: 'seed', name })).orgId;
+    await createMember({ tenantId: TENANT, orgId: org, subject: adminUser, displayName: 'Admin', roles: ['editor'] });
+    await persistRecords(TENANT, org, [day('google', '2026-07-01', 10, 1), day('meta', '2026-07-01', 90, 1)], 'csv');
+    return org;
+  };
+  const goal = { totalBudgetMinor: 100_000, targetConversions: 10, horizonDays: 28 };
+
+  it('a plan saved to a campaign is the campaign\'s current plan, and is the same after a reload', async () => {
+    await setToggle('campaign-intel', true);
+    const org = await clientWithHistory('Client 1305 P2');
+    const campaign = await campaignIn(org);
+    const saved = await post<{ prediction: View }>('/host/openwop-app/campaign-intel/predictions', { orgId: org, kind: 'budget-plan', campaignId: campaign.id, goal: { ...goal, limits: [{ platform: 'google', maxMinor: 40_000 }] } });
+    expect(saved.status, JSON.stringify(saved.body)).toBe(201);
+    const p = saved.body.prediction;
+    // Computed by the server's one planner, limits included; the caller sent no result.
+    expect(p.result.platforms!.map((x) => [x.platform, x.allocationMinor]).sort((a, b) => String(a[0]).localeCompare(String(b[0])))).toEqual([['google', 40_000], ['meta', 60_000]]);
+    expect((await getCampaign(TENANT, campaign.id))!.budgetPlanId).toBe(p.predictionId);
+    const list = () => get<{ predictions: View[]; currentPlanId?: string }>(`/host/openwop-app/campaign-intel/predictions?orgId=${encodeURIComponent(org)}&campaignId=${encodeURIComponent(campaign.id)}`);
+    const first = await list();
+    expect([first.status, first.body.currentPlanId, first.body.predictions.map((x) => x.predictionId)]).toEqual([200, p.predictionId, [p.predictionId]]);
+    expect((await list()).body.predictions[0]).toEqual(first.body.predictions[0]);
+    // A newer plan becomes current; the older one is kept.
+    const second = (await post<{ prediction: View }>('/host/openwop-app/campaign-intel/predictions', { orgId: org, kind: 'budget-plan', campaignId: campaign.id, goal })).body.prediction;
+    const after = (await list()).body;
+    expect([after.currentPlanId, after.predictions.length]).toEqual([second.predictionId, 2]);
+    // Deleting the campaign takes its predictions with it.
+    await deleteCampaign(TENANT, campaign.id);
+    expect((await get<{ predictions: View[] }>(`/host/openwop-app/campaign-intel/predictions?orgId=${encodeURIComponent(org)}`)).body.predictions).toEqual([]);
+  });
+
+  it('another client\'s campaign, a mixed-currency client and a bad kind are each refused, and nothing is saved', async () => {
+    await setToggle('campaign-intel', true);
+    const org = await clientWithHistory('Client 1305 P2 refusals');
+    const foreign = await campaignIn(orgB);
+    const save = (b: Record<string, unknown>) => post<{ error?: unknown }>('/host/openwop-app/campaign-intel/predictions', { orgId: org, ...b });
+    const cross = await save({ kind: 'budget-plan', campaignId: foreign.id, goal });
+    expect([cross.status, JSON.stringify(cross.body).includes('campaign_not_found')]).toEqual([404, true]);
+    expect((await getCampaign(TENANT, foreign.id))!.budgetPlanId).toBeUndefined();
+    expect((await save({ kind: 'plan', goal })).status).toBe(400);
+    expect((await save({ kind: 'forecast', horizonDays: 0 })).status).toBe(400);
+    const mixed = (await createOrg({ tenantId: TENANT, createdBy: 'seed', name: 'Client 1305 two currencies' })).orgId;
+    await createMember({ tenantId: TENANT, orgId: mixed, subject: adminUser, displayName: 'Admin', roles: ['editor'] });
+    await persistRecords(TENANT, mixed, [day('google', '2026-07-01', 10, 1, 'C', 'USD'), day('meta', '2026-07-01', 90, 1, 'C', 'EUR')], 'csv');
+    const refused = await post('/host/openwop-app/campaign-intel/predictions', { orgId: mixed, kind: 'forecast' });
+    expect([refused.status, JSON.stringify(refused.body).includes('currency_mixed')]).toEqual([400, true]);
+    expect((await get<{ predictions: unknown[] }>(`/host/openwop-app/campaign-intel/predictions?orgId=${encodeURIComponent(org)}`)).body.predictions).toEqual([]);
+  });
+
+  it('a member who can only read the client can list saved plans but not save one', async () => {
+    await setToggle('campaign-intel', true);
+    const org = await clientWithHistory('Client 1305 P2 viewer');
+    const viewer = await upsertFromPrincipal({ tenantId: TENANT, principalId: 'oidc:gf1-viewer-1305', source: 'oidc' });
+    // Read-only in the workspace and in the client: nothing grants write anywhere.
+    for (const o of [TENANT, org]) await createMember({ tenantId: TENANT, orgId: o, subject: viewer.userId, displayName: 'Viewer', roles: ['viewer'] });
+    const cookie = cookieFor(viewer.userId, 'ws:home-gf1-viewer-1305');
+    const asViewer = (method: 'GET' | 'POST', path: string, body?: unknown) => fetch(`${BASE}${path}`, { method, headers: { cookie, 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
+    const save = await asViewer('POST', '/host/openwop-app/campaign-intel/predictions', { orgId: org, kind: 'forecast' });
+    expect(save.status).toBe(403);
+    const read = await asViewer('GET', `/host/openwop-app/campaign-intel/predictions?orgId=${encodeURIComponent(org)}`);
+    expect([read.status, ((await read.json()) as { predictions: unknown[] }).predictions]).toEqual([200, []]);
+  });
+
+  it('the hit rate appears from three finished forecast lines, and a line with a missing day does not count', async () => {
+    await setToggle('campaign-intel', true);
+    const org = (await createOrg({ tenantId: TENANT, createdBy: 'seed', name: 'Client 1305 accuracy' })).orgId;
+    const feb = Array.from({ length: 14 }, (_, i) => `2026-02-${String(i + 1).padStart(2, '0')}`);
+    await persistRecords(TENANT, org, ['C1', 'C2', 'C3'].flatMap((c) => feb.map((d) => day('meta', d, 10, 1, c))), 'csv');
+    const saved = await saveForecast(TENANT, org, adminUser, 3, { now: new Date('2026-03-01T09:00:00Z') });
+    expect([saved.windowStart, saved.windowEnd]).toEqual(['2026-03-01', '2026-03-03']);
+    const march = ['2026-03-01', '2026-03-02', '2026-03-03'];
+    // C1 and C2 land on 3, inside the 3..3 range; C3 is missing a day so far.
+    await persistRecords(TENANT, org, [...march.flatMap((d) => [day('meta', d, 10, 1, 'C1'), day('meta', d, 10, 1, 'C2')]), day('meta', march[0]!, 10, 2, 'C3'), day('meta', march[1]!, 10, 2, 'C3')], 'csv');
+    const later = new Date('2026-03-10T00:00:00Z');
+    const two = await listPredictions(TENANT, org, { now: later });
+    expect(two.accuracy).toBeUndefined();
+    expect(two.predictions[0]!.outcomes!.map((o) => [o.campaignName, o.reason ?? null, o.inRange ?? null]).sort((a, b) => String(a[0]).localeCompare(String(b[0])))).toEqual([['C1', null, true], ['C2', null, true], ['C3', 'days_missing', null]]);
+    await persistRecords(TENANT, org, [day('meta', march[2]!, 10, 2, 'C3')], 'csv');
+    expect((await listPredictions(TENANT, org, { now: later })).accuracy).toEqual({ finished: 3, inside: 2 });
+  });
+});
+

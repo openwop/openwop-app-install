@@ -1,6 +1,6 @@
 # ADR 1220 — Feature store: declared indexes, the value cap, row expiry, and the query budget
 
-Status: Accepted. P3 (the D4 writer) implemented 2026-12-20, without its index; see the P3 record below
+Status: Accepted. P1 (the D2 counters and `value-cap` check) and P10 (the D5 agreement gauge and check) implemented 2026-12-25; P3 (the D4 writer) implemented 2026-12-20, without its index; P4a (the `kv-expiry-stamp` conversion) 2026-12-23; P4b (the restamp job) 2026-12-24; P5 (the D6 SQLite half) 2026-12-24; P7a (declared indexes: declaration, DDL, reconciler) 2026-12-25. See the P3, P4, P5 and P7 records below
 Date: 2026-12-03
 Plan tasks: DOC-6, DOC-10, DOC-11, RET-3 (the writer), CON-4
 
@@ -299,6 +299,78 @@ es, fr, pt-BR.
 P8 on Postgres is **blocked on** `kv-json-copy` and the verification sweep
 finishing on the install. The fallback runs meanwhile.
 
+### P1 record (2026-12-25): the D2 counters and the `value-cap` check
+
+- **Counters.** `hostExtPersistence.ts` keeps one per-process count per
+  namespace: over-cap writes (exempt or not), the subset `enforce` refused, the
+  largest size and the last time. A write is counted only AFTER the size test,
+  once. Sizes and counts only, never content. `hostExtValueCapSnapshot()` reads
+  them; `__resetHostExtValueCapLog` also resets them.
+- **Check.** `valueCapCheck` in `data-health/service.ts`, codes as D2 says:
+  `clean` (ok), `over-cap` (info, top five namespaces, exempt ones marked),
+  `refused` (attention, which only `enforce` produces), `off`. The page renders all four in en,
+  es, fr and pt-BR.
+- **Alert.** `refused` is attention, so it has a signal: `data.values.too-large`
+  (instance-scoped ticket, like `data.schemas.invalid`), evaluated by the
+  instance pass (`INSTANCE_CHECK_IDS` gains `value-cap`), with its runbook
+  section in `docs/runbooks/data-alerts.md`.
+- **Tests.** A case in `adr1180-value-cap.test.ts` (no new file: the test-file
+  cap) and one in `dataHealthPage.test.tsx`. Sabotage: count before the size
+  test, so an under-cap write counts too → the backend case is red.
+- **Not yet.** `scripts/doctor.mjs` prints no per-check codes today, so D7's
+  doctor line is unchanged. P2 (`enforce` on new installs) still waits on 14
+  days of zero non-exempt over-cap lines, which this check now shows per
+  instance.
+
+### P10 record (2026-12-25): the D5 agreement gauge and check
+
+- **Storage.** `kvTenantCounts(ns)` on both adapters: `SELECT tenant_id,
+  count(*) … WHERE ns = ? GROUP BY tenant_id`. It is the first SQLite reader of
+  `host_ext_kv_ns_tenant` (its `UNUSED_ON_SQLITE` entry is gone; the plan test
+  shows it SEARCHes the index). Counts only; listed beside `kvCountOlderThan`
+  in the scope map.
+- **Gauge.** `host/tenantIndexAgreement.ts`, registered daily as
+  `tenant-index-agreement` on the ADR 1104 seam. Per registered indexed
+  collection, each tenant's rows (by `tenant_id`) against its markers
+  (`kvCount('hostextidx:<ns>:<tenant>:')`). It reports the tenants that differ,
+  missing and extra markers, markers of tenants with no stamped row
+  (`strayMarkers`), and unstamped rows. Capped at 5,000 tenants per
+  collection. The result and `zeroSince` (the start of the clean streak) are
+  stored under `tenant-index-agreement:latest`.
+- **Check.** `tenant-index-agreement`: `not-run`, `unsupported`, `differ`
+  (info), `agree` (ok, with the clean days counted toward D5's 30).
+  Never attention, so no alert signal. Four locales.
+
+  > **CORRECTED 2026-12-26 (review of #7765):** this record first justified `info`
+  > with "reads drop a stale marker and the reconcile adds a missing one, so no
+  > read is wrong". That is false while `listForTenantProjected` returns a stored
+  > marker's projection without reading the row (D5's own first step): a projected
+  > list can show a stale or misfiled entry. The hourly reconcile
+  > (`reconcileTenantIndex`) only writes a marker for a row that lacks one, so it
+  > never removes or rewrites such an entry. Other paths each reach only part of
+  > it: an indexed read (`listForTenantIndexed`) drops a marker whose row is gone
+  > or belongs to another tenant, but leaves a stale projection on a live row of the
+  > same tenant; re-saving or deleting a row replaces or removes its marker under
+  > the row's current tenant only, so a misfiled marker under another tenant
+  > survives, and a marker whose row is already gone cannot be reached that way; a
+  > tenant purge clears that tenant's marker slice, except on the `tenantKeyed`
+  > path, which reaches markers only through `delete()`. (Two earlier drafts of
+  > this note overclaimed, first for the reconcile and then for these paths;
+  > both found in review.)
+  > The check, its comments and all four locales now say so. It stays `info`
+  > because the counts name no entry to act on; revisit when D3's projection read
+  > lands. The `agree` text says "every check since": `zeroSince` resets only on a
+  > differing run, so a day with no run does not break the streak.
+- **Tests.** Cases in existing files (the test-file cap): the contract case
+  (SQLite, pg-mem, `-postgres-live`), the plan shape, and the gauge-plus-check
+  case in `adr1167-data-health.test.ts`, which seeds a missing marker, a stale
+  one and a stray tenant's one and counts each. Sabotage: count markers across
+  the whole collection instead of per tenant → the case is red.
+- **Stated limits.** A tenant id that is a `:`-prefix of another would share
+  its key range (no scheme here nests that way). On an install still running
+  the stamp conversion, unstamped rows' markers read as stray or extra; the
+  count of unstamped rows is shown beside them.
+
 ### P3 record (2026-12-20)
 
 **Built.** `KvWriteMeta.expiresAt` is `string | null | undefined`. Both adapters
@@ -320,6 +392,169 @@ unchanged. Sabotage: the clear flag dropped.
 > sweep (P2/P3, not started), and a migration pair is a release-gated schema
 > step with its own review. It ships with the sweep's first PR instead. Until
 > then the stamps are written and read by nothing: no row is deleted by them.
+
+### P4 record (2026-12-23): P4a built, the restamp split out as P4b
+
+**Built (P4a, branch `feat/adr1220-p4-expiry-stamp`).** Conversion
+`kv-expiry-stamp` (`host/backfill/kvExpiryBackfill.ts`), registered at boot
+beside `kv-namespace-stamp` and listed in `releases.next.json`.
+- **Rows reached:** every row whose `ns` has an expiry rule and whose
+  `expires_at` is NULL. A class namespace gets `updated_at + window`; an
+  `expiresOf` namespace gets what `expiresOf` returns for the stored value (none
+  is registered yet: media's is ADR 1219 P6). `expiresOf` wins over a class, as
+  in the P3 writer (`expiryStampTargets()`, `hostExtPersistence.ts`).
+- **Storage:** `kvListExpiryUnstamped` (key order on the primary key; values only
+  for `expiresOf` namespaces, capped at `OPENWOP_KV_STAMP_MAX_BYTES`; a larger
+  one is read alone), `kvStampExpiryBatch` and `kvCountExpiryUnstamped`, on both
+  adapters. Scope `host('kv-expiry-stamp')`, a new reason pinned in
+  `adr1185-storage-scope-map.test.ts`; not yet replayed by the RLS live files,
+  so listed in `RLS_REPLAY_UNCOVERED_METHODS` beside P2a's.
+- **A stamp is not a write.** `v`, `version` and `updated_at` are untouched. The
+  update fills only a NULL `expires_at` on a row whose `version` and
+  `updated_at` still match the page, so a writer that raced the page (and
+  stamped its own) always wins. Refused stamps are counted `raced`.
+- **Rows with no `ns`** are out of reach (the namespace says which rule
+  applies). **Decision:** rather than ordering the two conversions, this one
+  declares `reopen`: a done job restarts whenever `remaining()` counts a row
+  again, which covers a row `kv-namespace-stamp` reaches later, a namespace that
+  gains a class, and a write from a binary older than the P3 writer. The check
+  is one count on `host_ext_kv_ns_expires` per pass.
+- **It deletes nothing**, and no sweep reads the stamps yet (ADR 1221 P3).
+- **Tests:** `_adr1180KvBackfillSpec.ts` (SQLite file and live Postgres): class
+  and computed stamps, permanent untouched, the raw row otherwise unchanged,
+  reopen, the writer-wins race, and an oversize computed value read alone.
+  `adr1215-release-manifest.test.ts` registers it. Page: the conversion's name
+  in en, es, fr and pt-BR.
+
+**Not built (P4b): the restamp job for a changed window.** It needs a record of
+the window each namespace was stamped with, which nothing stores today. Until it
+exists, ADR 1221 D4 already makes a stale stamp harmless: the sweep re-checks
+the current class and `updated_at` at delete time.
+
+### P4b record (2026-12-24): the restamp job
+
+**Built (branch `feat/adr1220-p4b-restamp`).** Conversion `kv-expiry-restamp`
+(`kvExpiryRestampBackfill`, in `host/backfill/kvExpiryBackfill.ts`), registered
+before `kv-expiry-stamp`.
+
+- **The record** the note above asked for: app meta `kv-expiry-stamp-windows`,
+  `{ ns: windowMs }`, the window each class namespace was last brought in line
+  with.
+- **Pending:** a namespace whose window differs from the record, that has a
+  record and no window now (`permanent`, undeclared, or now computing its own
+  expiry), or that has a window and no record.
+- **Work:** new storage method `kvClearExpiryBatch({ ns, limit })` (both
+  adapters, scope `host('kv-expiry-stamp')`) sets `expires_at` to NULL in key
+  order. Like a stamp it is not a write: `v`, `version` and `updated_at` stay.
+  When a namespace has none left, the record takes its current window or drops
+  it. `kv-expiry-stamp` then stamps the cleared rows from `updated_at + window`;
+  its `reopen` sees them on the hourly reopen timer.
+- **Clear, then stamp, rather than rewrite in place:** it reuses P4a's stamp
+  (computed in Node, guarded by version and `updated_at`) instead of a second
+  date computation in SQL on each backend. The cost is that cleared rows have no
+  stamp for up to an hour, which only delays a deletion; the sweep never selects
+  a NULL stamp, and it re-checks the class at delete time anyway.
+- **No record means pending, by decision.** Nothing recorded which window the
+  P3 writer and P4a used, so the first run after this ships restamps every class
+  namespace once. The alternative, assuming no window changed since P3, is a
+  guess this job exists to stop making.
+- **`remaining()` counts namespaces, not rows:** counting a pending namespace's
+  stamped rows costs a scan for a number nobody acts on. `reopen` is one
+  app-meta read.
+
+**Tests.** Contract case `kvClearExpiryBatch` (`storageContractCases.ts`:
+SQLite, pg-mem and the live lane): batches, other namespaces untouched, a
+cleared row keeps its version and `updated_at`. Spec case P4b
+(`_adr1180KvBackfillSpec.ts`: SQLite, `memory://`, live): first run records,
+a longer window clears and stamps the new instant with the row unchanged, a
+permanent class loses its stamps and its record.
+
+### P5 record (2026-12-24): the SQLite plan gate
+
+Cases in `test/adr1180-kv-columns.test.ts` (no new test file), so they run in
+every gate:
+
+- **Read shapes.** 12 SQLite read shapes are planned on a 20,000-row table.
+  Each must `SEARCH` its named index and never `SCAN host_ext_kv`. Seven use the
+  primary key: get, prefix page, count, count older than, the capped value
+  scan, the unstamped page and `surfaceRowStats`. Five use
+  `host_ext_kv_ns_expires`: the expired page and count, the expiry-unstamped
+  page and count, and the unstamped count (the planner serves its `ns IS NULL`
+  from that index rather than the key range).
+- **Known scans, shrink-only.** Five shapes scan today, and the test requires
+  them to: `kvList`, `kvListContaining`, the tenant-activity value scan, the
+  tenant fold's read and the storage report's `GROUP BY`. When one stops
+  scanning, the test goes red until it moves to the shapes list.
+  - `kvList` is the surprise. It is the most-used read, and on SQLite it is a
+    whole-table scan, because SQLite `LIKE` is case-insensitive and cannot use
+    the key index. ADR 0868 moved `kvListPage` to a byte range for this reason.
+  - Moving `kvList` the same way changes which keys match on SQLite (exact
+    case, as on Postgres), so it is a follow-up with its own witness, not part
+    of this phase.
+- **Static pin.** Each shape's SQL fragment must appear in
+  `src/storage/sqlite/index.ts`. The count of `FROM host_ext_kv` sites (31) is
+  pinned, so a new query arrives only by being classified.
+- **Unused indexes.** The indexes no SQLite shape names are listed with their
+  reason. `host_ext_kv_ns_tenant` waits for P8. `host_ext_kv_expires_at` serves
+  the Postgres cross-namespace read.
+- **Dropped index.** Dropping `host_ext_kv_ns_expires` takes its five shapes off
+  that index, and the test requires it. The primary key cannot be dropped, so
+  its shapes are covered only by the plan assertion.
+- **Not done here.** The Postgres buffers half is P6.
+
+### P7 record (2026-12-25): P7a built, the Data Health check split out as P7b
+
+P7 is split in two (decision, taken without the user under the standing rule):
+**P7a** is the declaration, its validation, the DDL, the storage methods and the
+reconciler; **P7b** is the `store-indexes` Data Health check and its four
+locales. Nothing reads an index until P8, so P7a changes no read.
+
+- **Declaration.** `CollectionDeclaration.indexes` (`host/dataCatalog.ts`),
+  part of the declaration's identity. Refused at import: a malformed name or
+  path, more than 3, a duplicate name, any index on a value-cap-exempt namespace
+  or on one whose JSON copy is never read, and any index on an `id-prefix`
+  collection.
+  - **Correction to D3's "a tenant-keyed index on a collection with no
+    `tenantOf`".** A declaration does not know its handle's `tenantOf`. Import
+    refuses `id-prefix` (no tenant column is ever filled for it), and the
+    reconciler refuses, at build time, a non-host-global index whose live
+    collection keeps no tenant index (`hostExtNamespaceIndexed`). It records
+    `refused` and builds nothing.
+- **DDL** (`storage/hostExtIndexDdl.ts`, pure). The name is `hek_i_` + 8 hex of
+  sha256(namespace, name, shape), so a changed shape is a new index. Every name
+  and path is checked against a strict pattern before it is spliced. The only
+  DROP refuses any name that is not `hek_i_` + 8 hex.
+- **Storage.** `listHostExtIndexes`, `buildHostExtIndex` and `dropHostExtIndex`
+  on both adapters, host-scoped (`hostext-index-reconciler`). Postgres builds
+  `CONCURRENTLY` on a plain pool statement and lists `indisvalid`. SQLite
+  builds in place and lists every index as valid. pg-mem cannot list them (no
+  `pg_index`), so the reconciler records `unsupported` there.
+- **Reconciler** (`host/hostExtIndexes.ts`). Runs after listen and hourly, one
+  index at a time. It honours the conversions pause switch and
+  `OPENWOP_HOSTEXT_INDEXES=auto|build-only|off`. It builds the missing ones,
+  drops and rebuilds an INVALID one, and reads each back before recording it
+  `ready`. An undeclared `hek_i_` index is recorded with the release that first
+  saw it, and dropped (in `auto`) once a different release runs. The state is in
+  `hostext-index:state` for P7b to read.
+- **Finding for P8 (measured on SQLite, 6,000 rows).** Left to itself, SQLite's
+  planner serves a literal-namespace equality query from
+  `host_ext_kv_ns_tenant` (ns, tenant_id), not from the declared index. P8's
+  SQLite reader therefore names the index (`INDEXED BY`), which SQLite refuses
+  ("no query solution") when the namespace is bound, so the literal-namespace
+  rule is enforced by the database there. Postgres is measured in P8's live half.
+- **Not done here.** The `v_json IS NULL` second-leg index and `listByIndex`
+  are P8. Projections are P9.
+- **Tests.** In `test/adr1180-kv-columns.test.ts`: a literal-namespace query
+  SEARCHes the declared partial index on SQLite (`INDEXED BY`), and the same
+  query with the namespace bound is refused; the name hashes the shape, and a foreign name is
+  never dropped; the reconciler builds, keeps, rebuilds an INVALID index,
+  refuses an untenanted one, keeps an undeclared one for its first release
+  (and always under `build-only`) and drops it in the next; the import
+  refusals. The shared contract case (build, list, rebuild is a no-op, drop,
+  a foreign name refused) runs on SQLite and real Postgres
+  (`storage-contract-postgres-live`); pg-mem skips it with a reason.
+  Sabotage: treat an INVALID index as ready, or drop an undeclared index in the
+  release that first saw it. Each turns the reconciler case red.
 
 ## A+ exit test
 

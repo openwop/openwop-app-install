@@ -15,6 +15,12 @@
  * reds the unchanged case (the revision moves); replacing without `resolved` reds the
  * changed case (the page is read twice); dropping `refuseManagedCollection` reds the
  * managed case; dropping the `kind !== 'url'` refusal reds the pasted-text case.
+ *
+ * ADR 1283 (KNO-03) — a person corrects a document's text: exact passages, against the
+ * revision they read. The source, trust and pages stay; the revision moves; search
+ * finds the corrected figure; a stale revision, a missing or repeated passage and a
+ * managed collection are refused with the document unchanged. (Same file: a correction
+ * is the other in-place replace of a document's text beside the URL refresh.)
  */
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -39,7 +45,7 @@ import { initInMemorySurfaces } from '../src/host/inMemorySurfaces.js';
 import { OpenwopError } from '../src/types.js';
 import { PREAUTHORIZED_CALLER } from '../src/host/subjectAccess.js';
 import {
-  createCollection, ingestDocument, getDocument, refreshUrlDocument, searchDetailed,
+  createCollection, ingestDocument, getDocument, refreshUrlDocument, searchDetailed, setDocumentList, upsertDocument, correctDocumentText, documentStructure, KB_MAINTENANCE_CALLER,
 } from '../src/features/kb/kbService.js';
 import { onKnowledgeDocumentChanged, __resetKnowledgeLifecycleHooks } from '../src/host/knowledgeLifecycle.js';
 
@@ -158,5 +164,110 @@ describe('KNO-02 — refresh', () => {
     // No page was read, so nothing could have been replaced. (The text of a managed
     // Strategy document is itself entitlement-gated, so it is not read back here.)
     expect(page.fetches).toBe(0);
+  });
+});
+
+describe('KNO-03 — correcting a document', () => {
+  const PAGE1 = '# Pricing\nThe starter plan costs $49 per month.\n';
+  const PAGE2 = '# Results\nConversion rose 12% in 2025 across 40 stores.\n';
+  async function pagedDoc() {
+    const col = await createCollection(T, ORG, 'u1', { name: `P-${Math.random()}` });
+    await upsertDocument(T, ORG, col.collectionId, 'paged', 'u1', { title: 'Report', resolved: { text: PAGE1 + PAGE2, source: { kind: 'text' }, pageOffsets: [0, PAGE1.length] } });
+    return col;
+  }
+
+  it('replaces exact passages; pages shift with the text; revision +1; search finds the corrected figure; the structure reads it back', async () => {
+    const col = await pagedDoc();
+    const before = await documentStructure(T, ORG, col.collectionId, 'paged');
+    expect(before?.revision).toBe(1);
+    expect(before?.facts.map((f) => [f.text, f.page, f.kinds])).toEqual([
+      ['The starter plan costs $49 per month.', 1, ['money']],
+      ['Conversion rose 12% in 2025 across 40 stores.', 2, ['percent', 'date']],
+    ]);
+    const r = await correctDocumentText(T, ORG, col.collectionId, 'paged', { edits: [{ find: '$49 per month', replace: '$59 per month, billed yearly' }], expectedRevision: 1 }, 'u2');
+    expect(r.applied).toBe(1);
+    expect(r.document.revision).toBe(2);
+    expect(r.document.corrected).toMatchObject({ count: 1 });
+    expect(r.document.source).toEqual({ kind: 'text' });
+    const doc = await getDocument(T, ORG, col.collectionId, 'paged');
+    const page1 = PAGE1.replace('$49 per month', '$59 per month, billed yearly');
+    expect(doc?.text).toBe(page1 + PAGE2);
+    expect(doc?.pageOffsets).toEqual([0, page1.length]);
+    const after = await documentStructure(T, ORG, col.collectionId, 'paged');
+    expect(after?.facts.map((f) => [f.text, f.page])).toEqual([
+      ['The starter plan costs $59 per month, billed yearly.', 1],
+      ['Conversion rose 12% in 2025 across 40 stores.', 2],
+    ]);
+    expect(after?.headings.map((h) => [h.text, h.page])).toEqual([['Pricing', 1], ['Results', 2]]);
+    const found = (await searchDetailed(T, ORG, col.collectionId, 'billed yearly starter plan', { topK: 3 })).hits.find((h) => h.text.includes('billed yearly'));
+    expect([found?.documentId, found?.pageNumber]).toEqual(['paged', 1]);
+    // A second correction counts on.
+    const r2 = await correctDocumentText(T, ORG, col.collectionId, 'paged', { edits: [{ find: '40 stores', replace: '42 stores' }, { find: '12%', replace: '14%' }], expectedRevision: 2 }, 'u2');
+    expect(r2.document.corrected?.count).toBe(3);
+    expect((await getDocument(T, ORG, col.collectionId, 'paged'))?.pageOffsets).toEqual([0, page1.length]);
+  });
+
+  it('a web page stays an untrusted web source after a correction', async () => {
+    const { col, doc } = await urlDoc();
+    await correctDocumentText(T, ORG, col.collectionId, doc.documentId, { edits: [{ find: 'substantially', replace: 'by about a third' }], expectedRevision: 1 }, 'u2');
+    const after = await getDocument(T, ORG, col.collectionId, doc.documentId);
+    expect(after?.text).toBe(OLD.replace('substantially', 'by about a third'));
+    expect(after?.contentTrust).toBe('untrusted');
+    expect(after?.source.kind).toBe('url');
+    expect(page.fetches).toBe(0);
+  });
+
+  it('refusals leave the document as it was: stale revision, missing or repeated passage, bad shapes, emptying it, a managed collection', async () => {
+    const col = await pagedDoc();
+    const text = (await getDocument(T, ORG, col.collectionId, 'paged'))?.text;
+    const cases: Array<[unknown, number, number, string | undefined]> = [
+      [[{ find: '$49', replace: '$59' }], 2, 409, 'revision_conflict'],
+      [[{ find: 'not in the text', replace: 'x' }], 1, 409, 'edit_not_found'],
+      [[{ find: '\n', replace: ' ' }], 1, 409, 'edit_ambiguous'],
+      [[], 1, 400, 'edit_invalid'],
+      [[{ find: '', replace: 'x' }], 1, 400, 'edit_invalid'],
+      [[{ find: '$49', replace: '$49' }], 1, 400, 'edit_invalid'],
+      [[{ find: PAGE1 + PAGE2, replace: '   ' }], 1, 400, 'edit_empties'],
+      [[{ find: '$49', replace: '$59' }, { find: '$49', replace: '$69' }], 1, 409, 'edit_not_found'],
+    ];
+    for (const [edits, expectedRevision, status, reason] of cases) {
+      let got: { status: number; reason?: unknown } | null = null;
+      try { await correctDocumentText(T, ORG, col.collectionId, 'paged', { edits, expectedRevision }, 'u2'); }
+      catch (e) { if (e instanceof OpenwopError) got = { status: e.httpStatus, reason: e.details?.reason }; else throw e; }
+      expect(got, JSON.stringify(edits)).toEqual({ status, reason });
+    }
+    const still = await getDocument(T, ORG, col.collectionId, 'paged');
+    expect([still?.text, still?.revision ?? 1, still?.corrected]).toEqual([text, 1, undefined]);
+    expect(await refusal(() => correctDocumentText(T, ORG, col.collectionId, 'nope', { edits: [{ find: 'a', replace: 'b' }], expectedRevision: 1 }, 'u2'))).toEqual({ code: 'not_found', status: 404 });
+
+    const mgd = await createCollection(T, ORG, 'u1', { name: 'Managed' }, { collectionId: `mgd-strategy-c-${ORG}`, managed: 'strategy' });
+    const mdoc = await ingestDocument(T, ORG, 'u1', mgd.collectionId, { text: 'Our goal is 10% growth this year.' }, { managedWrite: true }, PREAUTHORIZED_CALLER);
+    const refused = await refusal(() => correctDocumentText(T, ORG, mgd.collectionId, mdoc.documentId, { edits: [{ find: '10%', replace: '20%' }], expectedRevision: 1 }, 'u2', PREAUTHORIZED_CALLER));
+    expect(refused).toEqual({ code: 'validation_error', status: 400 });
+  });
+});
+
+describe('ADR 1285 — a refreshed or corrected document keeps who may read it', () => {
+  const AS = KB_MAINTENANCE_CALLER;
+  const FIX = { edits: [{ find: 'substantially', replace: 'by a third' }], expectedRevision: 1 };
+
+  it('a refresh and a correction keep the restriction', async () => {
+    const { col, doc } = await urlDoc();
+    await setDocumentList(T, ORG, col.collectionId, doc.documentId, 'restrictedTo', ['viewer'], 'u1', AS);
+    await correctDocumentText(T, ORG, col.collectionId, doc.documentId, FIX, 'u1', AS);
+    expect(await getDocument(T, ORG, col.collectionId, doc.documentId, AS)).toMatchObject({ text: OLD.replace('substantially', 'by a third'), restrictedTo: ['viewer'] });
+    page.text = NEW;
+    expect((await refreshUrlDocument(T, ORG, col.collectionId, doc.documentId, 'u1', AS)).changed).toBe(true);
+    expect(await getDocument(T, ORG, col.collectionId, doc.documentId, AS)).toMatchObject({ text: NEW, revision: 3, restrictedTo: ['viewer'] });
+  });
+
+  it('someone who may not read it can do neither, and the page is not fetched', async () => {
+    const { col, doc } = await urlDoc();
+    await setDocumentList(T, ORG, col.collectionId, doc.documentId, 'restrictedTo', ['viewer'], 'u1', AS);
+    page.text = NEW;
+    expect(await refusal(() => correctDocumentText(T, ORG, col.collectionId, doc.documentId, FIX, 'u2', { subject: 'u2' }))).toEqual({ code: 'not_found', status: 404 });
+    expect(await refusal(() => refreshUrlDocument(T, ORG, col.collectionId, doc.documentId, 'u2', { subject: 'u2' }))).toEqual({ code: 'not_found', status: 404 });
+    expect(page.fetches).toBe(0);
+    expect(await getDocument(T, ORG, col.collectionId, doc.documentId, AS)).toMatchObject({ text: OLD, restrictedTo: ['viewer'] });
   });
 });

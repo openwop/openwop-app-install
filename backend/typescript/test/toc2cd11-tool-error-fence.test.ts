@@ -41,7 +41,7 @@ const delimiterLines = (text: string): string[] => [
 describe('TOC2CD-11 — scope control', () => {
   it('CONTROL: a trusted tool\'s SUCCESS is still unfenced (the change is scoped to errors)', () => {
     registerFeatureAgentTool({
-      contentTrust: 'trusted', effect: 'read',
+      contentTrust: 'trusted', contentOrigin: 'workspace', effect: 'read',
       def: { name: 'openwop:toc2cd11.ok', description: 'ok', inputSchema: { type: 'object' } },
       async run() { return { content: '{"ok":true}' }; },
     });
@@ -82,7 +82,7 @@ describe('TOC2CD-11 (defense in depth) — the fence label cannot change the fen
 describe('TOC2CD-11 — a RETURNED error is fenced by provenance, not by tool trust', () => {
   const UNTRUSTED = 'openwop:toc2cd11.untrusted';
   registerFeatureAgentTool({
-    contentTrust: 'untrusted', effect: 'read',
+    contentTrust: 'untrusted', contentOrigin: 'workspace', effect: 'read',
     def: { name: UNTRUSTED, description: 'u', inputSchema: { type: 'object' } },
     async run() { return { content: '{}' }; },
   });
@@ -129,7 +129,7 @@ describe('TOC2CD-11 — a RETURNED error is fenced by provenance, not by tool tr
 
   it('a TRUSTED tool\'s returned error is unchanged', () => {
     registerFeatureAgentTool({
-      contentTrust: 'trusted', effect: 'read',
+      contentTrust: 'trusted', contentOrigin: 'workspace', effect: 'read',
       def: { name: 'openwop:toc2cd11.trusted-err', description: 't', inputSchema: { type: 'object' } },
       async run() { return { content: '{}' }; },
     });

@@ -16,10 +16,15 @@
  * `workspace:write`, `canWrite` dropping its scope check, the `failed` access
  * state collapsed into `ready`, and the owner-only note removed each turn a
  * case here red.
+ *
+ * ADR 1285 (KNO-13) — "Who can read" and "Brands" follow the same rule: restricting
+ * needs `host:members:manage`, brands need `workspace:write`, a reader gets the summary
+ * only. Saving sends exactly what was chosen and the screen shows it; a restricted
+ * document carries a chip in the list.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, cleanup, screen, waitFor, fireEvent } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { render, cleanup, screen, waitFor, fireEvent, within } from '@testing-library/react';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 
 type Kb = typeof import('../kbClient.js');
 const api = vi.hoisted(() => ({
@@ -28,6 +33,13 @@ const api = vi.hoisted(() => ({
   listDocuments: vi.fn<Kb['listDocuments']>(),
   getReindexJob: vi.fn<Kb['getReindexJob']>(),
   startReindex: vi.fn<Kb['startReindex']>(),
+  getAccessOptions: vi.fn<Kb['getAccessOptions']>(),
+  setCollectionAccess: vi.fn<Kb['setCollectionAccess']>(),
+  setCollectionBrands: vi.fn<Kb['setCollectionBrands']>(),
+  setDocumentAccess: vi.fn<Kb['setDocumentAccess']>(),
+  setDocumentBrands: vi.fn<Kb['setDocumentBrands']>(),
+  getDocument: vi.fn<Kb['getDocument']>(),
+  searchLibrary: vi.fn<Kb['searchLibrary']>(),
 }));
 vi.mock('../kbClient.js', async (importOriginal) => {
   const orig = await importOriginal<typeof import('../kbClient.js')>();
@@ -76,11 +88,13 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
+/** The router's current query string, so a test can read where a link took the page. */
+function Where(): JSX.Element { return <output data-testid="where">{useLocation().search}</output>; }
+
 const view = async (): Promise<void> => {
   const path = '/kb?org=o1&collection=c1';
   window.history.replaceState({}, '', path);
-  render(<MemoryRouter initialEntries={[path]}><KnowledgeBasePage /></MemoryRouter>);
-  await screen.findByRole('heading', { name: 'Embedding model & rebuild' });
+  render(<MemoryRouter initialEntries={[path]}><KnowledgeBasePage /><Where /></MemoryRouter>);
   await screen.findByText('PTO Policy');
   await waitFor(() => expect(accessApi.getEffectiveAccess).toHaveBeenCalledWith({ orgId: 'o1' }));
 };
@@ -128,6 +142,10 @@ describe('KB2UX-1 — every write is offered only to a caller holding workspace:
     expect(screen.queryByText('Retrieval')).toBeNull();
     // Search — a READ — is untouched.
     expect(screen.getByLabelText('Ask a question…')).toBeTruthy();
+    // ADR 1309 D1 — no setup section at all for a caller who can use none of it.
+    await waitFor(() => expect(screen.queryByTestId('kb-search-settings')).toBeNull());
+    expect(screen.queryByRole('heading', { name: 'Embedding model & rebuild' })).toBeNull();
+    expect(screen.getByLabelText('Search all collections…')).toBeTruthy();
   });
 
   it('a FAILED permission read hides the writes and SAYS it could not check — never "you have none"', async () => {
@@ -152,6 +170,46 @@ describe('KB2UX-1 — every write is offered only to a caller holding workspace:
     expect(screen.queryByText(/You can search and read/)).toBeNull();
     // The owner-side polarity of the ADMIN case's absent Reindex button.
     expect(screen.getByRole('button', { name: 'Reindex' })).toBeTruthy();
+    // ADR 1309 D1 — the setup controls sit in one CLOSED section, retrieval included.
+    const settings = screen.getByTestId('kb-search-settings') as HTMLDetailsElement;
+    expect([settings.tagName, settings.open, settings.querySelector('summary')?.textContent]).toEqual(['DETAILS', false, 'Search settings']);
+    expect(settings.contains(screen.getByRole('button', { name: 'Reindex' }))).toBe(true);
+    expect(settings.contains(screen.getByText('Retrieval'))).toBe(true);
+  });
+});
+
+describe('ADR 1309 D2 — the whole-library search is the default', () => {
+  const HIT = {
+    collectionId: 'c2', collectionName: 'Case studies', documentId: 'd9', title: 'Retail case', chunkIndex: 3,
+    text: 'Onboarding time fell by half.', headingPath: ['Results'], pageNumber: 2, relevance: 0.81,
+  };
+  it('asks the org, shows each passage with its collection, and opens the document at that passage', async () => {
+    accessApi.getEffectiveAccess.mockResolvedValue(TEAMS_ONLY);
+    api.searchLibrary.mockResolvedValue([HIT]);
+    await view();
+    const box = screen.getByLabelText('Search all collections…');
+    fireEvent.change(box, { target: { value: '  onboarding  ' } });
+    fireEvent.keyDown(box, { key: 'Enter' });
+    const hit = await screen.findByTestId('kb-library-hit');
+    expect(api.searchLibrary).toHaveBeenCalledWith('o1', 'onboarding');
+    expect([hit.querySelector('strong')?.textContent, hit.textContent?.includes('Case studies'), hit.textContent?.includes('In: Results'), hit.textContent?.includes('Page 2')]).toEqual(['Retail case', true, true, true]);
+    fireEvent.click(screen.getByRole('button', { name: 'Open document: Retail case' }));
+    const where = new URLSearchParams(screen.getByTestId('where').textContent ?? '');
+    expect([where.get('org'), where.get('collection'), where.get('doc'), where.get('passage')]).toEqual(['o1', 'c2', 'd9', '3']);
+  });
+
+  it('an empty answer says no readable collection matched; a failed one offers a retry', async () => {
+    accessApi.getEffectiveAccess.mockResolvedValue(OWNER);
+    api.searchLibrary.mockResolvedValueOnce([]).mockRejectedValueOnce(new Error('searchLibrary returned 500')).mockResolvedValueOnce([HIT]);
+    await view();
+    const box = screen.getByLabelText('Search all collections…');
+    fireEvent.change(box, { target: { value: 'nothing' } });
+    fireEvent.keyDown(box, { key: 'Enter' });
+    expect(await screen.findByText('No passage in any collection you can read matches this.')).toBeTruthy();
+    fireEvent.keyDown(box, { key: 'Enter' });
+    await screen.findByText('Search failed');
+    fireEvent.click(within(screen.getByTestId('kb-library-search')).getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByTestId('kb-library-hit')).toBeTruthy();
   });
 });
 
@@ -161,3 +219,114 @@ vi.mock('../../campaign-brief/campaignBriefClient.js', async (importOriginal) =>
   ...(await importOriginal<typeof import('../../campaign-brief/campaignBriefClient.js')>()),
   listBriefs: async () => [],
 }));
+
+// ── ADR 1285 (KNO-13) — who can read, and brands ───────────────────────────
+const OPTIONS = {
+  roles: [{ roleId: 'viewer', name: 'Viewer', builtIn: true }, { roleId: 'editor', name: 'Editor', builtIn: true }, { roleId: 'role-fin', name: 'Finance', builtIn: false }],
+  brands: [{ brandId: 'b-alpha', name: 'Alpha', archived: false }, { brandId: 'b-beta', name: 'Beta', archived: true }],
+};
+const EDITOR: EffectiveAccess = { roles: ['editor'], scopes: ['workspace:read', 'workspace:write'], basis: 'member' };
+const collectionSummary = (): HTMLElement => screen.getAllByTestId('kb-access-summary')[0]!;
+const collectionBrands = (): HTMLElement => screen.getAllByTestId('kb-brands-summary')[0]!;
+
+describe('ADR 1285 (KNO-13) — who can read a collection, and its brands', () => {
+  it('an ADMIN restricts the collection to a role and names a brand; exactly that is sent and shown', async () => {
+    accessApi.getEffectiveAccess.mockResolvedValue(ADMIN);
+    api.getAccessOptions.mockResolvedValue(OPTIONS);
+    api.setCollectionAccess.mockResolvedValue({ ...COLLECTION, restrictedTo: ['role-fin'] });
+    api.setCollectionBrands.mockResolvedValue({ ...COLLECTION, restrictedTo: ['role-fin'], brands: ['b-alpha'] });
+    await view();
+    expect(collectionSummary().textContent).toBe('Who can read: Everyone in the workspace');
+    expect(collectionBrands().textContent).toBe('Brands: Every brand');
+    expect(api.getAccessOptions).not.toHaveBeenCalled(); // loaded only to edit
+    fireEvent.click(screen.getAllByRole('button', { name: 'Change' })[0]!);
+    await screen.findByRole('radio', { name: 'Only these roles' });
+    expect(api.getAccessOptions).toHaveBeenCalledWith('o1');
+    fireEvent.click(screen.getByRole('radio', { name: 'Only these roles' }));
+    const roles = screen.getByRole('group', { name: 'Roles that can read it' });
+    // Owners and admins are never offered: they always read.
+    expect([...roles.querySelectorAll('label')].map((l) => l.textContent?.trim())).toEqual(['Viewer', 'Editor', 'Finance']);
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Finance' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Alpha' }));
+    expect(screen.getByRole('checkbox', { name: 'Beta (archived)' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(collectionSummary().textContent).toBe('Who can read: Only Finance (and owners and admins)'));
+    expect(api.setCollectionAccess).toHaveBeenCalledWith('o1', 'c1', ['role-fin']);
+    expect(api.setCollectionBrands).toHaveBeenCalledWith('o1', 'c1', ['b-alpha']);
+    expect(collectionBrands().textContent).toBe('Brands: Alpha');
+    expect(screen.getByText('Restricted')).toBeTruthy();
+    expect(toasts.success).toHaveBeenCalledWith('Saved.');
+    expect(screen.queryByRole('radio', { name: 'Only these roles' })).toBeNull();
+  });
+
+  it('back to everyone sends null; an unchanged part is not sent', async () => {
+    accessApi.getEffectiveAccess.mockResolvedValue(ADMIN);
+    api.listCollections.mockResolvedValue([{ ...COLLECTION, restrictedTo: ['role-fin', 'role-gone'] }]);
+    api.getAccessOptions.mockResolvedValue(OPTIONS);
+    api.setCollectionAccess.mockResolvedValue(COLLECTION);
+    await view();
+    // Before the options load the summary counts; a deleted role is not dropped silently.
+    expect(collectionSummary().textContent).toBe('Who can read: Only 2 roles (and owners and admins)');
+    fireEvent.click(screen.getAllByRole('button', { name: 'Change' })[0]!);
+    await screen.findByRole('checkbox', { name: 'A removed role (grants nothing)' });
+    fireEvent.click(screen.getByRole('radio', { name: 'Everyone in the workspace' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(api.setCollectionAccess).toHaveBeenCalledWith('o1', 'c1', null));
+    expect(api.setCollectionBrands).not.toHaveBeenCalled();
+    await waitFor(() => expect(collectionSummary().textContent).toBe('Who can read: Everyone in the workspace'));
+  });
+
+  it('an EDITOR may change brands but not who can read; a reader gets the summary only', async () => {
+    accessApi.getEffectiveAccess.mockResolvedValue(EDITOR);
+    api.getAccessOptions.mockResolvedValue(OPTIONS);
+    await view();
+    fireEvent.click(screen.getAllByRole('button', { name: 'Change' })[0]!);
+    await screen.findByRole('checkbox', { name: 'Alpha' });
+    expect(screen.queryByRole('radio', { name: 'Only these roles' })).toBeNull();
+    cleanup();
+    accessApi.getEffectiveAccess.mockResolvedValue(TEAMS_ONLY);
+    await view();
+    expect(collectionSummary().textContent).toBe('Who can read: Everyone in the workspace');
+    expect(screen.queryByRole('button', { name: 'Change' })).toBeNull();
+  });
+
+  it('a failed save says so and keeps the form; a failed options read offers a retry', async () => {
+    accessApi.getEffectiveAccess.mockResolvedValue(ADMIN);
+    api.getAccessOptions.mockRejectedValueOnce(new Error('down')).mockResolvedValue(OPTIONS);
+    api.setCollectionBrands.mockRejectedValue(new Error('nope'));
+    await view();
+    fireEvent.click(screen.getAllByRole('button', { name: 'Change' })[0]!);
+    await screen.findByText("Roles and brands didn't load.");
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'Alpha' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await screen.findByText("That didn't save. Try again.");
+    expect(screen.getByRole('checkbox', { name: 'Alpha' })).toBeTruthy();
+    expect(collectionBrands().textContent).toBe('Brands: Every brand');
+  });
+
+  it("the document reader restricts THAT document through the document route", async () => {
+    accessApi.getEffectiveAccess.mockResolvedValue(ADMIN);
+    api.getAccessOptions.mockResolvedValue(OPTIONS);
+    api.getDocument.mockResolvedValue({ ...DOC, text: 'Fifteen days of PTO.' });
+    api.setDocumentAccess.mockResolvedValue({ ...DOC, restrictedTo: [] });
+    const path = '/kb?org=o1&collection=c1&doc=d1';
+    window.history.replaceState({}, '', path);
+    render(<MemoryRouter initialEntries={[path]}><KnowledgeBasePage /></MemoryRouter>);
+    await screen.findByText('Fifteen days of PTO.');
+    const [, docChange] = await screen.findAllByRole('button', { name: 'Change' });
+    fireEvent.click(docChange!);
+    fireEvent.click(await screen.findByRole('radio', { name: 'Only these roles' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(api.setDocumentAccess).toHaveBeenCalledWith('o1', 'c1', 'd1', []));
+    expect(api.setCollectionAccess).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.getAllByTestId('kb-access-summary')[1]!.textContent).toBe('Who can read: Owners and admins only'));
+  });
+
+  it('a restricted document carries a chip in the list', async () => {
+    accessApi.getEffectiveAccess.mockResolvedValue(OWNER);
+    api.listDocuments.mockResolvedValue([{ ...DOC, restrictedTo: ['role-fin'] }, { ...DOC, documentId: 'd2', title: 'Holiday list' }]);
+    await view();
+    expect(screen.getAllByTestId('doc-restricted-chip')).toHaveLength(1);
+  });
+});

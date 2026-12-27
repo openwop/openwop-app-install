@@ -19,7 +19,7 @@
 import { resolve } from 'node:path';
 import { defaultLedger, readPackets } from './lib/train-flaky.mjs';
 import { readFileSync } from 'node:fs';
-import { blame, logRow, readLog, score, touching } from './lib/train-blame.mjs';
+import { blame, blameFromStages, logRow, readLog, score, touching } from './lib/train-blame.mjs';
 import { isEntryModule } from './lib/entry-module.mjs';
 
 function args(argv) {
@@ -46,7 +46,8 @@ export function main(argv) {
     let res;
     try {
       const packets = readPackets({ root, since: o.since ?? '', head: o.head });
-      res = packets.length ? blame({ root, base: o.base, cars, packets, ledger }) : { verdict: 'unknown', among: cars.map((c) => c.pr), reason: 'no red packet for this commit', files: [] };
+      res = packets.length ? blame({ root, base: o.base, cars, packets, ledger })
+        : (blameFromStages({ root, base: o.base, cars, head: o.head, since: o.since ?? '' }) ?? { verdict: 'unknown', among: cars.map((c) => c.pr), reason: 'no red packet for this commit, and no failed stage logged for it', files: [] });
     } catch (e) { res = { verdict: 'unknown', among: cars.map((c) => c.pr), reason: `blame failed: ${String(e?.message ?? e).split('\n')[0]}`, files: [] }; }
     if (!o['no-log'] && ledger) { try { logRow(ledger, { kind: 'predict', train: o.train, head: o.head.slice(0, 12), cars: cars.map((c) => c.pr), verdict: res.verdict, among: res.among, reason: res.reason }); } catch { /* advisory */ } }
     if (o.json) console.log(JSON.stringify(res));

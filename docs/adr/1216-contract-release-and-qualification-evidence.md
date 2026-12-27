@@ -1,6 +1,6 @@
 # ADR 1216 — The contract release and the qualification evidence
 
-Status: Accepted (P1 implemented; P2 run for every row of the 90-row inventory, two rows blocked on a red control: see the implementation record and its 2026-12-08 correction)
+Status: Accepted (P1 implemented; P3 implemented 2026-12-25; P2 run for every row of the 90-row inventory, two rows blocked on a red control: see the implementation record and its 2026-12-08 correction)
 Date: 2026-12-03
 Plan tasks: QUA-1, QUA-2, QUA-3, QUA-5, QUA-7, QUA-8 (QUA-4 and QUA-6 are ADR 1218)
 
@@ -362,6 +362,7 @@ are gated and `rollingSafe: false`.
 |---|---|---|---|
 | P1 | `25562fe3b` | `docs/qualification/` (inventory, 79 patches, ledger), `scripts/break-it.mjs`, `scripts/lib/ratchet-scan.mjs`, `test/adr1216-break-it-ledger.test.ts`, `test/steward/adr1216-ratchet-inventory.test.ts` | see the PR body: both tests seen red under their own sabotage, then green |
 | P2 | (the ledger commit on this branch) | every row run once at `d4464acef` through the heavy slot, runner `claude-session-63927b55` | `break-it-ledger.json`: 79 runs, **77 `red`** on the named case, **0 `green-under-sabotage`**, **2 `control-red`** (below) |
+| P3 | (this branch) | `assertShapeRetired(storage, { ids, countOldShape, finishOn })` in `host/backfill/backfillRunner.ts`: passes only on a zero live count with every id done, still not applicable, or never registered here (no state row); a non-zero count refuses whatever the markers say. `assertLegacySecretsRetired` now calls it and still throws `LegacySecretsNotRetiredError` with `SECRET_ENVELOPE_FINISH_ON`. Behaviour change: an install where `secret-envelope` never ran and no legacy row exists now passes (it refused before). Cases in `test/adr1164-backfill-framework.test.ts` (8b), not a new `adr1216-shape-retired.test.ts`: the test-file cap | Sabotage: trust the marker alone (ignore the count) → 8b and adr1190 cases 3b, 7g, 15b red |
 
 > **Findings 2026-12-06 (P2).** No ratchet in the inventory is vacuous: each of
 > the 77 runnable rows went red on its named case under its patch. Two rows

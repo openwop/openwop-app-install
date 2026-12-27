@@ -31,7 +31,7 @@ import {
   notebookCorpusToDelete, resolveProjectAccess, listVisibleProjects, type Project,
 } from '../projects/projectsService.js';
 import {
-  createCollection, deleteCollection, ingestDocument, listDocuments, getDocument, search,
+  assertPersonMayDeleteCollection, createCollection, deleteCollection, ingestDocument, listDocuments, getDocument, search,
   type KnowledgeDocument, type SearchHit,
 } from '../kb/kbService.js';
 import { getSubjectKnowledge, setSubjectKnowledge, clearSubjectKnowledge } from '../../host/subjectKnowledge.js';
@@ -371,8 +371,12 @@ export async function listOrgVisibleNotebooks(tenantId: string): Promise<Noteboo
  * route to substitute ZEROS for cleanup that had actually happened (R2
  * PRJ2-M1). "0 memory entries cleared" for a delete that cleared twelve is the
  * same failure-rendered-as-an-answer shape this round exists to close.
+ *
+ * `person` is who asks (`subject` undefined when the request names nobody). Their delete
+ * takes the corpus too, so it follows the collection's own delete rule, asked before
+ * anything goes. Absent for an internal delete.
  */
-export async function deleteNotebook(tenantId: string, id: string): Promise<{ deleted: boolean; memoryEntriesCleared: number; schedulesCleared: number; collectionDeleted: boolean; dependentsDeleted: Record<string, number> }> {
+export async function deleteNotebook(tenantId: string, id: string, person?: { subject: string | undefined }): Promise<{ deleted: boolean; memoryEntriesCleared: number; schedulesCleared: number; collectionDeleted: boolean; dependentsDeleted: Record<string, number> }> {
   const p = await getProject(tenantId, id);
   // ADR 0601 / NBC-1 — the `p.facet !== 'notebook'` half of this guard is GONE.
   // The ADR 0084 correction redefined a notebook as ANY project with a bound KB
@@ -406,6 +410,7 @@ export async function deleteNotebook(tenantId: string, id: string): Promise<{ de
   // legacy notebook whose corpus predates the stamp keeps its collection —
   // an orphan, which is recoverable; a destroyed shared corpus is not.
   const collectionId = notebookCorpusToDelete(p);
+  if (collectionId && person) await assertPersonMayDeleteCollection(tenantId, p.orgId, collectionId, person.subject ? { subject: person.subject } : {});
   // ADR 0839 grade-code — the PROJECT first, the corpus second. `deleteProject` asserts the
   // retention hold and can now throw from a dependent purge; deleting the corpus before it
   // destroyed every source of a notebook that then survived (under a hold, despite the

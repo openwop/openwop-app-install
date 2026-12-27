@@ -7,6 +7,12 @@
  * Rows are seeded with a plain `kvSet` and no meta, which is exactly what a row
  * written before the columns existed looks like to this job: `ns` and
  * `tenant_id` NULL. The assertions read the columns raw.
+ *
+ * ADR 1220 P4 adds the `kv-expiry-stamp` cases at the end: a class row gets
+ * `updated_at + window`, an `expiresOf` row what it returns, a permanent row
+ * nothing; `v`, `version` and `updated_at` never move; a writer's stamp beats a
+ * stale one; a new unstamped row reopens the done job. Red when the stamp is a
+ * write, ignores the guard, or reads the window from the wrong place.
  */
 import { beforeEach, expect, it } from 'vitest';
 import type { KvStamp, Storage } from '../src/storage/storage.js';
@@ -20,6 +26,8 @@ import {
 import { KV_NAMESPACE_BACKFILL_ID, kvNamespaceBackfill, registerKvNamespaceBackfill } from '../src/host/backfill/kvNamespaceBackfill.js';
 import { registeredHostExtPrefixes } from '../src/host/hostExtPersistence.js';
 import { declareCollection } from '../src/host/dataCatalog.js';
+import { KV_EXPIRY_WINDOWS_META, kvExpiryBackfill, kvExpiryRestampBackfill } from '../src/host/backfill/kvExpiryBackfill.js';
+import { registerExpiresOf, setNamespaceRetentionWindow } from '../src/host/hostExtPersistence.js';
 
 export interface RawStampRow {
   v: string;
@@ -36,6 +44,8 @@ export interface KvBackfillLane {
   clear: (keys: readonly string[]) => Promise<void>;
   /** Per-lane name so a shared live database never collides. */
   ns: string;
+  /** ADR 1220 P4 — the raw `expires_at` column of one row. */
+  expiresAt: (key: string) => Promise<string | null>;
 }
 
 interface Owned { id: string; tenantId: string }
@@ -324,6 +334,159 @@ export function defineKvBackfillSpec(lane: KvBackfillLane): void {
       expect(await kvNamespaceBackfill.remaining!(s)).toBe(base.remaining);
     } finally {
       await lane.clear([lazyKey]);
+    }
+  });
+
+  // ─── ADR 1220 D4 / P4 — kv-expiry-stamp ────────────────────────────────────
+  const DAY = 86_400_000;
+  const classNs = `${L}:expclass`;
+  const compNs = `${L}:expcomp`;
+  const permNs = `${L}:expperm`;
+  const ek = {
+    c1: `hostext:${classNs}:a`, c2: `hostext:${classNs}:b`, c3: `hostext:${classNs}:c`,
+    v1: `hostext:${compNs}:x`, v2: `hostext:${compNs}:y`, p1: `hostext:${permNs}:z`,
+  };
+  const walkExpiry = async (s: Storage): Promise<void> => {
+    let cursor: string | null = null;
+    let guard = 0;
+    do {
+      cursor = (await kvExpiryBackfill.runBatch(s, cursor, { batchSize: 2 })).cursor;
+      guard += 1;
+    } while (cursor !== null && guard < 100_000);
+  };
+
+  it('ADR 1220 P4: stamps updated_at + window, or what expiresOf returns; permanent gets nothing; v, version and updated_at untouched', async () => {
+    const s = lane.storage();
+    await lane.clear(Object.values(ek));
+    setNamespaceRetentionWindow(classNs, DAY);
+    registerExpiresOf<{ until?: string }>(compNs, (r) => r.until);
+    try {
+      await s.kvSet(ek.c1, JSON.stringify({ id: 'a' }), { ns: classNs });
+      await s.kvSet(ek.c2, JSON.stringify({ id: 'b' }), { ns: classNs });
+      await s.kvSet(ek.v1, JSON.stringify({ id: 'x', until: '2031-01-01T00:00:00.000Z' }), { ns: compNs });
+      await s.kvSet(ek.v2, JSON.stringify({ id: 'y' }), { ns: compNs }); // expiresOf gives no instant
+      await s.kvSet(ek.p1, JSON.stringify({ id: 'z' }), { ns: permNs }); // no window, no expiresOf
+      for (const key of Object.values(ek).filter((x) => x !== ek.c3)) expect(await lane.expiresAt(key)).toBeNull();
+      const before = { c1: (await lane.raw(ek.c1))!, c2: (await lane.raw(ek.c2))!, v1: (await lane.raw(ek.v1))! };
+      expect(await s.kvCountExpiryUnstamped!([classNs])).toBe(2);
+
+      await walkExpiry(s);
+
+      expect(await lane.expiresAt(ek.c1)).toBe(new Date(Date.parse(before.c1.updated_at) + DAY).toISOString());
+      expect(await lane.expiresAt(ek.c2)).toBe(new Date(Date.parse(before.c2.updated_at) + DAY).toISOString());
+      expect(await lane.expiresAt(ek.v1)).toBe('2031-01-01T00:00:00.000Z');
+      expect(await lane.expiresAt(ek.v2)).toBeNull();
+      expect(await lane.expiresAt(ek.p1)).toBeNull();
+      // A stamp is not a write.
+      expect(await lane.raw(ek.c1)).toEqual(before.c1);
+      expect(await lane.raw(ek.v1)).toEqual(before.v1);
+      expect(await s.kvCountExpiryUnstamped!([classNs])).toBe(0);
+
+      // A row that appears unstamped after the walk reopens the done job.
+      await s.kvSet(ek.c3, JSON.stringify({ id: 'c' }), { ns: classNs });
+      expect(await s.kvCountExpiryUnstamped!([classNs])).toBe(1);
+      expect(await kvExpiryBackfill.reopen!(s)).toBe(true);
+    } finally {
+      setNamespaceRetentionWindow(classNs, null);
+      await lane.clear(Object.values(ek));
+    }
+  });
+
+  it('ADR 1220 P4: a write between the page and the stamp keeps the writer\'s expiry', async () => {
+    const s = lane.storage();
+    await lane.clear([ek.c1]);
+    try {
+      await s.kvSet(ek.c1, JSON.stringify({ id: 'a' }), { ns: classNs });
+      const row = (await s.kvListExpiryUnstamped!({ namespaces: [classNs], limit: 10 })).find((r) => r.key === ek.c1)!;
+      expect(row).toMatchObject({ ns: classNs });
+      expect(row.value).toBeUndefined(); // not a computed namespace: no value read
+      await s.kvSet(ek.c1, JSON.stringify({ id: 'a', n: 2 }), { ns: classNs, expiresAt: '2040-01-01T00:00:00.000Z' });
+      const stale = { key: ek.c1, expiresAt: '2000-01-01T00:00:00.000Z', expect: { version: row.version, updatedAt: row.updatedAt } };
+      expect(await s.kvStampExpiryBatch!([stale])).toBe(0);
+      expect(await lane.expiresAt(ek.c1)).toBe('2040-01-01T00:00:00.000Z');
+      // Unchanged but already stamped: still refused (only a NULL is filled).
+      const now = (await lane.raw(ek.c1))!;
+      expect(await s.kvStampExpiryBatch!([{ ...stale, expect: { version: now.version, updatedAt: now.updated_at } }])).toBe(0);
+      expect(await lane.expiresAt(ek.c1)).toBe('2040-01-01T00:00:00.000Z');
+    } finally {
+      await lane.clear([ek.c1]);
+    }
+  });
+
+  it('ADR 1220 P4: a computed-expiry value over the byte cap is not in the page; the job reads it alone', async () => {
+    const s = lane.storage();
+    await lane.clear([ek.v1]);
+    registerExpiresOf<{ until?: string }>(compNs, (r) => r.until);
+    const prev = process.env.OPENWOP_KV_STAMP_MAX_BYTES;
+    process.env.OPENWOP_KV_STAMP_MAX_BYTES = '64';
+    try {
+      await s.kvSet(ek.v1, JSON.stringify({ id: 'x', until: '2032-02-02T00:00:00.000Z', pad: 'p'.repeat(200) }), { ns: compNs });
+      const row = (await s.kvListExpiryUnstamped!({ namespaces: [compNs], withValue: [compNs], maxBytes: 64, limit: 10 })).find((r) => r.key === ek.v1)!;
+      expect(row).toMatchObject({ oversize: true });
+      expect(row.value).toBeUndefined();
+      await walkExpiry(s);
+      expect(await lane.expiresAt(ek.v1)).toBe('2032-02-02T00:00:00.000Z');
+    } finally {
+      if (prev === undefined) delete process.env.OPENWOP_KV_STAMP_MAX_BYTES; else process.env.OPENWOP_KV_STAMP_MAX_BYTES = prev;
+      await lane.clear([ek.v1]);
+    }
+  });
+
+  // ─── ADR 1220 D4 / P4b — kv-expiry-restamp ─────────────────────────────────
+  const walkRestamp = async (s: Storage): Promise<number> => {
+    let cursor: string | null = null;
+    let guard = 0;
+    let cleared = 0;
+    do {
+      const r = await kvExpiryRestampBackfill.runBatch(s, cursor, { batchSize: 2 });
+      cursor = r.cursor;
+      cleared += Number(r.counters?.cleared ?? 0);
+      guard += 1;
+    } while (cursor !== null && guard < 100_000);
+    return cleared;
+  };
+  const recorded = async (s: Storage): Promise<Record<string, number>> =>
+    JSON.parse((await s.getAppMeta(KV_EXPIRY_WINDOWS_META)) ?? '{}') as Record<string, number>;
+
+  it('ADR 1220 P4b: a changed window clears the old stamps and the stamp job stamps the new window; a permanent class loses its stamps; v, version and updated_at untouched', async () => {
+    const s = lane.storage();
+    await lane.clear(Object.values(ek));
+    setNamespaceRetentionWindow(classNs, DAY);
+    try {
+      for (const key of [ek.c1, ek.c2, ek.c3]) await s.kvSet(key, JSON.stringify({ id: key }), { ns: classNs });
+      await walkExpiry(s);
+      // First run: no record, so every class namespace is restamped once and recorded.
+      await walkRestamp(s);
+      await walkExpiry(s);
+      expect((await recorded(s))[classNs]).toBe(DAY);
+      expect(await kvExpiryRestampBackfill.reopen!(s)).toBe(false);
+      const before = (await lane.raw(ek.c1))!;
+      expect(await lane.expiresAt(ek.c1)).toBe(new Date(Date.parse(before.updated_at) + DAY).toISOString());
+
+      // A release changes the window: pending, cleared in batches, stamped again.
+      setNamespaceRetentionWindow(classNs, 2 * DAY);
+      expect(await kvExpiryRestampBackfill.reopen!(s)).toBe(true);
+      expect(await kvExpiryRestampBackfill.remaining!(s)).toBe(1);
+      expect(await walkRestamp(s)).toBe(3);
+      expect(await lane.expiresAt(ek.c1)).toBeNull(); // cleared: deletes nothing until stamped again
+      expect(await kvExpiryBackfill.reopen!(s)).toBe(true);
+      await walkExpiry(s);
+      expect(await lane.expiresAt(ek.c1)).toBe(new Date(Date.parse(before.updated_at) + 2 * DAY).toISOString());
+      expect(await lane.raw(ek.c1)).toEqual(before); // neither the clear nor the stamp is a write
+      expect((await recorded(s))[classNs]).toBe(2 * DAY);
+      expect(await kvExpiryRestampBackfill.reopen!(s)).toBe(false);
+
+      // Reclassified permanent: the stamps go and the record drops the namespace.
+      setNamespaceRetentionWindow(classNs, null);
+      expect(await kvExpiryRestampBackfill.reopen!(s)).toBe(true);
+      await walkRestamp(s);
+      await walkExpiry(s);
+      for (const key of [ek.c1, ek.c2, ek.c3]) expect(await lane.expiresAt(key)).toBeNull();
+      expect(classNs in (await recorded(s))).toBe(false);
+      expect(await kvExpiryRestampBackfill.reopen!(s)).toBe(false);
+    } finally {
+      setNamespaceRetentionWindow(classNs, null);
+      await lane.clear(Object.values(ek));
     }
   });
 }

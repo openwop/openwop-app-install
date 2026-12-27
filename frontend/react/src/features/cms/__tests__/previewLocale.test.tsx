@@ -26,7 +26,7 @@ vi.mock('../PublicPreviewFrame.js', () => ({
 vi.mock('../../../featureToggles/FeatureAccessContext.js', async (importOriginal) => {
   const orig = await importOriginal<Record<string, unknown>>();
   const { makeFeatureAccess } = await import('../../../featureToggles/__testing__/makeFeatureAccess.js');
-  return { ...orig, useFeatureAccess: () => makeFeatureAccess() };
+  return { ...orig, useFeatureAccess: (id: string) => makeFeatureAccess({ enabled: id !== 'comments' }) };
 });
 vi.mock('../cmsClient.js', () => ({
   SECTION_TYPES: ['hero', 'richText'],
@@ -35,6 +35,7 @@ vi.mock('../cmsClient.js', () => ({
   assetUrl: (token: string) => `/asset/${token}`,
   listOrgs: vi.fn(async () => [{ orgId: 'o1', name: 'Org One' }]),
   listPages: vi.fn(async () => []),
+  getDesignPolicy: async () => ({ designersOnly: false, lockStructure: false, mayDesign: true, mayManage: true }),
   getLanguageSettings: vi.fn(async () => ({ baseLocale: 'en', supportedLocales: ['es', 'fr'], autoTranslateOnPublish: false }) satisfies LanguageSettings),
   putLanguageSettings: vi.fn(),
   // ADR 0593 D4 (CMSAU-5) — the editor now reads the page's latest review

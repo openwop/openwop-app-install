@@ -259,3 +259,138 @@ describe('ADR 1226 D4 — own vs inherited spend', () => {
     expect(run.metadata.keep).toBe('me');
   });
 });
+
+/* ── ADR 1226 D6 (P5b) — the daily run-cost reconcile ──────────────────────── */
+
+describe('ADR 1226 D6 — the daily run-cost reconcile and the `run-cost` check', () => {
+  // A day no other case writes in: 2012-06-09, checked on the 10th.
+  const NOW = new Date(Date.UTC(2012, 5, 10, 3));
+  const DAY = (h: number) => new Date(Date.UTC(2012, 5, 9, h)).toISOString();
+  const V2 = (usd: number) => ({ costUsd: usd, costStampV: 2, costByModel: { 'openai/gpt-4o': { usd, in: 10, out: 2 } } });
+  async function seedDone(tenantId: string, status: RunRecord['status'], hour: number, metadata: Json, events: readonly Ev[], fork?: Partial<RunRecord>): Promise<string> {
+    const runId = randomUUID();
+    await storage.insertRun({
+      runId, workflowId: `adr1226-rc-${runId.slice(0, 8)}`, tenantId, status, inputs: {}, metadata, configurable: {},
+      createdAt: DAY(hour), updatedAt: DAY(hour), completedAt: DAY(hour), ...(fork ?? {}),
+    });
+    if (events.length > 0) await appendAll(runId, events);
+    return runId;
+  }
+
+  it('compares v2 stamps with their own events; legacy forks, cancelled and event-less runs are counted, not compared', async () => {
+    const { runRunCostReconcile, readRunCostReconcile } = await import('../src/host/runCostReconcile.js');
+    const { runCostCheck } = await import('../src/features/data-health/service.js');
+    const saved = process.env.OPENWOP_ANALYTICS_OUTBOX;
+    process.env.OPENWOP_ANALYTICS_OUTBOX = 'on';
+    try {
+      // Clean: the real stamp of a 0.4 log.
+      const clean = await seedDone(TENANT, 'completed', 1, {}, SOURCE_PREFIX);
+      await stampRunCostOnTerminal(storage, clean);
+      // Mismatch: a v2 stamp of 0.5 over a 0.4 log, in a second tenant.
+      const bad = await seedDone('adr1226-rc-t2', 'completed', 2, V2(0.5), SOURCE_PREFIX);
+      // Not compared: a cancelled run's partial stamp, a v1 fork, a stamp with no usage left, no stamp.
+      await seedDone(TENANT, 'cancelled', 3, V2(0.1), SOURCE_PREFIX);
+      await seedDone(TENANT, 'completed', 4, { costUsd: 1 }, [], { parentRunId: clean, parentSeq: 2, forkMode: 'branch' });
+      await seedDone(TENANT, 'failed', 5, V2(0.2), [{ type: 'run.started', payload: {} }]);
+      await seedDone(TENANT, 'completed', 6, {}, []);
+      // Outside the window: the day before, and the day itself (exclusive upper bound).
+      await seedDone(TENANT, 'completed', -1, V2(9), SOURCE_PREFIX);
+      await seedDone(TENANT, 'completed', 24, V2(9), SOURCE_PREFIX);
+
+      const counts = await runRunCostReconcile(storage, { now: () => NOW });
+      expect(counts).toMatchObject({ read: 6, compared: 2, mismatches: 1, maxDiffUsd: 0.1, legacyForks: 1, cancelled: 1, noEvents: 1, unstamped: 1, failed: 0, truncated: 0 });
+      // The mismatching run's rows were never offered: the re-offer adds them, once.
+      expect(counts.reoffered).toBeGreaterThan(0);
+      expect((await runRunCostReconcile(storage, { now: () => NOW })).reoffered).toBe(0);
+
+      const summary = await readRunCostReconcile(storage);
+      expect(summary?.day).toBe('2012-06-09');
+      const check = await runCostCheck(storage);
+      expect(check).toMatchObject({ id: 'run-cost', status: 'attention', code: 'mismatch', params: { mismatches: 1, compared: 2, maxDiffUsd: 0.1 } });
+      // Counts and amounts only: no run id, no tenant id.
+      const said = JSON.stringify({ summary, check });
+      for (const secret of [clean, bad, 'adr1226-rc-t2']) expect(said).not.toContain(secret);
+    } finally {
+      if (saved === undefined) delete process.env.OPENWOP_ANALYTICS_OUTBOX; else process.env.OPENWOP_ANALYTICS_OUTBOX = saved;
+    }
+  });
+
+  it('the per-tenant cap reads the newest runs only, and the check reads not-run, legacy-forks and unreadable', async () => {
+    const { runRunCostReconcile, RUN_COST_RECONCILE_KEY } = await import('../src/host/runCostReconcile.js');
+    const { runCostCheck } = await import('../src/features/data-health/service.js');
+    await storage.kvDelete(RUN_COST_RECONCILE_KEY);
+    expect(await runCostCheck(storage)).toMatchObject({ status: 'info', code: 'not-run' });
+    const now = new Date(Date.UTC(2012, 7, 20, 3));
+    const at = (h: number) => new Date(Date.UTC(2012, 7, 19, h)).toISOString();
+    const t = `adr1226-rc-cap-${randomUUID().slice(0, 8)}`;
+    for (let h = 1; h <= 3; h++) {
+      const runId = randomUUID();
+      // The oldest one is a mismatch: past the cap of 2, so never read.
+      await storage.insertRun({ runId, workflowId: 'adr1226-rc-cap', tenantId: t, status: 'completed', inputs: {}, metadata: h === 1 ? V2(5) : { costUsd: 1 }, configurable: {}, createdAt: at(h), updatedAt: at(h), completedAt: at(h), ...(h === 1 ? {} : { parentRunId: 'x', parentSeq: 1, forkMode: 'branch' as const }) });
+      if (h === 1) await appendAll(runId, SOURCE_PREFIX);
+    }
+    const counts = await runRunCostReconcile(storage, { now: () => now, env: { OPENWOP_ANALYTICS_RECONCILE_MAX_RUNS: '2' } });
+    expect(counts).toMatchObject({ read: 2, legacyForks: 2, mismatches: 0, tenantsCapped: 1 });
+    expect(await runCostCheck(storage)).toMatchObject({ status: 'info', code: 'legacy-forks', params: { legacyForks: 2 } });
+    await storage.kvSet(RUN_COST_RECONCILE_KEY, '{"version":9}');
+    expect(await runCostCheck(storage)).toMatchObject({ status: 'unknown', code: 'unreadable' });
+    await storage.kvDelete(RUN_COST_RECONCILE_KEY);
+  });
+});
+
+describe('ADR 1226 D5 (P6) — the run-cost history backfill', () => {
+  it('walks every tenant, resumes after a restart, honours the pause, and a second pass adds nothing', async () => {
+    const { runCostHistoryBackfill, historyEntries } = await import('../src/host/backfill/runCostHistoryBackfill.js');
+    const { runBackfillSlice, setBackfillPaused, readBackfillState } = await import('../src/host/backfill/backfillRunner.js');
+    const { runCostOutboxRows } = await import('../src/storage/analyticsOutbox.js');
+    const saved = process.env.OPENWOP_ANALYTICS_OUTBOX;
+    process.env.OPENWOP_ANALYTICS_OUTBOX = 'on';
+    const at = (d: number) => new Date(Date.UTC(2003, 2, d)).toISOString();
+    async function done(tenantId: string, d: number, metadata: Json, extra: Partial<RunRecord> = {}): Promise<RunRecord> {
+      const run: RunRecord = {
+        runId: randomUUID(), workflowId: `adr1226-h-${d}`, tenantId, status: 'completed', inputs: {}, metadata, configurable: {},
+        createdAt: at(d), updatedAt: at(d), completedAt: at(d), ...extra,
+      };
+      await storage.insertRun(run);
+      return run;
+    }
+    const opts = { sleep: async () => undefined, batchDelayMs: 0 };
+    try {
+      const v2 = await done(TENANT, 1, { costUsd: 0.4, costStampV: 2, costByModel: { 'openai/gpt-4o': { usd: 0.3, in: 1000, out: 200 }, 'anthropic/claude-sonnet': { usd: 0.1, in: 400, out: 100 } } });
+      const v1 = await done('adr1226-h-t2', 2, { costUsd: 0.7, costTokens: { input: 50, output: 9 } });
+      const v1Replay = await done('adr1226-h-t2', 3, { costUsd: 0.7 }, { parentRunId: v1.runId, parentSeq: 0, forkMode: 'replay' });
+      await done('adr1226-h-t3', 4, {});
+
+      // Paused: no batch runs.
+      await setBackfillPaused(storage, true);
+      expect((await runBackfillSlice(storage, runCostHistoryBackfill, opts)).outcome).toBe('paused');
+      expect((await readBackfillState(storage, runCostHistoryBackfill.id)).batches).toBe(0);
+      await setBackfillPaused(storage, false);
+
+      // A slice that stops after its first batch keeps its cursor; the next one resumes there.
+      const first = await runBackfillSlice(storage, runCostHistoryBackfill, { ...opts, batchSize: 1, sliceMs: 0 });
+      expect(first.outcome).toBe('yielded');
+      expect((await readBackfillState(storage, runCostHistoryBackfill.id)).cursor).not.toBeNull();
+      expect((await runBackfillSlice(storage, runCostHistoryBackfill, { ...opts, batchSize: 2, sliceMs: 60_000 })).outcome).toBe('done');
+
+      // Every tenant's stamp was offered: offering the same rows again inserts none.
+      const rowsOf = (r: RunRecord) => { const h = historyEntries(r)!; return runCostOutboxRows({ runId: r.runId, tenantId: r.tenantId, workflowId: r.workflowId, forkMode: r.forkMode ?? null, terminalAt: r.completedAt! }, h.entries, h.stampV); };
+      const v2Rows = rowsOf(v2); const v1Rows = rowsOf(v1);
+      expect(v2Rows).toHaveLength(2);
+      expect(v1Rows).toHaveLength(1);
+      expect(v1Rows[0]!.properties).toMatchObject({ model: '__other', provider: null, costUsd: 0.7, tokensIn: 50, tokensOut: 9, stampV: 1 });
+      expect((await storage.appendAnalyticsOutbox!([...v2Rows, ...v1Rows])).inserted).toBe(0);
+      // A replay fork owns no spend and offers nothing; an unstamped run offers nothing.
+      expect(rowsOf(v1Replay)).toEqual([]);
+
+      // A second full pass offers every row again and inserts none.
+      const again = await runCostHistoryBackfill.runBatch(storage, null, { batchSize: 100_000 });
+      expect(again.cursor).toBeNull();
+      expect(again.counters).toMatchObject({ inserted: 0 });
+      expect(Number(again.counters?.offered)).toBeGreaterThanOrEqual(3);
+    } finally {
+      await setBackfillPaused(storage, false);
+      if (saved === undefined) delete process.env.OPENWOP_ANALYTICS_OUTBOX; else process.env.OPENWOP_ANALYTICS_OUTBOX = saved;
+    }
+  });
+});

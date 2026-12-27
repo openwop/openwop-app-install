@@ -36,6 +36,7 @@ import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { getSetCookies } from './headerCookies.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { updateContentLanguageSettings } from '../src/host/contentLocales.js';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
@@ -135,6 +136,16 @@ async function setRuntime(tenantId: string, status: 'on' | 'off'): Promise<void>
 const scriptTags = (html: string): string[] => html.match(/<script type="module"[^>]*><\/script>/g) ?? [];
 
 describe('ADR 1015 — visitor runtime on a bound custom domain', () => {
+  // ADR 1370 D5. Sabotage: leave the language out of `data-owp-base` and visits to
+  // `/fr/p/x` are counted as a page of their own.
+  it('a language in the address is a prefix the runtime removes before it names the page', async () => {
+    const { tenantId, orgId, slug } = await boundSite('lang-rt.acme.test');
+    await setRuntime(tenantId, 'on');
+    await updateContentLanguageSettings(tenantId, orgId, { baseLocale: 'en', supportedLocales: ['fr'] }, 'u');
+    expect(scriptTags((await raw('GET', `/fr/p/${slug}`, 'lang-rt.acme.test')).body)[0]).toContain(' data-owp-base="/fr"');
+    expect(scriptTags((await raw('GET', `/p/${slug}`, 'lang-rt.acme.test')).body)[0]).not.toContain('data-owp-base');
+  });
+
   it('off by default: the page carries the CSP and no runtime script', async () => {
     await __resetCustomDomains();
     const { slug } = await boundSite('off.acme.test');

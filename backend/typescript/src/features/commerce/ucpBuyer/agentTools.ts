@@ -85,7 +85,7 @@ async function resolveOrg(scope: BundleScope, inputOrgId: unknown, required: Sco
 export function registerCommerceBuyerAgentTools(): void {
   // ── READS ──────────────────────────────────────────────────────────────────
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: BUYER_LIST_PURCHASES_TOOL_ID,
@@ -107,7 +107,7 @@ export function registerCommerceBuyerAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'outside', // ADR 1009 P2 — the external merchant's reply
     effect: 'write',
     def: {
       name: BUYER_TRACK_ORDER_TOOL_ID,
@@ -141,7 +141,7 @@ export function registerCommerceBuyerAgentTools(): void {
 
   // ── PREPARE (no money) ───────────────────────────────────────────────────────
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'outside', // ADR 1009 P2 — the external merchant's reply
     effect: 'write',
     def: {
       name: BUYER_BUILD_CART_TOOL_ID,
@@ -215,7 +215,7 @@ export function registerCommerceBuyerAgentTools(): void {
 
   // ── REQUEST-ONLY (never completes a purchase) ─────────────────────────────────
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'outside', // ADR 1009 P2 — the external merchant's reply
     effect: 'write',
     def: {
       name: BUYER_CHECKOUT_TOOL_ID,

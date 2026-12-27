@@ -43,14 +43,17 @@ import {
   getUser,
   getUserByPrincipal,
   isActiveUser,
+  isEmailVouched,
   listUsers,
   resolveCanonicalUserForTenant,
   setUserStatus,
   updateUser,
   upsertFromPrincipal,
   userIdFor,
+  type EmailProvenance,
   type User,
 } from '../src/features/users/usersService.js';
+import { newWorkspaceSsoConnectionId } from '../src/host/auth/workspaceSsoPrincipal.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'owop-users-'));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -244,5 +247,24 @@ describe('users service: tenant isolation + profile edits', () => {
     expect(updated).not.toHaveProperty('displayName'); // cleared
     expect(updated!.groups).toEqual(['g1']);
     expect((await getUser(u.userId))!.email).toBe('new@t.test'); // persisted
+  });
+
+  it('an email is vouched for by the host provider or an admin, and by nothing else (ADR-1345 D3)', async () => {
+    const vouched = (emailProvenance?: string): boolean => isEmailVouched({ email: 'a@t.test', ...(emailProvenance ? { emailProvenance: emailProvenance as EmailProvenance } : {}) });
+    // Red: `VOUCHING_PROVENANCE.has(…)` back to `!== 'self'` in isEmailVouched.
+    expect(['idp', 'admin', 'self', 'workspace-idp', 'someone-new', undefined].map(vouched)).toEqual([true, true, false, false, false, false]);
+    expect(isEmailVouched({ emailProvenance: 'idp' }), 'no address, nothing to vouch for').toBe(false);
+  });
+
+  it('a person of a workspace\'s own provider never carries a vouched email, on any write lane (ADR-1345 D3)', async () => {
+    const own = `saml:${newWorkspaceSsoConnectionId()}:sam`;
+    const a = await upsertFromPrincipal({ tenantId: 'ws:x', principalId: own, email: 'v@t.test' }); // the lane forgot to say so
+    expect(a.emailProvenance).toBe('workspace-idp');
+    expect((await updateUser(a.userId, { email: 'v@t.test', emailProvenance: 'admin' }))!.emailProvenance).toBe('workspace-idp');
+    expect((await updateUser(a.userId, { email: 'mine@t.test', emailProvenance: 'self' }))!.emailProvenance).toBe('self');
+    expect((await createUser({ tenantId: 'ws:y', principalId: own, email: 'v@t.test', emailProvenance: 'admin' })).emailProvenance).toBe('workspace-idp');
+    // Existing sources keep their word.
+    expect((await upsertFromPrincipal({ tenantId: 't', principalId: 'saml:sam', email: 'v@t.test' })).emailProvenance).toBe('idp');
+    expect((await createUser({ tenantId: 't', principalId: 'manual:m', email: 'm@t.test', emailProvenance: 'admin' })).emailProvenance).toBe('admin');
   });
 });

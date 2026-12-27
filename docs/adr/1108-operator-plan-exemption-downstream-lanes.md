@@ -183,6 +183,27 @@ On top of that, a child carries no actor, so D2's person rule refused its
 > now releases the reservation; an insert fault still retains it. Test:
 > `test/cc-auth-5-lead-dispatch-refusal.test.ts`.
 
+> **Correction (2026-12-22, brief and funnel run starts).** Reported live: in a new
+> free workspace a whole brief could be built, then "Read and propose" answered
+> "…not included in this workspace's plan". The brief routes passed the operator
+> (the HTTP exemption), but `POST …/briefs/:id/seeds` started its run with no stamp,
+> so the run-start gate refused. Four starts now forward
+> `forwardedPlanExemption(planExemptScopeOfRequest(req, tenantId))`: brief seeds,
+> copy bank, `POST …/funnels/…/generate` and `POST …/experiments/:id/promote`. The
+> chat tool `openwop:funnels.generate` forwards its scope (D5). The promotion chain is
+> owned by an unsold sub-toggle, so its start was accepted and the run then failed at
+> its first `ctx.features.experiments` call. That run has no actor, so,
+> like a D7 child, it records the person under `planExemptPersonalTenant` and never
+> `personalTenant` (which would pass tenant gates as the personal workspace's owner);
+> `startWorkflowRun` takes that key for actorless starts. The rules above are
+> unchanged: only sub-workflow children inherit (D7); a schedule or trigger never does.
+> `POST …/podcasts/episodes` and its retry forward it too. A `:fork` now drops the
+> source's `planExemptPersonalTenant`: the fork is the forking caller's, named by its own
+> `personalTenant`. Not changed: CRM Triage (`POST …/crm/…/triage`) still starts with no
+> person and no exemption, so the run-start gate refuses the operator there. Tests:
+> `test/cc-auth-4-autopilot-operator-plan-exempt.test.ts`,
+> `test/adr0950-p2-promote-chain.test.ts`, `test/tool-lane-operator-plan-exempt.test.ts`.
+
 ## 4. Alternatives weighed
 
 - **Re-derive from `personalTenant` alone at tool time.** Rejected. It cannot

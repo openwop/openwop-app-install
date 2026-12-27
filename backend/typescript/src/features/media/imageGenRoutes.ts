@@ -30,7 +30,8 @@ import { listSecretRefs } from '../../byok/secretResolver.js';
 import { resolveUserNamedSecret } from '../../byok/userNamedSecret.js';
 import { resolveMediaAsset } from '../../host/inMemorySurfaces.js';
 import * as mediaStorage from './mediaStorage.js';
-import { withOrgCapacity, createAsset, findAssetByContentHash, getAsset, mergeAssetMetadataOnDedup, viewAsset, groundingForGenerated, stampGroundingIfAbsent, type MediaAssetLineage } from './mediaService.js';
+import { withOrgCapacity, createAsset, findAssetByContentHash, ownerOfDerived, readAssetAs, mergeAssetMetadataOnDedup, viewAsset, groundingForGenerated, stampGroundingIfAbsent, type MediaAssetLineage } from './mediaService.js';
+import { callerSubject } from '../../host/requestSubject.js';
 import { sniffImageType } from '../../host/allowedUploadMime.js';
 
 const MAX = { prompt: 4_000, model: 200, n: 4 } as const;
@@ -184,7 +185,7 @@ export function registerImageGenRoutes(deps: RouteDeps): void {
   });
 
   /** Shared plumbing for the two derive ops: resolve the SOURCE asset's bytes
-   *  (tenant+org IDOR via getAsset), run the cap, re-store the result as a NEW
+   *  (tenant + org + project, `readAssetAs`), run the cap, re-store the result as a NEW
    *  durable asset with `derivedFrom` lineage (never mutate the source — dedup
    *  + rendition lineage + replay depend on immutability, ADR 0401 §a). */
   async function deriveAsset(
@@ -194,8 +195,10 @@ export function registerImageGenRoutes(deps: RouteDeps): void {
   ): Promise<void> {
     const { user, orgId, tenantId } = await requireOrgScope(req, 'workspace:write');
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const source = await getAsset(tenantId, orgId, req.params.assetId ?? '');
+    const source = await readAssetAs(tenantId, orgId, req.params.assetId ?? '', callerSubject(req));
     if (!source) throw new OpenwopError('not_found', 'Asset not found.', 404, { assetId: req.params.assetId });
+    // ADR 1211 D5.1 — the result stays in the source's project. Decided before the paid call.
+    const ownerSubject = await ownerOfDerived(tenantId, orgId, [source], callerSubject(req));
     const entry = await resolveMediaAsset(source.serveToken);
     if (!entry || entry.tenantId !== tenantId) throw new OpenwopError('not_found', 'Asset bytes unavailable.', 404, {});
     // ADR 0945 D4 — the source is KNOWN here: pin it by id and the hash of the
@@ -244,16 +247,17 @@ export function registerImageGenRoutes(deps: RouteDeps): void {
       if (!contentType) continue;
       const contentHash = createHash('sha256').update(Buffer.from(out.contentBase64, 'base64')).digest('hex');
       const grounding = await groundingForGenerated(tenantId, orgId, out.aiOrigin, { claimedLineage: { ...derived.lineage, generatedBy: 'ai', provider }, source: { asset: source, sha256: sourceSha } });
-      const existing = await findAssetByContentHash(tenantId, orgId, contentHash);
+      const existing = await findAssetByContentHash(tenantId, orgId, contentHash, undefined, ownerSubject);
       if (existing) {
         const stamped = grounding ? await stampGroundingIfAbsent(existing, grounding) : existing;
         assets.push(viewAsset(await mergeAssetMetadataOnDedup(stamped, {})));
         continue;
       }
       const asset = await withOrgCapacity(tenantId, orgId, out.bytes, async () => {
-        const stored = await mediaStorage.put(tenantId, { contentBase64: out.contentBase64, contentType, owner: { orgId } }); // ADR 1211 D4 — the library row's org
+        const stored = await mediaStorage.put(tenantId, { contentBase64: out.contentBase64, contentType, owner: { orgId, ...(ownerSubject ? { ownerSubject } : {}) } }); // ADR 1211 D4 — the library row's org
         return createAsset({
           tenantId, orgId,
+          ...(ownerSubject ? { ownerSubject } : {}),
           name: `${source.name.replace(/\.[a-z0-9]{1,8}$/i, '')}${derived.nameSuffix}.png`,
           contentType,
           sizeBytes: stored.sizeBytes,

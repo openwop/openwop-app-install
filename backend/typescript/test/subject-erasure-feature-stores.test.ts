@@ -844,6 +844,12 @@ const PARTIAL_COVERAGE_CEILING = 2;
  * things (the DEBT_CEILING/ACTOR_DEBT_CEILING lesson, in reverse).
  */
 const NON_COLLECTION_STORES = new Map<string, { eraser: string; why: string }>([
+  ['storage:webhooks', {
+    eraser: 'src/host/operatorAttributionErasure.ts',
+    why: 'ADR 0755. `webhooks.created_by` is a SQL column behind the `Storage` interface. The '
+      + 'operator-attribution eraser replaces it with `[erased]`; the webhook is the '
+      + 'workspace\'s and keeps delivering.',
+  }],
   ['storage:notifications', {
     eraser: 'src/host/notificationSubjectErasure.ts',
     why: 'CMNT-11. The notification inbox is a SQL table behind the `Storage` interface '
@@ -2012,6 +2018,7 @@ const SIGNAL_FREE_BASELINE_CEILING = 0;
  *  absorb them. */
 const SIGNAL_FREE_REVIEWED = new Map<string, string>([
   ['sales-maps:geocode', 'CHAN-F19 follow-up B: a manual geocode cache keyed g2|tenant|org|h:<sha256 of the normalized address>, with lat, lng, source and at. No row holds the address (rows from before 2026-11-22 did, and age out on the same lane), no row names whose address it is, so no DSAR can match it; every row ages out 90 days after its last write'],
+  ['forms:alert-mail', 'ADR 0330 addition A1: which submissions of one form and hour got a response-alert email: tenant, form id, hour and submission ids (submissionAlert.ts). No answer, contact, address or recipient; deleted with its form'],
   ['job-search:attestation-hashidx', 'CHAN-F19 follow-up C: a token-hash index row: the hash of an attestation token and the attestation id it points to. No person identifier. eraseSubjectAttestations redacts the attestation and deletes this row with it (job-search-data-integrity)'],
   ['job-search:digest', 'CHAN-F19 follow-up C: a job posting digest (title, company, salary, quotes from the posting) keyed by deal id and version. Posting content, not the applicant (digest.ts); deleted with its deal, which the applicant eraser deletes, and aged under internal'],
   ['orgs:invite-hashidx', 'CHAN-F19 follow-up C: a token-hash index row: the hash of an invite token, the invite id and its expiry. No person identifier. eraseOrgInvitationsSubject deletes it with an email-keyed subject\'s invite; it ages out 30 days after expiry'],
@@ -2022,7 +2029,11 @@ const SIGNAL_FREE_REVIEWED = new Map<string, string>([
   ['claude-code:presence', 'CHAN-F19 follow-up C: which instance a paired device\'s terminal is on: device id, instance id, connected and last-seen times. It names a device, not a person (terminalStore.ts); eraseClaudeCodeSubject deletes the subject\'s devices and their presence rows'],
   ['agent-deployment-pending-approvals', 'an open-approval claim: tenant, agent id, version, run id and created time'],
   ['agent-deployments', 'an agent version\'s deploy state: canary percent, channels, eval and run ids'],
+  ['analytics:event-definition', 'ADR 1282: one version of a workspace\'s event definition (name, category, description, property names and types); who changed it goes to the audit chain, not the row'],
+  ['analytics:event-definition-settings', 'ADR 1282: a workspace\'s strict-mode switch for its event list; a boolean and a time'],
+  ['analytics:event-observation-daily', 'ADR 1282: per day, counts of events a site sent that its list did not cover, with property NAMES only; no value, session, address or visitor hash'],
   ['analytics:excluded-daily', 'daily count per org of analytics events left out as automated; a number and a date, no user agent, address, session or visitor hash'],
+  ['analytics:form-daily', 'ADR 1322: daily form-analysis counts per form and device (views, starts, sends, per-field reaches, time buckets, returns, deletions, errors, leaves); field keys only, no typed value or visitor'],
   ['analytics:heat', 'daily heatmap counts per page, device and arm (views, clicks, scroll); page path only, no query'],
   ['analytics:heat-catalog', 'per-org list of page paths with first and last seen dates; keyed by a hash of tenant and org'],
   ['analytics:heat-page', 'legacy page index: tenant, org, page path, first and last seen'],
@@ -2078,7 +2089,7 @@ const SIGNAL_FREE_REVIEWED = new Map<string, string>([
   ['chatwidget:anonautowrite:session', 'CHAN-F19 #11: a public-widget auto-write counter keyed widgetId:<session hash>:day. Same shape as chatwidget:session: it holds a hash of the visitor\'s random browser session id (122 bits in sessionStorage; the raw id is never stored, CW68C-2) and an integer count, plus tenantId and updatedAt; 2-day default-on age-out. No person identifier, so no DSAR can match it. Rows from before A5 carried no updatedAt and may hold the raw session id (a pseudonymous online identifier no DSAR can match); since 2026-11-22 the age-out stamps them on first sighting and deletes them 2 days later (stampMissingTimestamp, user decision)'],
   ['chatwidget:anonwrite:day', 'a per-widget daily held-write counter, keyed widgetId:day'],
   ['chatwidget:tokenidx', 'index row: a random widget embed token to the widget config key'],
-  ['cms:redirect', 'an operator-authored slug-to-slug redirect'],
+  ['cms:releasetimer', 'a release marker: tenant, org, release id and due time'],
   ['cms:scheduled', 'a publish marker: tenant, org, page id and due time'],
   ['cms:scheduled-unpublish', 'an unpublish marker: tenant, org, page id and due time'],
   ['commerce-connect:client-seller', 'a client org\'s Stripe Connect binding: account id, onboarding flags, region'],

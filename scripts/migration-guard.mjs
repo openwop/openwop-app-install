@@ -96,18 +96,118 @@ function stripComments(code) {
  *             all columns this same migration adds (a backfill keeping the old shape)
  *   contract: DROP (anything but NOT NULL) · RENAME · ALTER … TYPE · SET NOT NULL ·
  *             ADD COLUMN … NOT NULL without a DEFAULT · ADD CONSTRAINT / PRIMARY KEY /
- *             CREATE UNIQUE INDEX (tightening) · DELETE FROM · TRUNCATE · any other UPDATE
+ *             CREATE UNIQUE INDEX (tightening) · DELETE FROM · TRUNCATE · any other UPDATE ·
+ *             ADD FOREIGN KEY / CHECK / UNIQUE / EXCLUDE written without CONSTRAINT ·
+ *             ENABLE / FORCE ROW LEVEL SECURITY · CREATE / ALTER POLICY · a column
+ *             REFERENCES to an existing table whose ON DELETE refuses
+ *
+ * Decisions on the tightening rules (review of #7273, 2026-12-22):
+ *   - `ALTER TABLE … ADD FOREIGN KEY|CHECK|UNIQUE|EXCLUDE (…)` is the unnamed form of
+ *     ADD CONSTRAINT and tightens the same way: rows the old binary writes to columns
+ *     it already knows can now be refused (NOT VALID only skips the existing rows).
+ *   - `ENABLE ROW LEVEL SECURITY` turns the table default-deny for every role that
+ *     does not bypass RLS; `FORCE` extends that to the owner. Either can hide rows
+ *     from, or refuse writes by, an old binary that sets no tenant context.
+ *   - `CREATE POLICY` / `ALTER POLICY` is CONTRACT, including AS PERMISSIVE. A
+ *     RESTRICTIVE policy narrows by definition. A permissive one is OR'd in, so it
+ *     cannot by itself hide a row, but its expression is evaluated on every row an
+ *     old binary reads or writes: an expression that errors (current_setting() of a
+ *     setting the old binary never sets) turns its queries into errors, and the
+ *     expression changes plans (ADR 1185 measured an OR-form shadow policy moving
+ *     listRuns to a bitmap scan plus a full sort). The static rule cannot tell a
+ *     harmless policy from either, so it takes the safe side. DROP POLICY was
+ *     already contract (the DROP rule).
+ *   - An inline `REFERENCES` (in `ADD COLUMN …` or a column of `CREATE TABLE`) does
+ *     NOT tighten only the new column. The old binary never writes that column, so
+ *     its child-side writes stay legal (NULL passes a foreign key). But the key also
+ *     guards the PARENT: once the new binary has written a reference, the old
+ *     binary's DELETE of that parent row can be refused. So it is expand only when:
+ *       · the parent is created by a plain `CREATE TABLE` in this same migration (no
+ *         old binary knows it). `CREATE TABLE IF NOT EXISTS` does not count: the
+ *         table may already exist. Names compare as full, unquoted schema.table
+ *         text, so `"public"."p"` is PUBLIC.P and never just PUBLIC; or
+ *       · ON DELETE is CASCADE; or
+ *       · ON DELETE is SET NULL on a column that is not NOT NULL. On a NOT NULL
+ *         column, setting NULL fails, so the parent delete is still refused. A
+ *         column is read as NOT NULL when its definition says NOT NULL, PRIMARY KEY
+ *         or IS NOT NULL (a CHECK), or when its CREATE TABLE has a table-level
+ *         PRIMARY KEY (…) or CHECK (… IS NOT NULL) that names it. When the column
+ *         name cannot be read, any table-level PRIMARY KEY counts.
+ *     ON DELETE SET DEFAULT is contract: the default must itself exist in the
+ *     parent, and a NOT NULL or CHECK on the column can still refuse it. The static
+ *     rule cannot show either holds. A table-level `FOREIGN KEY (…) REFERENCES …`
+ *     inside CREATE TABLE gets the same parent rule, but its SET NULL is never
+ *     exempt, because the columns' nullability is declared elsewhere in the
+ *     statement. Everything else (NO ACTION, RESTRICT, no clause) is contract.
+ *     ON UPDATE NO ACTION still refuses an old binary's update of the referenced
+ *     KEY; that is rare enough to be a warning, not a refusal.
  */
 export function staticEvidence(text) {
   const sql = stripComments(text).replace(/\s+/g, ' ').toUpperCase();
   const expand = []; const contract = []; const warnings = [];
   const added = new Set();
+  // A (schema-qualified, optionally quoted) table name, compared unquoted: "public"."p" -> PUBLIC.P.
+  const QNAME = '((?:"[^"]+"|[A-Z_][A-Z0-9_$]*)(?: ?\\. ?(?:"[^"]+"|[A-Z_][A-Z0-9_$]*))?)';
+  const qname = (n) => n.replace(/"/g, '').replace(/ /g, '');
+  // Only a plain CREATE TABLE makes a table this migration owns; IF NOT EXISTS may find an old one.
+  const created = new Set([...sql.matchAll(new RegExp(`\\bCREATE (?:UNLOGGED )?TABLE (?!IF NOT EXISTS )${QNAME}`, 'g'))].map((m) => qname(m[1])));
+  // Same offsets as sql, with string-literal contents blanked so a ',' or '(' in a DEFAULT is not structure.
+  const bare = sql.replace(/'(?:[^']|'')*'/g, (q) => `'${' '.repeat(q.length - 2)}'`);
+  // The column definition a REFERENCES at offset i belongs to: back to the ',' / '(' / ';' at depth 0.
+  const columnStart = (i) => {
+    let depth = 0;
+    for (let j = i - 1; j >= 0; j--) {
+      const c = bare[j];
+      if (c === ')') depth++;
+      else if (c === '(') { if (depth === 0) return j + 1; depth--; }
+      else if ((c === ',' || c === ';') && depth === 0) return j + 1;
+    }
+    return 0;
+  };
+  const refusingRefs = []; // offsets of the REFERENCES clauses that tighten the parent
+  for (const m of bare.matchAll(new RegExp(`(\\bADD (?:CONSTRAINT [A-Z_"][A-Z0-9_"]* )?FOREIGN KEY \\([^)]*\\) )?\\bREFERENCES ${QNAME}\\s*(?:\\([^)]*\\))?([^,;\`]*)`, 'g'))) {
+    if (m[1]) continue; // ALTER TABLE … ADD [CONSTRAINT x] FOREIGN KEY (…): the ADD rules below make it contract
+    const parent = qname(sql.slice(m.index).match(new RegExp(`^REFERENCES ${QNAME}`))[1]);
+    if (created.has(parent)) continue; // no old binary knows the parent
+    const head = bare.slice(columnStart(m.index), m.index);
+    const tableLevel = /\bFOREIGN KEY \([^)]*\) $/.test(head);
+    // NOT NULL, IS NOT NULL (a CHECK) or an inline PRIMARY KEY on the column itself …
+    const inlineNotNull = (t) => /\b(?:NOT NULL|PRIMARY KEY)\b/.test(t);
+    // … or, in its CREATE TABLE, a table-level PRIMARY KEY (…) / CHECK (… IS NOT NULL) naming it.
+    const stmtStart = bare.lastIndexOf(';', m.index) + 1;
+    const stmtEnd = bare.indexOf(';', m.index) < 0 ? bare.length : bare.indexOf(';', m.index);
+    const stmt = bare.slice(stmtStart, stmtEnd);
+    const colName = /^ ?("[^"]+"|[A-Z_][A-Z0-9_$]*)/.exec(head)?.[1]?.replace(/"/g, '') ?? null;
+    const tableNotNull = /\bCREATE (?:UNLOGGED )?TABLE\b/.test(stmt) && (
+      [...stmt.matchAll(/\bPRIMARY KEY ?\(([^)]*)\)/g)].some((k) => colName === null || k[1].replace(/"/g, '').split(',').map((c) => c.trim()).includes(colName))
+      || (colName !== null && new RegExp(`\\bCHECK ?\\([^;]*?\\b"?${colName.replace(/[$]/g, '\\$')}"? IS NOT NULL\\b`).test(stmt)));
+    const notNull = inlineNotNull(head) || inlineNotNull(m[3]) || tableNotNull;
+    const onDelete = /\bON DELETE (CASCADE|SET NULL|SET DEFAULT|RESTRICT|NO ACTION)\b/.exec(m[3])?.[1] ?? 'NO ACTION';
+    if (onDelete === 'CASCADE' || (onDelete === 'SET NULL' && !notNull && !tableLevel)) {
+      if (!/\bON UPDATE (?:CASCADE|SET NULL|SET DEFAULT)\b/.test(m[3])) warnings.push(`REFERENCES ${parent}: ON UPDATE NO ACTION refuses an old binary's update of the referenced key`);
+      continue;
+    }
+    refusingRefs.push(m.index);
+    const why = onDelete === 'SET NULL' ? (tableLevel ? 'ON DELETE SET NULL on a table-level key (nullability not read)' : 'ON DELETE SET NULL on a NOT NULL column')
+      : `ON DELETE ${onDelete}`;
+    contract.push(`REFERENCES ${parent} with ${why} (an old binary's DELETE on ${parent} can be refused)`);
+  }
   for (const m of sql.matchAll(/\bADD COLUMN (?:IF NOT EXISTS )?("?[A-Z_][A-Z0-9_]*"?)([^,;`'"]*)/g)) {
     const col = m[1].replace(/"/g, '');
     const rest = m[2];
     added.add(col);
+    // The clause runs to the next depth-0 comma or statement end; a refusing REFERENCES inside
+    // it makes the column a contract step (its own label is pushed above), like
+    // NOT NULL without a DEFAULT, rather than a MIXED expand-plus-contract.
+    let clauseEnd = bare.length;
+    for (let j = m.index, depth = 0; j < bare.length; j++) {
+      const c = bare[j];
+      if (c === '(') depth++;
+      else if (c === ')') { if (depth === 0) { clauseEnd = j; break; } depth--; }
+      else if ((c === ',' || c === ';') && depth === 0) { clauseEnd = j; break; }
+    }
     if (/\bNOT NULL\b/.test(rest) && !/\bDEFAULT\b/.test(rest)) contract.push(`ADD COLUMN ${col} NOT NULL without a DEFAULT`);
-    else expand.push(`ADD COLUMN ${col}`);
+    else if (!refusingRefs.some((i) => i > m.index && i < clauseEnd)) expand.push(`ADD COLUMN ${col}`);
   }
   if (/\bCREATE (?:UNLOGGED )?TABLE\b/.test(sql)) expand.push('CREATE TABLE');
   for (const m of sql.matchAll(/\bCREATE (UNIQUE )?INDEX (CONCURRENTLY )?/g)) {
@@ -123,6 +223,9 @@ export function staticEvidence(text) {
   if (/\bALTER (?:COLUMN [A-Z_"][A-Z0-9_"]* (?:SET DATA )?TYPE|TYPE)\b/.test(sql)) contract.push('ALTER … TYPE');
   if (/\bSET NOT NULL\b/.test(sql)) contract.push('SET NOT NULL');
   if (/\bADD (?:CONSTRAINT|PRIMARY KEY)\b/.test(sql)) contract.push('ADD CONSTRAINT/PRIMARY KEY (tightening)');
+  for (const m of sql.matchAll(/\bADD (FOREIGN KEY|CHECK|UNIQUE|EXCLUDE)\b/g)) contract.push(`ADD ${m[1]} without CONSTRAINT (tightens what the old binary may write)`);
+  for (const m of sql.matchAll(/\b(ENABLE|FORCE) ROW LEVEL SECURITY\b/g)) contract.push(`${m[1]} ROW LEVEL SECURITY (default-deny for an old binary that sets no tenant context)`);
+  for (const m of sql.matchAll(/\b(CREATE|ALTER) POLICY\b/g)) contract.push(`${m[1]} POLICY (evaluated on every row an old binary touches; may refuse, error or re-plan)`);
   if (/\bDELETE FROM\b/.test(sql)) contract.push('DELETE FROM');
   if (/\bTRUNCATE\b/.test(sql)) contract.push('TRUNCATE');
   for (const m of sql.matchAll(/\bUPDATE ("?[A-Z_][A-Z0-9_.]*"?) SET (.*?)(?:\bWHERE\b|;|`|$)/g)) {
@@ -137,7 +240,20 @@ export function staticEvidence(text) {
 /** The release in releases.json that first carries `version` of `family`, if any. */
 export function releaseFor(manifest, family, version) {
   const rel = [...(manifest?.releases ?? [])].reverse(); // oldest first
-  return rel.find((r) => family === 'postgres' ? Number(r?.schemaVersion?.postgres) >= version : Number(r?.appMigrationVersion) >= version) ?? null;
+  return rel.find((r) => releaseTop(r, family) >= version) ?? null;
+}
+
+const releaseTop = (r, family) => Number(family === 'postgres' ? r?.schemaVersion?.postgres : r?.appMigrationVersion);
+
+/**
+ * The versions of `family` that `release` first carries: above the newest OLDER
+ * release's top, up to its own.
+ */
+export function releaseRange(manifest, family, release) {
+  const rel = [...(manifest?.releases ?? [])].reverse(); // oldest first
+  const i = rel.indexOf(release);
+  const below = rel.slice(0, Math.max(0, i)).map((r) => releaseTop(r, family)).filter(Number.isFinite);
+  return { from: below.length ? Math.max(...below) + 1 : 1, to: releaseTop(release, family) };
 }
 
 /**
@@ -145,7 +261,7 @@ export function releaseFor(manifest, family, version) {
  * A declaration may name an unknown entry's kind, or make an expand stricter
  * (contract); it may never call contract statements an expand (mismatch).
  */
-export function classifyEntry({ family, version, text, manifest }) {
+export function classifyEntry({ family, version, text, manifest, siblings = null }) {
   // App migrations run over the Storage API, not SQL: the SQL rules would read
   // their names and helper calls as statements (`name: 'rename-…'` is not a RENAME).
   // Their kind is declared, or they are unknown.
@@ -157,9 +273,20 @@ export function classifyEntry({ family, version, text, manifest }) {
   if (ev.expand.length) reasons.push(`expand: ${ev.expand.join('; ')}`);
   const release = releaseFor(manifest, family, version);
   if (release && release.rollingSafe === false) {
-    // Release-level, so conservative: every migration that release introduced counts.
-    reasons.push(`releases.json ${release.version} is rollingSafe:false: ${String(release.rollingUnsafeReason ?? 'no reason given').slice(0, 120)}`);
-    if (stat === 'expand' || stat === 'unknown') stat = 'contract';
+    // Release-level, so conservative: every migration that release introduced counts,
+    // UNLESS this one is a declared expand with no contract statement and another
+    // migration of the same release is a declared contract. That contract is what
+    // made the release rolling-unsafe (0.26.0: pg 60 expand, pg 61 contract), and
+    // escalating the expand too turned it into a mismatch that refused every
+    // adopter's first step of the two-deploy upgrade (kicktodo-1b, 2026-12-22).
+    const accountedBy = decl?.kind === 'expand' && (stat === 'expand' || stat === 'unknown') && siblings
+      ? declaredContractIn(siblings, releaseRange(manifest, family, release), version) : null;
+    if (accountedBy !== null) {
+      reasons.push(`releases.json ${release.version} is rollingSafe:false; accounted for by the declared contract ${family}:${accountedBy} in the same release`);
+    } else {
+      reasons.push(`releases.json ${release.version} is rollingSafe:false: ${String(release.rollingUnsafeReason ?? 'no reason given').slice(0, 120)}`);
+      if (stat === 'expand' || stat === 'unknown') stat = 'contract';
+    }
   }
   let kind = stat;
   if (decl) {
@@ -169,6 +296,14 @@ export function classifyEntry({ family, version, text, manifest }) {
     else if (decl.kind === 'expand' && (stat === 'contract' || stat === 'mixed')) kind = 'mismatch';
   }
   return { family, version, kind, expands: decl?.expands ?? null, reasons, warnings: ev.warnings };
+}
+
+/** The first other version in `range` whose migration declares itself a contract, or null. */
+function declaredContractIn(siblings, { from, to }, self) {
+  for (const [v, t] of [...siblings].sort((a, b) => a[0] - b[0])) {
+    if (v !== self && v >= from && v <= to && declaredKind(t)?.kind === 'contract') return v;
+  }
+  return null;
 }
 
 /**
@@ -190,7 +325,7 @@ export function newEntries({ base, head, root = ROOT, baseGrant }) {
     const before = base === null ? new Map() : parse(readAt(base, file, root));
     const after = parse(readAt(head, file, root));
     const max = family === 'postgres' ? pgBaseReached({ base, root, baseGrant }) : Math.max(0, ...before.keys());
-    for (const [v, text] of [...after].sort((a, b) => a[0] - b[0])) if (v > max) out.push(classifyEntry({ family, version: v, text, manifest }));
+    for (const [v, text] of [...after].sort((a, b) => a[0] - b[0])) if (v > max) out.push(classifyEntry({ family, version: v, text, manifest, siblings: after }));
   }
   return out;
 }

@@ -86,6 +86,9 @@ export function FormsPage(): JSX.Element {
   const [templatesFailed, setTemplatesFailed] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [newTitle, setNewTitle] = useState('');
+  // The board keeps "New form" in the header; the create card opens from it,
+  // and is open from the start when there are no forms yet.
+  const [creating, setCreating] = useState(false);
   const [busy, setBusy] = useState(false);
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'' | FormDef['status']>('');
@@ -167,6 +170,13 @@ export function FormsPage(): JSX.Element {
       (!q || f.title.toLowerCase().includes(q)) && (!statusFilter || f.status === statusFilter));
   }, [forms, query, statusFilter]);
 
+  const statusCounts = useMemo(() => {
+    const c = { draft: 0, published: 0 };
+    for (const f of forms ?? []) c[f.status] += 1;
+    return c;
+  }, [forms]);
+  const showCreate = creating || (forms !== null && forms.length === 0);
+
   const clearFilters = useCallback(() => { setQuery(''); setStatusFilter(''); }, []);
 
   // Create → land on the new form's OWN URL. Creating and then leaving the user
@@ -177,6 +187,7 @@ export function FormsPage(): JSX.Element {
     try {
       const form = await createForm(orgId, { title: newTitle.trim(), fields: starterFields(t), createToContact: true });
       setNewTitle('');
+      setCreating(false);
       toast.success(t('formCreated'));
       navigate(formHref(form, orgId));
     } catch (e) { const c = failureCopy(e, 'createFailed'); toast.error(c.detail ? `${c.title} ${c.detail}` : c.title); }
@@ -200,9 +211,14 @@ export function FormsPage(): JSX.Element {
   }
 
   const orgPicker = orgs && orgs.length > 0 ? (
-    <select value={orgId} onChange={(e) => chooseOrg(e.target.value)} className="u-w-auto" aria-label={t('ui:orgPickerLabel')}>
-      {orgs.map((o) => <option key={o.orgId} value={o.orgId}>{o.name}</option>)}
-    </select>
+    <span className="action-bar">
+      {orgId && !showCreate ? (
+        <Button variant="accent-solid" onClick={() => setCreating(true)} aria-expanded={false}><PlusIcon size={14} /> {t('newFormButton')}</Button>
+      ) : null}
+      <select value={orgId} onChange={(e) => chooseOrg(e.target.value)} className="u-w-auto" aria-label={t('ui:orgPickerLabel')}>
+        {orgs.map((o) => <option key={o.orgId} value={o.orgId}>{o.name}</option>)}
+      </select>
+    </span>
   ) : undefined;
 
   return (
@@ -223,7 +239,7 @@ export function FormsPage(): JSX.Element {
       >
         <>
           {/* New-form toolbar (§5.1 .surface-form) — blank, or from a template. */}
-          <form
+          {showCreate ? <form
             className="surface-card surface-form u-mb-4"
             onSubmit={(e) => { e.preventDefault(); void createNew(); }}
           >
@@ -258,7 +274,10 @@ export function FormsPage(): JSX.Element {
                   the dialog — it answers "what happens if I click this?". */}
               <span className="u-label-sm muted">{t('templatesReassurance')}</span>
             </div>
-          </form>
+            {creating && (forms?.length ?? 0) > 0 ? (
+              <Button variant="quiet" onClick={() => { setCreating(false); setNewTitle(''); }}>{t('common:cancel')}</Button>
+            ) : null}
+          </form> : null}
 
           {galleryOpen ? (
             <TemplateGalleryDialog
@@ -316,19 +335,19 @@ export function FormsPage(): JSX.Element {
                       value={query}
                       onChange={(e) => setQuery(e.target.value)}
                     />
-                    {/* Status facet (rule 13) — self-describing "All …" first option. */}
-                    <select
-                      className="ui-input filterbar-select"
-                      value={statusFilter}
-                      onChange={(e) => setStatusFilter(e.target.value as '' | FormDef['status'])}
-                      aria-label={t('filterStatusLabel')}
-                    >
-                      <option value="">{t('allStatuses')}</option>
-                      <option value="draft">{t('status_draft')}</option>
-                      <option value="published">{t('status_published')}</option>
-                    </select>
                   </>
                 ) : null}
+                {/* The board's status chips, each with its count (rule 13). */}
+                <span className="u-flex u-gap-2 u-wrap" role="group" aria-label={t('filterStatusLabel')}>
+                  <Button variant="primary" className="chip" aria-pressed={statusFilter === ''} onClick={() => setStatusFilter('')}>
+                    {t('filterAllCount', { n: forms.length })}
+                  </Button>
+                  {(['published', 'draft'] as const).filter((s) => statusCounts[s] > 0).map((s) => (
+                    <Button key={s} variant="primary" className="chip" aria-pressed={statusFilter === s} onClick={() => setStatusFilter(s)}>
+                      {t('filterStatusCount', { label: t(`chipStatus_${s}`), n: statusCounts[s] })}
+                    </Button>
+                  ))}
+                </span>
                 <ViewToggle value={viewMode} onChange={setViewMode} className="u-ml-auto" />
               </div>
 

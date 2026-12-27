@@ -126,6 +126,13 @@ const runKey = (runId: string, nodeId: string): string => `${runId}\u0000${nodeI
  *  (the callAI fixture opt-in), so the store is bounded: the oldest is dropped. */
 export const RUN_SCOPED_PROGRAM_CAP = 64;
 
+/** Whether a run-scoped program is already loaded for this (run, node). A node
+ *  that re-executes on resume (an approved hold, an answered ask) keeps its
+ *  cursor instead of restarting the script (RFC 0256 phase 2c). */
+export function hasRunMockProgram(runId: string, nodeId: string): boolean {
+  return programs.get(runKey(runId, nodeId))?.runScoped === true;
+}
+
 /**
  * ADR 0967 — seed a program for ONE run's node. A fixture node calls this for
  * its own run, so two concurrent runs of the same fixture (whose node ids are
@@ -142,6 +149,18 @@ export function programMockForRun(runId: string, nodeId: string, program: MockPr
     if (scoped <= RUN_SCOPED_PROGRAM_CAP) break;
     if (st.runScoped) { programs.delete(k); scoped -= 1; }
   }
+}
+
+/**
+ * RFC 0256 §D (ADR 1011 P2g) — move a run-scoped program past one round that a
+ * lease-reclaim recovery served from its record. The recovering fixture loads a
+ * FRESH program (nothing of the cut-off execution's memory carries over), so
+ * without this its first live round would be answered with the script's first
+ * entry again, where a provider shown the recovered transcript would go on.
+ */
+export function advanceRunMockProgram(runId: string, nodeId: string): void {
+  const state = programs.get(runKey(runId, nodeId));
+  if (state?.runScoped && state.cursor < state.program.length) state.cursor += 1;
 }
 
 function stateFor(nodeId: string, runId?: string): ProgramState | undefined {

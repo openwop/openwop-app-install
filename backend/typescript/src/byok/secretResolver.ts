@@ -232,6 +232,14 @@ async function setAnonPersistedSecret(tenantId: string, credentialRef: string, v
   const expiresAtMs = now + anonSecretTtlMs();
   const record = await sealAnonSecret(tenantId, credentialRef, value);
   await storage.upsertTenantSecret(tenantId, credentialRef, record, new Date(now).toISOString(), new Date(expiresAtMs).toISOString());
+  // ANS-2 — the check above is check-then-act: concurrent first writes of NEW refs
+  // can all pass it. Re-count after the write; a new ref that left the tenant over
+  // the cap removes itself and is refused. Under a race a write that would have
+  // fitted may be refused (the caller retries); the stored count never ends above it.
+  if (!live.includes(credentialRef) && (await storage.listTenantSecretRefs(tenantId)).length > ANON_LANE_MAX_REFS) {
+    await storage.deleteTenantSecret(tenantId, credentialRef);
+    throw new OpenwopError('validation_error', `Without signing in, at most ${ANON_LANE_MAX_REFS} keys can be stored.`, 400, { limit: ANON_LANE_MAX_REFS });
+  }
   tenantPlaintextCache.set(tenantCacheKey(tenantId, credentialRef), value, expiresAtMs);
   log.info('secret_set', { tenantId, credentialRef, tier: isKmsConfigured() ? 'anon-persist-kms' : 'anon-persist-local', actor: actorId });
 }

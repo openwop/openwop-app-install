@@ -1,6 +1,6 @@
 # ADR 0825 — host-event webhooks leave the major-2 wire
 
-Status: **Accepted** (2026-10-05). The decision was CORRECTED the same day: implement RFC 0236 (see the correction note under Decision).
+Status: **Accepted** (2026-10-05). The decision was CORRECTED the same day: implement RFC 0236 (see the correction note under Decision). · **Addition 2026-12-22: accepted, phases open** (webhook screen and integrator reference)
 
 Found during ADR 0812 P2b (porting `crm-events`, `cms-host-event-binding` and `commerce-governance` off `/v1`). The
 corpus steward ruled on it (openwop-5e, 2026-10-05).
@@ -264,3 +264,93 @@ That cut is RFC 0236's tier-2 witness and RFC 0241's `Accepted` criterion.
 > `test/adr0825-rfc0241-test-trigger.test.ts` (replay, mismatch, uncached 400, per-tenant keyspace). Sabotage:
 > dropping the replay branch reddens the replay leg. **Remaining:** deploy, then a prod major-2 cut with
 > `OPENWOP_TEST_TENANT_B_API_KEY`. The bundle goes to openwop-e2 as RFC 0236's tier-2 evidence.
+
+---
+
+## Addition 2026-12-22 — P4 made concrete: a webhook screen, a published reference, and a Zapier-ready contract
+
+> > Status: Accepted (2026-12-22, user direction: build all planned work). Requirements: PLT-07, PLT-09 (R2).
+
+### Context and boundaries audit
+
+| Need | Today | Evidence |
+|---|---|---|
+| Add, list, rotate, test, delete a webhook | API only, scope `webhooks:manage` | `backend/typescript/src/routes/webhooks.ts:135`, `:163`, `:280`, `:343`, `:373` |
+| Delivery health | a page with no "add" | `frontend/react/src/features/operations/OperationsWebhooksPage.tsx` |
+| API keys | page and routes | `/access/api-keys`, `features/developer-keys/keyPolicy.ts` `mintableKeyScopes` |
+| Event list | one typed list | `host/hostEventTypes.ts` `advertisedHostEventTypes` |
+| Business events on v2 | behind `OPENWOP_HOST_EVENTS_V2`, default off | `host/hostEventTypes.ts:65` |
+| Reference for the campaign API | none (`docs/api` and `docs/reference` do not exist) | `ls` |
+| Zapier or Make | none | no match for `zapier` as an app in the repo |
+
+### Decision
+
+**W1 — One screen.** `/access/webhooks`, a tab in the existing credentials hub beside API keys, in
+`frontend/react/src/features/developer-keys/`. It calls the protocol routes above; there is no new backend route.
+
+- Add: address, events chosen from the host's own advertised list, then the secret shown once.
+- Each row: events, last delivery (from the operations summary), Send test, Rotate secret, Delete.
+- With business events off on this host, the list shows run events only and says why. It never offers an event the host will not send.
+- Only a person who holds `webhooks:manage` sees the tab. The server still decides.
+
+**W2 — A reference built from the code.** `scripts/generate-integrator-reference.mjs` writes `docs/api/integrator-reference.md`:
+
+- every event name and its delivery class from `hostEventTypes.ts`;
+- how to check a signature, retries and rotation;
+- the supported routes for briefs, campaigns, contacts and forms: method, path, scope, body, and answer.
+
+The supported list is a small typed table, `host/integratorRoutes.ts`. A test fails when a listed route is not mounted, its scope
+differs from the one the route checks, or the committed file is stale. Unlisted host routes stay internal and can change.
+Listed routes only change by addition; a removal needs a release note. The page is linked from the webhooks tab.
+
+**W3 — What Zapier and Make need from us (PLT-09).** Their "instant triggers" are a subscribe call and an unsubscribe call. `POST`
+and `DELETE /webhooks` already are those. Missing pieces, all additive:
+
+- `GET /host/openwop-app/api-keys/self` returns the key's workspace name and scopes, so a connection can be tested. It never returns
+  the key or its owner's address.
+- `GET /host/openwop-app/api-keys/samples/:eventType` returns a fixed example body from the test fixtures, never real data. Zapier
+  needs a sample to map fields.
+- The first triggers: new form answer (`forms.submission.created`), new contact, campaign status changed, campaign brief confirmed.
+- The first actions: add contact and create campaign brief, through their existing routes with a scoped key. A repeat with the
+  same `Idempotency-Key` returns the first answer. **No action launches, sends, approves or spends.**
+- `integrations/zapier/` holds the app definition and `integrations/make/` the equivalent. Both read the W2 table; a test fails
+  when they name an event or route that is not in it.
+
+Publishing either app needs the vendor's account, review and terms. That part is outside the repo.
+
+### Matrix
+
+| # | Item | Answer |
+|---|---|---|
+| 1, 2 | Package, toggle | developer-keys (always on), protocol webhooks; no new toggle |
+| 3–6 | Surface, packs, chat, agents | none |
+| 7 | Public surface | the reference page only |
+| 8 | Access | `webhooks:manage` for hooks; the key's own scopes for actions; `anon:` workspaces refused as today |
+| 9 | Replay | a fork emits no business events (ADR 0973 is unchanged) |
+| 10 | Frontend | one page, 4 locales; the reference is English |
+
+**RFC verdict:** none new. Delivery rides RFC 0236 (Accepted) and the test event RFC 0241 (Accepted). The two key helper routes are
+host extensions.
+
+**Erasure.** Samples are fixtures. Event bodies keep today's personal-data stripping (`host-event-pii-strip.test.ts`): a contact
+event carries an id, and an action or lookup with a scoped key reads the rest.
+
+### Alternatives
+
+- *An OpenAPI file for every host route.* Rejected: it would promise hundreds of internal routes.
+- *A second webhook system for Zapier.* Rejected: two secrets and two retry rules.
+
+### Phases (each one PR)
+
+| Phase | Accept when | Tests and sabotage |
+|---|---|---|
+| P4a screen | a person adds, tests, rotates and deletes a hook; the secret shows once; events off is explained | `ApiKeysPage.test.tsx`, `operations-webhooks.test.ts`. Sabotage: offer events while the flag is off |
+| P4b reference | the file is generated and pinned; a wrong scope fails the test | `adr0825-host-event-catalog-route.test.ts`. Sabotage: change one route's scope |
+| P4c integrator contract | test and sample routes answer; both definitions match the table; a repeated action creates one contact | `adr0825-host-event-catalog-route.test.ts`, the API key route tests. Sabotage: return a real row as a sample |
+
+P4b before P4c. **Overlap:** the CRM area owns `crm/routes.ts`, where the contact action's repeat rule lives.
+
+### Open questions, with the default taken
+
+- Turn `OPENWOP_HOST_EVENTS_V2` on in production? It is an operator setting. **Default: stays off until the user turns it on**, after P4a.
+- Which first, Zapier or Make? **Zapier.**

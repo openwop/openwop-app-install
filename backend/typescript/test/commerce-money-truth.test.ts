@@ -375,7 +375,7 @@ describe('CM-P2-B2 — a failed live subscribe must not mark the first order PAI
 describe('CM-P2-M8 — cancelling a subscription cancels it at the provider', () => {
   it('calls Stripe for a Stripe-linked subscription', async () => {
     const productId = await subscribableProduct();
-    vi.spyOn(stripeApi, 'createStripeSubscription').mockResolvedValue({ subscriptionId: 'sub_live_1', customerId: 'cus_1' });
+    vi.spyOn(stripeApi, 'createStripeSubscription').mockResolvedValue({ subscriptionId: 'sub_live_1', customerId: 'cus_1', status: 'active' });
     const cancelSpy = vi.spyOn(stripeApi, 'cancelStripeSubscription').mockResolvedValue({ id: 'sub_live_1', status: 'canceled' });
     const { subscription } = await subscribeToProduct({ tenantId: T, orgId: ORG, createdBy: BY, productId, interval: 'monthly', charge: __platformChargeForTest('sk_x') });
 
@@ -387,7 +387,7 @@ describe('CM-P2-M8 — cancelling a subscription cancels it at the provider', ()
 
   it('REFUSES a local-only cancel of a Stripe-linked subscription (charges would continue)', async () => {
     const productId = await subscribableProduct();
-    vi.spyOn(stripeApi, 'createStripeSubscription').mockResolvedValue({ subscriptionId: 'sub_live_2', customerId: 'cus_2' });
+    vi.spyOn(stripeApi, 'createStripeSubscription').mockResolvedValue({ subscriptionId: 'sub_live_2', customerId: 'cus_2', status: 'active' });
     const { subscription } = await subscribeToProduct({ tenantId: T, orgId: ORG, createdBy: BY, productId, interval: 'monthly', charge: __platformChargeForTest('sk_x') });
 
     await expect(cancelSubscription(T, ORG, subscription.subscriptionId, { stripeKey: null }))
@@ -409,18 +409,20 @@ describe('CM-P2-M8 — cancelling a subscription cancels it at the provider', ()
 describe('review fold-ins (provider lanes)', () => {
   it('M-5: a subscription already cancelled at Stripe still completes locally', async () => {
     const productId = await subscribableProduct();
-    vi.spyOn(stripeApi, 'createStripeSubscription').mockResolvedValue({ subscriptionId: 'sub_live_3', customerId: 'cus_3' });
+    vi.spyOn(stripeApi, 'createStripeSubscription').mockResolvedValue({ subscriptionId: 'sub_live_3', customerId: 'cus_3', status: 'active' });
     const { subscription } = await subscribeToProduct({ tenantId: T, orgId: ORG, createdBy: BY, productId, interval: 'monthly', charge: __platformChargeForTest('sk_x') });
     // The response to the first cancel was lost; the retry finds it already gone.
-    vi.spyOn(stripeApi, 'cancelStripeSubscription').mockRejectedValue(new Error('No such subscription: sub_live_3'));
+    vi.spyOn(stripeApi, 'cancelStripeSubscription').mockRejectedValue(new OpenwopError('internal_error', 'Stripe error: No such subscription: sub_live_3', 502, { stripeStatus: 404 }));
+    vi.spyOn(stripeApi, 'getStripeSubscription').mockResolvedValue({ id: 'sub_live_3', status: 'canceled', ended_at: 1_790_000_000 });
 
     const out = await cancelSubscription(T, ORG, subscription.subscriptionId, { stripeKey: 'sk_x' });
     expect(out?.status).toBe('canceled'); // …instead of wedging active-and-uncancellable
+    expect(out?.canceledAt).toBe(new Date(1_790_000_000_000).toISOString()); // Stripe's time, not ours
   });
 
   it('M-5: a genuine provider failure still refuses (no silent local-only cancel)', async () => {
     const productId = await subscribableProduct();
-    vi.spyOn(stripeApi, 'createStripeSubscription').mockResolvedValue({ subscriptionId: 'sub_live_4', customerId: 'cus_4' });
+    vi.spyOn(stripeApi, 'createStripeSubscription').mockResolvedValue({ subscriptionId: 'sub_live_4', customerId: 'cus_4', status: 'active' });
     const { subscription } = await subscribeToProduct({ tenantId: T, orgId: ORG, createdBy: BY, productId, interval: 'monthly', charge: __platformChargeForTest('sk_x') });
     vi.spyOn(stripeApi, 'cancelStripeSubscription').mockRejectedValue(new Error('Stripe request failed: timed out.'));
 

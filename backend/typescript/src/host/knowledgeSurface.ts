@@ -70,6 +70,9 @@ export interface KnowledgeResultChunk {
   nativeScore?: number;
   /** ADR 0904 D4 — 1-based position in the fair cross-collection (RRF) ordering. */
   fusedRank?: number;
+  /** ADR 1309 D2 — the passage's index in its document, so a hit opens at its passage
+   *  (`?passage=`). Set by the KB store; absent from the demo corpus. */
+  chunkIndex?: number;
   /** Content-trust provenance (RFC 0021 / ADR 0038 §C). `'untrusted'` ⇒ the
    *  consumer MUST fence it (never inject as agent-trusted). Absent ⇒ trusted. */
   contentTrust?: 'trusted' | 'untrusted';

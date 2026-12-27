@@ -30,8 +30,9 @@ import {
   registerCommissionStatementApprovalHandler,
   type PendingApproval,
 } from '../../host/approvalService.js';
+import type { DeciderIdentity } from '../../host/approvalIdentity.js';
 import { resolveEffectiveAccess } from '../../host/accessControlService.js';
-import { approveStatement, getStatementRaw, sameSubject, findDealConflicts, releaseStatementClaims } from './entities/statement.js';
+import { approveStatement, getStatementRaw, isPayee, findDealConflicts, releaseStatementClaims } from './entities/statement.js';
 import { pinMatches } from './pin.js';
 import { formatStatementTotal } from './proposalText.js';
 import { commissionMutated } from './emit.js';
@@ -45,14 +46,14 @@ async function decideCommissionStatement(
   tenantId: string,
   approvalId: string,
   outcome: 'approved' | 'rejected',
-  opts: { decidedByUserId?: string; note?: string },
+  opts: { decider: DeciderIdentity | undefined; decidedByUserId?: string; note?: string },
 ): Promise<{ approval: PendingApproval; changed: boolean } | null> {
   const approval = await getApproval(approvalId);
   if (!approval || approval.tenantId !== tenantId || approval.kind !== 'commission-statement' || !approval.commissionStatement || !approval.orgId) {
     return null;
   }
-  const decidedBy = opts.decidedByUserId;
-  if (!decidedBy) {
+  const { decider, decidedByUserId: decidedBy } = opts;
+  if (!decider || !decidedBy) {
     throw new OpenwopError('forbidden_scope', 'A signed-in member is required to decide a statement.', 403, {});
   }
   const access = await resolveEffectiveAccess(tenantId, { subject: decidedBy, orgId: approval.orgId });
@@ -105,8 +106,9 @@ async function decideCommissionStatement(
   // does is make the fact RECORDABLE: `submittedBy` is now on the row, so an operator
   // who wants the rule can enforce it, and an auditor can see when one person did both.
   // ADR 1034 D8 — matched across subject spellings (a raw `===` let a deal `owner` stored
-  // as `user:<id>` approve its own payout as `<id>`).
-  if (outcome === 'approved' && sameSubject(live.subjectId, decidedBy)) {
+  // as `user:<id>` approve its own payout as `<id>`). ADR 1355 — and across every id the
+  // decider is known by, so the payee's own key is the payee.
+  if (outcome === 'approved' && (await isPayee(tenantId, decider, live.subjectId))) {
     throw new OpenwopError('forbidden_scope', 'You cannot approve your own commission statement.', 403, { statementId });
   }
 

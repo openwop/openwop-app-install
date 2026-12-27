@@ -153,7 +153,7 @@ describe('Google Ads dispatch adapter (ADR 0167 Phase 2)', () => {
     const node = channelNodes['feature.campaign-channels.nodes.publish-ad-variants'];
     const draft = { channel: 'ad_variants', briefId: 'gbrief-NODE', platformSets: [{ platform: 'Google', variants: [{ headline: 'Pick faster', description: '40% faster checkout' }] }] };
     const features = { documents: { createDraftDocument: async () => ({}) },
-      'campaign-brief': { trackedUrl: async (input: { url: string; briefId: string }) => ({ url: buildTrackedUrl(input.url, undefined, { fallbackCampaign: input.briefId }), linted: false, violations: [] }) } };
+      'campaign-brief': { trackedUrl: async (input: { url: string; briefId: string }) => ({ url: buildTrackedUrl(input.url, undefined, { fallbackCampaign: input.briefId }), linted: false, violations: [] }), draftVerdicts: async (a: { draft: unknown }) => ({ draft: a.draft, leftOut: [], kept: 1 }) } };
     const ok = await node({ ads: adapter('gr-1'), features, inputs: { draft, adAccountId: '123-456-7890', platform: 'google', landingUrl: 'https://example.com/lp', euPoliticalAdvertising: 'does_not_contain' }, runId: 'gr-1', nodeId: 'n1' });
     expect(ok.status, JSON.stringify(ok)).toBe('success');
     const campaignCreate = hits.find((h) => /campaigns:mutate/.test(h.path))!;

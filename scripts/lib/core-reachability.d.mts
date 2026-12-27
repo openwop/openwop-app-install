@@ -43,6 +43,10 @@ export const LAYERS: ReachLayerSpec[];
 export function resolveSpecifier(fromFile: string, spec: string): string | null;
 export function moduleGraph(srcDir: string): Map<string, Set<string>>;
 export function reach(graph: Map<string, Set<string>>, entries: string[], stop?: (file: string) => boolean): { seen: Set<string>; parent: Map<string, string> };
+/** The files a walk from `entries` reaches, without building the graph. */
+export function reachedFiles(srcDir: string, entries: string[], stop?: (file: string) => boolean): Set<string>;
+/** `entryReachableIds(analyzeCoreReachability(…))` without the full analysis. */
+export function bootReachableIds(opts: { root: string; layers?: ReachLayerSpec[] }): Set<string>;
 export function featureOwner(featuresDir: string, dirToId: Map<string, string>): (abs: string) => string | null;
 export function registryEntryModules(registryFile: string): Array<{ id: string; file: string }>;
 export function analyzeCoreReachability(opts: { root: string; core: string[]; layers?: ReachLayerSpec[] }): CoreReachabilityAnalysis;

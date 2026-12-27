@@ -108,6 +108,7 @@ import { ACCESS_CONTROL_MEMBER_GUARDS, registerAccessControlRoutes } from './acc
 import { registerOrgAddExistingRoutes } from './orgAddExisting.js';
 import { registerWorkspaceTenancyRoutes } from './workspaces.js';
 import { registerOperatorAccessRoutes } from './operatorAccess.js';
+import { registerSsoTenantOwnerRoutes } from './ssoTenantOwners.js';
 import { registerKanbanRoutes } from './kanban.js';
 import { registerExternalCollaboratorRoutes } from './externalCollaborators.js';
 import { registerAgentOpsRoutes } from './agentOps.js';
@@ -436,6 +437,8 @@ const ROUTE_MODULES: RouteModule[] = [
   { name: 'workspaces', register: ({ app }) => registerWorkspaceTenancyRoutes(app) },
   // ADR 0910 D3 — just-in-time operator access on a system-owned default workspace.
   { name: 'operatorAccess', register: ({ app }) => registerOperatorAccessRoutes(app) },
+  // The operator seats, and reviews, the owners of the shared SAML tenant.
+  { name: 'ssoTenantOwners', register: ({ app }) => registerSsoTenantOwnerRoutes(app) },
   // Kanban boards — sample host-extension (non-normative). The card→run
   // trigger is the RFCS/0086 "named workflow agents" demo surface.
   { name: 'kanban', register: ({ app, storage, hostSuite }) => registerKanbanRoutes(app, { storage, hostSuite }) },

@@ -40,7 +40,7 @@ export interface CompanyMergeEvent {
 // `tenantOf` for the tenant-scoped list read (matches the contact sibling) + GEN-6 teardown reach.
 const store = new DurableCollection<CompanyMergeEvent>('crm:company-merge-event', (e) => e.mergeEventId, undefined, (e) => e.tenantId);
 declareCollection('crm:company-merge-event', { // ADR 1169 P2
-  owner: 'crm', description: 'An audit snapshot of one company merge: survivor, source, fields, tags and refs absorbed, and the acting user', tenantKey: 'indexed', pii: ['actor'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the substrate an unmerge replays; no code deletes it' },
+  owner: 'crm', description: 'An audit snapshot of one company merge: survivor, source, fields, tags and refs absorbed, and the acting user', tenantKey: 'indexed', pii: ['actor'], erasure: 'eraser', eraser: 'eraseCrmTaskAssignees', retention: { kind: 'permanent', reason: 'the substrate an unmerge replays; no code deletes it' },
 });
 
 /** Census wave E (ADR 0464 §9, user decision 2026-11-26) — the member who ran a merge is

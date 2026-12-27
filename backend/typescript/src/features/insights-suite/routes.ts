@@ -28,7 +28,7 @@ import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { resolveEffectiveAccess, type Scope } from '../../host/accessControlService.js';
 import { requireFeatureEnabled, callerOwnerSpellings, callerSubjectSpellings } from '../featureRoute.js';
 import { callerSubject, isAnonTenantId, personalTenantOf } from '../../host/requestSubject.js';
-import { getConfig, applyConfig, isWeeklyScheduleArmed, type InsightsSuiteConfig } from './insightsSuiteService.js';
+import { getConfig, applyConfig, isWeeklyScheduleArmed, resumeWeeklySchedule, type InsightsSuiteConfig } from './insightsSuiteService.js';
 import { parseCron } from '../../host/cronSchedule.js';
 
 const TOGGLE_ID = 'insights-suite';
@@ -262,6 +262,30 @@ export function registerInsightsSuiteRoutes(deps: RouteDeps): void {
         updatedAt: new Date().toISOString(),
       };
       res.json({ config: await applyConfig(config) });
+    } catch (err) { next(err); }
+  });
+
+  // Start a weekly run that was paused or deleted in Schedules. Saving settings does
+  // not, and the scheduler's own door refuses to enable a job this suite manages.
+  app.post(`${BASE}/schedule/resume`, async (req, res, next) => {
+    try {
+      const tenant = await requireWrite(req);
+      const config = await getConfig(tenant);
+      if (!config?.scheduleCron) {
+        throw new OpenwopError('conflict', 'There is no weekly schedule to resume.', 409, { reason: 'not_scheduled' });
+      }
+      // It runs AS its principal, so nobody else starts it for them: taking it over does.
+      if (!(await configPrincipalSpellings(req, tenant)).includes(config.principalUserId)) {
+        throw new OpenwopError('conflict', 'This suite runs as someone else. Take it over to start it.', 409, { reason: 'principal_conflict' });
+      }
+      if (!(await resumeWeeklySchedule(config))) {
+        throw new OpenwopError('conflict', 'The settings changed while the schedule was being started. Check them and try again.', 409, { reason: 'changed' });
+      }
+      // The scheduler keeps a job off when the person it runs as was removed from the workspace.
+      if (!(await isWeeklyScheduleArmed(config))) {
+        throw new OpenwopError('conflict', 'The weekly schedule could not be started. Turn it off and save, then turn it on again.', 409, { reason: 'not_resumed' });
+      }
+      res.json({ scheduleArmed: true });
     } catch (err) { next(err); }
   });
   // ADR 0082 — the result read routes (GET /variance, /variance/:id, /talent) were DELETED

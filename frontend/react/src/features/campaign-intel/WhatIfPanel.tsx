@@ -11,8 +11,9 @@
  * - A shift the server could not work out, or that was worked out against a
  *   different plan (the history changed since), is said so; it is never a row
  *   that reads as "no change".
- * - The model's limit is stated: each platform is assumed to keep its past cost
- *   per conversion however much is moved.
+ * - ADR 1305 P3: each shift is worked out on the plan's own model, so it shows the
+ *   same range the plan does, any platform limit it crosses (said, never clamped)
+ *   and the platforms it spends past their recorded history.
  */
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -21,11 +22,16 @@ import { Button } from '../../ui/Button.js';
 import { SelectField, TextField } from '../../ui/Field.js';
 import { Notice } from '../../ui/Notice.js';
 import { TableScroll } from '../../ui/DataTable.js';
-import { planBudgetScenario, type BudgetGoalInput, type BudgetPlanDto } from './campaignIntelClient.js';
+import { planBudgetScenario, type BudgetGoalInput, type BudgetPlanDto, type BudgetScenarioResult } from './campaignIntelClient.js';
 
 export const MAX_SCENARIOS = 4;
 
-export interface WhatIfRow { id: number; from: string; to: string; percent: number; movedMinor: number; expectedConversions: number; delta: number }
+export interface WhatIfRow {
+  id: number; from: string; to: string; percent: number; movedMinor: number; expectedConversions: number; delta: number;
+  range?: { low: number; high: number };
+  limits: NonNullable<BudgetScenarioResult['limits']>;
+  beyondHistory: string[];
+}
 
 /** The amount a shift moves, as the server computes it. */
 export function movedMinor(plan: BudgetPlanDto, from: string, percent: number): number {
@@ -68,7 +74,11 @@ export function WhatIfPanel({ orgId, plan, goal, money }: {
       // The shift is measured against the plan the SERVER just made. If that is
       // not the plan on screen, the comparison would mix two plans.
       if (r.plan.expectedConversions !== plan.expectedConversions) { setProblem(t('whatIfPlanChanged')); return; }
-      const row: WhatIfRow = { id: nextId.current++, from, to, percent: pct, movedMinor: movedMinor(plan, from, pct), expectedConversions: r.scenario.expectedConversions, delta: r.scenario.delta };
+      const sc = r.scenario;
+      const row: WhatIfRow = {
+        id: nextId.current++, from, to, percent: pct, movedMinor: movedMinor(plan, from, pct), expectedConversions: sc.expectedConversions, delta: sc.delta,
+        ...(sc.range ? { range: sc.range } : {}), limits: sc.limits ?? [], beyondHistory: sc.beyondHistory ?? [],
+      };
       setRows((prev) => [...prev, row]);
     } catch { if (alive.current) setProblem(t('whatIfFailed')); }
     finally { if (alive.current) setBusy(false); }
@@ -104,7 +114,10 @@ export function WhatIfPanel({ orgId, plan, goal, money }: {
             <tbody>
               <tr className="u-fs-13" data-testid="what-if-plan">
                 <th scope="row" className="u-text-left u-py-2 u-fw-600">{t('whatIfPlanRow')}</th>
-                <td className="u-text-right u-py-2">{t('whatIfAbout', { value: formatNumber(plan.expectedConversions) })}</td>
+                <td className="u-text-right u-py-2">
+                  {t('whatIfAbout', { value: formatNumber(plan.expectedConversions) })}
+                  {plan.expectedRange ? <div className="muted">{t('whatIfRange', { low: formatNumber(plan.expectedRange.low), high: formatNumber(plan.expectedRange.high) })}</div> : null}
+                </td>
                 <td className="u-text-right u-py-2">{t('whatIfNoChange')}</td>
                 <td />
               </tr>
@@ -113,8 +126,17 @@ export function WhatIfPanel({ orgId, plan, goal, money }: {
                   <th scope="row" className="u-text-left u-py-2 u-fw-400">
                     {t('whatIfShift', { percent: formatNumber(r.percent), from: r.from, to: r.to, amount: money(r.movedMinor) })}
                     {best && best.id === r.id ? <> <span className="chip chip--success">{t('whatIfBest')}</span></> : null}
+                    {r.limits.map((l) => (
+                      <div key={`${l.platform}:${l.bound}`} className="u-fs-13" data-testid="what-if-limit">
+                        <span className="chip chip--warning">{t(`whatIfLimit_${l.bound}`, { platform: l.platform, limit: money(l.limitMinor), amount: money(l.allocationMinor) })}</span>
+                      </div>
+                    ))}
+                    {r.beyondHistory.length > 0 ? <div className="muted u-fs-13" data-testid="what-if-beyond">{t('whatIfBeyond', { platforms: r.beyondHistory.join(', ') })}</div> : null}
                   </th>
-                  <td className="u-text-right u-py-2">{t('whatIfAbout', { value: formatNumber(r.expectedConversions) })}</td>
+                  <td className="u-text-right u-py-2">
+                    {t('whatIfAbout', { value: formatNumber(r.expectedConversions) })}
+                    {r.range ? <div className="muted" data-testid="what-if-range">{t('whatIfRange', { low: formatNumber(r.range.low), high: formatNumber(r.range.high) })}</div> : null}
+                  </td>
                   <td className="u-text-right u-py-2">{r.delta > 0 ? t('whatIfMore', { count: r.delta, value: formatNumber(r.delta) }) : r.delta < 0 ? t('whatIfFewer', { count: -r.delta, value: formatNumber(-r.delta) }) : t('whatIfNoChange')}</td>
                   <td className="u-text-right u-py-2"><Button variant="quiet" size="sm" onClick={() => setRows((prev) => prev.filter((x) => x.id !== r.id))} aria-label={t('whatIfRemoveLabel', { percent: formatNumber(r.percent), from: r.from, to: r.to })}>{t('whatIfRemove')}</Button></td>
                 </tr>

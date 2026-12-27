@@ -134,7 +134,7 @@ describe('ADR 0987 — the run-admission lane census (as of P2)', () => {
     ]);
   });
 
-  it('startWorkflowRun has 39 code call sites in 34 files (the monthly check, no per-day or concurrency check)', () => {
+  it('startWorkflowRun has 41 code call sites in 35 files (the monthly check, no per-day or concurrency check)', () => {
     const m = callSites(/startWorkflowRun\(/, /export async function startWorkflowRun/);
     // 39 / 32 until the KickTodo packages left (ADR 1031 P3). 37 → 34 when the four
     // notebooks route starts folded into one `startAsCaller` (ADR 1103 D3); same file.
@@ -147,6 +147,8 @@ describe('ADR 0987 — the run-admission lane census (as of P2)', () => {
     // campaign-brief/copyBankStart.ts). Same `startWorkflowRun`, so the same monthly check.
     // 38 / 33 → 39 / 34: a brief started from chat, a web page or a document runs the seeds
     // workflow (ADR 1272, campaign-brief/briefSeeds.ts). Same `startWorkflowRun`, same monthly check.
-    expect({ sites: total(m), files: m.size }).toEqual({ sites: 39, files: 34 });
+    // 39 / 34 → 41 / 35: the search-article start and its draft (GEN-02, ADR 1347 P6,
+    // campaign-orchestration/searchArticle.ts). Same `startWorkflowRun`, same monthly check.
+    expect({ sites: total(m), files: m.size }).toEqual({ sites: 41, files: 35 });
   });
 });

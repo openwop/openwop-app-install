@@ -1,0 +1,20 @@
+/* Brand summary (ADR 1267 look; the Campaign Studio "Brand" board). Tokens only. */
+.brand-summary { display: flex; flex-direction: column; gap: var(--space-4); margin-block-end: var(--space-5); }
+.brand-summary__head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: var(--space-3); }
+.brand-summary__title { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
+.brand-summary__title h2 { font-size: var(--text-title); font-weight: var(--weight-head); }
+.brand-summary__actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.brand-summary__grid { display: grid; grid-template-columns: minmax(0, 3fr) minmax(16rem, 2fr); gap: var(--space-4); align-items: start; }
+.brand-summary__col { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
+.brand-summary__card { display: flex; flex-direction: column; gap: var(--space-3); padding: var(--space-5); border-radius: var(--app-card-radius); }
+.brand-summary__card-title { margin: 0; font-size: var(--text-lg); font-weight: var(--weight-head); }
+.brand-summary__voice { margin: 0; font-size: var(--text-title); font-weight: var(--weight-head); line-height: 1.3; }
+.brand-summary__chips { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.brand-summary__swatches { display: flex; gap: var(--space-2); }
+.brand-summary__swatch { flex: 1 1 0; min-width: var(--space-6); block-size: 72px; border-radius: var(--app-shape-sm); border: 1px solid var(--rule); background: var(--brand-swatch); }
+.brand-summary__checks { display: flex; flex-direction: column; gap: var(--space-3); }
+.brand-summary__checks dt { font-weight: var(--weight-head); }
+.brand-summary__checks dd { margin: 0; font-size: var(--text-sm); color: var(--ink-2); }
+@media (max-width: 840px) { .brand-summary__grid { grid-template-columns: minmax(0, 1fr); } }
+.brand-summary__picker { max-inline-size: 24rem; margin-block-end: var(--space-4); }
+.brand-summary__list-title { margin: var(--space-2) 0 var(--space-3); font-size: var(--text-lg); font-weight: var(--weight-head); }

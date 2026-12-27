@@ -41,7 +41,9 @@ import { erasePackRevocationSubject, listPackRevocationsForSubjectExport } from 
 import { erasePackTombstoneSubject, listPackTombstonesForSubjectExport } from './packTombstones.js';
 import { eraseSiteConfigSubject, siteConfigForSubjectExport } from './siteConfig/service.js';
 import { eraseActiveWorkspacePrefSubject, activeWorkspacePrefsForSubjectExport } from './activeWorkspacePref.js';
+import { eraseWorkspaceSsoSubject, listWorkspaceSsoForSubjectExport } from './auth/workspaceSso.js';
 import { eraseA2aTaskSubject, listA2aTasksForSubjectExport } from './a2aTaskStore.js';
+import { eraseWebhookRegistrantSubject, listWebhooksForSubjectExport } from './webhookRegistrants.js';
 import { isListedSuperadminTenant } from './superadmin.js';
 
 export async function eraseOperatorAttributionSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
@@ -52,9 +54,11 @@ export async function eraseOperatorAttributionSubject(tenantId: string, subjectK
     () => eraseAgentToolAllowlistSubject(tenantId, forms, mention),
     () => eraseGovernancePolicySubject(tenantId, forms),
     () => eraseCustomDomainSubject(tenantId, forms),
+    () => eraseWorkspaceSsoSubject(tenantId, forms), // ADR-1345
     () => eraseHostEventBindingSubject(tenantId, forms),
     () => eraseHeadlessAiDefaultSubject(tenantId, forms),
     () => eraseA2aTaskSubject(tenantId, forms),
+    () => eraseWebhookRegistrantSubject(tenantId, forms),
     () => eraseActiveWorkspacePrefSubject(tenantId, forms),
     // Host-global rows only from the host operator's own tenant (see the header).
     ...(isListedSuperadminTenant(tenantId) ? [
@@ -92,9 +96,11 @@ export async function exportOperatorAttributionSubject(tenantId: string, subject
     ['agentToolAllowlistOverrides', () => listAgentToolAllowlistForSubjectExport(tenantId, forms, mention)],
     ['governancePolicy', () => governancePolicyForSubjectExport(tenantId, forms)],
     ['customDomains', () => listCustomDomainsForSubjectExport(tenantId, forms)],
+    ['workspaceSso', () => listWorkspaceSsoForSubjectExport(tenantId, forms)],
     ['hostEventBindings', () => listHostEventBindingsForSubjectExport(tenantId, forms)],
     ['headlessAiDefault', () => headlessAiDefaultForSubjectExport(tenantId, forms)],
     ['a2aTasks', () => listA2aTasksForSubjectExport(tenantId, forms)],
+    ['webhooks', () => listWebhooksForSubjectExport(tenantId, forms)],
     ['activeWorkspacePrefs', () => activeWorkspacePrefsForSubjectExport(tenantId, forms)],
     ...hostGlobal,
   ];

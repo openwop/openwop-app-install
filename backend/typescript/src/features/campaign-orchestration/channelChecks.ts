@@ -18,28 +18,52 @@
  * error-level finding), `not-checked`, `not-applicable`, `info`.
  */
 import type { Storage } from '../../storage/storage.js';
+import { knowledgeRefKey, readableKnowledgeTitles } from '../../host/knowledgePassages.js';
+import type { SubjectCaller } from '../../host/subjectAccess.js';
 import { readCampaignRunTag } from './campaignRunTag.js';
 import type { CampaignChannel, MarketingCampaign } from './types.js';
+import { reviewDraftItems, type DraftItem } from '../campaign-brief/draftVerdicts.js';
+import { labelsShape, type ChannelLabels } from '../campaign-brief/channelLabels.js';
 
 export const CHANNEL_CHECK_NAMES = ['claims', 'duplicates', 'reading-level', 'length', 'brand'] as const;
 export type ChannelCheckName = (typeof CHANNEL_CHECK_NAMES)[number];
 export type ChannelCheckState = 'pass' | 'warn' | 'fail' | 'not-checked' | 'not-applicable' | 'info';
 
 export interface ChannelCheckFinding { severity: 'error' | 'warning' | 'info'; text: string; items?: string[]; suggestion?: string }
-export interface ChannelCheck { name: ChannelCheckName; state: ChannelCheckState; findings: ChannelCheckFinding[]; detail?: Record<string, string | number> }
+/** KNO-06 (ADR 1286) — one factual claim of the draft, by source number. `cited`: the
+ *  sources its markers name. `matched`: the sources whose text states it. */
+export interface ClaimEvidence { claim: string; verdict: 'supported' | 'miscited' | 'unsupported' | 'uncited'; cited: number[]; matched: number[] }
+/** A source a claim names. A source the viewer may not open, or that the run did not
+ *  identify, is `unavailable` and carries nothing but its number. */
+export type ClaimSource =
+  | { n: number; collectionId: string; documentId: string; chunkIndex: number; fingerprint: string; headingPath?: string[]; pageNumber?: number; title?: string }
+  | { n: number; unavailable: true };
+export interface ChannelCheck {
+  name: ChannelCheckName; state: ChannelCheckState; findings: ChannelCheckFinding[]; detail?: Record<string, string | number>;
+  /** KNO-06 — on the claims check only, when the run recorded them. */
+  evidence?: ClaimEvidence[]; sources?: ClaimSource[];
+}
 
 export type ChannelChecksRead =
-  | { status: 'ok'; channel: CampaignChannel; runId: string; checkedAt?: string; score?: number; passes?: boolean; contentMissing: boolean; checks: ChannelCheck[] }
+  | { status: 'ok'; channel: CampaignChannel; runId: string; checkedAt?: string; score?: number; passes?: boolean; contentMissing: boolean; checks: ChannelCheck[];
+    /** ADR-1347 D2 — the draft's items, each with the verdict it has now. */
+    items: DraftItem[];
+    /** ADR 1347 D4 — what the draft was written for (absent: no labels). */
+    labels?: ChannelLabels }
   /** `no-run`: no run recorded for the channel. `run-missing`: the recorded run is
    *  gone or is not this campaign's. `not-generated`: the run has no finished
    *  draft step yet (or it failed). `skipped`: the brief does not enable the channel. */
   | { status: 'none'; channel: CampaignChannel; reason: 'no-run' | 'run-missing' | 'not-generated' | 'skipped'; runId?: string };
 
 /** Channels whose drafts hold variants the duplicate check compares. */
-const VARIANT_CHANNELS: ReadonlySet<CampaignChannel> = new Set<CampaignChannel>(['ad_variants', 'social_posts', 'email_sequence']);
-/** Channels with per-field platform length limits on record. */
-const LIMIT_CHANNELS: ReadonlySet<CampaignChannel> = new Set<CampaignChannel>(['ad_variants', 'social_posts']);
+const VARIANT_CHANNELS: ReadonlySet<CampaignChannel> = new Set<CampaignChannel>(['ad_variants', 'social_posts', 'email_sequence', 'sms']);
+/** Channels with per-field platform length limits on record. `sms` (ADR 1347 D9):
+ *  every text passed the host's segment ceiling before it could reach review. */
+const LIMIT_CHANNELS: ReadonlySet<CampaignChannel> = new Set<CampaignChannel>(['ad_variants', 'social_posts', 'sms']);
 const FINDINGS_MAX = 20;
+const EVIDENCE_MAX = 60;
+const VERDICTS: ReadonlySet<string> = new Set(['supported', 'miscited', 'unsupported', 'uncited']);
+const ID = /^[\w.:-]{1,128}$/;
 const ITEMS_MAX = 5;
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -61,6 +85,35 @@ function issuesOf(report: unknown): Issue[] {
     });
   }
   return out;
+}
+
+const sourceNumbers = (v: unknown): number[] => (Array.isArray(v) ? [...new Set(v.filter((n): n is number => Number.isSafeInteger(n) && n >= 1 && n <= 100))].sort((a, b) => a - b) : []);
+
+/** KNO-06 — the claims the run recorded with their source numbers, and each source
+ *  they name, as recorded. A malformed entry is dropped, never guessed. */
+function claimEvidenceOf(quality: Record<string, unknown> | null, outputs: Record<string, unknown>): { evidence: ClaimEvidence[]; sources: ClaimSource[] } | null {
+  const raw = quality && Array.isArray(quality.claimEvidence) ? quality.claimEvidence : null;
+  if (!raw) return null;
+  const evidence: ClaimEvidence[] = [];
+  for (const e of raw) {
+    if (!isObj(e) || !str(e.claim) || !VERDICTS.has(str(e.verdict))) continue;
+    evidence.push({ claim: str(e.claim).slice(0, 200), verdict: str(e.verdict) as ClaimEvidence['verdict'], cited: sourceNumbers(e.cited), matched: sourceNumbers(e.matched) });
+    if (evidence.length >= EVIDENCE_MAX) break;
+  }
+  const named = new Set(evidence.flatMap((e) => [...e.cited, ...e.matched]));
+  const recorded = new Map<number, ClaimSource>();
+  for (const s of Array.isArray(outputs.sources) ? outputs.sources : []) {
+    if (!isObj(s) || !Number.isSafeInteger(s.n) || !named.has(s.n as number)) continue;
+    const ok = ID.test(str(s.collectionId)) && ID.test(str(s.documentId)) && Number.isSafeInteger(s.chunkIndex) && (s.chunkIndex as number) >= 0 && /^[0-9a-f]{8}$/.test(str(s.fingerprint));
+    if (!ok) continue;
+    const headingPath = Array.isArray(s.headingPath) ? s.headingPath.filter((h): h is string => typeof h === 'string').map((h) => h.slice(0, 120)).slice(0, 6) : [];
+    recorded.set(s.n as number, {
+      n: s.n as number, collectionId: str(s.collectionId), documentId: str(s.documentId), chunkIndex: s.chunkIndex as number, fingerprint: str(s.fingerprint),
+      ...(headingPath.length > 0 ? { headingPath } : {}), ...(Number.isSafeInteger(s.pageNumber) ? { pageNumber: s.pageNumber as number } : {}),
+    });
+  }
+  const sources = [...named].sort((a, b) => a - b).map((n): ClaimSource => recorded.get(n) ?? { n, unavailable: true });
+  return { evidence, sources };
 }
 
 /** The worst finding decides: an error fails, anything else warns, none passes. */
@@ -89,6 +142,7 @@ export function foldChannelChecks(channel: CampaignChannel, outputs: Record<stri
       detail: verdicts
         ? { basis: 'sources', supported: count('supported'), unsupported: count('unsupported'), uncited: count('uncited') }
         : { basis: 'citations-only' },
+      ...(claimEvidenceOf(quality, outputs) ?? {}),
     };
 
   // 2. Duplicates: only channels that hold variants are compared.
@@ -169,9 +223,32 @@ export async function readChannelOutputs(storage: Storage, campaign: MarketingCa
   return { status: 'ok', runId: run.runId, outputs };
 }
 
-/** The checks of the channel's newest recorded run. The caller has authorized the campaign. */
-export async function readChannelChecks(storage: Storage, campaign: MarketingCampaign, channel: CampaignChannel): Promise<ChannelChecksRead> {
+/**
+ * KNO-06 (ADR 1286) — a claim's sources as the VIEWER may see them: a document the
+ * knowledge base lets this caller read keeps its reference and gains its current title;
+ * any other becomes `unavailable`, with nothing but its number. A caller with no person
+ * sees every source as unavailable. Asked of the knowledge base through the host seam.
+ */
+export async function sourcesForViewer(tenantId: string, orgId: string, caller: SubjectCaller, sources: readonly ClaimSource[]): Promise<ClaimSource[]> {
+  const refs = sources.flatMap((s) => ('unavailable' in s ? [] : [{ collectionId: s.collectionId, documentId: s.documentId }]));
+  const titles = caller.subject ? await readableKnowledgeTitles(tenantId, orgId, caller, refs) : new Map<string, string>();
+  return sources.map((s) => {
+    if ('unavailable' in s) return s;
+    const title = titles.get(knowledgeRefKey(s));
+    return title === undefined ? { n: s.n, unavailable: true as const } : { ...s, title };
+  });
+}
+
+/** The checks of the channel's newest recorded run. The caller has authorized the
+ *  campaign; `caller` decides which cited sources are named (KNO-06). */
+export async function readChannelChecks(storage: Storage, campaign: MarketingCampaign, channel: CampaignChannel, caller: SubjectCaller = {}): Promise<ChannelChecksRead> {
   const read = await readChannelOutputs(storage, campaign, channel);
   if (read.status === 'none') return { status: 'none', channel, reason: read.reason, ...(read.runId ? { runId: read.runId } : {}) };
-  return { status: 'ok', channel, runId: read.runId, ...foldChannelChecks(channel, read.outputs) };
+  const folded = foldChannelChecks(channel, read.outputs);
+  const checks = await Promise.all(folded.checks.map(async (c) => (c.sources ? { ...c, sources: await sourcesForViewer(campaign.tenantId, campaign.orgId, caller, c.sources) } : c)));
+  const items = await reviewDraftItems(campaign.tenantId, campaign.orgId, channel, read.outputs.draft);
+  // ADR 1347 D4 — what the draft was written for, so a rejected item's bank line carries it.
+  const draft = read.outputs.draft;
+  const labels = labelsShape(isObj(draft) ? draft.labels : undefined);
+  return { status: 'ok', channel, runId: read.runId, ...folded, checks, items, ...(labels && Object.keys(labels).length > 0 ? { labels } : {}) };
 }

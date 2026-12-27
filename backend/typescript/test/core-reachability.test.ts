@@ -34,8 +34,11 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   analyzeCoreReachability,
+  bootReachableIds,
   checkCoreReachability,
+  entryReachableIds,
   loadCoreReachabilityLedger,
+  reachedFiles,
   resolveSpecifier,
   summarize,
   type CoreReachabilityAnalysis,
@@ -137,6 +140,26 @@ describe('the walk (fixture)', () => {
     // alpha is boot-reachable (index.ts imports its service); zeta only through the registry.
     expect([...L.entryFeatures].sort()).toEqual(['alpha', 'beta']);
     expect(summarize(analysis)).toMatchObject({ total: 3, host: 1, coreFeature: 1, transitive: 1, hostSites: 1 });
+  });
+});
+
+describe('the boot walk the catalog check uses (it parses only what it needs)', () => {
+  it('answers what the full analysis answers, on the fixture and on the real tree', () => {
+    expect([...bootReachableIds({ root: tmp, layers: LAYERS })].sort()).toEqual(['alpha', 'beta']);
+    const full = [...entryReachableIds(analyzeCoreReachability({ root: ROOT, core: [] }))].sort();
+    expect(full.length).toBeGreaterThan(10); // not vacuous
+    expect([...bootReachableIds({ root: ROOT })].sort()).toEqual(full);
+  });
+
+  it('parses a file whose specifier is escaped, follows a cycle, and skips a type-only import', () => {
+    const src = join(tmp, 'walk/src');
+    write('walk/src/index.ts', "import './a.js';\nimport type { T } from './erased.js';\nexport type X = T;\n");
+    write('walk/src/a.ts', "import './index.js';\nimport '.\\x2fb.js'; // ./b.js, spelled with an escape\n");
+    write('walk/src/b.ts', "export const later = () => import('./c.js');\n");
+    write('walk/src/c.ts', "export * from './stopped.js';\n");
+    for (const f of ['erased', 'stopped']) write(`walk/src/${f}.ts`, 'export type T = 1;\n');
+    const seen = reachedFiles(src, [join(src, 'index.ts')], (f) => f.endsWith('stopped.ts'));
+    expect([...seen].map((f) => f.slice(src.length + 1)).sort()).toEqual(['a.ts', 'b.ts', 'c.ts', 'index.ts']);
   });
 });
 

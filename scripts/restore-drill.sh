@@ -89,21 +89,24 @@ SOURCE=""; SCRATCH=""; DUMP=""; STRICT=0; KEEP=0; REPORT=""; RECORD_DIR=""; REPO
 TIER="${OPENWOP_RECOVERY_TIER:-}"; PITR="${OPENWOP_RECOVERY_PITR:-}"; NEWEST=0; BACKUP_TZ="UTC"
 TIERS_FILE="$(cd "$(dirname "$0")/.." && pwd)/deploy/recovery-tiers.json"
 HELPER="$(cd "$(dirname "$0")" && pwd)/lib/recovery-report.mjs"
+# Grade fix (data RT-7) — a value flag given last had no value; `shift 2` then
+# failed under `set -e` and exited 1, which reads as a failed drill, not a usage error.
+need_value() { [ $# -ge 2 ] || { echo "restore-drill: $1 needs a value" >&2; exit 2; }; }
 while [ $# -gt 0 ]; do
   case "$1" in
-    --source)  SOURCE="${2:-}"; shift 2 ;;
-    --scratch) SCRATCH="${2:-}"; shift 2 ;;
-    --dump)    DUMP="${2:-}"; shift 2 ;;
-    --report)  REPORT="${2:-}"; shift 2 ;;
-    --record)  RECORD_DIR="${2:-}"; shift 2 ;;
-    --report-to) REPORT_TO="${2:-}"; shift 2 ;;
+    --source)  need_value "$@"; SOURCE="$2"; shift 2 ;;
+    --scratch) need_value "$@"; SCRATCH="$2"; shift 2 ;;
+    --dump)    need_value "$@"; DUMP="$2"; shift 2 ;;
+    --report)  need_value "$@"; REPORT="$2"; shift 2 ;;
+    --record)  need_value "$@"; RECORD_DIR="$2"; shift 2 ;;
+    --report-to) need_value "$@"; REPORT_TO="$2"; shift 2 ;;
     --strict)  STRICT=1; shift ;;
     --keep)    KEEP=1; shift ;;
-    --tier)    TIER="${2:-}"; shift 2 ;;
-    --pitr)    PITR="${2:-}"; shift 2 ;;
+    --tier)    need_value "$@"; TIER="$2"; shift 2 ;;
+    --pitr)    need_value "$@"; PITR="$2"; shift 2 ;;
     --newest-backup) NEWEST=1; shift ;;
-    --backup-tz) BACKUP_TZ="${2:-}"; shift 2 ;;
-    --targets) TIERS_FILE="${2:-}"; shift 2 ;;
+    --backup-tz) need_value "$@"; BACKUP_TZ="$2"; shift 2 ;;
+    --targets) need_value "$@"; TIERS_FILE="$2"; shift 2 ;;
     -h|--help) sed -n '2,78p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "restore-drill: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -125,13 +128,20 @@ export PGOPTIONS="${PGOPTIONS:-} -c app.tenant_bypass=on"
 
 # ── the tier's targets (ADR 1201). A typo fails closed, as it does in the app. ──
 TIER="$(printf '%s' "$TIER" | tr -d '[:space:]')"
+PITR_RAW="$PITR"
 case "$PITR" in on|true) PITR=true ;; off|false|"") PITR=false ;; *) die "--pitr must be on or off (got '$PITR')" ;; esac
+PITR_GIVEN="$PITR"; [ -n "$PITR_RAW" ] || PITR_GIVEN=""
 case "$TIER" in
   ""|evaluation|small-team|production) ;;
   *) die "--tier must be evaluation, small-team or production (got '$TIER')" ;;
 esac
-# Production always has point-in-time recovery (the app refuses PITR=false on it).
-[ "$TIER" != "production" ] || PITR=true
+# Production always has point-in-time recovery. Grade fix (data RT-9): an explicit
+# `--pitr off` (or OPENWOP_RECOVERY_PITR=false) with it was silently turned on; the
+# app refuses that pair at boot and deploy/gcp/up.sh refuses it too, so do the same.
+if [ "$TIER" = "production" ]; then
+  [ "$PITR_GIVEN" != "false" ] || die "the production tier requires point-in-time recovery; drop --pitr off (or OPENWOP_RECOVERY_PITR=false), or drill --tier small-team"
+  PITR=true
+fi
 [ "$NEWEST" -eq 0 ] || [ -n "$DUMP" ] || die "--newest-backup needs --dump <file>: a fresh dump of the source has no backup age to check"
 TARGET_KEY=""
 case "$TIER" in
@@ -335,6 +345,11 @@ if [ -n "$TARGET_KEY" ]; then
     if [ -z "$AGE_S" ]; then
       add_target newest-backup-age fail "archive creation time unreadable"
       bad "could not read when the dump was created (archive header: '${CREATED:-missing}')"
+    elif [ "$AGE_S" -lt -300 ]; then
+      # Grade fix (data RT-8) — a negative age passed as "fresh". More than five
+      # minutes ahead means a wrong --backup-tz or a wrong clock, not a new backup.
+      add_target newest-backup-age fail "created $(( -AGE_S / 60 )) min in the future"
+      bad "the dump says it was created $CREATED, $(( -AGE_S / 60 )) min in the future: check --backup-tz and the clocks"
     elif [ "$AGE_S" -le "$MAX_AGE_S" ]; then
       add_target newest-backup-age pass "$(( AGE_S / 3600 ))h old, within ${MAX_AGE_H}h"
       note "newest backup: created $CREATED, $(( AGE_S / 3600 ))h ago, within ${MAX_AGE_H}h"

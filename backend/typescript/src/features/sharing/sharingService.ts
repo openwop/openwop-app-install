@@ -147,7 +147,7 @@ const links = new DurableCollection<ShareLink>(
   async (tokenHash) => { await purgeFrameViewsForToken(tokenHash); await clearVerification(tokenHash); },
 );
 declareCollection('sharing:link', { // ADR 1169 P2
-  owner: 'sharing', description: 'A public share link of one resource, keyed by the sha256 of its token (the raw token is never stored): resource type and id, label, the publishing user, expiry, view cap and count, revoke and death instants, an optional bound recipient with its address hash, and verification counters', tenantKey: 'indexed', pii: ['createdBy', 'recipient', 'recipientEmailHash'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept while the link is live; aged out 30 days after it is revoked or expires' }, references: [{ field: 'resourceId', target: 'canvas', onDelete: 'cascade' }],
+  owner: 'sharing', description: 'A public share link of one resource, keyed by the sha256 of its token (the raw token is never stored): resource type and id, label, the publishing user, expiry, view cap and count, revoke and death instants, an optional bound recipient with its address hash, and verification counters', tenantKey: 'indexed', pii: ['createdBy', 'recipient', 'recipientEmailHash'], erasure: 'eraser', eraser: 'eraseSharingSubject', retention: { kind: 'permanent', reason: 'kept while the link is live; aged out 30 days after it is revoked or expires' }, references: [{ field: 'resourceId', target: 'canvas', onDelete: 'cascade' }],
 });
 /** ADR 0328 P7 — per-FRAME view analytics for shared decks (and any framed
  *  canvas type later): one row per (link token, frame index), CAS-incremented
@@ -725,6 +725,16 @@ export async function purgeLinksForResource(tenantId: string, resourceType: Reso
     }
   }
   return purged;
+}
+
+/** The links on one type of resource in a deleted organisation, read as completely as above. */
+export async function purgeLinksForOrg(tenantId: string, orgId: string, resourceType: ResourceType): Promise<number> {
+  const own = (await links.listForOrg(orgId)).filter((l) => l.tenantId === tenantId && l.resourceType === resourceType);
+  for (const l of own) {
+    await links.delete(l.tokenHash);
+    schedulePublicAssetResync('share-link', l.tenantId, l.tokenHash);
+  }
+  return own.length;
 }
 
 /** ADR 1170 P2 — for a subject export: the links on these resources of one

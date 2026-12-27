@@ -7,6 +7,10 @@
  * API directly and never matched for a visitor); they are lost once the address changes
  * or on the return from the payment page; they are kept on the device without consent;
  * the checkout goes out on another identity than the steps.
+ *
+ * ADR 1326 D2 (FUN-03): the place the server kept is offered on the entry and wins over
+ * the device's own; one outside the funnel is ignored; "Start again" asks the server to
+ * forget it. Red when the viewer ignores `resume` or does not send the delete.
  */
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
@@ -14,6 +18,9 @@ import { Suspense } from 'react';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { __resetVisitorConsentForTests, loadPosture } from '../../../site/visitorConsent.js';
 import { __resetVisitorSignalForTests } from '../../../site/visitorSignal.js';
+// BEH-01 (ADR 1288): heat capture is not under test here (its own cases are in
+// heatCapture.test.ts), and it would read the consent posture over the network.
+vi.mock('../../../site/usePublicHeat.js', async (importOriginal) => ({ ...(await importOriginal<Record<string, unknown>>()), usePublicHeat: () => undefined }));
 import { FunnelViewerPage } from '../FunnelViewerPage.js';
 import { PLACE_MAX_AGE_MS, clearPlace, readPlace, resumeLinkUrl, savePlace } from '../funnelResume.js';
 
@@ -132,15 +139,19 @@ describe('FUN-03 — a returning funnel visitor is offered the step they left', 
   const KINDS = ['landing', 'landing', 'landing', 'upsell'];
   let stepCount = 4;
   const requested: string[] = [];
+  /** ADR 1326 D2 — the place the server kept, returned on the entry. */
+  let SERVER_RESUME: { stepIx: number; stepId: string } | undefined;
+  const forgot: string[] = [];
 
   function stub(regime: 'opt-in' | 'opt-out' | 'unreadable'): void {
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), 'http://host.test');
       const json = (b: unknown, status = 200): Response => new Response(JSON.stringify(b), { status, headers: { 'content-type': 'application/json' } });
       const at = (ix: number): Response => ix >= stepCount
         ? json({ funnel: FUNNEL, stepCount, complete: true })
         : json({ funnel: FUNNEL, stepCount, step: { ix, stepId: `s${ix}`, kind: KINDS[ix], pageSlug: `p${ix}` } });
       const p = url.pathname;
+      if (p.endsWith('/funnels/launch/visit') && init?.method === 'DELETE') { forgot.push(url.searchParams.get('vk') ?? ''); return new Response(null, { status: 204 }); }
       if (p.endsWith('/posture')) return regime === 'unreadable' ? json({}, 500) : json({ regime });
       if (p.endsWith(`/public-consent/${ORG}`)) return json({ subjectToken: 'tok-1' });
       const pageIx = /\/pages\/p(\d)$/.exec(p)?.[1];
@@ -148,7 +159,10 @@ describe('FUN-03 — a returning funnel visitor is offered the step they left', 
       if (p.endsWith('/funnels/launch/next')) { requested.push('next'); return at(Number((url.searchParams.get('from') ?? 's0').slice(1)) + 1); }
       const stepIx = /\/funnels\/launch\/steps\/(\d)$/.exec(p)?.[1];
       if (stepIx) { requested.push(`step:${stepIx}`); return at(Number(stepIx)); }
-      if (p.endsWith('/funnels/launch')) { requested.push('entry'); return at(0); }
+      if (p.endsWith('/funnels/launch')) {
+        requested.push('entry');
+        return SERVER_RESUME ? json({ funnel: FUNNEL, stepCount, step: { ix: 0, stepId: 's0', kind: KINDS[0], pageSlug: 'p0' }, resume: SERVER_RESUME }) : at(0);
+      }
       return json({}, 404);
     }));
   }
@@ -165,6 +179,7 @@ describe('FUN-03 — a returning funnel visitor is offered the step they left', 
 
   beforeEach(() => {
     localStorage.clear(); sessionStorage.clear(); requested.length = 0; stepCount = 4; FUNNEL = { slug: 'launch', name: 'Launch' };
+    SERVER_RESUME = undefined; forgot.length = 0;
     __resetVisitorConsentForTests(); __resetVisitorSignalForTests();
   });
   afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
@@ -331,7 +346,7 @@ describe('FUN-03 — a returning funnel visitor is offered the step they left', 
       comeBack(2);
       await open();
       await screen.findByText('Page 0');
-      const box = within(screen.getByTestId('funnel-resume'));
+      const box = within(await screen.findByTestId('funnel-resume'));
       expect(box.getByText('You were on step 3 of 4 last time.')).toBeTruthy();
       // Nothing but the entry was requested: an offer, not a redirect.
       expect(requested).toEqual(['entry']);
@@ -347,10 +362,47 @@ describe('FUN-03 — a returning funnel visitor is offered the step they left', 
       comeBack(2);
       await open();
       await screen.findByText('Page 0');
-      fireEvent.click(within(screen.getByTestId('funnel-resume')).getByRole('button', { name: 'Start again' }));
+      fireEvent.click(within(await screen.findByTestId('funnel-resume')).getByRole('button', { name: 'Start again' }));
       expect(offer()).toBeNull();
       expect(localStorage.getItem(KEY)).toBeNull();
       expect(screen.getByText('Page 0')).toBeTruthy();
+      expect(requested).toEqual(['entry']);
+    });
+
+    it('ADR 1326 D2: the place the server kept is offered, and wins over the device\'s own', async () => {
+      stub('opt-out');
+      SERVER_RESUME = { stepIx: 1, stepId: 's1' };
+      await open();
+      await screen.findByText('Page 0');
+      expect(within(await screen.findByTestId('funnel-resume')).getByText('You were on step 2 of 4 last time.')).toBeTruthy();
+      fireEvent.click(within(await screen.findByTestId('funnel-resume')).getByRole('button', { name: 'Continue from step 2' }));
+      await screen.findByText('Page 1');
+      expect(requested).toEqual(['entry', 'step:1']);
+      cleanup(); requested.length = 0;
+
+      comeBack(2);
+      await open();
+      await screen.findByText('Page 0');
+      expect(within(await screen.findByTestId('funnel-resume')).getByText('You were on step 2 of 4 last time.')).toBeTruthy();
+      cleanup();
+
+      // A kept place outside the funnel is ignored; the device's place is offered.
+      SERVER_RESUME = { stepIx: 9, stepId: 's9' };
+      comeBack(2);
+      await open();
+      await screen.findByText('Page 0');
+      expect(within(await screen.findByTestId('funnel-resume')).getByText('You were on step 3 of 4 last time.')).toBeTruthy();
+    });
+
+    it('ADR 1326 D2: "Start again" also asks the server to forget the kept place, for this visitor key', async () => {
+      stub('opt-out');
+      SERVER_RESUME = { stepIx: 2, stepId: 's2' };
+      await open();
+      await screen.findByText('Page 0');
+      fireEvent.click(within(await screen.findByTestId('funnel-resume')).getByRole('button', { name: 'Start again' }));
+      expect(offer()).toBeNull();
+      await waitFor(() => expect(forgot).toHaveLength(1));
+      expect(forgot[0]).not.toBe('');
       expect(requested).toEqual(['entry']);
     });
 
@@ -359,7 +411,7 @@ describe('FUN-03 — a returning funnel visitor is offered the step they left', 
       comeBack(2);
       await open();
       await screen.findByText('Page 0');
-      expect(offer()).not.toBeNull();
+      expect(await screen.findByTestId('funnel-resume')).toBeTruthy();
       await next('Page 1');
       expect(offer()).toBeNull();
       expect(stored()).toMatchObject({ ix: 1 });
@@ -402,7 +454,7 @@ describe('FUN-03 — a returning funnel visitor is offered the step they left', 
       comeBack(1);
       await open('/fn/org-resume/launch?utm_source=news');
       await screen.findByText('Page 0');
-      expect(within(screen.getByTestId('funnel-resume')).getByText('You were on step 2 of 4 last time.')).toBeTruthy();
+      expect(within(await screen.findByTestId('funnel-resume')).getByText('You were on step 2 of 4 last time.')).toBeTruthy();
     });
 
     /*
@@ -419,7 +471,7 @@ describe('FUN-03 — a returning funnel visitor is offered the step they left', 
         comeBack(2);
         await open();
         await screen.findByText('Page 0');
-        expect(offer()).not.toBeNull();
+        expect(await screen.findByTestId('funnel-resume')).toBeTruthy();
         expect(copyButton()).toBeNull();
         expect(screen.queryByRole('button', { name: 'Copy a link to continue on another device' })).toBeNull();
       });
@@ -433,7 +485,7 @@ describe('FUN-03 — a returning funnel visitor is offered the step they left', 
         comeBack(2);
         await open('/fn/org-resume/launch?utm_source=news&utm_campaign=spring&vk=visitor-1#answers');
         await screen.findByText('Page 0');
-        fireEvent.click(within(screen.getByTestId('funnel-resume')).getByRole('button', { name: 'Copy a link to continue on another device' }));
+        fireEvent.click(within(await screen.findByTestId('funnel-resume')).getByRole('button', { name: 'Copy a link to continue on another device' }));
         await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
         const copied = new URL(writeText.mock.calls[0]![0]);
         expect(copied.origin).toBe(window.location.origin);

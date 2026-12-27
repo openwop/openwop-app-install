@@ -14,7 +14,9 @@
 import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest';
 import { dispatchOpenAIToolsRound, dispatchGoogleToolsRound } from '../src/providers/dispatchProviderTools.js';
 import type { ToolsRoundRequest } from '../src/providers/dispatchAnthropicTools.js';
-import { resetGoogleThinkingShapeMemoForTests } from '../src/providers/dispatch.js';
+import { dispatchChat, resetGoogleThinkingShapeMemoForTests } from '../src/providers/dispatch.js';
+import { dispatchAnthropicToolsRound } from '../src/providers/dispatchAnthropicTools.js';
+import { noteServedModel, reportedModelFor, withServedModelReports, type ServedModelReport } from '../src/providers/servedModelReports.js';
 import { runChatToolLoop, type CompiledTool } from '../src/host/agentDispatch.js';
 
 const TOOL: ToolsRoundRequest['tools'][number] = {
@@ -105,6 +107,58 @@ describe('Google (Gemini) tool round (A3)', () => {
   });
 });
 
+// A provider may answer a request for a deprecated model with a newer one. Only its
+// answer says so, so every dispatcher reports the field its vendor uses.
+describe('the model the provider says served the call', () => {
+  const sse = (frames: unknown[]): string => frames.map((f) => `data: ${JSON.stringify(f)}\n\n`).join('');
+  async function reported(provider: string, body: unknown, call: () => Promise<unknown>): Promise<string | undefined> {
+    mockFetchOnce(body);
+    const reports: ServedModelReport[] = [];
+    await withServedModelReports(reports, call);
+    return reportedModelFor(reports, provider, 'm');
+  }
+  const chat = (provider: 'openai' | 'google' | 'anthropic') => () => dispatchChat({ provider, model: 'm', apiKey: 'k', messages: [{ role: 'user', content: 'hi' }] });
+
+  it('tool rounds: OpenAI chat and Responses, Gemini, Anthropic', async () => {
+    const openai = { model: 'served-o', choices: [{ message: { content: 'x' }, finish_reason: 'stop' }] };
+    expect(await reported('openai', openai, () => dispatchOpenAIToolsRound(baseReq()))).toBe('served-o');
+    const responses = { model: 'served-r', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'x' }] }] };
+    expect(await reported('openai', responses, () => dispatchOpenAIToolsRound(baseReq({ webSearch: true })))).toBe('served-r');
+    const gemini = { modelVersion: 'models/served-g', candidates: [{ content: { parts: [{ text: 'x' }] }, finishReason: 'STOP' }] };
+    expect(await reported('google', gemini, () => dispatchGoogleToolsRound(baseReq()))).toBe('served-g');
+    const anthropic = { model: 'served-a', content: [{ type: 'text', text: 'x' }], stop_reason: 'end_turn' };
+    expect(await reported('anthropic', anthropic, () => dispatchAnthropicToolsRound(baseReq()))).toBe('served-a');
+  });
+
+  it('streamed replies: OpenAI, Gemini, Anthropic', async () => {
+    const openai = sse([{ model: 'served-o', choices: [{ delta: { content: 'x' }, finish_reason: 'stop' }] }]);
+    expect(await reported('openai', openai, chat('openai'))).toBe('served-o');
+    const gemini = sse([{ modelVersion: 'served-g', candidates: [{ content: { parts: [{ text: 'x' }] }, finishReason: 'STOP' }] }]);
+    expect(await reported('google', gemini, chat('google'))).toBe('served-g');
+    const anthropic = [
+      { type: 'message_start', message: { model: 'served-a', usage: { input_tokens: 1 } } },
+      { type: 'content_block_start', index: 0, content_block: { type: 'text' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'x' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } },
+      { type: 'message_stop' },
+    ].map((f) => `event: ${f.type}\ndata: ${JSON.stringify(f)}\n\n`).join('');
+    expect(await reported('anthropic', anthropic, chat('anthropic'))).toBe('served-a');
+  });
+
+  it('keeps only an id-shaped value for exactly the model asked for, and nothing outside a scope', async () => {
+    const reports: ServedModelReport[] = [];
+    noteServedModel('google', 'm', 'outside');
+    await withServedModelReports(reports, async () => {
+      for (const junk of [undefined, null, 7, '', 'has spaces', '<b>x</b>', 'x'.repeat(200)]) noteServedModel('google', 'm', junk);
+      noteServedModel('google', 'other-model', 'other');
+      noteServedModel('openai', 'm', 'other-provider');
+    });
+    expect(reports).toHaveLength(2);
+    expect(reportedModelFor(reports, 'google', 'm')).toBeUndefined();
+  });
+});
+
 // ── Folded from c6-gemini-tool-round-thinking.test.ts (test-file cap) ──
 describe('c6-gemini-tool-round-thinking', () => {
 /**
@@ -117,7 +171,8 @@ describe('c6-gemini-tool-round-thinking', () => {
  *
  * Sabotage notes: dropping the thinkingConfig reds 1; never advancing the ladder reds 2;
  * retrying a 400 that is not INVALID_ARGUMENT reds 3; putting the error body in a native
- * error reds 4; dropping the new outcome fields reds 5; dropping `tool_call_returned` reds 7.
+ * error reds 4; dropping the new outcome fields reds 5; dropping `tool_call_returned` reds 7;
+ * logging a fixed 4096 as maxTokens on the 8192 rung reds 2.
  */
 
 type Line = Record<string, unknown>;
@@ -171,6 +226,7 @@ describe('C6 — Google tool rounds and thinking', () => {
     await round('gemini-3.8-flash', true);
     expect(thinking()).toEqual([{ thinkingBudget: 0 }, { thinkingLevel: 'minimal' }, null]);
     expect(bodies[2]?.generationConfig?.maxOutputTokens).toBe(8192); // no config: room for thought
+    expect(lines.find((l) => l.msg === 'tools_round_outcome')?.maxTokens).toBe(8192); // the log reports the cap sent
     expect(lines.filter((l) => l.msg === 'google_thinking_config_rejected_trying_next_shape').map((l) => l.next)).toEqual(['levelMinimal', 'none']);
     await round('gemini-3.8-flash', true);
     expect(thinking().at(-1)).toBeNull();
@@ -210,7 +266,8 @@ describe('C6 — Google tool rounds and thinking', () => {
     const script = [{ toolCalls: [{ id: '1', name: 'read', input: { q: 1 } }], finishReason: 'tool-call' as const }, { toolCalls: [{ id: '2', name: 'read', input: { q: 2 } }], finishReason: 'tool-call' as const }, { content: 'done', finishReason: 'stop' as const }];
     let n = 0;
     await runChatToolLoop(
-      { provider: 'google', model: 'gemini-3.8-flash', credentialRef: 'google:synthetic', systemPrompt: 's', messages: [{ role: 'user', content: 'go' }], tools: [tool], agentId: 'a', persona: 'A' },
+      // ADR 1009 P2b — `read` is a read; labelled so, the untrusted-write hold does not apply.
+      { provider: 'google', model: 'gemini-3.8-flash', credentialRef: 'google:synthetic', systemPrompt: 's', messages: [{ role: 'user', content: 'go' }], tools: [tool], agentId: 'a', persona: 'A', toolEffect: (): 'read' => 'read' },
       { callAIWithTools: async () => script.shift()!, executeTool: async () => (n++ === 0 ? { content: JSON.stringify({ code: 'invalid_input', message: PROMPT }), isError: true } : { content: 'rows' }) },
     );
     const got = lines.filter((l) => l.msg === 'tool_call_returned').map((l) => [l.toolName, l.status, l.code ?? null, l.round]);

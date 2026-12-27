@@ -12,7 +12,7 @@ import { createApp } from '../src/index.js';
 import { getSetCookies } from './headerCookies.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { __resetCommerceConnect } from '../src/features/commerce-connect/connectService.js';
-import { listPendingCommerceListingApprovals, setApprovalProposal } from '../src/host/approvalService.js';
+import { getApproval, listPendingCommerceListingApprovals, setApprovalProposal } from '../src/host/approvalService.js';
 
 let BASE: string;
 let server: http.Server;
@@ -251,6 +251,7 @@ describe('listing approval rides the shared approvals owner (chat-first-port F3)
       await login(op);
       const decide = await op.post(`${CC}/approvals/${rows2ForPack[0].approvalId}`, { decision: 'approved' });
       expect(decide.status, JSON.stringify(decide.body)).toBe(200);
+      expect((await getApproval(rows2ForPack[0].approvalId))?.decidedBy, 'the operator who decided is recorded (ADR 1355)').toMatch(/^user:/);
       expect(decide.body.status).toBe('approved');
       const mine = await seller.get(`${CC}/seller/listings`);
       const listing = mine.body.listings.find((l) => l.packName === 'vendor.share.nodes');

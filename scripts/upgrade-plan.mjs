@@ -41,6 +41,48 @@ function parse(v) {
 }
 
 /** Compare two X.Y.Z versions. @returns {number} */
+/**
+ * ADR 1217 D6 (P8, WL-15) — the first version the "Upgrading from" notes rule
+ * applies to. Notes already published (0.26.1 and older) are not rewritten.
+ */
+export const UPGRADING_NOTES_FROM = '0.26.2';
+
+const nonEmpty = (v) => Array.isArray(v) && v.length > 0;
+const squash = (t) => String(t).replace(/\s+/g, ' ').trim();
+
+/**
+ * ADR 1217 D6 — the `latest` release needs an "Upgrading from" block in its
+ * CHANGELOG section when it has a required stop, is not rolling-safe, or has a
+ * non-empty `breakingConfig`, `backfills`, `requiresBackfills` or
+ * `operatorActions`. The block holds every conversion id and every
+ * `operatorActions` sentence verbatim (whitespace may wrap). Returns problems.
+ */
+export function upgradingNotesProblems(manifest, changelog, { from = UPGRADING_NOTES_FROM } = {}) {
+  const latest = manifest?.latest;
+  const e = Array.isArray(manifest?.releases) ? manifest.releases.find((r) => r?.version === latest) : undefined;
+  if (!e) return [`releases.json: latest ${latest} has no entry`];
+  if (compareVersions(e.version, from) < 0) return [];
+  const ids = [...(Array.isArray(e.backfills) ? e.backfills : []), ...(Array.isArray(e.requiresBackfills) ? e.requiresBackfills : [])];
+  const actions = Array.isArray(e.operatorActions) ? e.operatorActions : [];
+  const needs = e.requiredStop === true || e.rollingSafe === false || nonEmpty(e.breakingConfig) || ids.length > 0 || actions.length > 0;
+  if (!needs) return [];
+  const lines = String(changelog).split('\n');
+  const esc = e.version.replace(/\./g, '\\.');
+  const start = lines.findIndex((l) => new RegExp(`^## \\[${esc}\\]`).test(l));
+  if (start === -1) return [`CHANGELOG.md: no "## [${e.version}]" section, and ${e.version} needs an "Upgrading from" block (ADR 1217 D6)`];
+  let end = lines.findIndex((l, i) => i > start && /^## \[/.test(l));
+  if (end === -1) end = lines.length;
+  const b = lines.findIndex((l, i) => i > start && i < end && /^#### Upgrading from /.test(l));
+  if (b === -1) return [`CHANGELOG.md [${e.version}]: no "#### Upgrading from" block, which this release needs (ADR 1217 D6)`];
+  let bEnd = lines.findIndex((l, i) => i > b && i < end && /^#{2,4} /.test(l));
+  if (bEnd === -1) bEnd = end;
+  const block = squash(lines.slice(b, bEnd).join('\n'));
+  const out = [];
+  for (const id of ids) if (!block.includes(id)) out.push(`CHANGELOG.md [${e.version}] "Upgrading from": conversion id "${id}" is missing (ADR 1217 D6)`);
+  for (const a of actions) if (!block.includes(squash(a))) out.push(`CHANGELOG.md [${e.version}] "Upgrading from": operatorActions sentence missing verbatim: "${squash(a).slice(0, 80)}…" (ADR 1217 D6)`);
+  return out;
+}
+
 export function compareVersions(a, b) {
   const pa = parse(a);
   const pb = parse(b);

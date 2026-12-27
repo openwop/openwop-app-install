@@ -32,6 +32,9 @@ export interface KbOrgAccess {
   canWrite: boolean;
   /** `host:org:manage` in this org — the reindex routes (owner-only by default). */
   canReindex: boolean;
+  /** ADR 1285 — `host:members:manage` in this org: who may restrict a collection or a
+   *  document to roles (the route's scope; the role managers). */
+  canRestrict: boolean;
   retry: () => void;
 }
 
@@ -61,6 +64,7 @@ export function useKbOrgAccess(orgId: string): KbOrgAccess {
     state,
     canWrite: state === 'ready' && scopes.includes('workspace:write'),
     canReindex: state === 'ready' && scopes.includes('host:org:manage'),
+    canRestrict: state === 'ready' && scopes.includes('host:members:manage'),
     retry,
   };
 }

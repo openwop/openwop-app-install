@@ -134,7 +134,7 @@ declarePiiFields('production.vendor', ['contactEmail']);
 
 const vendors = new DurableCollection<Vendor>('production:vendor', (v) => v.vendorId, undefined, (v) => v.tenantId);
 declareCollection('production:vendor', { // ADR 1169 P2
-  owner: 'production', description: 'A production vendor of an org: type, name, CRM company, contact email, website, region, capabilities, prices, past projects, portfolio assets, contract status, notes and the creating user', tenantKey: 'indexed', pii: ['contactEmail', 'notes', 'createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the vendor; subject erasure anonymizes the creator and a matching contact email, never the vendor' }, references: [{ field: 'companyId', target: 'crm:company', onDelete: 'keep' }, { field: 'portfolioAssetTokens', target: 'media:asset', onDelete: 'keep' }],
+  owner: 'production', description: 'A production vendor of an org: type, name, CRM company, contact email, website, region, capabilities, prices, past projects, portfolio assets, contract status, notes and the creating user', tenantKey: 'indexed', pii: ['contactEmail', 'notes', 'createdBy'], erasure: 'eraser', eraser: 'eraseProductionSubject', retention: { kind: 'permanent', reason: 'kept until a user deletes the vendor; subject erasure anonymizes the creator and a matching contact email, never the vendor' }, references: [{ field: 'companyId', target: 'crm:company', onDelete: 'keep' }, { field: 'portfolioAssetTokens', target: 'media:asset', onDelete: 'keep' }],
 });
 // Census wave G — a vendor's contact person; eraseProductionSubject removes a matching contact email and keeps the vendor.
 declarePiiFields('production:vendor', ['contactEmail'], { maskGloballyByFieldName: false });
@@ -369,7 +369,7 @@ export interface ProductionPlan {
 
 const plans = new DurableCollection<ProductionPlan>('production:plan', (p) => p.planId, undefined, (p) => p.tenantId);
 declareCollection('production:plan', { // ADR 1169 P2
-  owner: 'production', description: 'A production plan of an org: brief and run provenance, strategy summary, per asset recommendations with suggested team members and vendors, budget, timeline, capability assessment, status and the last editor', tenantKey: 'indexed', pii: ['updatedBy', 'recommendations'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'never deleted outside tenant teardown' }, references: [{ field: 'briefId', target: 'campaign-brief:brief', onDelete: 'keep' }, { field: 'recommendations.matchingVendors.vendorId', target: 'production:vendor', onDelete: 'keep' }],
+  owner: 'production', description: 'A production plan of an org: brief and run provenance, strategy summary, per asset recommendations with suggested team members and vendors, budget, timeline, capability assessment, status and the last editor', tenantKey: 'indexed', pii: ['updatedBy', 'recommendations'], erasure: 'eraser', eraser: 'eraseProductionSubject', retention: { kind: 'permanent', reason: 'never deleted outside tenant teardown' }, references: [{ field: 'briefId', target: 'campaign-brief:brief', onDelete: 'keep' }, { field: 'recommendations.matchingVendors.vendorId', target: 'production:vendor', onDelete: 'keep' }],
 });
 // Census wave G — `updatedBy` is the member who last moved the plan's status; eraseProductionSubject re-attributes it.
 declarePiiFields('production:plan', ['updatedBy'], { maskGloballyByFieldName: false });

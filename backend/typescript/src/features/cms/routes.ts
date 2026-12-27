@@ -15,19 +15,21 @@ import type { Request, Response, NextFunction } from 'express';
 import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { requireFeatureEnabled, requireString, optionalString } from '../featureRoute.js';
-import { holdsCmsScope, requireCmsScope, requireLiveTier } from './cmsScope.js';
+import { cmsDeciderOf, denyIfTranslator, holdsCmsScope, requireCmsScope, requireLiveTier } from './cmsScope.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
+import { readDesignPolicy, saveDesignPolicy } from '../../host/designPolicy.js';
+import { pageChecksAfterSubmit } from '../../host/pageCheckPort.js';
 import { rejectPendingApprovalForPage, findPendingContentApprovalForPage, findLatestContentApprovalForPage } from '../../host/approvalService.js';
 import { claimApproval, rejectApproval } from '../../host/approvalDecision.js';
 import { isSuperadmin } from '../../host/superadmin.js';
-import { planExemptScopeOfRequest, planExemptStampOf, type PlanExemptScope } from '../../host/operatorPlanExemption.js';
-import { blockingLiveEditPages, isApprovalGateOn, liveEditGateActive, liveEditRefusal, queueContentApproval, refuseLiveEdit, selfApprovalBlocked } from './contentApproval.js';
+import { planExemptScopeOfRequest, planExemptStampOf } from '../../host/operatorPlanExemption.js';
+import { blockingLiveEditPages, isApprovalGateOn, liveEditRefusal, queueContentApproval, refuseLiveEdit, selfApprovalBlocked } from './contentApproval.js';
+import { personSaveRules, refusePublishedEditUnderGate } from './pageSave.js';
 import { LOCALE_RE } from '../../host/i18n/index.js';
 import { autoTranslateMissingOverlays, translateSectionData } from './translate.js';
 import { REWRITE_ACTIONS, REWRITE_INSTRUCTION_MAX, rewriteSectionData, type RewriteAction } from './rewrite.js';
 import { ManagedProviderError } from '../../providers/managedProvider.js';
 import {
-  assertLocaleScopedSectionsPatch,
   type Page,
   withheldLocales,
   isLiveTierPage,
@@ -54,7 +56,7 @@ import {
   listVersionSummaries,
   getVersion,
   putLocaleGrant,
-  restoreVersion,
+  agentRunChangesOf, restoreVersion, rollbackLiveVersion, openLiveDraft, publishLiveDraft, keepLiveDraft,
   setLocalePublishState,
   setScheduledPublish,
   setScheduledUnpublish,
@@ -62,34 +64,19 @@ import {
   updateContentLanguageSettings,
   updatePage,
   updateSharedSection,
-  validateSections,
   PAGE_STATUSES,
   SECTION_TYPES,
   type PageStatus,
   type SectionType,
   type WorkflowAction,
 } from './cmsService.js';
+import { getRosterEntry } from '../../host/rosterService.js';
 
 /** ADR 0813 — `authorId: "me"` sets the post byline to the CALLER's principal.
  *  The editor cannot know the backend user id (an OIDC bind may rekey it), so
  *  the server resolves the alias; any other value passes through unchanged. */
 function resolveAuthorAlias(raw: unknown, callerUserId: string): unknown {
   return raw === 'me' ? callerUserId : raw;
-}
-
-/** The page-PATCH lane's live-edit refusal (a `published` page under the gate —
- *  `liveEditGateActive` carries the system-site exemption). ONE copy, shared by
- *  PATCH and confirm-source (ADR 0861 D6, grade-code CMSL2CD-2), so the two edit
- *  lanes cannot drift; `in_review` is left to the approval's version pin. */
-async function refusePublishedEditUnderGate(tenantId: string, orgId: string, current: Page, exemption: PlanExemptScope): Promise<void> {
-  if (current.status === 'published' && await liveEditGateActive(tenantId, orgId, exemption)) {
-    throw new OpenwopError(
-      'conflict',
-      'Publishing is gated on approval — unpublish this page before editing it, then submit it for review.',
-      409,
-      { pageId: current.pageId, gate: 'cms-approval-gate', status: current.status },
-    );
-  }
 }
 
 /** Issue 5937 — a PATCH names only fields the route edits, and at least one of them.
@@ -226,6 +213,20 @@ export function registerCmsRoutes(deps: RouteDeps): void {
     }
   });
 
+  // ADR 1368 D5 — what undoing one run's work would change. It writes nothing: the editor
+  // puts the chosen fields back and saves the page like any other edit.
+  app.get(`${BASE}/pages/:pageId/agent-runs/:runId/changes`, async (req, res, next) => {
+    try {
+      const { orgId, tenantId } = await requireCmsScope(req,'workspace:read');
+      const found = await agentRunChangesOf(tenantId, orgId, req.params.pageId, req.params.runId);
+      if (!found) throw new OpenwopError('not_found', 'Nothing was kept from before this run.', 404, {});
+      const agent = found.agentId ? await getRosterEntry(tenantId, found.agentId) : null;
+      res.json({ at: found.at, changes: found.changes, ...(agent ? { agentName: agent.persona } : {}) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.get(`${BASE}/pages/:pageId`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await requireCmsScope(req,'workspace:read');
@@ -262,7 +263,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
       const { user, orgId, tenantId } = await requireCmsScope(req, 'workspace:write');
       const { sectionId, locale } = req.params;
       let adminProbe: Promise<boolean> | null = null;
-      const isAdmin = (): Promise<boolean> => (adminProbe ??= holdsCmsScope(req, 'host:members:manage'));
+      const isAdmin = (): Promise<boolean> => (adminProbe ??= holdsCmsScope(req, 'host:content:publish'));
       const grant = await getLocaleGrant(tenantId, orgId, user.userId);
       if (grant && !grant.locales.includes(locale)) {
         throw new OpenwopError('forbidden_scope', `Your translator grant does not cover \`${locale}\`.`, 403, { grantedLocales: grant.locales });
@@ -322,6 +323,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
         ...(body.siteNav !== undefined ? { siteNav: body.siteNav } : {}),
         createdBy: user.userId,
         baseLocale: settings.baseLocale,
+        mayDesign: () => holdsCmsScope(req, 'host:content:design'), // ADR 1365 D5
       });
       res.status(201).json(page);
     } catch (err) {
@@ -338,14 +340,10 @@ export function registerCmsRoutes(deps: RouteDeps): void {
       // (→ draft) first. Re-authorize for the admin scope when not a draft.
       //
       // ADR 0836 D2 — every status-dependent decision below (this tier, the
-      // gate refusal, the translator diff) runs inside `authorize`, on the row
+      // gate refusal, the translator diff) runs inside `personSaveRules` (`pageSave.ts`), on the row
       // `updatePage` compares-and-swaps. It used to run on a read here, and a
       // publish landing before `updatePage`'s own read let an editor edit live
       // content: `transitionPage` does not bump `version`, so no pin saw it.
-      // Probed lazily and once: only a non-draft or scheduled page needs it, and
-      // autosave runs this route on every keystroke pause.
-      let adminProbe: Promise<boolean> | null = null;
-      const isAdmin = (): Promise<boolean> => (adminProbe ??= holdsCmsScope(req, 'host:members:manage'));
       // UX_UPGRADE-content R2 (CMS2-B1) — the THIRD path to live content, and
       // the only one that was not gated. `publish` (:387) and `schedule` (:411)
       // both 409 when `cms-approval-gate` is ON; PATCH did not, and it edits a
@@ -381,7 +379,6 @@ export function registerCmsRoutes(deps: RouteDeps): void {
       // The `published`-only STATE arm is deliberately NOT `isGatedLiveEditState` here, and
       // the reasoning is at `:196-199`: this lane bumps `page.version`, so an `in_review`
       // page is caught by the approval's version pin rather than by this refusal.
-      const gateRefusal = (current: Page): Promise<void> => refusePublishedEditUnderGate(tenantId, orgId, current, planExemptScopeOfRequest(req, tenantId));
       const body = (req.body ?? {}) as { title?: unknown; slug?: unknown; sections?: unknown; tags?: unknown; kind?: unknown; authorId?: unknown; category?: unknown; siteNav?: unknown; expectedVersion?: unknown };
       assertPatchFields(body, PAGE_PATCH_FIELDS, ['expectedVersion']);
       assertStringFields(body, ['title', 'slug', 'docsNav']);
@@ -405,13 +402,6 @@ export function registerCmsRoutes(deps: RouteDeps): void {
           throw new OpenwopError('forbidden_scope', 'Your translator grant covers locale overlays only — title/slug/tags are immutable.', 403, { grantedLocales: grant.locales });
         }
       }
-      const authorize = async (current: Page): Promise<void> => {
-        if (current.status !== 'draft' && !(await isAdmin())) await requireLiveTier(req); // throws the canonical 403 (+ reason)
-        await gateRefusal(current);
-        if (grant && body.sections !== undefined) {
-          assertLocaleScopedSectionsPatch(current, validateSections(body.sections, settings.baseLocale), grant.locales);
-        }
-      };
       const patch: { title?: string; slug?: string; sections?: unknown; tags?: unknown; baseLocale?: string; kind?: unknown; authorId?: unknown; category?: unknown; docsNav?: string; siteNav?: unknown } = { baseLocale: settings.baseLocale };
       if (typeof body.title === 'string') patch.title = body.title;
       if (typeof body.slug === 'string') patch.slug = body.slug;
@@ -427,8 +417,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
       // publish; anyone else's cancels it, visibly, in this same write.
       const updated = await updatePage(tenantId, orgId, req.params.pageId, patch, user.userId, {
         ...(expectedVersion !== undefined ? { expectedVersion } : {}),
-        authorize,
-        keepSchedule: () => isAdmin(),
+        ...personSaveRules(req, { tenantId, orgId }, grant, body.sections, settings.baseLocale),
       });
       if (!updated) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId: req.params.pageId });
       res.json(updated);
@@ -450,8 +439,9 @@ export function registerCmsRoutes(deps: RouteDeps): void {
       // archive and schedule-unpublish are ungated too). Decided on the row being
       // deleted (`deletePage`'s own read).
       const ok = await deletePage(tenantId, orgId, req.params.pageId, {
+        actor: user.userId,
         authorize: async (page) => {
-          if (page.status !== 'draft') await requireCmsScope(req, 'host:members:manage');
+          if (page.status !== 'draft') await requireCmsScope(req, 'host:content:publish');
         },
       });
       if (!ok) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId: req.params.pageId });
@@ -477,13 +467,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
   // a `workspace:write` member can reach, or the grant is decorative: page
   // create/delete and the shared-section writes are 403 for a grant-holder
   // (review finding — PATCH-only narrowing left create/delete/shared as
-  // arbitrary-base-content side doors).
-  const denyIfTranslator = async (tenantId: string, orgId: string, subject: string): Promise<void> => {
-    const grant = await getLocaleGrant(tenantId, orgId, subject);
-    if (grant) {
-      throw new OpenwopError('forbidden_scope', 'Your translator grant covers locale overlays only.', 403, { grantedLocales: grant.locales });
-    }
-  };
+  // arbitrary-base-content side doors). `denyIfTranslator` (cmsScope.ts) is that check.
 
   // `cms-localization` toggle check as a boolean (the submit path must not 404
   // like `requireFeatureEnabled` — auto-translate is a conditional side-effect,
@@ -654,6 +638,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
       await queueContentApproval(tenantId, orgId, updated, `Publish CMS page "${updated.title}"${aiNote}${degradeNote}`, { submittedBy: user.userId, notify: true });
       res.json({
         ...updated,
+        checks: await pageChecksAfterSubmit({ tenantId, orgId, pageId: updated.pageId, subject: user.userId }), // ADR-1316 P1
         ...(autoTranslated ? { autoTranslated } : {}),
         ...(autoTranslateDegraded ? { autoTranslateDegraded } : {}),
       });
@@ -671,7 +656,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
   const decidePageReview = (verb: 'approve' | 'reject') =>
     async (req: Request, res: Response, next: NextFunction): Promise<void> => {
       try {
-        const { user, orgId, tenantId } = await requireCmsScope(req, 'host:members:manage');
+        const { orgId, tenantId } = await requireCmsScope(req, 'host:content:publish');
         let appr = await findPendingContentApprovalForPage(tenantId, req.params.pageId);
         if (!appr) {
           // Migration edge (Phase-4 review LOW): a page that entered in_review
@@ -698,16 +683,20 @@ export function registerCmsRoutes(deps: RouteDeps): void {
         const note = typeof decideBody.note === 'string' ? decideBody.note.slice(0, 2000) : undefined;
         const decideCtx = {
           tenantId,
-          ...(user.userId ? { decidedBy: user.userId } : {}),
+          decider: await cmsDeciderOf(req),
           ...(note !== undefined ? { note } : {}),
           ...(isSuperadmin(req) ? { decidedBySuperadmin: true } : {}),
           ...(planExemptStampOf(req) ? { decidedByPlanExemption: planExemptScopeOfRequest(req, tenantId) } : {}),
         };
+        // ADR 1356 — approving a draft of a live page removes the draft once its
+        // changes are live; the answer is then the live page it was for.
+        const before = await getPage(tenantId, orgId, req.params.pageId);
         if (verb === 'approve') await claimApproval(decisionDeps, decideCtx, appr.approvalId);
         else await rejectApproval(decisionDeps, decideCtx, appr.approvalId);
         // The handler transitioned the page; return its current shape (the prior
         // route's response contract — status/publishedVersion/version).
-        const page = await getPage(tenantId, orgId, req.params.pageId);
+        const page = (await getPage(tenantId, orgId, req.params.pageId))
+          ?? (before?.draftOf ? await getPage(tenantId, orgId, before.draftOf) : null);
         if (!page) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId: req.params.pageId });
         res.json(page);
       } catch (err) {
@@ -725,9 +714,12 @@ export function registerCmsRoutes(deps: RouteDeps): void {
   // edit, so it leaks nothing new — and withholding it from the one person who
   // must act on it is what made the gate a dead end. Projected narrowly: the
   // outcome, its reason, its author and its time; never the whole row.
+  //
+  // Whoever may DECIDE the review reads it too: a reviewer's role can approve a page it
+  // cannot edit, and the page offers Approve only once it has read the review.
   app.get(`${BASE}/pages/:pageId/review`, async (req, res, next) => {
     try {
-      const { user, orgId, tenantId } = await requireCmsScope(req, 'workspace:write');
+      const { user, orgId, tenantId } = await requireCmsScope(req, (await holdsCmsScope(req, 'host:content:publish')) ? 'host:content:publish' : 'workspace:write');
       const page = await getPage(tenantId, orgId, req.params.pageId);
       if (!page) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId: req.params.pageId });
       const latest = await findLatestContentApprovalForPage(tenantId, req.params.pageId);
@@ -739,9 +731,12 @@ export function registerCmsRoutes(deps: RouteDeps): void {
       // shows "waiting for another approver" rather than an Approve button that 403s.
       // Asked only of someone who could approve at all (code grade CMSA2CD-6: the
       // distinct-holder probe is a member scan, and for an editor the answer is moot).
-      const awaitingAnotherApprover = a && a.orgId === orgId && a.status === 'pending' && user.userId
-        && (await holdsCmsScope(req, 'host:members:manage'))
-        ? await selfApprovalBlocked(tenantId, orgId, user.userId, a, planExemptScopeOfRequest(req, tenantId))
+      const viewer = a && a.orgId === orgId && a.status === 'pending' && user.userId
+        && (await holdsCmsScope(req, 'host:content:publish'))
+        ? await cmsDeciderOf(req)
+        : undefined;
+      const awaitingAnotherApprover = a && viewer
+        ? await selfApprovalBlocked(tenantId, orgId, viewer, a, planExemptScopeOfRequest(req, tenantId))
         : false;
       res.json({
         review: a && a.orgId === orgId
@@ -777,7 +772,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
   const transitionWithApprovalCleanup = (action: WorkflowAction) =>
     async (req: Request, res: Response, next: NextFunction): Promise<void> => {
       try {
-        const { user, orgId, tenantId } = await requireCmsScope(req, 'host:members:manage');
+        const { user, orgId, tenantId } = await requireCmsScope(req, 'host:content:publish');
         const updated = await transitionPage(tenantId, orgId, req.params.pageId, action, user.userId);
         if (!updated) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId: req.params.pageId });
         await rejectPendingApprovalForPage(tenantId, updated.pageId, `Superseded by direct ${action}.`, true);
@@ -793,7 +788,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
   // path for a gated org. When OFF it proceeds and resolves any pending approval.
   app.post(`${BASE}/pages/:pageId/publish`, async (req, res, next) => {
     try {
-      const { user, orgId, tenantId } = await requireCmsScope(req, 'host:members:manage');
+      const { user, orgId, tenantId } = await requireCmsScope(req, 'host:content:publish');
       if (await approvalGateOn(tenantId, orgId, planExemptScopeOfRequest(req, tenantId))) {
         throw new OpenwopError(
           'conflict',
@@ -817,7 +812,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
   // the only publish path for a gated org. The sweep re-checks at fire time.
   app.post(`${BASE}/pages/:pageId/schedule`, async (req, res, next) => {
     try {
-      const { user, orgId, tenantId } = await requireCmsScope(req, 'host:members:manage');
+      const { user, orgId, tenantId } = await requireCmsScope(req, 'host:content:publish');
       if (await approvalGateOn(tenantId, orgId, planExemptScopeOfRequest(req, tenantId))) {
         throw new OpenwopError(
           'conflict',
@@ -837,7 +832,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
   });
   app.delete(`${BASE}/pages/:pageId/schedule`, async (req, res, next) => {
     try {
-      const { user, orgId, tenantId } = await requireCmsScope(req, 'host:members:manage');
+      const { user, orgId, tenantId } = await requireCmsScope(req, 'host:content:publish');
       const updated = await clearScheduledPublish(tenantId, orgId, req.params.pageId, user.userId);
       if (!updated) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId: req.params.pageId });
       res.json(updated);
@@ -853,7 +848,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
   // too). Do not add the gate here by symmetry with the schedule route above.
   app.post(`${BASE}/pages/:pageId/schedule-unpublish`, async (req, res, next) => {
     try {
-      const { user, orgId, tenantId } = await requireCmsScope(req, 'host:members:manage');
+      const { user, orgId, tenantId } = await requireCmsScope(req, 'host:content:publish');
       const body = (req.body ?? {}) as { at?: unknown };
       const at = requireString(body.at, 'at');
       const updated = await setScheduledUnpublish(tenantId, orgId, req.params.pageId, at, user.userId);
@@ -865,7 +860,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
   });
   app.delete(`${BASE}/pages/:pageId/schedule-unpublish`, async (req, res, next) => {
     try {
-      const { user, orgId, tenantId } = await requireCmsScope(req, 'host:members:manage');
+      const { user, orgId, tenantId } = await requireCmsScope(req, 'host:content:publish');
       const updated = await clearScheduledUnpublish(tenantId, orgId, req.params.pageId, user.userId);
       if (!updated) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId: req.params.pageId });
       res.json(updated);
@@ -877,16 +872,102 @@ export function registerCmsRoutes(deps: RouteDeps): void {
   // Restore a past version into the draft (admin/owner).
   app.post(`${BASE}/pages/:pageId/restore/:versionId`, async (req, res, next) => {
     try {
-      const { user, orgId, tenantId } = await requireCmsScope(req,'host:members:manage');
+      const { user, orgId, tenantId } = await requireCmsScope(req,'host:content:publish');
       // ADR 0836 D8 — optional pin: restore over the content the editor was
       // looking at, or 409 (the PATCH pin's shape).
       const ev = ((req.body ?? {}) as { expectedVersion?: unknown }).expectedVersion;
       if (ev !== undefined && (typeof ev !== 'number' || !Number.isInteger(ev))) {
         throw new OpenwopError('validation_error', '`expectedVersion` must be an integer page version.', 400, { expectedVersion: ev });
       }
-      const restored = await restoreVersion(tenantId, orgId, req.params.pageId, req.params.versionId, user.userId, undefined, ev !== undefined ? { expectedVersion: ev } : undefined);
+      const restored = await restoreVersion(tenantId, orgId, req.params.pageId, req.params.versionId, user.userId, undefined, {
+        ...(ev !== undefined ? { expectedVersion: ev } : {}),
+        mayDesign: () => holdsCmsScope(req, 'host:content:design'),
+      });
       if (!restored) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId: req.params.pageId });
       res.json(restored);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ADR 1356 (PAG-07) — draft changes beside the live page. Opening a draft is an
+  // edit (workspace:write): it copies the live page's title and sections into a
+  // draft page that visitors never see. Publishing it is admin-tier, like a direct
+  // publish, and 409 under the approval gate: there the draft is submitted for
+  // review (the ordinary submit route), and approving it publishes the changes.
+  app.post(`${BASE}/pages/:pageId/draft`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await requireCmsScope(req, 'workspace:write');
+      const { draft, created } = await openLiveDraft(tenantId, orgId, req.params.pageId, user.userId);
+      res.status(created ? 201 : 200).json(draft);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ADR 1356 correction — the live page changed under this draft, and its author keeps
+  // the draft. An edit of the draft (workspace:write): nothing reaches readers here.
+  app.post(`${BASE}/pages/:pageId/keep-draft`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await requireCmsScope(req, 'workspace:write');
+      await denyIfTranslator(tenantId, orgId, user.userId); // ADR 0205 D1
+      const lv = ((req.body ?? {}) as { liveVersion?: unknown }).liveVersion;
+      if (typeof lv !== 'number' || !Number.isInteger(lv)) {
+        throw new OpenwopError('validation_error', '`liveVersion` must be the live page version you compared with.', 400, { liveVersion: lv });
+      }
+      const kept = await keepLiveDraft(tenantId, orgId, req.params.pageId, user.userId, { liveVersion: lv });
+      if (!kept) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId: req.params.pageId });
+      res.json(kept);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post(`${BASE}/pages/:pageId/publish-draft`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await requireCmsScope(req, 'host:content:publish');
+      const ev = ((req.body ?? {}) as { expectedVersion?: unknown }).expectedVersion;
+      if (ev !== undefined && (typeof ev !== 'number' || !Number.isInteger(ev))) {
+        throw new OpenwopError('validation_error', '`expectedVersion` must be an integer page version.', 400, { expectedVersion: ev });
+      }
+      if (await approvalGateOn(tenantId, orgId, planExemptScopeOfRequest(req, tenantId))) {
+        throw new OpenwopError(
+          'conflict',
+          'Changes to live pages need approval here — submit this draft for review; approving it publishes the changes.',
+          409,
+          { pageId: req.params.pageId, gate: 'cms-approval-gate' },
+        );
+      }
+      const live = await publishLiveDraft(tenantId, orgId, req.params.pageId, user.userId, ev !== undefined ? { expectedVersion: ev } : undefined);
+      if (!live) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId: req.params.pageId });
+      res.json(live);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ADR 1280 D2 (PAG-07) — roll a LIVE page back to a stored version and keep it live,
+  // in one write. Admin-tier like publish, and 409 when the approval gate is ON for
+  // the same reason a direct publish is: it puts content in front of readers without
+  // a review. (Restore into the draft, then submit, is the gated path.)
+  app.post(`${BASE}/pages/:pageId/rollback/:versionId`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await requireCmsScope(req, 'host:content:publish');
+      const ev = ((req.body ?? {}) as { expectedVersion?: unknown }).expectedVersion;
+      if (ev !== undefined && (typeof ev !== 'number' || !Number.isInteger(ev))) {
+        throw new OpenwopError('validation_error', '`expectedVersion` must be an integer page version.', 400, { expectedVersion: ev });
+      }
+      if (await approvalGateOn(tenantId, orgId, planExemptScopeOfRequest(req, tenantId))) {
+        throw new OpenwopError(
+          'conflict',
+          'Changes to live pages need approval here — restore this version into the draft and submit it for review.',
+          409,
+          { pageId: req.params.pageId, gate: 'cms-approval-gate' },
+        );
+      }
+      const rolled = await rollbackLiveVersion(tenantId, orgId, req.params.pageId, req.params.versionId, user.userId, ev !== undefined ? { expectedVersion: ev } : undefined);
+      if (!rolled) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId: req.params.pageId });
+      res.json(rolled);
     } catch (err) {
       next(err);
     }
@@ -967,6 +1048,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
         { name: requireString(body.name, 'name'), type: body.type, data: body.data, ...(body.localizations !== undefined ? { localizations: body.localizations } : {}) },
         user.userId,
         settings.baseLocale,
+        () => holdsCmsScope(req, 'host:content:design'),
       );
       res.status(201).json(row);
     } catch (err) { next(err); }
@@ -996,7 +1078,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
       if (typeof body.name === 'string') patch.name = body.name;
       if (body.data !== undefined) patch.data = body.data;
       if (body.localizations !== undefined) patch.localizations = body.localizations;
-      const row = await updateSharedSection(tenantId, orgId, req.params.sharedSectionId, patch, user.userId, settings.baseLocale);
+      const row = await updateSharedSection(tenantId, orgId, req.params.sharedSectionId, patch, user.userId, settings.baseLocale, () => holdsCmsScope(req, 'host:content:design'));
       if (!row) throw new OpenwopError('not_found', 'Shared section not found.', 404, { sharedSectionId: req.params.sharedSectionId });
       res.json(row);
     } catch (err) { next(err); }
@@ -1005,7 +1087,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
     try {
       const { user, orgId, tenantId } = await requireCmsScope(req, 'workspace:write');
       await denyIfTranslator(tenantId, orgId, user.userId); // ADR 0205 D1
-      const ok = await deleteSharedSection(tenantId, orgId, req.params.sharedSectionId);
+      const ok = await deleteSharedSection(tenantId, orgId, req.params.sharedSectionId, user.userId);
       if (!ok) throw new OpenwopError('not_found', 'Shared section not found.', 404, { sharedSectionId: req.params.sharedSectionId });
       res.status(204).end();
     } catch (err) { next(err); }
@@ -1055,7 +1137,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
   app.post(`${BASE}/pages/:pageId/locales/:locale/publish`, async (req, res, next) => {
     try {
       await requireFeatureEnabled(req, 'cms-localization', 'Content localization');
-      const { user, orgId, tenantId } = await requireCmsScope(req, 'host:members:manage');
+      const { user, orgId, tenantId } = await requireCmsScope(req, 'host:content:publish');
       // ADR 0593 CORRECTION (review F2) — RELEASING a withheld locale on a live
       // page IS a publish. Delivery reads `localePublishState` at request time
       // (`localizePage`), so flipping `draft`→`published` instantly serves
@@ -1073,10 +1155,11 @@ export function registerCmsRoutes(deps: RouteDeps): void {
       // overlay onto a now-live page with the inbox empty.
       const updated = await setLocalePublishState(tenantId, orgId, req.params.pageId, req.params.locale, 'published', user.userId, {
         authorize: async (target) => {
-          if (await refuseLiveEdit(tenantId, orgId, target.status, planExemptScopeOfRequest(req, tenantId))) {
+          const blocked = await refuseLiveEdit(tenantId, orgId, target, planExemptScopeOfRequest(req, tenantId));
+          if (blocked) {
             throw liveEditRefusal(
               `the ${req.params.locale} translation of this page`,
-              [{ pageId: target.pageId, title: target.title, status: target.status }],
+              [blocked],
               { pageId: target.pageId, locale: req.params.locale, status: target.status },
             );
           }
@@ -1089,10 +1172,32 @@ export function registerCmsRoutes(deps: RouteDeps): void {
   app.post(`${BASE}/pages/:pageId/locales/:locale/unpublish`, async (req, res, next) => {
     try {
       await requireFeatureEnabled(req, 'cms-localization', 'Content localization');
-      const { user, orgId, tenantId } = await requireCmsScope(req, 'host:members:manage');
+      const { user, orgId, tenantId } = await requireCmsScope(req, 'host:content:publish');
       const updated = await setLocalePublishState(tenantId, orgId, req.params.pageId, req.params.locale, 'draft', user.userId);
       if (!updated) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId: req.params.pageId });
       res.json(updated);
+    } catch (err) { next(err); }
+  });
+
+  // ── "Only designers change design" (ADR 1365 D5) ──
+  // The service holds the rule; these say whether it is on and whether it binds the caller.
+  app.get(`${BASE}/design-policy`, async (req, res, next) => {
+    try {
+      const { orgId, tenantId } = await requireCmsScope(req, 'workspace:read');
+      const policy = await readDesignPolicy(tenantId, orgId);
+      res.json({
+        designersOnly: policy !== null, lockStructure: policy?.lockStructure ?? false,
+        mayDesign: policy === null || (await holdsCmsScope(req, 'host:content:design')),
+        mayManage: await holdsCmsScope(req, 'host:members:manage'),
+      });
+    } catch (err) { next(err); }
+  });
+
+  app.put(`${BASE}/design-policy`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await requireCmsScope(req, 'host:members:manage');
+      const { designersOnly, lockStructure } = await saveDesignPolicy(tenantId, orgId, (req.body ?? {}) as Record<string, unknown>, user.userId);
+      res.json({ designersOnly, lockStructure, mayDesign: true, mayManage: true });
     } catch (err) { next(err); }
   });
 

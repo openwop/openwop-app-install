@@ -12,6 +12,7 @@
  * > on the false claim; a reader reasoning about disclosure would have.
  */
 import { authedHeaders, config, fetchOpts } from './config.js';
+import { projectBoundId } from './v2Wire.js';
 
 const BASE = () => `${config.baseUrl}/host/openwop-app/operations`;
 
@@ -32,6 +33,12 @@ export interface OpsWebhookRow {
   url: string;
   events: string[];
   tags?: string[];
+  /** The row names nobody: it was registered before the creator was recorded. */
+  unknownRegistrant?: true;
+  /** The caller may keep or delete it: it belongs to the workspace they have open. */
+  canReview?: true;
+  /** The person who registered it was erased since. */
+  formerRegistrant?: true;
   counts: { pending: number; dead: number; delivered: number };
   recent: OpsDelivery[];
 }
@@ -316,6 +323,18 @@ export async function getAdmissionSummary(): Promise<AdmissionSummary> {
 export async function retryDelivery(deliveryId: string): Promise<void> {
   const res = await fetch(`${BASE()}/webhooks/deliveries/${encodeURIComponent(deliveryId)}/retry`, fetchOpts({ method: 'POST', headers: authedHeaders({ 'content-type': 'application/json' }) }));
   await asJson(res, 'retry delivery');
+}
+
+/** Record the caller as the member responsible for a webhook nobody is recorded for. */
+export async function keepWebhook(subscriptionId: string): Promise<void> {
+  const res = await fetch(`${BASE()}/webhooks/${encodeURIComponent(subscriptionId)}/keep`, fetchOpts({ method: 'POST', headers: authedHeaders({ 'content-type': 'application/json' }) }));
+  await asJson(res, 'keep webhook');
+}
+
+/** The protocol's own unregister. Its path id is tenant-bound (`v2Wire.ts`); the summary's is bare. */
+export async function deleteWebhook(tenantId: string, subscriptionId: string): Promise<void> {
+  const res = await fetch(`${config.baseUrl}/webhooks/${projectBoundId(`${tenantId}/${subscriptionId}`)}`, fetchOpts({ method: 'DELETE', headers: authedHeaders({ 'OpenWOP-Version': '2.0' }) }));
+  if (!res.ok) await asJson(res, 'delete webhook');
 }
 
 export async function setTriggerSubscriptionState(subscriptionId: string, state: 'active' | 'paused'): Promise<void> {

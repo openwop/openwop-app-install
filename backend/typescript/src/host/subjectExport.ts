@@ -30,6 +30,7 @@
 import { createLogger } from '../observability/logger.js';
 import { excludedSubjectErasers, registeredSubjectEraserIds, resolveLinkedSubjectKeys, runUnderExportRequest } from './subjectErasure.js';
 import { recordEntry } from './tracegateEntry.js';
+import { fnKey, noteTestWipe, restoreArrayUnion, restoreMapUnion } from './testWipes.js';
 
 const log = createLogger('host.subjectExport');
 
@@ -262,7 +263,13 @@ async function exportSubjectUnderRequest(
 }
 
 /** Test seam. */
-export function __resetSubjectExporters(): void { exporters.length = 0; exemptions.clear(); }
+export function __resetSubjectExporters(): void {
+  const saved = [...exporters];
+  const savedExemptions = new Map(exemptions);
+  noteTestWipe('subjectExporters', () => { restoreArrayUnion(exporters, saved, (e) => fnKey(e.fn)); restoreMapUnion(exemptions, savedExemptions); });
+  exporters.length = 0;
+  exemptions.clear();
+}
 
 /** ADR 1237 E3 — every registered exporter with the erasers it mirrors, and every
  *  exemption, for the host manifest. Read-only copies. */

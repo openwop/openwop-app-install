@@ -272,6 +272,7 @@ export const messages = {
   loadErrorBody: 'Une erreur est survenue. Vérifiez votre connexion et réessayez.',
   retry: 'Réessayer',
   reportsFiguresLabel: 'Chiffres de revenus',
+  storeFiguresFailed: "Les chiffres de ventes n’ont pas pu être chargés. Les onglets ci-dessous fonctionnent toujours.",
   reportsFiguresLabelForCurrency: 'Chiffres de revenus en {{currency}}',
   status_pending: 'en attente',
   status_paid: 'payée',

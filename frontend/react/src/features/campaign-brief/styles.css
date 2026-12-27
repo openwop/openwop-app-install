@@ -1,0 +1,10 @@
+/* Persona cards (ADR 1267 look; the Campaign Studio "Personas" board). Tokens only. */
+.persona-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(18rem, 1fr)); gap: var(--space-4); }
+.persona-card { display: flex; flex-direction: column; gap: var(--space-3); padding: var(--space-5); border-radius: var(--app-card-radius); }
+.persona-card__head { display: flex; align-items: center; gap: var(--space-3); }
+.persona-card__mark { flex: none; display: grid; place-items: center; inline-size: 40px; block-size: 40px; border-radius: var(--app-shape-full); background: var(--clay-soft); color: var(--clay-text); font-weight: var(--weight-head); }
+.persona-card__name { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; flex: 1 1 auto; min-width: 0; padding: 0; border: 0; background: none; color: inherit; text-align: start; cursor: pointer; }
+.persona-card__rows { display: flex; flex-direction: column; gap: var(--space-2); }
+.persona-card__rows dt { font-size: var(--text-sm); color: var(--ink-3); }
+.persona-card__rows dd { margin: 0; }
+.persona-card__actions { display: flex; justify-content: space-between; align-items: center; margin-block-start: auto; }

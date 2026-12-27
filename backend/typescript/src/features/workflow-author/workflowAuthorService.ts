@@ -36,7 +36,7 @@ import {
   isSharedWorkflowId,
   type WorkflowOwnershipRecord,
 } from '../../host/workflowOwnership.js';
-import { isServerMintedWorkflowId, workflowIdOrigin } from '../../host/workflowId.js';
+import { isHostDriverWorkflowId, isServerMintedWorkflowId, workflowIdOrigin } from '../../host/workflowId.js';
 import { createLogger } from '../../observability/logger.js';
 
 const log = createLogger('workflow-author');
@@ -343,7 +343,8 @@ export async function persistAuthoredWorkflow(
       { workflowId: def.workflowId, reason: 'deterministic_workflow_id' },
     );
   }
-  if (!ownsIt && isServerMintedWorkflowId(def.workflowId)) {
+  // A host-driver id is refused to its owner too: only the host writes one.
+  if ((!ownsIt || isHostDriverWorkflowId(def.workflowId)) && isServerMintedWorkflowId(def.workflowId)) {
     throw new OpenwopError(
       'conflict',
       `Workflow id '${def.workflowId}' is in a namespace only the host mints. Author it under a new workflowId.`,

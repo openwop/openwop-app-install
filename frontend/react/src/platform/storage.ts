@@ -63,6 +63,7 @@ export const STORAGE_KEYS = {
   builderWorkflows: { key: 'openwop-app.builder.workflows', area: 'local', cls: 'content', note: 'draft workflows', keepOnSignOut: 'browser-only on an in-memory host; subject-scoped and stamped (ADR 0434)' },
 
   networkRecorder: { key: 'openwop.networkRecorder.v1', area: 'session', cls: 'diag', note: 'credential-redacted traffic mirror; tab-scoped; prod-default-off' },
+  dataHealthBannerDismissed: { key: 'openwop.dataHealthBanner.dismissed', area: 'session', cls: 'pref', note: 'the data-health check state a superadmin dismissed the banner for; tab-scoped' },
   lastSuccessAt: { key: 'openwop-app.lastSuccessAt', area: 'local', cls: 'diag', note: 'cold-start warm-window hint (timestamp)' },
 } as const satisfies Record<string, StorageKeySpec>;
 
@@ -403,6 +404,10 @@ export interface StoragePrefixSpec {
   readonly keepOnSignOut?: string;
 }
 
+/** ADR 1289 D9 — a site visitor's ad click, per org. Its own constant so the eager site
+ *  runtime can test for the key without loading the prefix table. */
+export const AD_CLICK_PREFIX = 'owp:adclick:';
+
 export const STORAGE_PREFIXES = {
   chatDraft: { prefix: 'openwop-app.chat.draft:', area: 'local', cls: 'content', owner: 'chat/ChatSidebar.tsx', note: 'unsent composer text per tenant and conversation', keepOnSignOut: 'browser-only draft; scoped by tenant and conversation' },
   chatTabDeck: { prefix: 'openwop-app.chat.tabdeck:', area: 'local', cls: 'content', owner: 'chat/tabDeck', note: 'open chat tabs per subject (ADR 0140 P6)', keepOnSignOut: 'browser-only working set; subject-stamped (ADR 0140 P6)' },
@@ -414,8 +419,17 @@ export const STORAGE_PREFIXES = {
   chatPanelState: { prefix: 'openwop-app.chat.', area: 'local', cls: 'pref', owner: 'chat/', note: 'per-tenant panel open state and active tab (content keys under it are declared above and win)' },
   voiceAgentFor: { prefix: 'owp.voice.agentFor:', area: 'local', cls: 'ref', owner: 'chat/voice/VoiceAgentPicker.tsx', note: 'the agent or board a conversation\'s voice session last talked to (grade-code UI-4: conversation ids and roster/board ids are the person\'s, swept on sign-out)' },
   teamLedgerSeen: { prefix: 'team-ledger:seen:', area: 'local', cls: 'pref', owner: 'features/team-intent-ledger/teamLedgerClient.ts', note: 'last-seen marker per project' },
+  mediaSavedFilters: { prefix: 'openwop.media.savedFilters.v1:', area: 'local', cls: 'pref', owner: 'features/media/mediaFilters.ts', note: 'named media-library filters per organization (a view setting of this browser; no server copy)' },
+  adClick: { prefix: AD_CLICK_PREFIX, area: 'local', cls: 'ref', owner: 'features/site/adClick.ts', note: 'the ad click id a site visitor arrived with, per org (ADR 1289 D9)', keepOnSignOut: 'a site visitor\'s click, not the signed-in person\'s: kept only under that site\'s advertising consent, deleted on its refusal or withdrawal, and dropped after 90 days' },
   shellOrg: { prefix: 'openwop-app.shell.org:', area: 'local', cls: 'ref', owner: 'ui/shellOrg.ts', note: 'the shell\'s selected organization id per `${tenantId}:${userId}` (ADR 1107 D1); a convenience, every route still checks the org' },
 } as const satisfies Record<string, StoragePrefixSpec>;
+
+/** One concrete key under a declared prefix (`<prefix><suffix>`), for readRaw/writeRaw/
+ *  removeRaw: the owner of a prefix goes through these wrappers instead of touching
+ *  storage itself, so the ratchet's count of direct modules stays down. */
+export function prefixedSpec(p: StoragePrefixSpec, suffix: string): StorageKeySpec {
+  return { key: `${p.prefix}${suffix}`, area: p.area, cls: p.cls, note: p.note };
+}
 
 const SWEPT: ReadonlySet<DataClass> = new Set<DataClass>(['content', 'ref']);
 

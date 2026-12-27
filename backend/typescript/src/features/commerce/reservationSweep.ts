@@ -9,12 +9,16 @@
  */
 import { createLogger } from '../../observability/logger.js';
 import { purgeStaleGuestShipping, sweepExpiredReservations } from './commerceService.js';
+import { retryOwedSubscriptionErasures } from './subscriptions.js';
 
 const log = createLogger('commerce.reservationSweep');
 const POLL_MS = (() => {
   const raw = Number(process.env.OPENWOP_COMMERCE_RESERVATION_SWEEP_MS);
   return Number.isFinite(raw) && raw >= 10_000 ? raw : 60_000;
 })();
+
+/** ADR-1328 D7 — the erasure retry reads every subscription, so it runs on fewer ticks. */
+const ERASURE_RETRY_MS = 15 * 60_000;
 
 let started = false;
 export interface CommerceReservationSweep { stop: () => void }
@@ -23,6 +27,7 @@ export function startCommerceReservationSweep(): CommerceReservationSweep | null
   if (started) return null;
   started = true;
   let running = false;
+  let erasureRetryAt = 0;
   const tick = async (): Promise<void> => {
     if (running) return;
     running = true;
@@ -33,6 +38,11 @@ export function startCommerceReservationSweep(): CommerceReservationSweep | null
       // retention is the backstop for PII no DSAR key can reach).
       const purged = await purgeStaleGuestShipping();
       if (purged > 0) log.info('stale guest shipping anonymized', { purged });
+      if (Date.now() >= erasureRetryAt) {
+        erasureRetryAt = Date.now() + ERASURE_RETRY_MS;
+        const { finished } = await retryOwedSubscriptionErasures();
+        if (finished > 0) log.info('subscription erasures finished on retry', { finished });
+      }
     } catch (err) {
       log.warn('reservation sweep tick failed', { error: err instanceof Error ? err.message : String(err) });
     } finally { running = false; }

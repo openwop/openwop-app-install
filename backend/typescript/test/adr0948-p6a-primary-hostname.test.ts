@@ -5,8 +5,10 @@
  *    org's, or another tenant's is refused; '' or null clears it.
  *  - It is part of what a publish approval pins (the digest), and publish refuses a
  *    domain that has stopped serving (`domain_not_serving`).
- *  - `funnelPublicUrl` is the platform viewer URL. Custom-domain funnel serving does not
- *    exist yet (P6b), so the helper never returns a URL that would not work.
+ *  - `funnelPublicUrl` (P6b, D13): `https://<primary>/fn/<slug>` while that domain serves,
+ *    else the platform viewer URL, so the helper never returns a URL that would not work.
+ *    Red when the switch is off, the path is not `/fn/`, or a domain that stopped serving
+ *    is still named.
  */
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { openStorage } from '../src/storage/index.js';
@@ -50,7 +52,7 @@ describe('ADR 0948 P6a — primary hostname', () => {
     expect((await getFunnel(T, 'o1', f.funnelId))?.primaryHostname).toBeUndefined();
   });
 
-  it('is pinned by the digest; publish refuses a domain that stopped serving; the URL stays the platform one', async () => {
+  it('is pinned by the digest; the URL is the domain while it serves; publish refuses one that stopped', async () => {
     const f = await funnel('o1');
     await liveDomain(T, 'o1', 'shop.acme.test');
     const before = funnelPublishDigest((await getFunnel(T, 'o1', f.funnelId))!);
@@ -58,12 +60,16 @@ describe('ADR 0948 P6a — primary hostname', () => {
     const withHost = (await getFunnel(T, 'o1', f.funnelId))!;
     expect(funnelPublishDigest(withHost)).not.toBe(before);
 
-    // P6b does not exist yet: the public URL is the platform viewer, never the domain.
-    expect(await funnelPublicUrl(withHost, 'https://app.example/')).toBe(`https://app.example/fn/o1/${encodeURIComponent(withHost.slug)}`);
+    // P6b (D13): the funnel is served on its domain, so its public URL is there.
+    expect(await funnelPublicUrl(withHost, 'https://app.example/')).toBe(`https://shop.acme.test/fn/${encodeURIComponent(withHost.slug)}`);
+    // No domain named: the platform viewer.
+    expect(await funnelPublicUrl({ ...withHost, primaryHostname: undefined }, 'https://app.example/')).toBe(`https://app.example/fn/o1/${encodeURIComponent(withHost.slug)}`);
 
     // ADR 0906 D4 on main: a row with no edge resources is deleted at once; force
     // removal exists only after failed provider releases.
     expect(await removeDomain(T, 'o1', 'shop.acme.test', null)).toBe('deleted');
+    // A domain that stopped serving is never named.
+    expect(await funnelPublicUrl(withHost, 'https://app.example/')).toBe(`https://app.example/fn/o1/${encodeURIComponent(withHost.slug)}`);
     await expect(publishFunnel(T, 'o1', f.funnelId)).rejects.toMatchObject({ details: { code: 'domain_not_serving' } });
     await updateFunnel(T, 'o1', f.funnelId, { primaryHostname: null });
     expect((await publishFunnel(T, 'o1', f.funnelId))?.status).toBe('published');

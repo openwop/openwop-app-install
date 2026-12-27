@@ -70,6 +70,9 @@ import { createBrief, setKernel } from '../src/features/campaign-brief/briefServ
 import { finalizeFromBrief } from '../src/features/campaign-orchestration/campaignService.js';
 import { createCampaign as createEmailCampaign, createTemplate as createEmailTemplate } from '../src/features/email/emailService.js';
 import { mintToken, recordOpen } from '../src/features/email/engagementService.js';
+import { createContact } from '../src/features/crm/contactsService.js';
+import { createSegment } from '../src/features/crm/segmentsService.js';
+import { getApproval } from '../src/host/approvalService.js';
 import { getNotificationEmitter } from '../src/notifications/emitter.js';
 
 let BASE: string;
@@ -88,7 +91,7 @@ beforeAll(async () => {
 }, 120_000);
 afterAll(async () => { await new Promise<void>((res) => server.close(() => res())); });
 
-interface Body { user?: { userId: string }; orgId?: string; error?: string; message?: string; outcome?: string }
+interface Body { user?: { userId: string }; orgId?: string; error?: string; message?: string; outcome?: string; approvalId?: string }
 function client(): { post: (p: string, b?: unknown) => Promise<{ status: number; body: Body }> } {
   let cookie = '';
   return {
@@ -345,6 +348,22 @@ describe('ADR 1022 (CP71CD-4) — an ad account belongs to one client org', () =
     await expect(saveConnectorSettings(f.tenantId, f.orgA, 'meta', { syncScope: 'account', adAccountIds: ['act_555'] })).rejects.toMatchObject(ACCOUNT_TAKEN);
     // Positive control: an account nobody else holds is fine.
     await expect(saveConnectorSettings(f.tenantId, f.orgA, 'meta', { syncScope: 'account', adAccountIds: ['act_444'] })).resolves.toMatchObject({ adAccountIds: ['act_444'] });
+  });
+
+  it('the audience route refuses org A another org\'s account, and its approval names the client and who asked', async () => {
+    const f = await fixture();
+    await saveConnectorSettings(f.tenantId, f.orgB, 'meta', { syncScope: 'account', adAccountIds: ['act_333'] });
+    await saveConnectorSettings(f.tenantId, f.orgA, 'meta', { syncScope: 'account', adAccountIds: ['act_444'] });
+    await createContact({ tenantId: f.tenantId, name: 'Ada', email: 'ada@example.com', stage: 'customer' });
+    const seg = await createSegment({ tenantId: f.tenantId, name: 'Customers', filters: [{ field: 'stage', op: 'eq', value: 'customer' }], createdBy: 'test' });
+    const send = (adAccountId: string) => f.editor.post(`${H}/campaign-connectors/audience-sync`, { orgId: f.orgA, segmentId: seg.segmentId, platform: 'meta', adAccountId });
+    const theirs = await send('act_333');
+    expect(theirs.body).toEqual({ outcome: 'failed', error: 'ad_account_other_client' });
+    const mine = await send('act_444');
+    expect(mine.status, JSON.stringify(mine.body)).toBe(202);
+    const row = await getApproval(mine.body.approvalId ?? '');
+    expect(row).toMatchObject({ spendKind: 'audience', orgId: f.orgA, submitters: [f.editorId] });
+    expect(row?.proposal).toContain('The ad account belongs to client "Client A".');
   });
 });
 

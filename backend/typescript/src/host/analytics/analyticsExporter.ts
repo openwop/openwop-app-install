@@ -59,12 +59,15 @@ import type { StoredAnalyticsOutboxRow } from '../../storage/analyticsOutbox.js'
 import { ANALYTICS_DEAD_LETTER_AT, ANALYTICS_OUTBOX_LIMITS } from '../../storage/analyticsOutbox.js';
 import { createLogger } from '../../observability/logger.js';
 import { runUnderWorkerContract } from '../../storage/eventEraAdapter.js';
-import { registerTenantPurgeHook } from '../hostExtPersistence.js';
+import { hostExtStorage, registerTenantPurgeHook } from '../hostExtPersistence.js';
 import { getRetentionHold, listHeldTenantsFrom } from '../retentionHold.js';
 import { declarePurgeHook } from '../dataCatalog.js';
-import { loadAnalyticsEngine, tryAcquireAnalyticsEngineSlot, type AnalyticsEngine, type AnalyticsParquetRow } from './analyticsEngine.js';
+import { registerSubjectEraser, type SubjectEraseReport } from '../subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../subjectExport.js';
+import { subjectKeyForms } from '../subjectErasureRedaction.js';
+import { loadAnalyticsEngine, tryAcquireAnalyticsEngineSlot, type AnalyticsEngine, type AnalyticsEngineStatus, type AnalyticsParquetRow } from './analyticsEngine.js';
 import { createLocalAnalyticsStore, deleteAnalyticsPrefix, makeExportScratchDir, resolveAnalyticsStorePlan, type AnalyticsFileStore } from './analyticsFileStore.js';
-import { ANALYTICS_EVENTS_PREFIX, batchIdFor, decodeTenantSegment, partFileKey, tenantPrefix, utcDay } from './analyticsLayout.js';
+import { ANALYTICS_ROOTS, batchIdFor, decodeTenantSegment, newBatchId, partFileDayFor, partFileKey, partitionPrefix, rollupDayPrefix, tenantPrefix, tenantPrefixes, utcDay } from './analyticsLayout.js';
 import { analyticsQueryLimits, forgetAnalyticsQueryCache } from './analyticsQuery.js';
 
 const log = createLogger('analytics.exporter');
@@ -192,6 +195,18 @@ export function parseLease(raw: string): Lease | null {
   if (v === null || typeof v !== 'object' || !('holder' in v) || !('expiresAt' in v)) return null;
   const { holder, expiresAt } = v;
   return typeof holder === 'string' && typeof expiresAt === 'number' && Number.isFinite(expiresAt) ? { holder, expiresAt } : null;
+}
+
+/** ADR 1226 D3 — the same lease shape under another key (the rollup builder's). */
+export async function acquireAnalyticsLease(storage: Storage, key: string, leaseMs: number, now: number, holder: string = HOLDER): Promise<string | null> {
+  const current = await storage.kvGet(key);
+  if (current !== null) {
+    const lease = parseLease(current);
+    if (lease && lease.holder !== holder && lease.expiresAt > now) return null;
+  }
+  const next = JSON.stringify({ holder, expiresAt: now + leaseMs } satisfies Lease);
+  const { swapped } = await storage.kvCompareAndSwap(key, current, next);
+  return swapped ? next : null;
 }
 
 async function acquireLease(storage: Storage, leaseMs: number, now: number): Promise<string | null> {
@@ -731,14 +746,253 @@ export async function purgeTenantAnalyticsFiles(tenantId: string, store?: Analyt
   }
   const stores = store ? [store] : await purgeStores(storage, opts.env ?? process.env);
   let n = 0;
-  for (const s of stores) n += await deleteAnalyticsPrefix(s, tenantPrefix(tenantId));
+  // ADR 1226 D3 — every analytics root (events and rollups); the roots ratchet
+  // in test/adr1192-analytics-parquet.test.ts holds this list complete.
+  for (const s of stores) for (const prefix of tenantPrefixes(tenantId)) n += await deleteAnalyticsPrefix(s, prefix);
   forgetAnalyticsQueryCache(tenantId);
   if (n > 0) log.info('analytics_files_purged', { files: n, stores: stores.length });
   return n;
 }
 registerTenantPurgeHook('analytics:parquet-files', (tenantId) => purgeTenantAnalyticsFiles(tenantId));
 declarePurgeHook({ id: 'analytics:parquet-files', owner: 'analytics', covers: ['external:analytics-files', 'sql:analytics_event_outbox'],
-  description: "The tenant's analytics outbox rows, then its Parquet files under analytics/events/tenant=<tenant>/ in every store this install exported to (ADR 1192)" });
+  description: "The tenant's analytics outbox rows, then its Parquet files under analytics/events/tenant=<tenant>/ and its daily rollups under analytics/rollups/tenant=<tenant>/ in every store this install exported to (ADR 1192, ADR 1226 D3)" });
+
+/**
+ * ADR 1186 D7 / ANA-7a — the `subject_ref` values a subject key can match. A
+ * ref is always `<kind>:<id>` (`run:`, `visitor:`, `contact:`, `user:`), so only
+ * the key's prefixed forms are candidates: a bare id is never a ref, and
+ * matching it would be a guess. Exact match only, never a prefix or substring.
+ */
+export function analyticsSubjectRefs(subjectKey: string): string[] {
+  return [...subjectKeyForms(subjectKey).forms].filter((f) => /^[a-z][a-z0-9-]*:.+/.test(f));
+}
+
+/**
+ * ADR 1186 D7 / ANA-7a — the outbox subject eraser: deletes this tenant's
+ * outbox rows whose `subject_ref` is one of the key's forms, exported or not.
+ * Run-event rows (`run:<id>`) are only matched by a `run:` key. The exported
+ * Parquet files are NOT rewritten here: that is ANA-7b (ADR 1192 D8).
+ */
+export async function eraseAnalyticsOutboxSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
+  if (!tenantId || !subjectKey) return { rowsTouched: 0 };
+  const storage = boundStorage ?? hostExtStorage();
+  if (!storage?.deleteAnalyticsOutboxForSubject) return { rowsTouched: 0 };
+  const refs = analyticsSubjectRefs(subjectKey);
+  if (refs.length === 0) return { rowsTouched: 0 };
+  const { deleted } = await storage.deleteAnalyticsOutboxForSubject(tenantId, refs);
+  if (deleted > 0) log.info('analytics_outbox_subject_erased', { rows: deleted });
+  return { rowsTouched: deleted };
+}
+
+/** Rows one export reads; `analyticsOutboxEventsCapped` says when it was reached. */
+export const ANALYTICS_SUBJECT_EXPORT_LIMIT = 1000;
+
+/**
+ * ADR 1186 ANA-7a — the access-export mirror of `eraseAnalyticsOutboxSubject`,
+ * matched the same way. Event type, when, source, subject ref and the stored
+ * properties (never PII by construction, ADR 1186 D1). Read only.
+ */
+export async function exportAnalyticsOutboxSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const storage = boundStorage ?? hostExtStorage();
+  if (!storage?.listAnalyticsOutboxForSubject) return {};
+  const refs = analyticsSubjectRefs(subjectKey);
+  if (refs.length === 0) return {};
+  const rows = await storage.listAnalyticsOutboxForSubject(tenantId, refs, ANALYTICS_SUBJECT_EXPORT_LIMIT);
+  const out = rows.map((r) => ({ eventType: r.eventType, occurredAt: r.occurredAt, source: r.source, subjectRef: r.subjectRef, properties: r.propertiesJson }));
+  return {
+    ...(out.length ? { analyticsOutboxEvents: out } : {}),
+    ...(rows.length >= ANALYTICS_SUBJECT_EXPORT_LIMIT ? { analyticsOutboxEventsCapped: [{ limit: ANALYTICS_SUBJECT_EXPORT_LIMIT }] } : {}),
+  };
+}
+registerSubjectEraser(eraseAnalyticsOutboxSubject);
+registerSubjectExporter(exportAnalyticsOutboxSubject, { mirrors: ['eraseAnalyticsOutboxSubject'] });
+
+// ── ANA-7b (ADR 1192 D8): the subject's rows in the exported Parquet files ──
+
+/** How long the file eraser waits for the export lease and an engine slot
+ *  before it fails (a failed eraser is reported by name and can be re-run). */
+export const ANALYTICS_FILE_ERASE_WAIT_MS = 30_000;
+const ERASE_POLL_MS = 250;
+
+export interface AnalyticsFileEraseDeps {
+  /** The lease store. Null only when no durable store is bound, and then no
+   *  exporter runs either, so there is no upload to race. */
+  storage: Storage | null;
+  stores: readonly AnalyticsFileStore[];
+  /** Loaded only when a file of the tenant exists. */
+  loadEngine: () => Promise<AnalyticsEngineStatus>;
+  env: NodeJS.ProcessEnv;
+  waitMs?: number;
+  now?: () => number;
+}
+
+async function defaultFileEraseDeps(): Promise<AnalyticsFileEraseDeps> {
+  const storage = boundStorage ?? hostExtStorage();
+  return { storage, stores: await purgeStores(storage, process.env), loadEngine: loadAnalyticsEngine, env: process.env };
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+/** Poll `take` until it yields, or throw `what` once `waitMs` has passed. */
+async function waitFor<T>(take: () => Promise<T | null> | T | null, waitMs: number, now: () => number, what: string): Promise<T> {
+  const until = now() + waitMs;
+  for (;;) {
+    const got = await take();
+    if (got !== null) return got;
+    if (now() >= until) throw new Error(`analytics: ${what} for ${waitMs} ms; the erasure did not run and can be retried`);
+    await sleep(ERASE_POLL_MS);
+  }
+}
+
+/** Each store's part files of `tenantId` (never rollups, never another tenant's). */
+async function tenantPartFilesByStore(stores: readonly AnalyticsFileStore[], tenantId: string): Promise<Array<{ store: AnalyticsFileStore; keys: string[] }>> {
+  const out: Array<{ store: AnalyticsFileStore; keys: string[] }> = [];
+  for (const store of stores) {
+    const keys = (await store.list(tenantPrefix(tenantId))).map((e) => e.key).filter((k) => partFileDayFor(k, tenantId) !== null).sort();
+    if (keys.length) out.push({ store, keys });
+  }
+  return out;
+}
+
+async function requireEngine(deps: AnalyticsFileEraseDeps, files: number, method: 'rewriteWithoutSubjects' | 'selectSubjectRows'): Promise<AnalyticsEngine> {
+  const status = await deps.loadEngine();
+  if (!status.available) throw new Error(`analytics: ${files} exported file(s) of this tenant may hold the subject's rows and the engine is unavailable (${status.reason})`);
+  if (!status.engine[method]) throw new Error(`analytics: engine ${status.engine.name} cannot ${method === 'rewriteWithoutSubjects' ? 'rewrite files' : 'read subject rows'}`);
+  return status.engine;
+}
+
+/**
+ * ADR 1192 D8 / ANA-7b — remove a subject's rows from the tenant's exported
+ * Parquet files. Matching is ANA-7a's (`analyticsSubjectRefs`, exact refs).
+ *
+ * Per part file: the engine writes the kept rows to a scratch file; the
+ * replacement is uploaded under a NEW batch id, then the original is deleted.
+ * A crash between the two leaves both, and the read dedupe on `dedupe_key`
+ * hides the overlap; the next run finds the original and finishes it, so the
+ * pass is idempotent and safe to retry. A file that held only the subject's
+ * rows is deleted with no replacement; a file without them is not touched.
+ *
+ * It runs under the EXPORT lease with a holder of its own, so no export batch
+ * can upload a file the pass has already checked, and it first deletes the
+ * subject's pending outbox rows (the same rows ANA-7a deletes; whichever runs
+ * second finds none), so no later batch can either. It waits for that lease
+ * and for an engine slot at most `waitMs`, then fails.
+ * A day left with no part files loses its rollups too (ADR 1226 D3); a day
+ * that kept files is rebuilt by the rollup builder, whose fingerprint moved.
+ */
+export async function eraseAnalyticsFilesSubjectWith(deps: AnalyticsFileEraseDeps, tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
+  if (!tenantId || !subjectKey) return { rowsTouched: 0 };
+  const refs = analyticsSubjectRefs(subjectKey);
+  if (refs.length === 0) return { rowsTouched: 0 };
+  const now = deps.now ?? Date.now;
+  const waitMs = deps.waitMs ?? ANALYTICS_FILE_ERASE_WAIT_MS;
+  const { leaseMs } = analyticsExportSettings(deps.env);
+  const holder = `erase:${randomUUID()}`;
+  const storage = deps.storage;
+  let lease: string | null = storage
+    ? await waitFor(() => acquireAnalyticsLease(storage, ANALYTICS_EXPORT_LEASE_KEY, leaseMs, now(), holder), waitMs, now, 'the export lease stayed busy')
+    : null;
+  const renew = async (): Promise<void> => {
+    if (!storage || !lease) return;
+    const next = JSON.stringify({ holder, expiresAt: now() + leaseMs } satisfies Lease);
+    const { swapped } = await storage.kvCompareAndSwap(ANALYTICS_EXPORT_LEASE_KEY, lease, next);
+    if (!swapped) throw new Error('analytics: the export lease was lost during the erasure; it did not finish and can be retried');
+    lease = next;
+  };
+  let removed = 0;
+  let files = 0;
+  let release: (() => void) | null = null;
+  try {
+    // The subject's PENDING outbox rows go first, under the lease: once they are
+    // gone no later export can put the subject back into a file, whichever of
+    // this eraser and ANA-7a's runs first.
+    if (storage?.deleteAnalyticsOutboxForSubject) removed += (await storage.deleteAnalyticsOutboxForSubject(tenantId, refs)).deleted;
+    const byStore = await tenantPartFilesByStore(deps.stores, tenantId);
+    const fileCount = byStore.reduce((n, b) => n + b.keys.length, 0);
+    if (fileCount > 0) {
+      const engine = await requireEngine(deps, fileCount, 'rewriteWithoutSubjects');
+      const rewrite = engine.rewriteWithoutSubjects!.bind(engine);
+      release = await waitFor(() => tryAcquireAnalyticsEngineSlot(analyticsQueryLimits(deps.env).concurrency), waitMs, now, 'the analytics engine stayed busy');
+      for (const { store, keys } of byStore) {
+        const touchedDays = new Set<string>();
+        for (const key of keys) {
+          await renew();
+          const day = partFileDayFor(key, tenantId)!;
+          const n = await store.withLocalFiles([key], async ([src]) => {
+            const scratch = await makeExportScratchDir();
+            try {
+              const out = path.join(scratch.dir, 'rewrite.parquet');
+              const r = await rewrite({ input: src, output: out, tenantId, subjectRefs: refs });
+              if (r.removed === 0) return 0;
+              if (r.kept > 0) await store.put(partFileKey(day, tenantId, newBatchId(new Date(now()))), await readFile(out));
+              await store.delete(key);
+              return r.removed;
+            } finally {
+              await scratch.dispose();
+            }
+          });
+          if (n > 0) { removed += n; files += 1; touchedDays.add(day); }
+        }
+        for (const day of touchedDays) {
+          const left = (await store.list(partitionPrefix(day, tenantId))).filter((e) => partFileDayFor(e.key, tenantId) !== null);
+          if (left.length === 0) await deleteAnalyticsPrefix(store, rollupDayPrefix(day, tenantId));
+        }
+      }
+    }
+  } finally {
+    release?.();
+    if (storage && lease) await storage.kvCompareAndDelete(ANALYTICS_EXPORT_LEASE_KEY, lease).catch(() => { /* it expires */ });
+  }
+  if (files > 0) {
+    forgetAnalyticsQueryCache(tenantId);
+    log.info('analytics_files_subject_erased', { rows: removed, files });
+  }
+  return { rowsTouched: removed };
+}
+
+export async function eraseAnalyticsFilesSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
+  if (!tenantId || !subjectKey || analyticsSubjectRefs(subjectKey).length === 0) return { rowsTouched: 0 };
+  return eraseAnalyticsFilesSubjectWith(await defaultFileEraseDeps(), tenantId, subjectKey);
+}
+
+/**
+ * ADR 1192 D8 / ANA-7b — the access-export mirror of `eraseAnalyticsFilesSubject`:
+ * the same rows, read through the engine, at most `ANALYTICS_SUBJECT_EXPORT_LIMIT`.
+ * Read only. Files present and no engine is a failure, never an empty export.
+ */
+export async function exportAnalyticsFilesSubjectWith(deps: AnalyticsFileEraseDeps, tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const refs = analyticsSubjectRefs(subjectKey);
+  if (refs.length === 0) return {};
+  const byStore = await tenantPartFilesByStore(deps.stores, tenantId);
+  const fileCount = byStore.reduce((n, b) => n + b.keys.length, 0);
+  if (fileCount === 0) return {};
+  const engine = await requireEngine(deps, fileCount, 'selectSubjectRows');
+  const select = engine.selectSubjectRows!.bind(engine);
+  const now = deps.now ?? Date.now;
+  const release = await waitFor(() => tryAcquireAnalyticsEngineSlot(analyticsQueryLimits(deps.env).concurrency), deps.waitMs ?? ANALYTICS_FILE_ERASE_WAIT_MS, now, 'the analytics engine stayed busy');
+  const rows: Awaited<ReturnType<typeof select>> = [];
+  try {
+    for (const { store, keys } of byStore) {
+      if (rows.length >= ANALYTICS_SUBJECT_EXPORT_LIMIT) break;
+      rows.push(...await store.withLocalFiles(keys, (paths) => select({ files: paths, tenantId, subjectRefs: refs, limit: ANALYTICS_SUBJECT_EXPORT_LIMIT - rows.length })));
+    }
+  } finally {
+    release();
+  }
+  return {
+    ...(rows.length ? { analyticsFileEvents: rows } : {}),
+    ...(rows.length >= ANALYTICS_SUBJECT_EXPORT_LIMIT ? { analyticsFileEventsCapped: [{ limit: ANALYTICS_SUBJECT_EXPORT_LIMIT }] } : {}),
+  };
+}
+
+export async function exportAnalyticsFilesSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey || analyticsSubjectRefs(subjectKey).length === 0) return {};
+  return exportAnalyticsFilesSubjectWith(await defaultFileEraseDeps(), tenantId, subjectKey);
+}
+registerSubjectEraser(eraseAnalyticsFilesSubject);
+registerSubjectExporter(exportAnalyticsFilesSubject, { mirrors: ['eraseAnalyticsFilesSubject'] });
 
 const ORPHAN_SWEEP_EVERY_MS = 86_400_000;
 /** Most orphan candidates one sweep checks (each costs two indexed reads). */
@@ -802,8 +1056,10 @@ export async function sweepOrphanAnalyticsPrefixes(storage: Storage, opts: { sto
   const stores = opts.store ? [opts.store] : await purgeStores(storage, env);
   const newestDay = new Map<string, string>();
   for (const st of stores) {
-    for (const e of await st.list(ANALYTICS_EVENTS_PREFIX)) {
-      const m = /^analytics\/events\/tenant=([^/]+)\/day=(\d{4}-\d{2}-\d{2})\//.exec(e.key);
+    // ADR 1226 D3 — every root, not only events: a tenant whose only files left
+    // are rollups (a build that raced its purge) is an orphan too.
+    for (const e of (await Promise.all(ANALYTICS_ROOTS.map((root) => st.list(root)))).flat()) {
+      const m = /^analytics\/[a-z]+\/tenant=([^/]+)\/day=(\d{4}-\d{2}-\d{2})\//.exec(e.key);
       if (!m) continue;
       const prev = newestDay.get(m[1]);
       if (prev === undefined || m[2] > prev) newestDay.set(m[1], m[2]);

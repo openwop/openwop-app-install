@@ -74,6 +74,8 @@ let storage: Storage;
 let hostSuite: HostAdapterSuite;
 const AGENT = 'probe.clarify.aide';
 const TOOL = 'openwop:schema.lookup';
+// ADR 1009 P2 — an imported-document read: outside content (a workspace read like TOOL is not).
+const OUTSIDE = 'openwop:knowledge.search';
 
 beforeAll(async () => {
   process.env.OPENWOP_STORAGE_DSN = 'memory://';
@@ -88,7 +90,7 @@ beforeAll(async () => {
   getAgentRegistry().register({
     agentId: AGENT, persona: 'Clarify Aide', modelClass: 'chat',
     systemPrompt: 'You prepare quarterly reports.',
-    packName: 'test.clarify', packVersion: '0.0.1', toolAllowlist: [TOOL], confidence: { defaultThreshold: 0.1 },
+    packName: 'test.clarify', packVersion: '0.0.1', toolAllowlist: [TOOL, OUTSIDE], confidence: { defaultThreshold: 0.1 },
   });
   __clearAgentIdentityCache();
 }, 120_000);
@@ -271,16 +273,19 @@ describe('ADR 1001 P1 — an agent asks, a person answers, the run continues', (
     }
   });
 
-  it('a question asked after reading tool output is answerable only by the acting person, and never over the token lane', async () => {
+  // CORRECTED 2026-12-21 (ADR 1009 P2, user decision): this case said "after
+  // reading tool output", any tool. Only OUTSIDE content restricts the question
+  // now; after a workspace read it is open like any other (the control below).
+  it('a question asked after reading outside content is answerable only by the acting person, and never over the token lane', async () => {
     await toggle(true);
     resetMockPrograms();
     programMock('run', [
-      { toolCalls: [{ name: TOOL, input: { kind: 'node' } }] },
+      { toolCalls: [{ name: OUTSIDE, input: { query: 'regions' } }] },
       ask([REGION]),
       { content: 'DONE' },
     ]);
     const { c, userId } = await login();
-    const runId = await start(c, [TOOL]);
+    const runId = await start(c, [OUTSIDE]);
     await waitStatus(c, runId, waiting);
     const [open] = await openInterrupts(c, runId);
     expect(open?.data).toMatchObject({ approverRefs: [userId], untrustedContext: true });
@@ -288,7 +293,27 @@ describe('ADR 1001 P1 — an agent asks, a person answers, the run continues', (
     if (!open?.token) throw new Error('no token projected');
     const viaToken = await c.anon(`/interrupts/${open.token}`, { resumeValue: { answers: [{ id: 'region', answer: 'APAC' }] } });
     expect(viaToken.status).toBe(403);
-    expect(JSON.stringify(viaToken.body)).toContain('clarification_requires_session');
+    // errors.md: the code is the registered `forbidden`; the readable reason
+    // rides `details.reason` (never a bare, unregistered code).
+    expect(viaToken.body).toMatchObject({ error: 'forbidden', details: { reason: 'clarification_requires_session' } });
+    expect((await answer(c, runId, { answers: [{ id: 'region', answer: 'APAC' }] })).status).toBeLessThan(300);
+    expect(await waitStatus(c, runId, terminal)).toBe('completed');
+  });
+
+  it('control: a question asked after a workspace read is not restricted', async () => {
+    await toggle(true);
+    resetMockPrograms();
+    programMock('run', [
+      { toolCalls: [{ name: TOOL, input: { kind: 'node' } }] },
+      ask([REGION]),
+      { content: 'DONE' },
+    ]);
+    const { c } = await login();
+    const runId = await start(c, [TOOL]);
+    await waitStatus(c, runId, waiting);
+    const [open] = await openInterrupts(c, runId);
+    expect(open?.data?.untrustedContext).toBeUndefined();
+    expect(open?.data?.approverRefs).toBeUndefined();
     expect((await answer(c, runId, { answers: [{ id: 'region', answer: 'APAC' }] })).status).toBeLessThan(300);
     expect(await waitStatus(c, runId, terminal)).toBe('completed');
   });

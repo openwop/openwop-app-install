@@ -10,6 +10,10 @@
  * Sabotages (each run, each red): timing from the LAST view reds 1; timing a
  * completion stamped before its view reds 2; the minimum sample removed reds 3;
  * the upper median used reds 4.
+ *
+ * ADR 1322 D3 — the same counts split by device class and source word. Sabotages:
+ * dropping `device` from the step event reds 5; taking the split from the LAST view
+ * reds 6; counting an untagged view as desktop reds 6; accepting both filters reds 5.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { bootPlanningApp, makeClient, enableToggle, uniqEmail } from './planningHarness.js';
@@ -17,6 +21,7 @@ import { createPage } from '../src/features/cms/cmsService.js';
 import { createFunnel } from '../src/features/funnels/funnelsService.js';
 import { rebuildFunnelStats, getFunnelStats, typicalStepTime, stepTimeBucket, STEP_TIME_BUCKETS_S } from '../src/features/funnels/funnelStats.js';
 import { persistCollectedEvent } from '../src/features/cdp/visitorEventIndex.js';
+import { listCollectedEvents } from '../src/features/cdp/collectService.js';
 
 interface StatsBody { steps: Array<{ stepId: string; completions: number; typicalTime: { timed: number; bucket: number | null; fromSeconds: number | null; toSeconds: number | null } }> }
 
@@ -105,5 +110,91 @@ describe('ANL-04 — time to complete a step', () => {
     expect(stepTimeBucket(9_999)).toBe(0);
     expect(stepTimeBucket(10_000)).toBe(1);
     expect(stepTimeBucket(3_600_000)).toBe(7);
+  });
+});
+
+describe('ADR 1322 D3 (ANL-04) — step counts by device and by source', () => {
+  const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
+  const MAC = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15';
+  const visit = (path: string, ua: string) => fetch(`${BASE}${path}`, { headers: { 'user-agent': ua } }).then(async (r) => ({ status: r.status, body: await r.json() as unknown }));
+  type SplitBody = { steps: Array<{ stepId: string; views: number; completions: number; conversion: number | null }>; split: { by: string; value: string; notMeasuredViews: number } };
+
+  it('5. a public visitor\'s views and completion land under their device and source; nothing else is stored', async () => {
+    const tenantId = `org:anl04s-${Date.now()}-${n++}`;
+    const owner = makeClient(() => BASE);
+    await owner.post(`${H}/test/login`, { email: uniqEmail('anl04s'), tenantId });
+    const orgId = (await owner.post<{ orgId: string }>(`${H}/orgs`, { name: 'Client' })).body.orgId;
+    const o = encodeURIComponent(orgId);
+    const pages: string[] = [];
+    for (const title of ['Opt-in', 'Thanks']) {
+      const p = await owner.post<{ pageId: string }>(`${H}/cms/orgs/${o}/pages`, { title, sections: [] });
+      expect(p.status, JSON.stringify(p.body)).toBe(201);
+      await owner.post(`${H}/cms/orgs/${o}/pages/${p.body.pageId}/publish`);
+      pages.push(p.body.pageId);
+    }
+    const created = await owner.post<{ funnel: { funnelId: string; slug: string; steps: Array<{ stepId: string }> } }>(`${H}/funnels/orgs/${o}/funnels`, {
+      name: 'Split', slug: `split-${n}`, steps: [{ kind: 'optin', pageId: pages[0] }, { kind: 'thankyou', pageId: pages[1] }],
+    });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const { funnelId, slug, steps } = created.body.funnel;
+    expect((await owner.post(`${H}/funnels/orgs/${o}/funnels/${funnelId}/publish`)).status).toBe(200);
+    const [s1, s2] = [steps[0]!.stepId, steps[1]!.stepId];
+    const pub = `${H}/public/${o}/funnels/${encodeURIComponent(slug)}`;
+
+    // A phone visitor from a paid ad views step 1, completes it, views step 2.
+    expect((await visit(`${pub}?vk=vk-phone&utm_source=google&utm_medium=cpc`, IPHONE)).status).toBe(200);
+    expect((await visit(`${pub}/next?from=${s1}&vk=vk-phone&utm_source=google&utm_medium=cpc`, IPHONE)).status).toBe(200);
+    // A computer visitor from a search engine (host only) views step 1 and leaves.
+    expect((await visit(`${pub}?vk=vk-mac&ref=www.google.com`, MAC)).status).toBe(200);
+
+    // The events carry the class and the word, never the agent or the host.
+    const json = JSON.stringify((await listCollectedEvents(tenantId, 100)).map((e) => e.payload));
+    for (const s of ['iPhone', 'Macintosh', 'www.google.com']) expect(json).not.toContain(s);
+
+    expect((await owner.post(`${H}/funnels/orgs/${o}/funnels/${funnelId}/stats/rebuild`)).status).toBe(200);
+    const read = async (q: string) => owner.get<SplitBody>(`${H}/funnels/orgs/${o}/funnels/${funnelId}/stats?${q}`);
+    const phone = await read('device=mobile');
+    expect(phone.status, JSON.stringify(phone.body)).toBe(200);
+    expect(phone.body.split).toEqual({ by: 'device', value: 'mobile', notMeasuredViews: 0 });
+    expect(phone.body.steps.map((s) => [s.stepId, s.views, s.completions])).toEqual([[s1, 1, 1], [s2, 1, 0]]);
+    const mac = await read('device=desktop');
+    expect(mac.body.steps.map((s) => [s.stepId, s.views, s.completions])).toEqual([[s1, 1, 0], [s2, 0, 0]]);
+    expect((await read('source=paid')).body.steps[0]).toMatchObject({ views: 1, completions: 1, conversion: 1 });
+    expect((await read('source=search')).body.steps[0]).toMatchObject({ views: 1, completions: 0, conversion: 0 });
+    expect((await read('source=direct')).body.steps[0]).toMatchObject({ views: 0, conversion: null });
+    // One at a time, from the closed sets.
+    expect((await read('device=mobile&source=paid')).status).toBe(400);
+    expect((await read('device=watch')).status).toBe(400);
+    expect((await read('source=newsletter')).status).toBe(400);
+  });
+
+  it('6. the split follows the FIRST view; a view with no tag is counted as not measured, never as a word', async () => {
+    const tenantId = `org:anl04t-${Date.now()}-${n++}`;
+    const owner = makeClient(() => BASE);
+    await owner.post(`${H}/test/login`, { email: uniqEmail('anl04t'), tenantId });
+    const orgId = (await owner.post<{ orgId: string }>(`${H}/orgs`, { name: 'Client' })).body.orgId;
+    const page = await createPage({ tenantId, orgId, title: 'Opt-in', createdBy: 'u' });
+    const funnel = await createFunnel({ tenantId, orgId, createdBy: 'u', name: `Split ${n}`, steps: [{ stepId: 'optin', kind: 'optin', name: 'Opt-in', pageId: page.pageId }] });
+    let e = 0;
+    const evt = (type: 'view' | 'complete', at: string, visitor: string, tag: Record<string, string> = {}) => persistCollectedEvent({
+      eventId: `evt:anl04t-${n}-${e++}`, tenantId,
+      eventType: type === 'view' ? 'funnel.step_viewed' : 'funnel.step_completed',
+      payload: { orgId, funnelId: funnel.funnelId, stepId: 'optin', visitor, ...tag }, piiFields: [], at,
+    });
+    // First on a phone from email, back later on a computer: one view, under phone + email.
+    await evt('view', T('09:00:00'), 'a', { device: 'mobile', source: 'email' });
+    await evt('view', T('18:00:00'), 'a', { device: 'desktop', source: 'direct' });
+    await evt('complete', T('18:01:00'), 'a', { device: 'desktop', source: 'direct' });
+    // A view from before splits existed, and one naming a word outside the set.
+    await evt('view', T('10:00:00'), 'old');
+    await evt('view', T('10:00:00'), 'odd', { device: 'smartwatch', source: 'carrier-pigeon' });
+    await rebuildFunnelStats(tenantId, orgId);
+    const cell = (await getFunnelStats(tenantId, orgId, funnel.funnelId))[0]!.steps.optin!;
+    expect(cell.views).toBe(3);
+    expect(cell.byDevice).toEqual({ mobile: { views: 1, completions: 1 } });
+    expect(cell.bySource).toEqual({ email: { views: 1, completions: 1 } });
+    const r = await owner.get<SplitBody>(`${H}/funnels/orgs/${encodeURIComponent(orgId)}/funnels/${funnel.funnelId}/stats?device=desktop`);
+    expect(r.body.steps[0]).toMatchObject({ views: 0, completions: 0 });
+    expect(r.body.split.notMeasuredViews).toBe(2);
   });
 });

@@ -1,6 +1,6 @@
 # ADR 0385 — `commerce-connect`: two-sided seller marketplace on Stripe Connect
 
-**Status:** implemented (Phases 0–5; see § Implementation record)
+**Status:** implemented (Phases 0–5; see § Implementation record) · **Addition 2026-12-22: accepted, phases open** (playbook listings)
 
 > **Correction note (chat-first-port F3, 2026-07-22).** Phase 4's operator
 > listing-approval queue was a SECOND approvals inbox: bespoke approve/reject
@@ -361,3 +361,60 @@ so `OPENWOP_REQUIRE_BEHAVIOR=true` is unaffected.
 | **Security** | One Stripe key + one webhook signing secret (billing's, BYOK); Connect events verified by the same raw-body HMAC + `event.id` CAS; seller/buyer routes RBAC + IDOR-guarded; approval + fee-config superadmin-gated (separation of duties); no new public attack surface beyond the Checkout return redirect. |
 | **Conformance** | Nothing advertised → no scenario. `OPENWOP_REQUIRE_BEHAVIOR` unaffected. |
 | **Compatibility** | Additive (new package, toggle OFF, demo-mode ⇒ byte-identical when off/unconfigured). The continuity importer is a one-time operator data-migration tool over host-ext KV (no migration-integrity-gate impact) and re-creates nothing in Stripe. Blast radius contained by composing billing's Stripe client + webhook + marketplace's listing projection rather than forking any. |
+
+---
+
+## Addition 2026-12-22 — an agency can list a playbook (PLT-17)
+
+> Status: Accepted (2026-12-22, user direction: build all planned work).
+> Requirement: PLT-17 (R4). Listings, review, approval, orders, fees, refunds and payouts exist and are not changed.
+
+### Context and boundaries audit
+
+- A listing is keyed by `packName` (`features/commerce-connect/stores.ts` `paidListings`). Orders, tombstones and approvals use the same key.
+- What an approver approves is `listingMaterialVersion`: lane, price, currency and address (`listings.ts:24`). For a pack on the
+  host's disk that is enough, since the content is the operator's.
+- A playbook is workspace data: a frozen `PlaybookVersion` with a `contentHash` (`features/campaign-playbooks/types.ts:65`).
+- `PLAYBOOK_REF_PREFIX` (`playbook:`) already names playbooks in chain references (`playbookResolver.ts:24`).
+- `hasPaidOrder(buyer, packName)` is the delivery check (`orders.ts`).
+
+### Decision
+
+**M1 — Same row, one more kind of thing.** A listing may name `playbook:<listingId>`, where `listingId` is a random id made when the
+seller first lists. Playbook ids repeat between workspaces, so they cannot be the key. The row gains
+`playbook?: { playbookId, version, contentHash }`, server-written. Only an agency admin of the workspace that owns it can list it.
+
+**M2 — The approver approves the content.** `listingMaterialVersion` includes `contentHash` when present. A new version re-opens
+approval, and the approved one keeps selling meanwhile. **Every playbook listing needs approval, the free lane too**: a buyer will run
+another workspace's workflow. The approval screen shows the steps, the node types used and any outside address in them.
+The `external-link` lane is refused for playbooks: there would be no order to deliver against.
+
+**M3 — What may be listed.** Listing refuses, with the exact place named, a playbook that contains a client or workspace id, a
+connection id, a stored-key reference, a media token, or a sub-chain that is neither inside it nor on this host.
+
+**M4 — Delivery is a copy.** After a paid or free order, "Add to my playbooks" copies the frozen body into the buyer's workspace as a
+**draft** with `source: { listingId, version, contentHash }`. The buyer reviews, publishes and rolls out with the existing steps.
+Nothing runs on purchase. A seller's later version is offered, never applied.
+Copying is idempotent per buyer, listing and version. A refund stops new copies and updates; the copy already made stays, as a pack does.
+
+**M5 — Money.** The existing purchase route, one Stripe client, one webhook, order-row fulfilment. No new charge code. `anon:`
+workspaces can never sell.
+
+**Matrix.** Package: commerce-connect, with a registration `registerListingContent({ prefix, resolve, copy })` that campaign-playbooks
+fills, so neither imports the other. Toggles: both existing. Surface, packs, chat, agents: none. Access: seller side
+`workspace:write` plus agency admin; approval by the superadmin as today; buyer `workspace:write`. Replay: none. Frontend: the
+seller page, the marketplace card, the approval card. **RFC verdict:** none. A playbook stays in the chain pack format.
+**Erasure:** the row's seller fields follow existing rules; `publishedBy` is not copied to a buyer.
+
+**Alternative.** Publish a playbook as a signed pack. Rejected: packs install for the whole host, and this must reach one workspace.
+
+### Phases (each one PR)
+
+| Phase | Accept when | Tests and sabotage |
+|---|---|---|
+| P6 list and approve (M1–M3) | a new version re-opens approval; a playbook with a client id is refused | `commerce-connect-listings-route.test.ts`. Sabotage: leave the hash out of the material version |
+| P7 deliver (M4) | only an entitled buyer gets a draft, once; nothing runs | `commerce-connect-purchase.test.ts`, `adr0959-p0-playbooks.test.ts`. Sabotage: skip `hasPaidOrder` |
+
+**Not possible from code:** proof with a real seller, which needs a live Stripe Connect account and a real sale.
+
+**Open question, default taken:** open listing to every workspace? The toggle is off. **Default: stays off until the user decides.**

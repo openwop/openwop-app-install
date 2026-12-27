@@ -36,6 +36,7 @@ import { getConnection } from '../connections/connectionsService.js';
 import { authorizeManage } from '../connections/routes.js';
 import { getAgentRegistry } from '../../executor/agentRegistry.js';
 import type { Storage } from '../../storage/storage.js';
+import { refuseLastingAccess } from '../../host/recentAuth.js';
 import { isRelayWorkspaceAdmin, optionalAccountId } from '../../routes/messaging.js';
 import { getRelayOwnerRecord, setRelayOwnerAccountId } from '../../messaging/relayOwner.js';
 import {
@@ -239,6 +240,8 @@ export function registerChannelIngressRoutes(deps: RouteDeps): void {
   app.post(`${C}/senders`, wrap(async (req, res) => {
     const { laneKey } = await managedConnection(req);
     await requireTenantWrite(req);
+    // The relay route above needs no such line: it is for the device's owner, and these people cannot connect one.
+    refuseLastingAccess(req, 'approve a sender'); // ADR-1345
     const owner = actingUserOf(req);
     // The approver becomes the paired owner; no signed-in person, no owner.
     if (!owner) throw new OpenwopError('unauthenticated', 'Sign in to approve a sender.', 401);

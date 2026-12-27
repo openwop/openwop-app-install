@@ -28,6 +28,7 @@
  *
  * @see docs/adr/0924-campaign-ops-version-bound-approval-and-client-portal.md
  */
+import { hostActorIdentity } from '../../host/approvalIdentity.js';
 import { createHash } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
@@ -79,7 +80,7 @@ const legacyApprovers = new DurableCollection<ClientApprover>(
   (a) => a.tenantId,
 );
 declareCollection('campaign-ops:client-approver', { // ADR 1169 P2
-  owner: 'campaign-ops', description: 'A legacy client approver from before external collaborators: email, display name, status and the creating and revoking users', tenantKey: 'indexed', pii: ['email', 'displayName', 'createdBy', 'revokedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'read only to adopt it into an external collaborator, then deleted; the subject eraser runs that adoption first' },
+  owner: 'campaign-ops', description: 'A legacy client approver from before external collaborators: email, display name, status and the creating and revoking users', tenantKey: 'indexed', pii: ['email', 'displayName', 'createdBy', 'revokedBy'], erasure: 'eraser', eraser: 'eraseCampaignOpsSubject', retention: { kind: 'permanent', reason: 'read only to adopt it into an external collaborator, then deleted; the subject eraser runs that adoption first' },
 });
 const approvalLinks = new DurableCollection<ApprovalLinkRecord>(
   'campaign-ops:approval-link',
@@ -88,7 +89,7 @@ const approvalLinks = new DurableCollection<ApprovalLinkRecord>(
   (r) => r.tenantId,
 );
 declareCollection('campaign-ops:approval-link', { // ADR 1169 P2
-  owner: 'campaign-ops', description: 'The record of a change set approval link sent to one client approver: grant, sending member, send time, delivery outcome and verification flag', tenantKey: 'indexed', pii: ['sentBy', 'approverId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'replaced when re-sent, and deleted when the link is revoked or the client is archived' },
+  owner: 'campaign-ops', description: 'The record of a change set approval link sent to one client approver: grant, sending member, send time, delivery outcome and verification flag', tenantKey: 'indexed', pii: ['sentBy', 'approverId'], erasure: 'eraser', eraser: 'eraseCampaignOpsSubject', retention: { kind: 'permanent', reason: 'replaced when re-sent, and deleted when the link is revoked or the client is archived' },
 });
 // Census wave E: `sentBy` is the member who sent the link (`eraseApproverCreators`
 // re-attributes it); `approverId` is the collaborator, whose erasure drops the row.
@@ -390,7 +391,13 @@ export async function eraseApproverCreators(tenantId: string, forms: ReadonlySet
   await guard.row(() => adoptLegacyApprovers(tenantId), 'adoptLegacyApprovers');
   for (const r of await approvalLinks.listForTenantIndexed(tenantId)) {
     await guard.row(async () => {
-      if (r.tenantId === tenantId && forms.has(r.sentBy) && await approvalLinks.compareAndSwap(r, { ...r, sentBy: tombstone })) n++;
+      if (r.tenantId !== tenantId || !forms.has(r.sentBy)) return;
+      if (await approvalLinks.compareAndSwap(r, { ...r, sentBy: tombstone })) { n++; return; }
+      // Lost a race: re-read once; a link that still names the person fails the erasure.
+      const fresh = await approvalLinks.get(`${r.tenantId}::${r.orgId}::${r.changeSetId}::${r.approverId}`);
+      if (!fresh || fresh.tenantId !== tenantId || !forms.has(fresh.sentBy)) return;
+      if (await approvalLinks.compareAndSwap(fresh, { ...fresh, sentBy: tombstone })) { n++; return; }
+      throw new Error(`approval link ${r.changeSetId}::${r.approverId} changed during erasure`);
     }, `${r.changeSetId}::${r.approverId}`);
   }
   guard.done();
@@ -660,7 +667,7 @@ export async function decideFromPortal(input: { token: string; ip: string; body:
   try {
     const out = await castApprovalVote(input.deps, {
       tenantId,
-      decidedBy: clientApproverSubject(ctx.approver.approverId),
+      decider: hostActorIdentity(clientApproverSubject(ctx.approver.approverId)),
       expectedChangeSetHash: cs.hash,
       ...(comment ? { note: comment } : {}),
     }, changeSetApprovalIdOf(tenantId, ctx.changeSetId), action === 'approve' ? 'approved' : 'rejected', {

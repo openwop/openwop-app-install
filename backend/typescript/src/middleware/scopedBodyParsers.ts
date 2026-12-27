@@ -37,6 +37,12 @@ export function mountScopedBodyParsers(app: Express): void {
   app.use('/host/openwop-app/collab/grants', (req, res, next) =>
     req.method === 'POST' && /^\/[^/]+\/attachments$/.test(req.path) ? attachmentJson(req, res, next) : next(),
   );
+  // ADR 1291 (BRD-02) — a brand guide import carries one file of ≤ 10 MiB as base64
+  // (~13.4 MiB of JSON; the file-text reader caps the bytes). Scoped to the one path.
+  const brandImportJson = express.json({ limit: '15mb' });
+  app.use('/host/openwop-app/brand/brands', (req, res, next) =>
+    req.method === 'POST' && /^\/[^/]+\/import$/.test(req.path) ? brandImportJson(req, res, next) : next(),
+  );
   // ADR 0334 4b-3 — DOCX import carries a base64 .docx (~10mb cap enforced in the
   // route); the default 1mb parser would reject it. Scoped to document-editor so
   // the larger limit doesn't widen every route.

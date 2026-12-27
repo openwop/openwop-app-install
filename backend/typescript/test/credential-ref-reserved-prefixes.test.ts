@@ -224,6 +224,7 @@ const HOST_BUILT: Record<string, string> = {
   'host/workloadIdentity.ts': 'host-named salt ref',
   'providers/managedProvider.ts': 'owner: the managed tier vault ref',
   'routes/adminVault.ts': 'superadmin vault, guarded by systemOwnedRefOwner',
+  'byok/orgKeys.ts': 'owner: org-key:<hash of org id>:<name> (ADR 1375), a namespace no run can name (USER_NAMEABLE.orgKey is false)',
   // ADR 1031 P2 — feature-owned rows live in `<feature>/ratchetTables.json`.
   ...declaredPathTable<string>('adr0779.hostBuiltSecretReaders'),
 };
@@ -234,6 +235,7 @@ const USER_NAMED = [
   'host/conversationToolLoop.ts', 'host/exchange/dispatchTurn.ts', 'host/headlessAi.ts', 'host/promptCompose.ts',
   'features/media/imageGenRoutes.ts', 'features/voice/routes.ts', 'features/voice/realtime/routes.ts',
   'host/outsiderTurnCredential.ts', 'features/campaign-ops/agentBindingService.ts', // ADR 1099 D5: moved from chat-widget/widgetCredential.ts
+  'byok/orgKeys.ts', // ADR 1375 — an org's call falls back to the tenant-wide key, which a user names
   // ADR 1031 P2 — feature-owned rows live in `<feature>/ratchetTables.json`.
   ...declaredPathList('adr0779.userNamedSecretReaders'),
 ];

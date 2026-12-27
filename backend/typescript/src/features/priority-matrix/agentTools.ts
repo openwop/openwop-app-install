@@ -106,7 +106,7 @@ async function loadListForRead(scope: BundleScope, listId: string | undefined): 
 export function registerPriorityMatrixAgentTools(): void {
   // ── READ: the workspace's readable priority lists (with their criteria). ──
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     // ADR 0604 (TOCC-2) — closed world: an elided enum/id list here makes the
     // model author against a catalog that is not this host's.
@@ -143,7 +143,7 @@ export function registerPriorityMatrixAgentTools(): void {
 
   // ── READ: a list's ideas ranked by computed weighted priority. ───────────
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     // ADR 0604 (TOCC-2) — closed world: an elided enum/id list here makes the
     // model author against a catalog that is not this host's.
@@ -195,7 +195,7 @@ export function registerPriorityMatrixAgentTools(): void {
 
   // ── READ: per-idea schedule status + a list rollup (ahead/behind). ───────
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: PM_SCHEDULE_STATUS_TOOL_ID,
@@ -220,7 +220,7 @@ export function registerPriorityMatrixAgentTools(): void {
 
   // ── ACTION: capture a new idea into a list (lands in the New status). ────
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: PM_SUBMIT_IDEA_TOOL_ID,
@@ -280,7 +280,7 @@ export function registerPriorityMatrixAgentTools(): void {
 
   // ── ACTION: score an idea against the list's weighted criteria. ──────────
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: PM_SCORE_IDEA_TOOL_ID,
@@ -347,7 +347,7 @@ export function registerPriorityMatrixAgentTools(): void {
 
   // ── ACTION: generate a planning-session agenda from a list's top ideas. ──
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: PM_GENERATE_AGENDA_TOOL_ID,

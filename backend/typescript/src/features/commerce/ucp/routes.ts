@@ -20,6 +20,7 @@ import { authorizeOrgScope, requireFeatureEnabled, publicBaseUrl, requireString 
 import type { Scope } from '../../../host/accessControlService.js';
 import type { User } from '../../users/usersService.js';
 import { getOrg } from '../../../host/accessControlService.js';
+import { refuseLastingAccess } from '../../../host/recentAuth.js';
 import { resolveToggle } from '../../../host/featureToggles/service.js';
 import { ownerPublicRuntimeLapsed } from '../../../host/publicLapse.js';
 import { listProductsPage, getProduct, isPubliclyListed, getCart, setCartItem, clearCart, checkoutCart, getOrder, markAsPaid, cancelOrder, liveStripeKeyFor } from '../commerceService.js';
@@ -109,6 +110,7 @@ export function registerCommerceUcpRoutes(deps: RouteDeps): void {
   app.post(`${ADMIN_BASE}/clients`, async (req, res, next) => {
     try {
       const ctx = await authz(req, 'workspace:write');
+      refuseLastingAccess(req, 'create a shop agent client'); // ADR-1345
       const b = (req.body ?? {}) as Record<string, unknown>;
       const { client, clientSecret } = await provisionClient({ tenantId: ctx.tenantId, orgId: ctx.orgId, name: b.name, scopes: b.scopes });
       // The secret is returned ONCE (never stored in the clear) — the API-key discipline.

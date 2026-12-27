@@ -12,6 +12,28 @@ import type { CustomRole } from '../client/accessClient.js';
 import { PencilIcon, TrashIcon } from '../ui/icons/index.js';
 import { NEUTRAL_CHIP } from './orgUi.js';
 
+/** ADR 0942 D13 — the job rights a custom role may carry, in plain words. Every
+ *  other scope still shows its id. */
+const SCOPE_LABEL_KEYS: Record<string, string> = {
+  'host:content:publish': 'scopeContentPublish',
+  'host:content:design': 'scopeContentDesign',
+  'host:ads:spend': 'scopeAdsSpend',
+  'host:comments:write': 'scopeCommentsWrite',
+};
+
+/** ADR 0942 D13 — starting points, not built-in roles: they fill the form, and the
+ *  person names and adjusts the role before creating it. Each carries `runs:read`,
+ *  which Reviews asks for before it shows an item to decide. */
+export const ROLE_STARTERS: ReadonlyArray<{ id: 'publisher' | 'reviewer' | 'designer' | 'spender'; scopes: readonly string[] }> = [
+  { id: 'publisher', scopes: ['runs:read', 'workspace:read', 'workspace:write', 'host:content:publish'] },
+  // Reads, comments and decides reviews; cannot change a page.
+  { id: 'reviewer', scopes: ['runs:read', 'workspace:read', 'host:comments:write', 'host:content:publish'] },
+  { id: 'designer', scopes: ['runs:read', 'workspace:read', 'workspace:write', 'host:content:design'] },
+  { id: 'spender', scopes: ['runs:read', 'workspace:read', 'approvals:respond', 'host:ads:spend'] },
+];
+
+const STARTER_LABEL = { publisher: 'roleStarterPublisher', reviewer: 'roleStarterReviewer', designer: 'roleStarterDesigner', spender: 'roleStarterSpender' } as const;
+
 export interface CustomRolesPanelProps {
   customRoles: CustomRole[];
   roleName: string;
@@ -38,6 +60,19 @@ export function CustomRolesPanel({
       <p className="customroles-muted">
         {t('customRolesIntro')}
       </p>
+      <div className="action-bar u-wrap u-mb-2" role="group" aria-label={t('roleStartersLabel')}>
+        <span className="customroles-muted">{t('roleStartersLabel')}</span>
+        {ROLE_STARTERS.map((starter) => (
+          <Button key={starter.id} variant="quiet" type="button"
+            onClick={() => {
+              setRoleName(t(STARTER_LABEL[starter.id]));
+              setRoleScopes(new Set(starter.scopes.filter((s) => assignableScopes.includes(s))));
+            }}
+          >
+            {t(STARTER_LABEL[starter.id])}
+          </Button>
+        ))}
+      </div>
       <form onSubmit={onCreateRole} className="action-bar u-wrap u-mb-2">
         <input value={roleName} onChange={(e) => setRoleName(e.target.value)} placeholder={t('newRolePlaceholder')} aria-label={t('newRoleAriaLabel')} />
         <Button variant="primary"
@@ -55,7 +90,7 @@ export function CustomRolesPanel({
             className={`${NEUTRAL_CHIP} customroles-scope-toggle${roleScopes.has(s) ? '' : ' u-dim-unselected'}`}
           >
             <input type="checkbox" checked={roleScopes.has(s)} onChange={() => setRoleScopes((x) => toggleStr(x, s))} className="u-mr-1" />
-            {s}
+            {SCOPE_LABEL_KEYS[s] ? <>{t(SCOPE_LABEL_KEYS[s])} <span className="customroles-muted">{s}</span></> : s}
           </label>
         ))}
       </div>

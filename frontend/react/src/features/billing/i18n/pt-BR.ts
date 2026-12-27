@@ -129,6 +129,7 @@ export const messages = {
   trialBillingOffBody: 'Este site ainda não vende planos, então não há teste para começar. A página de preços mostra o que está disponível.',
   trialForbiddenTitle: 'Você não pode começar um teste neste espaço de trabalho',
   trialForbiddenBody: 'Só um proprietário ou administrador pode começar um teste ou comprar um plano para {{workspace}}. Peça a um deles ou mude para o seu espaço de trabalho pessoal.',
+  trialForbiddenNoSwitchBody: 'Só um proprietário ou administrador pode começar um teste ou comprar um plano para {{workspace}}. Peça a um deles.',
   trialThisWorkspace: 'este espaço de trabalho',
   trialUsePersonal: 'Usar meu espaço de trabalho pessoal',
   trialNotForSaleTitle: '{{name}} não está à venda aqui',

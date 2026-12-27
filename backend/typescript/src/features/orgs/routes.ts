@@ -32,6 +32,7 @@ import { tenantOf, requireFeatureEnabled, publicBaseUrl } from '../featureRoute.
 import { assertOrgScope, onMemberAuthorityLost, type EffectiveAccess } from '../../host/accessControlService.js';
 import { actingAccess, actingMemberId, callerOrgAccess } from '../../host/actingAccess.js';
 import { isSuperadmin } from '../../host/superadmin.js';
+import { refuseLastingAccess } from '../../host/recentAuth.js';
 import { callerSubject, personalTenantOf } from '../../host/requestSubject.js';
 import { resolveCallerUser } from '../users/usersGuards.js';
 import type { User } from '../users/usersService.js';
@@ -129,6 +130,7 @@ export function registerOrgsRoutes(deps: RouteDeps): void {
 
   app.post('/host/openwop-app/orgs/:orgId/invites', h(async (req, res, user) => {
     const access = await requireMemberManage(req);
+    refuseLastingAccess(req, 'invite people'); // ADR-1345; a resend is this same POST
     const inviterRow = (await callerOrgAccess(req, req.params.orgId)).memberId;
     const body = (req.body ?? {}) as Record<string, unknown>;
     const tenantId = tenantOf(req);

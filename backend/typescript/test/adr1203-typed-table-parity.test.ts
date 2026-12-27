@@ -36,7 +36,7 @@ import type { Storage } from '../src/storage/storage.js';
 import { compileTableDef, tableVersionSeq } from '../src/storage/typedTable.js';
 import { defineTable, registeredTypedTables } from '../src/host/typedTables.js';
 import { RLS_SHAPE_MAP } from '../src/storage/postgres/rlsShapeMap.js';
-import { TEST_TABLE, TEST_TABLE_DDL, TEST_TABLE_SPEC } from './helpers/adr1203TypedTableFixture.js';
+import { TEST_CHILD_SPEC, TEST_CHILD_TABLE, TEST_PARENT_SPEC, TEST_REF_DDL, TEST_TABLE, TEST_TABLE_DDL, TEST_TABLE_SPEC, forPgMem } from './helpers/adr1203TypedTableFixture.js';
 import { diffShape, expectedShape, pgMemShape, sqliteShape } from './helpers/adr1203TableShape.js';
 
 const SRC = join(process.cwd(), 'src');
@@ -64,10 +64,12 @@ let pg: Storage;
 beforeAll(async () => {
   for (const m of DEFINING_MODULES) await import(m);
   defineTable(TEST_TABLE_SPEC); // registers the fixture
+  defineTable(TEST_PARENT_SPEC); // ADR 1222 D6: the keyed pair
+  defineTable(TEST_CHILD_SPEC);
   sqlite = new Database(':memory:');
   applySqliteMigrations(sqlite);
-  for (const sql of TEST_TABLE_DDL.sqlite) sqlite.exec(sql);
-  for (const sql of TEST_TABLE_DDL.postgres) pgMemDb.public.none(sql);
+  for (const sql of [...TEST_TABLE_DDL.sqlite, ...TEST_REF_DDL.sqlite]) sqlite.exec(sql);
+  for (const sql of [...TEST_TABLE_DDL.postgres, ...TEST_REF_DDL.postgres]) pgMemDb.public.none(forPgMem(sql));
   pg = await openPostgresStorage('postgres://test/test');
 });
 
@@ -79,6 +81,7 @@ afterAll(async () => {
 describe('typed-table parity (ADR 1203 D2)', () => {
   it('finds the defined tables (a floor, so an empty registry cannot pass)', () => {
     expect(registeredTypedTables().map((d) => d.name)).toContain(TEST_TABLE);
+    expect(registeredTypedTables().map((d) => d.name)).toContain(TEST_CHILD_TABLE);
     // P13 moves no domain: no production module declares a typed table yet.
     // The first DOC-9 PR adds its module here and its migration to both schemas.
     expect(DEFINING_MODULES.map((f) => relative(process.cwd(), f))).toEqual([]);
@@ -116,6 +119,27 @@ describe('typed-table parity (ADR 1203 D2)', () => {
     expect(drifted([seq!, table!.replace('amount INTEGER', 'amount TEXT'), ...idx]).join()).toMatch(/columns/);
     expect(drifted([seq!, table!, ...idx.slice(1)]).join()).toMatch(/index typed_test_event_ts/);
     expect(drifted([seq!, table!, ...idx, `CREATE UNIQUE INDEX typed_test_event_nat ON typed_test_event (tenant_id, org_id, ts)`]).join()).toMatch(/D5/);
+  });
+
+  it('ADR 1222 D6: the diff sees a missing, immediate or wrongly-acting foreign key (witness)', () => {
+    const def = compileTableDef(TEST_CHILD_SPEC);
+    const [seq, parentDdl, childDdl, ...idx] = TEST_REF_DDL.sqlite;
+    const drifted = (child: string): string[] => {
+      const db = new Database(':memory:');
+      for (const sql of [seq!, parentDdl!, child, ...idx]) db.exec(sql);
+      const d = diffShape(expectedShape(def, 'sqlite'), sqliteShape(db, TEST_CHILD_TABLE));
+      db.close();
+      return d;
+    };
+    expect(drifted(childDdl!)).toEqual([]);
+    // No key at all for the cascade reference.
+    expect(drifted(childDdl!.replace(/,\s*CONSTRAINT typed_test_child_parent_id_fk .*?DEFERRED/s, '')).join()).toMatch(/foreign keys/);
+    // Immediate, not deferred: the fold could not move parent and child in any order.
+    expect(drifted(childDdl!.replace('ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED', 'ON DELETE CASCADE')).join()).toMatch(/foreign keys/);
+    // A key that does not cascade.
+    expect(drifted(childDdl!.replace('ON DELETE CASCADE DEFERRABLE', 'DEFERRABLE')).join()).toMatch(/foreign keys/);
+    // A key on the id alone: a cross-tenant reference would be possible.
+    expect(drifted(childDdl!.replace('FOREIGN KEY (tenant_id, parent_id) REFERENCES typed_test_parent (tenant_id, id)', 'FOREIGN KEY (parent_id) REFERENCES typed_test_parent (id)').replace('PRIMARY KEY (tenant_id, id)', 'PRIMARY KEY (tenant_id, id)')).join()).toMatch(/foreign keys/);
   });
 
   it('a typed table a production schema creates is tenant-private, NOT NULL tenant, on both backends (D5)', () => {

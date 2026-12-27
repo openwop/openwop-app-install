@@ -43,7 +43,7 @@ import { runOwner } from '../host/runOwner.js';
 import { runOutputWasFabricated } from '../host/workflowDemoAvailability.js';
 import { getNodeRegistry } from './nodeRegistry.js';
 import { readCompactionDecision } from './compaction.js';
-import { getEventLog, RunLogClosedError } from './eventLog.js';
+import { drainRunEvents, getEventLog, RunLogClosedError } from './eventLog.js';
 import { pinAgentChannel, pinServedAgent, completeAgentInvocation, type ChannelPin } from '../host/agentChannelPin.js';
 import { getSuspendManager } from './suspendManager.js';
 import { ensureForkInterrupts } from './forkInterrupts.js';
@@ -84,7 +84,8 @@ import type { ProviderPolicyResolver } from '../host/index.js';
 import { createAiProvidersAdapter, AiProviderError } from '../aiProviders/aiProvidersHost.js';
 import { createSandboxRunner } from '../host/sandboxAdapter.js';
 import { classifyTerminalFailure } from '../observability/errorRecovery.js';
-import { isSideEffectingNode, indexSourceOutcomes, sourceTerminalAt, ExecutionOrdinals, type SourceOutcomeIndex } from './sideEffects.js';
+import { IN_DOUBT_CODES, stepsWithChildInDoubt, unsettledStarts } from './childInDoubt.js';
+import { isSideEffectingNode, indexSourceOutcomes, indexSourceRetries, sourceTerminalAt, ExecutionOrdinals, type SourceOutcomeIndex, type SourceRetryIndex } from './sideEffects.js';
 import {
   classifyRunTrigger,
   classifyWorkflowKind,
@@ -93,7 +94,7 @@ import {
   recordRunStarted,
 } from '../observability/metricSeams.js';
 import { markRunUntrustedContext } from '../host/approvalTrust.js';
-import { runWithEffectContext, ReplayEffectError, LeaseLostError, markDispatchLeaseLost, hasLostDispatchLease, type EffectKind, type RunEffectContext } from '../host/runEffectContext.js';
+import { runWithEffectContext, ReplayEffectError, LeaseLostError, markDispatchLeaseLost, hasLostDispatchLease, beginLocalExecution, type EffectKind, type RunEffectContext } from '../host/runEffectContext.js';
 import { isolationMode, resolveIsolationPlan } from '../host/packIsolationPolicy.js';
 import { isPackRevoked } from '../host/packRevocations.js';
 import { dispatchPackNodeIsolated } from '../host/packIsolationDispatch.js';
@@ -509,6 +510,8 @@ const NON_RETRYABLE_NODE_ERRORS: ReadonlySet<string> = new Set([
   'email_postal_address_missing', // ADR 1249 — a setting only an admin can fill in
   'email_recipient_invalid',
   'interrupt_form_invalid',
+  // ADR 1011 — another attempt could repeat a call that already ran (`childInDoubt.ts`).
+  ...IN_DOUBT_CODES,
 ]);
 const RETRY_BACKOFF_BASE_MS = 250;
 const RETRY_BACKOFF_CAP_MS = 2000;
@@ -547,6 +550,12 @@ async function runOneNodeBody(input: {
   /** ADR 0326 P3b — replay fork: read the source run's invocation log on
    *  misses (see AdapterScope.replayInvocationsFromRunId). */
   replayInvocationsFromRunId?: string;
+  /** RFC 0256 §D (ADR 1011 P2g) — this execution re-enters a node a lease
+   *  reclaim cut off at the same attempt (`RunEffectContext.recovery`). */
+  recovering?: boolean;
+  /** ADR 1011 — after a lease reclaim: this step's last execution already started this
+   *  child, which failed in doubt (`RunEffectContext.childInDoubt`). */
+  childInDoubt?: string;
   /** ADR 0617 D1a (review BLOCKER-1) — the chain the run's definition was
    *  expanded from, computed ONCE per run body from `definition.metadata` and
    *  threaded onto the surface bundle as `BundleScope.chainId`. */
@@ -585,9 +594,10 @@ async function runOneNodeBody(input: {
   | {
       kind: 'failure';
       error: { code: string; message: string };
-      /** ADR 0772 D2 — set when the failure was SERVED from the source run's
-       *  execution `n`: the replay retries exactly when the source did. */
-      servedExecution?: number;
+      /** ADR 0772 D2 — on a replay, which execution of the node failed (served or
+       *  re-run): the replay retries exactly when the source did. Absent when the node was
+       *  refused before `node.started`, which is not an execution. */
+      execution?: number;
     }
   // ADR 0632 — the attempt was aborted by an `immediate` pause: not a failure,
   // no `node.failed` in the log (it would be a false history AND replay poison —
@@ -744,7 +754,7 @@ async function runOneNodeBody(input: {
   // the workflow definition, which the run outlives: a definition can be edited or
   // archived while the event log stays fixed history. Additive (REP-1); replay
   // compares `type@nodeId`, never payloads, so a new field cannot diverge a fork.
-  await eventLog.append({
+  const started = await eventLog.append({
     runId: run.runId,
     nodeId: nodeRef.nodeId,
     type: 'node.started',
@@ -755,6 +765,11 @@ async function runOneNodeBody(input: {
   const executionOrdinal = input.ordinals?.start(nodeRef.nodeId);
   /** Close the execution the log just recorded a terminal event for. */
   const closeExecution = (kind: 'completed' | 'failed'): void => { input.ordinals?.terminal(nodeRef.nodeId, kind); };
+  /** A failure of THIS execution, already in the log. */
+  const failedExecution = (error: { code: string; message: string }) => {
+    closeExecution('failed');
+    return { kind: 'failure' as const, error, ...(executionOrdinal !== undefined ? { execution: executionOrdinal } : {}) };
+  };
 
   // ADR 1005 D5 — resolve (or re-read) the RFC 0082 channel pin before the body
   // runs. A channel that resolves to nothing fails the node closed.
@@ -766,8 +781,7 @@ async function runOneNodeBody(input: {
       type: 'node.failed',
       payload: stripSecretsFromPersisted({ nodeId: nodeRef.nodeId, error: { ...pinned.error, retryable: false } }),
     });
-    closeExecution('failed');
-    return { kind: 'failure', error: { code: pinned.error.code, message: pinned.error.message } };
+    return failedExecution({ code: pinned.error.code, message: pinned.error.message });
   }
   if (pinned) pinHolder.pin = pinned.pin;
 
@@ -823,6 +837,7 @@ async function runOneNodeBody(input: {
   const bundleOrgScopeSubject = typeof (run.metadata as Record<string, unknown> | undefined)?.orgScopeSubject === 'string'
     ? String((run.metadata as Record<string, unknown>).orgScopeSubject)
     : undefined;
+  const bundleSubjectStartedRun = (run.metadata as Record<string, unknown> | undefined)?.orgScopeSubjectStartedRun === true; // ADR 1211 D5.1
   // ADR 1108 — the request-stamped operator plan exemption (reserved key).
   const bundlePlanExempt = planExemptOfRunMetadata(run.metadata as Record<string, unknown> | undefined);
   const bundlePlanExemptPersonalTenant = typeof (run.metadata as Record<string, unknown> | undefined)?.[PLAN_EXEMPT_PERSONAL_TENANT_KEY] === 'string'
@@ -875,6 +890,7 @@ async function runOneNodeBody(input: {
     // ADR 0832 D3 — the member who caused an actorless run (reserved, host-stamped),
     // read ONLY by the org-membership floors; never an actor.
     ...(bundleOrgScopeSubject ? { orgScopeSubject: bundleOrgScopeSubject } : {}),
+    ...(bundleSubjectStartedRun ? { orgScopeSubjectStartedRun: true } : {}),
     // ADR 1108 — so `ctx.features` honours the operator's exemption the run was
     // launched under (re-checked against the allowlist at every call).
     ...(bundlePlanExempt ? { planExempt: true } : {}),
@@ -1352,8 +1368,13 @@ async function runOneNodeBody(input: {
     nodeId: nodeRef.nodeId,
     tenantId: run.tenantId,
     attempt: input.attempt ?? 1,
+    startedSeq: started.sequence,
+    ...(input.childInDoubt !== undefined ? { childInDoubt: input.childInDoubt } : {}),
     // ADR 1002 D4 — where a replay fork's agent tools read recorded results.
     ...(input.replayInvocationsFromRunId ? { replaySourceRunId: input.replayInvocationsFromRunId } : {}),
+    // RFC 0256 §D (ADR 1011 P2g) — a fresh object per execution: nothing of the
+    // cut-off execution's memory reaches this one, only what it recorded.
+    ...(input.recovering && !input.replayInvocationsFromRunId ? { recovery: { active: true } } : {}),
   };
   try {
     // ADR 0531 — establish the run-scoped effect context around EVERY node
@@ -1576,21 +1597,16 @@ async function runOneNodeBody(input: {
           },
         }),
       });
-      closeExecution('failed');
-      return {
-        kind: 'failure',
-        error: {
-          code: 'replay_diverged_at_refusal',
-          message: `replay diverged at refusal for node ${nodeRef.nodeId}: original=${div.originalKind}, replay=valid`,
-        },
-      };
+      return failedExecution({
+        code: 'replay_diverged_at_refusal',
+        message: `replay diverged at refusal for node ${nodeRef.nodeId}: original=${div.originalKind}, replay=valid`,
+      });
     }
     if (input.loopback && 'exhausted' in input.loopback) {
       // ADR 1058 / RFC 0258 §D (`onExhausted: fail`) — the refine that would
       // exceed the cap fails the gate typed, after the two cap events.
       const error = await emitLoopbackExhausted(run.runId, nodeRef.nodeId, input.loopback.exhausted.limit);
-      closeExecution('failed');
-      return { kind: 'failure', error };
+      return failedExecution(error);
     }
     await eventLog.append({
       runId: run.runId,
@@ -1658,8 +1674,7 @@ async function runOneNodeBody(input: {
           type: 'node.failed',
           payload: stripSecretsFromPersisted({ nodeId: nodeRef.nodeId, error: overriddenError }),
         });
-        closeExecution('failed');
-        return { kind: 'failure', error: overriddenError };
+        return failedExecution(overriddenError);
       }
     }
     if (runPauseRequest(run.runId)?.abortedAt !== undefined) {
@@ -1676,12 +1691,7 @@ async function runOneNodeBody(input: {
       type: 'node.failed',
       payload: stripSecretsFromPersisted({ nodeId: nodeRef.nodeId, error: outcome.error }),
     });
-    closeExecution('failed');
-    return {
-      kind: 'failure',
-      error: outcome.error,
-      ...(replayServed && executionOrdinal !== undefined ? { servedExecution: executionOrdinal } : {}),
-    };
+    return failedExecution(outcome.error);
   }
 
   // Suspended.
@@ -1691,14 +1701,25 @@ async function runOneNodeBody(input: {
 export interface ExecuteRunOptions {
   /**
    * ADR 0740 — the caller ALREADY holds this run's execution claim for this
-   * instance, so `executeRun` must not contend for it. Set by the orphan lane
-   * only: `claimOrphanedRuns` is itself the atomic claim, and it stamps
+   * instance, so `executeRun` must not contend for it. Set by a gate's resume
+   * (`dispatchGateResume`) and by `:resume`, which claim the run they read, and by the orphan
+   * lane: `claimOrphanedRuns` is itself the atomic claim, and it stamps
    * `dispatch_owner = <this instance>` with a live lease — which is exactly what
    * a duplicate looks like. Without this, recovery would refuse its own
    * re-dispatch. Nothing else may set it: a caller that has not atomically
    * claimed the run and says it has re-opens `WHD-12`.
    */
   executionPreclaimed?: boolean;
+  /**
+   * RFC 0256 §D (ADR 1011 P2g) — this execution recovers a run a LEASE RECLAIM
+   * took over (the orphan lane sets it, beside `executionPreclaimed`). A node
+   * whose earlier execution at the same attempt the log shows started but not
+   * ended, with no open interrupt, re-enters with `RunEffectContext.recovery`.
+   * Nothing else sets it (user decision 2026-12-22): a HITL, pause or approval
+   * resume keeps its behaviour. Ignored on a replay fork, which is served from
+   * its source already.
+   */
+  reclaimRecovery?: boolean;
   /**
    * Fired once the run's opening event (`run.started`, or `run.resumed` on a
    * resume) is durable and the row says `running`. The `:resume` route awaits
@@ -1908,6 +1929,9 @@ export function executeRun(
   // ADR 1189 (ISO-5) — the run's database transactions carry the run's tenant
   // (`app.tenant_id`), whichever request or daemon launched it.
   return runUnderWorkerContract(async () => {
+    // RFC 0256 §D (ADR 1011 P2g) — the sweeper reclaims a run this process lost
+    // only once no execution of it is still in flight here.
+    const endLocal = beginLocalExecution(run.runId);
     try {
       return await executeRunInner(storage, run, rawDefinition, options);
     } catch (err) {
@@ -1925,8 +1949,35 @@ export function executeRun(
         return { status: recorded ?? (err.closedBy === 'run.cancelled' ? 'cancelled' : err.closedBy === 'run.failed' ? 'failed' : 'completed') };
       }
       throw err;
+    } finally {
+      endLocal();
     }
   }, { tenantId: run.tenantId });
+}
+
+/**
+ * RFC 0256 §D (ADR 1011 P2g) — the nodes a lease-reclaim recovery re-enters:
+ * each node whose LAST `node.started` has no later `node.completed`,
+ * `node.failed` or `node.suspended`, and no `interrupt.requested` left
+ * unresolved after it. Mapped to the attempt that start was (one more than the
+ * node's earlier `node.failed` events), because a recovery serves only the
+ * records of the SAME attempt: a new attempt is new execution. Pure.
+ */
+export function reclaimedOpenStarts(events: readonly EventRecord[]): Map<string, number> {
+  const open = new Map<string, { attempt: number; interrupts: number }>();
+  const failed = new Map<string, number>();
+  for (const e of events) {
+    const nodeId = e.nodeId;
+    if (!nodeId) continue;
+    if (e.type === 'node.started') open.set(nodeId, { attempt: (failed.get(nodeId) ?? 0) + 1, interrupts: 0 });
+    else if (e.type === 'node.completed' || e.type === 'node.suspended') open.delete(nodeId);
+    else if (e.type === 'node.failed') { open.delete(nodeId); failed.set(nodeId, (failed.get(nodeId) ?? 0) + 1); }
+    else if (e.type === 'interrupt.requested') { const o = open.get(nodeId); if (o) o.interrupts += 1; }
+    else if (e.type === 'interrupt.resolved') { const o = open.get(nodeId); if (o && o.interrupts > 0) o.interrupts -= 1; }
+  }
+  const out = new Map<string, number>();
+  for (const [nodeId, o] of open) if (o.interrupts === 0) out.set(nodeId, o.attempt);
+  return out;
 }
 
 /** How long a RESUME waits for the execution it succeeds to return (ADR 0740). */
@@ -1936,7 +1987,7 @@ const RESUME_CLAIM_POLL_MS = 250;
 type ExecutionClaimOutcome =
   | { outcome: 'claimed' }
   /** Not fenced, by design: proceed exactly as before ADR 0740. */
-  | { outcome: 'unfenced'; why: 'preclaimed' | 'missing' | 'unsupported' | 'error' | 'resume-wait-elapsed' }
+  | { outcome: 'unfenced'; why: 'preclaimed' | 'missing' | 'unsupported' | 'error' }
   | { outcome: 'refused'; reason: 'held' | 'not-runnable'; status?: RunRecord['status'] };
 
 /**
@@ -1954,8 +2005,10 @@ type ExecutionClaimOutcome =
  * resolved back to back produce two legitimate `executeRun` calls; the second
  * can arrive while the first is still between `running` and its next suspend.
  * It is a successor, not a duplicate — dropping it would strand a resolved
- * interrupt. It polls until the holder returns; if that never happens inside
- * the window it proceeds unfenced (today's behaviour) and says so.
+ * interrupt. It polls until the holder returns. If that never happens inside
+ * the window it is refused: it holds a snapshot from before the holder ran, and
+ * running beside it could start a step whose approval is still open. A gate's
+ * answer never waits here; `dispatchGateResume` claims the run it read.
  */
 async function acquireExecutionClaim(storage: Storage, runId: string, isResume: boolean, preclaimed: boolean): Promise<ExecutionClaimOutcome> {
   if (preclaimed) return { outcome: 'unfenced', why: 'preclaimed' };
@@ -1981,17 +2034,16 @@ async function acquireExecutionClaim(storage: Storage, runId: string, isResume: 
       return { outcome: 'refused', reason: 'not-runnable', ...(status ? { status } : {}) };
     }
     // held
-    if (!isResume) {
+    if (Date.now() >= deadline) {
+      if (isResume) {
+        log.error('resume_claim_wait_elapsed', {
+          runId,
+          waitedMs: RESUME_CLAIM_WAIT_MS,
+          detail: 'ADR 0740: the execution this resume succeeds never returned; the resume is refused rather than run beside it',
+        });
+      }
       const status = (await storage.getRun(runId).catch(() => null))?.status;
       return { outcome: 'refused', reason: 'held', ...(status ? { status } : {}) };
-    }
-    if (Date.now() >= deadline) {
-      log.error('resume_claim_wait_elapsed', {
-        runId,
-        waitedMs: RESUME_CLAIM_WAIT_MS,
-        detail: 'ADR 0740: the execution this resume succeeds never returned; proceeding UNFENCED rather than stranding a resolved interrupt',
-      });
-      return { outcome: 'unfenced', why: 'resume-wait-elapsed' };
     }
     await new Promise((r) => setTimeout(r, RESUME_CLAIM_POLL_MS));
   }
@@ -2213,11 +2265,11 @@ async function executeRunBody(input: ExecuteRunBodyInput): Promise<ExecuteRunRes
   const replaySourceRunId = options.replayInvocationsFromRunId
     ?? (run.forkMode === 'replay' && typeof run.parentRunId === 'string' ? run.parentRunId : undefined);
   let sourceOutcomes: SourceOutcomeIndex | null = null;
-  let sourceOrdinals: ExecutionOrdinals | null = null;
+  let sourceRetries: SourceRetryIndex | null = null;
   if (replaySourceRunId) {
     const srcEvents = await drainRunEvents(storage, replaySourceRunId);
     sourceOutcomes = indexSourceOutcomes(srcEvents);
-    sourceOrdinals = ExecutionOrdinals.fold(srcEvents);
+    sourceRetries = indexSourceRetries(srcEvents);
   }
   // Cycle detection + snapshot construction.
   let graph: SchedulerGraph;
@@ -2446,11 +2498,18 @@ async function executeRunBody(input: ExecuteRunBodyInput): Promise<ExecuteRunRes
   // `failed` from the prefix, and the release below would then skip its
   // downstream — a fork failing where the source went on to succeed. A checkpoint
   // fork taken inside the retry decides per mode: a REPLAY re-opens the node when
-  // the source went on to start another execution (fixed history, served by D2);
+  // the source RETRIED that execution (fixed history, served by D2; a loop revisit is
+  // not a retry, and the gate before it must open first);
   // a BRANCH applies the node's own retry policy to the attempts the prefix
   // already consumed, and carries that count into the budget.
   if (isForkCheckpointResume) {
-    const ownPrefix = ExecutionOrdinals.fold(await drainRunEvents(storage, run.runId));
+    const ownEvents = await drainRunEvents(storage, run.runId);
+    const ownPrefix = ExecutionOrdinals.fold(ownEvents);
+    // ADR 1011 — a branch cut after a parent step failed must not start its child again
+    // when that child stopped in doubt.
+    const childInDoubt = replaySourceRunId || ![...snapshot.nodeState.values()].includes('failed')
+      ? new Map<string, string>()
+      : await stepsWithChildInDoubt(storage, run, unsettledStarts(ownEvents));
     for (const id of snapshot.order) {
       if (snapshot.nodeState.get(id) !== 'failed') continue;
       const consumed = ownPrefix.highest(id);
@@ -2458,8 +2517,8 @@ async function executeRunBody(input: ExecuteRunBodyInput): Promise<ExecuteRunRes
       const err = snapshot.nodeErrors.get(id);
       const node = definition.nodes.find((n) => n.nodeId === id);
       const retries = replaySourceRunId
-        ? (sourceOrdinals?.highest(id) ?? 0) > consumed
-        : node !== undefined && consumed < nodeRetryMaxAttempts(node) && !(err && NON_RETRYABLE_NODE_ERRORS.has(err.code));
+        ? sourceRetries?.get(id)?.has(consumed) === true
+        : node !== undefined && consumed < nodeRetryMaxAttempts(node) && !(err && NON_RETRYABLE_NODE_ERRORS.has(err.code)) && !childInDoubt.has(id);
       if (!retries) continue;
       snapshot.nodeState.set(id, 'ready');
       snapshot.nodeErrors.delete(id);
@@ -2745,6 +2804,26 @@ async function executeRunBody(input: ExecuteRunBodyInput): Promise<ExecuteRunRes
   let deadlineTripped = false;
   /** ADR 0772 D2 — seeded just before the drain loop (replay forks only). */
   let ordinals: ExecutionOrdinals | undefined;
+  // RFC 0256 §D (ADR 1011 P2g) — set below, before the first launch.
+  let takeRecovery: (nodeId: string, attempt: number) => boolean = () => false;
+  /** ADR 1011 — set with it: step → the child its last execution started, failed in doubt.
+   *  Consumed on first use, like the recovery above. */
+  let cutOffChildren = new Map<string, string>();
+
+  /** ADR 1011 — did the failed execution of this step start a child that stopped in doubt?
+   *  Asked only when the step would otherwise be retried. An unreadable answer is a yes. */
+  const failedChildInDoubt = async (nodeId: string): Promise<boolean> => {
+    try {
+      if ((await storage.listRunsByParent(run.runId)).length === 0) return false;
+      const starts = unsettledStarts(await drainRunEvents(storage, run.runId)).get(nodeId);
+      const child = starts && (await stepsWithChildInDoubt(storage, run, new Map([[nodeId, starts]]))).get(nodeId);
+      if (child) log.info('node_retry_refused_child_in_doubt', { runId: run.runId, nodeId, childRunId: child });
+      return child !== undefined;
+    } catch (err) {
+      log.warn('node_retry_refused_child_unreadable', { runId: run.runId, nodeId, error: err instanceof Error ? err.message : String(err) });
+      return true;
+    }
+  };
 
   function launch(nodeId: string): void {
     const nodeRef = nodeById.get(nodeId);
@@ -2809,12 +2888,16 @@ async function executeRunBody(input: ExecuteRunBodyInput): Promise<ExecuteRunRes
           if (region.targetNodeId === nodeId && port) inputsByPort[port] = rebuildLoopbackHistory(await drainRunEvents(storage, run.runId), region);
         }
       }
+      const childInDoubt = cutOffChildren.get(nodeId);
+      cutOffChildren.delete(nodeId);
       const out = await runOneNode({
         storage,
         run,
         nodeRef,
         inputsByPort,
+        ...(childInDoubt !== undefined ? { childInDoubt } : {}),
         attempt: nodeAttempts.get(nodeId) ?? 1, // ADR 0326 P3a — real attempt threading
+        ...(takeRecovery(nodeId, nodeAttempts.get(nodeId) ?? 1) ? { recovering: true } : {}),
         ...(runChainId ? { chainId: runChainId } : {}),
         ...(replaySourceRunId ? { replayInvocationsFromRunId: replaySourceRunId } : {}),
         ...(sourceOutcomes ? { sourceOutcomes } : {}),
@@ -2910,14 +2993,16 @@ async function executeRunBody(input: ExecuteRunBodyInput): Promise<ExecuteRunRes
         // carry determinism).
         const maxAttempts = nodeRetryMaxAttempts(nodeRef);
         const attempt = nodeAttempts.get(nodeId) ?? 1;
-        // ADR 0772 D2 — a failure SERVED from the source's execution `n` retries
-        // exactly when the source went on to start execution `n+1`: the source's
-        // retry decisions are fixed history, not this body's budget (which
-        // restarts per segment, so a source that retried across a suspend would
-        // otherwise run the fork out of attempts where the source had not).
-        const retry = out.servedExecution !== undefined
-          ? (sourceOrdinals?.highest(nodeId) ?? 0) > out.servedExecution
-          : attempt < maxAttempts && !NON_RETRYABLE_NODE_ERRORS.has(out.error.code);
+        // ADR 0772 D2 — on a replay, a failed execution `n` is retried exactly when
+        // the source retried its own failed execution `n` (`indexSourceRetries`), whether
+        // the failure was served or the step ran again (an agent turn does): the
+        // source's retry decisions are fixed history. Neither this body's budget
+        // (which restarts per segment) nor today's code set may re-decide them; the
+        // code can even differ here (`replay_source_missing`). A loop revisit also
+        // starts `n+1`, and is not a retry.
+        const retry = replaySourceRunId
+          ? out.execution !== undefined && sourceRetries?.get(nodeId)?.has(out.execution) === true
+          : attempt < maxAttempts && !NON_RETRYABLE_NODE_ERRORS.has(out.error.code) && childInDoubt === undefined && !(await failedChildInDoubt(nodeId));
         if (retry) {
           nodeAttempts.set(nodeId, attempt + 1);
           log.info('node_retry_scheduled', { runId: run.runId, nodeId, attempt: attempt + 1, maxAttempts, code: out.error.code });
@@ -3111,8 +3196,15 @@ async function executeRunBody(input: ExecuteRunBodyInput): Promise<ExecuteRunRes
       }
       throw err;
     });
+    // RFC 0256 §D (ADR 1011 P2g) — each node TASK counts as local execution,
+    // not just `executeRun`. `abandonLostLease` returns without awaiting
+    // `inflight`, so a slow node can outlive its execution, and its only fence
+    // is the lost-lease mark. The sweeper must not clear that mark (and reclaim
+    // the run here) while such a task is still running, or the old node passes
+    // its seams again and writes beside the recovering execution.
+    const endTask = beginLocalExecution(run.runId);
     // Self-remove on settle so Promise.race doesn't see completed tasks.
-    const wrapped = guarded.finally(() => { inflight.delete(wrapped); });
+    const wrapped = guarded.finally(() => { inflight.delete(wrapped); endTask(); });
     inflight.add(wrapped);
   }
 
@@ -3181,6 +3273,23 @@ async function executeRunBody(input: ExecuteRunBodyInput): Promise<ExecuteRunRes
   // only: nothing else reads the ordinal yet (D5 will), and a log read on every
   // resume of every run would be cost with no consumer.
   if (replaySourceRunId) ordinals = ExecutionOrdinals.fold(await drainRunEvents(storage, run.runId));
+  // RFC 0256 §D (ADR 1011 P2g) — read from the log before this execution starts
+  // any node, so only the cut-off execution's starts count. Consumed on first
+  // use: a retry or a loop revisit of the node is live.
+  const reclaimedLog = options.reclaimRecovery && !replaySourceRunId ? await drainRunEvents(storage, run.runId) : [];
+  const recoverable = reclaimedOpenStarts(reclaimedLog);
+  cutOffChildren = await stepsWithChildInDoubt(storage, run, unsettledStarts(reclaimedLog));
+  if (recoverable.size > 0) log.info('turn_recovery_reentry', { runId: run.runId, nodes: [...recoverable.keys()] });
+  takeRecovery = (nodeId, attempt) => {
+    const at = recoverable.get(nodeId);
+    if (at === undefined) return false;
+    recoverable.delete(nodeId);
+    if (at !== attempt) {
+      log.info('turn_recovery_decision', { runId: run.runId, nodeId, attempt, decision: 'live', reasonCode: 'turn_recovery_new_attempt', cutOffAttempt: at });
+      return false;
+    }
+    return true;
+  };
 
   /**
    * Drain ready queue with bounded concurrency. Returns when no more nodes
@@ -3310,19 +3419,6 @@ async function executeRunBody(input: ExecuteRunBodyInput): Promise<ExecuteRunRes
 
     for (const nodeId of batch) launch(nodeId);
   }
-}
-
-/** Every event of `runId`, oldest first — the adapters cap `listEvents` at
- *  1000/page, so this drains in batches. */
-async function drainRunEvents(storage: Storage, runId: string): Promise<EventRecord[]> {
-  const out: EventRecord[] = [];
-  let fromSeq = -1;
-  for (;;) {
-    const batch = await storage.listEvents(runId, { fromSeq, limit: 1000 });
-    for (const e of batch) { if (e.sequence > fromSeq) fromSeq = e.sequence; out.push(e); }
-    if (batch.length < 1000) break;
-  }
-  return out;
 }
 
 /** The durable copy of a pause request (`run.metadata.pauseRequest`), for a

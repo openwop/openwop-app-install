@@ -46,7 +46,7 @@ describe('run attribution is not caller-writable (POST /runs)', () => {
     const res = await fetch(`${BASE}/runs`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: 'Bearer dev-token' },
-      body: JSON.stringify({ workflowId, inputs: {}, metadata: { heartbeat: forged, schedule: forged, kanban: forged, approval: forged, note: 'mine' } }),
+      body: JSON.stringify({ workflowId, inputs: {}, metadata: { heartbeat: forged, schedule: forged, kanban: forged, approval: forged, kanbanWorkItem: { ...forged, startedByOwner: true }, note: 'mine' } }),
     });
     const body = await res.json() as { runId: string };
     expect(res.status, JSON.stringify(body)).toBe(201);
@@ -55,7 +55,7 @@ describe('run attribution is not caller-writable (POST /runs)', () => {
     const run = await storage.getRun(id.runId);
     expect(run, 'the run was not stored — the leg would be vacuous').not.toBeNull();
     const md = run!.metadata as Record<string, unknown>;
-    for (const k of ['heartbeat', 'schedule', 'kanban', 'approval']) expect(md[k], k).toBeUndefined();
+    for (const k of ['heartbeat', 'schedule', 'kanban', 'approval', 'kanbanWorkItem']) expect(md[k], k).toBeUndefined();
     expect(extractRunAttribution(md)).toBeUndefined();
     expect(md.note).toBe('mine');
   });

@@ -1,6 +1,6 @@
 # ADR 1221 — The class retention sweep, its operator confirmation, and growth budgets
 
-Status: Accepted — P6 (the daily namespace snapshot, provisional budgets and the `storage-growth` check) is implemented in #6805; P1–P5 and P7 are not started
+Status: Accepted — P5 (the Data retention page) implemented 2026-12-25, see "P5, as built"; P7a (D2's third rule and the first two folded stores) implemented 2026-12-25, see "P7a, as built"; P7b (three more folded stores) implemented 2026-12-26, see "P7b, as built"; P6 (the daily namespace snapshot, provisional budgets and the `storage-growth` check) is implemented in #6805; P2a (the selection, its index and a hold-aware report) is implemented 2026-12-22 and P2b (the report daily, stored, on Data Health) 2026-12-23, see "P2, as built"; P3 (the sweep leg, inert until P4's confirmations) is implemented 2026-12-23, see "P3, as built"; P4 (confirmations, system covers, keep overrides, pause, and their routes) 2026-12-23, see "P4, as built"; P1, P5 and P7 are not started
 Date: 2026-12-03
 Plan tasks: RET-4, RET-6, RET-7
 
@@ -312,6 +312,256 @@ Needs ADR 1220 P3 and P4 (the writer, the index, the stamp conversion).
 | P6 | D8: daily snapshot, budgets, `storage-growth` check. **Budget values blocked on 30 days of snapshots.** Built 2026-12-13 with provisional budgets (see "P6, as built") | a seeded namespace over its budget produces the code and the log line; a timeout reads `unmeasured`. Sabotage: treat a timeout as zero rows | `OPENWOP_STORAGE_GROWTH_GAUGE=false` |
 | P7 | D7: fold `kvAgeOut` stores, a few per PR, behind the ratchet | per store: same rows deleted before and after on a fixture; ratchet count falls | re-add the registration |
 
+### P7a, as built (2026-12-25): D2's third rule, and the first two folded stores
+
+- **The fold.** `foldAgeOutIntoClassSweep(ns, ttl)` (`retentionClassSweep.ts`)
+  replaces a store's `registerKvAgeOut` call. It declares the store
+  plain-delete-safe and records the TTL it aged out on
+  (`declareFoldedAgeOut`, `retentionClassConfirm.ts`).
+- **D2 rule 3.** `classCoverage` covers a folded store for its class window when
+  that window equals the old TTL. It records `auto.reason: 'migrated-age-out'`.
+  Unlike the first two rules, this one is granted whenever the sweep asks, not
+  only at first sight: a folded store was seen, with rows, long before it was
+  folded. A keep override still wins. A shorter class window is not covered,
+  because it would delete sooner than the lane the operator already had.
+- **Which stores can fold this way.** The class sweep ages rows on `updated_at`,
+  so a store qualifies only when its age-out field is set to the write time on
+  every write. `collab:attach:day` and `collab:turn:day` qualify: daily counters
+  aged on `updatedAt`, which each write sets. Their classes (48 hours, 2 days)
+  equal their TTL (2 days). Their rows reference nothing outside kv, and carry a
+  JSON `tenantId`, so D4 resolves them under a hold as `kvAgeOut` did.
+  A store aged on a field that is not the write time (`createdAt` on a row that
+  is updated later, `expiresAt`, `processedAt`) needs an `expiresOf` writer
+  instead, which is a later step.
+- **Ratchet.** `KV_AGE_OUT_CEILING` 67 → 65. Both namespaces leave
+  `AGE_OUT_CLASS_OVERLAP`. A new steward case checks that every folded store's
+  class window equals its TTL and that its `kvAgeOut` registration is gone.
+- **Tests.** `adr1177-retention-class-report.test.ts` 9e: a folded store first
+  seen with rows is covered at its TTL, not at half of it, and not over a keep.
+  9f: on one fixture, the `kvAgeOut` registration and the fold delete the same
+  rows at +1 day (none) and +3 days (all). Sabotage: grant rule 3 at any window →
+  9e is red.
+
+### P7b, as built (2026-12-26): three more folded stores, and the ones left
+
+Folded: `builder-pair:suggestion` and `builder-pair:room` (scratch, 24 hours, was
+`ttlDays: 1`) and `settings:byok-usage` (operational, 90 days). For each, every
+writer was read: each write stamps `updatedAt` with the write time (the suggestion
+puts and the decide update, the room's three index writes, the usage counter's
+one CAS). Their rows carry a `tenantId`, so D4 resolves them under a hold. The
+sweep deletes through the collection, so the tenant-index markers go with the
+rows, as with `kvAgeOut`. `KV_AGE_OUT_CEILING` 65 → 62.
+
+Read and left on `kvAgeOut`, with the reason:
+- `builder-pair:context`: binding a run id rewrites the row without touching
+  `updatedAt`, so the row's write time is not its age.
+- `agent:tool-boundary`: frozen rows are stamped `updatedAt: f.anchorAt`, an
+  earlier instant.
+- `collab:turn:memory`, `chatwidget:thread`: `updatedAt` is `max(previous, now)`,
+  so another instance's clock can put it ahead of the write. `chatwidget:threadsum`
+  copies the thread's.
+- `paywall:funnel-counts`: its rows also hold sales-ledger counts. Kept out of a
+  retention change until someone who owns the money surface reads it.
+- `computer-use:session`: rows record browser steps; that a plain delete leaves
+  nothing behind is not yet shown.
+
+Two cases where the class sweep and `kvAgeOut` differ. Both make the class sweep
+delete later, never sooner:
+- A write that keeps the age-out field: an eraser's tombstone rewrite moves
+  `updated_at` but not `updatedAt`.
+- `OPENWOP_RETENTION_CLASS_SWEEP=off`, or `kv-expiry-stamp` not yet done: the
+  sweep deletes nothing, where `kvAgeOut` would have.
+
+### P5, as built (2026-12-25): the Data retention page
+
+- **Page.** `frontend/react/src/settings/DataRetentionPage.tsx`, route
+  `/data-retention`, nav "Deployment & customization" (order 64, after Data
+  catalog), `superadminOnly`, in the existing `data-health` frontend feature (no
+  new feature package, no toggle). Built from `ui/` (`DataTable`,
+  `ConfirmDialog`, `Notice`, `StateCard`). It reads `GET …/retention` and calls
+  P4's four routes through `dataHealthClient.ts`.
+- **What it shows.** A table of the three classes (stores, rows past the
+  window, rows kept for a hold, confirmed or not) and a table of every swept
+  store (window, rows, expired, held, and its state: kept forever, confirmed,
+  covered automatically, new since you confirmed, not confirmed).
+- **What it changes.** Confirm (a destructive `ConfirmDialog` naming the count,
+  which is what the body sends), revoke, keep forever or stop keeping, pause or
+  resume. Each is audited by the backend (P4).
+- **Confirm is disabled** while the stored report is missing, over 24 hours old,
+  could not read the holds, or could not count a store of that class
+  (`confirmBlockedReason`, mirroring `confirmClass`). It also shows why. The
+  refusals the page cannot predict (an older install's report history, a
+  count that changed) come back as the 409's message inside the dialog.
+- **Data Health.** The `class-retention` `reported` line now says nothing is
+  deleted until a class is confirmed on the page. D6's fuller code set
+  (`report-only`, `new-since-confirmed`, `active`, `paused`, `failing`) is not
+  built here. It needs the sweep's run state on the report, and is left to a
+  follow-up (P5b).
+- **Not built.** Longer-window overrides and growth budgets on the page (D6
+  lists both). The backend has no route for either yet, so the page offers
+  only keep-forever.
+- **Tests.** Cases in `dataHealthPage.test.tsx` (no new file: the test-file
+  cap). Confirm is disabled with a 30-hour-old report and with none. A fresh
+  report enables it, and the dialog sends exactly the count shown. A 409 stays
+  in the dialog. A 403 shows the denied card. Sabotage: enable the button
+  unconditionally → the first case is red.
+
+### P4, as built (2026-12-23): confirmations, system covers, keep, pause
+
+`host/retentionClassConfirm.ts`, branch `feat/adr1221-p4-confirmations`. The
+daemon now passes `classCoverage(storage)` to the sweep, so the sweep deletes
+where a confirmation or a system cover holds `(namespace, window)`, and nowhere
+else. The plain-delete gate from P3's review stands: a covered namespace not
+declared with `declarePlainClassExpiry` is still kept as `needsExpiryHandler`.
+
+- **Storage (decision, where D2 said a declared `retention:class-setting`
+  collection):** plain host kv keys, as P2b stored its report:
+  `retention-class-confirm:<class>`, `retention-class-ns:<ns>`,
+  `retention-class-sweep:paused`, `retention-class-report:first`. They hold
+  namespace names, windows, counts and the superadmin's principal id, no tenant
+  data. A `hostext:` collection would sit in the catalog the sweep walks, and its
+  declaration would add nothing a reader of these keys needs.
+- **A confirmation** is D2's record, `covered` taken from the stored report's
+  rows of that class with the windows the report used. Coverage is an exact
+  `(ns, windowMs)` match, so a namespace added to the class, or a window an
+  upgrade shortened, is not covered until the class is confirmed again; the
+  read route marks such a row `newSinceConfirmed`.
+- **Refusals (409, `reason`):** `no_report`; `report_stale` (older than 24 h);
+  `report_incomplete` (a failed hold read, or a row of the class with no expired
+  count); `report_history_short` (an install that predates 0.27.0 confirming a
+  class for the first time needs `OPENWOP_RETENTION_CLASS_MIN_REPORT_DAYS`,
+  default 14, since the first daily report; P2b keeps one report, so the daily
+  pass now records the first one's time once); `would_delete_mismatch` (carries
+  the current count).
+- **System covers,** recorded per namespace the first time the sweep asks:
+  `row-declared-expiry` (a `registerExpiresOf` namespace) and
+  `first-seen-empty` (`kvCount` of its prefix is 0). Each is for the window it was
+  granted at. A namespace first seen with rows is never auto-covered, and a later
+  empty count does not change that. D2's migrated-age-out rule arrives with D7
+  (P7); the new-install rule is the first-seen-empty rule, as D2 says.
+- **Keep override** (D6's, built here so the sweep honours it before P5's page):
+  wins over every cover.
+- **Pause:** a flag the sweep reads each tick; paused (or unreadable) means the
+  tick counts and deletes nothing (`paused: true` on the result).
+- **Routes** (superadmin, closed bodies, under `/host/openwop-app/data-health`):
+  `GET retention`; `POST retention/classes/:class/confirm` `{ wouldDelete }`;
+  `POST retention/classes/:class/revoke` (empty body);
+  `POST retention/namespaces/:ns/keep` `{ keep }` (404 unless a declared
+  non-permanent namespace); `POST retention/pause` `{ paused }`. Each writes its
+  D3 audit row: `retention.class.confirmed`, `.revoked`, `.override_set`,
+  `.paused`, `.resumed`.
+- **Tests:** `adr1177-retention-class-report.test.ts` § 9 (the refusals, exact
+  coverage, a later namespace and a shortened window uncovered, first seen empty,
+  keep, revoke and pause through the sweep, the first-report mark) and
+  `adr1167-data-health.test.ts` case 6b (the routes over HTTP: 403, 400, 404,
+  409 with the current count, and the audit rows). Sabotage: match coverage on
+  the class only, not `(ns, window)` — 9a goes red.
+- **Still owed:** D1's expiry handlers for namespaces whose rows point outside
+  kv (media, replay chunks); the P3 timing measurement, which can now run on a
+  scratch install with a confirmed class.
+
+### P3, as built (2026-12-23): the sweep leg, inert until P4
+
+`host/retentionClassSweep.ts`, called from the hourly retention tick before the
+dry-run gate. Branch `feat/adr1221-p3-class-sweep`.
+
+- **Inert in production by construction.** The delete path runs only where a
+  coverage predicate says a confirmation covers `(ns, window)` (D2). The
+  confirmation records are P4's, so the production predicate is
+  `NOTHING_COVERED`: every tick counts and deletes nothing. P4 supplies the
+  predicate. The tests inject coverage to exercise the delete path.
+
+  > **CORRECTED (review of #7484):** "P4 changes nothing below the predicate" was
+  > false for a namespace whose row points at content outside kv. `analytics:replay`
+  > is a 30-day `event` class whose row indexes blob-stored recordings, and it has no
+  > `onDeleted` hook, so a plain delete would strand the recordings. The sweep now
+  > deletes only in namespaces declared with `declarePlainClassExpiry` (fail closed);
+  > any other covered namespace is reported `needsExpiryHandler` and kept. D1's
+  > expiry handler (media `removeMediaEntry`, replay chunks) is P4's to build before
+  > such a namespace can be swept.
+- **Readiness:** every namespace is `not-ready` until the `kv-expiry-stamp`
+  conversion (ADR 1220 P4) is done. The sweep reads only its done mark, by id,
+  so it does not depend on that PR landing first.
+- **Mode, lease, holds, batches:** as D1, D3, D4 and D5
+  (`OPENWOP_RETENTION_CLASS_SWEEP`, the dry-run flag forces `report`; a CAS'd
+  hour lease; a failed hold read deletes nothing; the D5 knobs and a
+  round-robin cursor).
+- **Unchanged since the page (an addition to D1).** `kvExpiredPage` rows now
+  carry `version`. The sweep re-reads the row with `kvGet`, skips it if the
+  version moved (`changed`; a rewrite refreshed its `expires_at`), and deletes
+  with a compare-and-delete on the text and version it read, through the
+  collection (`compareAndDeleteRaw`, so the namespace's cascade runs). D1 said
+  `deleteById`; that is not conditional, so a row rewritten between the page and
+  the delete would have been deleted on the stale reading. Markers follow
+  `compareAndDelete`'s posture: left for read-side self-healing.
+- **The re-check** uses the current declared window against `updated_at`
+  (`recheckKept`). A namespace with only an `expiresOf` rule and no class is not
+  swept here; that is ADR 1219 P6.
+- **Audit:** one `retention.class.swept` per namespace per tick that deleted or
+  failed anything, on the `__host__` chain, counts only.
+- **Not done: the timing measurement on a small Postgres** (P3's row). It needs
+  a heavy-slot run with covered namespaces, which production cannot have before
+  P4; the D5 figures stay unmeasured starting values until then.
+- **Tests:** `adr1177-retention-class-report.test.ts` case 8 (no confirmation,
+  not ready, report mode, a failed hold read, unresolved under a hold, the
+  stale-stamp re-check, a row rewritten after the page; and a covered delete
+  through the collection, once per hour). The storage contract pins the page's
+  `version`.
+
+### P2, as built (2026-12-22): P2a, with P2b split out
+
+P2 is split. **P2a** (this record) is the selection and the report's hold-aware
+count. **P2b** is "always on, stored daily": run the class report once a UTC day
+on the `claimHour` lease outside the dry-run gate, keep the latest copy, and show
+it on Data Health. P2b needs no new storage and reads what P2a built.
+
+- **`kvExpiredPage` / `kvCountExpired`** on both adapters (`storage.ts`, the
+  `kv` port, `storageScopeMap`). Both are built from one fragment per adapter,
+  `pgKvExpiredWhere` / `sqliteKvExpiredWhere`: `ns = ? AND expires_at IS NOT
+  NULL AND expires_at < ?` and the held tenants excluded in the database. A row
+  with no `tenant_id` stays IN the selection, as D4 requires (the caller
+  resolves it). The engine prune's `NOT (tenant_id = ANY(...))` form would have
+  dropped it, since NULL there is NULL, so the fragment adds `tenant_id IS NULL
+  OR`. The page is keyset-paged on `(expires_at, k)`, written out as `>` / `=`
+  terms rather than a row comparison.
+- **The index, `host_ext_kv_ns_expires (ns, expires_at)`**, is pg mig 62 and
+  sqlite mig 64 (ADR 1215 D9 keeps the ladders two apart). **CORRECTED: a
+  full index, not the partial `WHERE expires_at IS NOT NULL` one this ADR
+  implied.** pg-mem answers a query through a partial index without applying
+  its predicate (pg mig 57's measurement), and a partial index led by `ns`
+  would be chosen for every `ns = …` query and hide every row with no expiry.
+  ADR 1220's P3 record moved the index here; this is where it landed.
+- **The class report** (`retentionClassReport.ts`) keeps `pastWindow` (the
+  `updated_at` age test) and adds `expired`, `heldKept` and `unresolved` from
+  `kvCountExpired`, reading the held set once. While any hold exists, an
+  expired row with no `tenant_id` (every collection without a `tenantOf`; 52
+  are `tenantKey: 'field'`) may be a held tenant's, so it is `unresolved`, never
+  `expired`: the report does not resolve rows, and D4 says it may not count a
+  row the sweep would keep. The query's `untenanted: 'only'` option, in the
+  shared fragment, counts them. With no hold they are plainly `expired`. A
+  failed hold read leaves all three null and sets `holdsUnreadable`; it never
+  counts with no holds. (The review lane caught the first draft counting them
+  as `expired`.) `pastWindow`
+  stays until ADR 1220 P4 stamps the rows written before ADR 1220 P3, which
+  have no `expires_at` and so are not yet `expired`.
+- **Tests.** The shared storage contract case, on SQLite and real Postgres: a
+  held row is in neither the page nor the count, an untenanted row is in both,
+  ties order by key, and the cursor resumes exactly. **Not on pg-mem, which the
+  P2 row asked for:** pg-mem returns no rows for the whole selection while each
+  of its terms alone matches, with or without a held tenant (measured
+  2026-12-22), so the case is on the parity file's pg-mem skip list with that
+  reason, like 15 other kv cases there.
+  `adr1177-retention-class-report.test.ts` cases 5, 5b and, on real Postgres,
+  6: `EXPLAIN` of the adapter's own fragment names `host_ext_kv_ns_expires`
+  (the plan's exit test).
+
+
+> **P2b IMPLEMENTED 2026-12-23 (branch `feat/adr1221-p2b-daily-class-report`).**
+> - **Daily pass:** `runRetentionClassReportDailyOnce` (`retentionClassReport.ts`) builds the report on the instance that wins the UTC day (a CAS'd `retention-class-report:day` row, the same lease shape as the P6 snapshot), whatever `OPENWOP_RETENTION_SWEEP_DRY_RUN` says, and overwrites ONE stored copy (`retention-class-report:latest`). The retention tick calls it before the dry-run gate. It counts; it deletes nothing.
+> - **One copy, no history (decision):** the counts are reproducible from the live tables, and a history would be one more growing store. P4's confirmation records keep what they confirmed, which is the history that matters.
+> - **Data Health:** `class-retention` on the cheap pass: `not-run` (info), `reported` (info; namespaces, how many have expired rows, expired, held, unresolved) and `holds-unreadable` (unknown). Never attention: nothing is deleted until an operator confirms (P3–P4), so a large count is information. No alert signal, so ADR 1242's coverage test is unchanged.
+> - **Page:** localized in en, es, fr and pt-BR.
+> - **Tests:** `adr1177-retention-class-report.test.ts` case 7 (once per UTC day, stored, read back, summed, the unknown case); `dataHealthPage.test.tsx` (the localized line).
 ### P6, as built (2026-12-13)
 
 - **Measurement.** `runStorageGrowthGaugeOnce` (`host/storageGrowthGauge.ts`)
@@ -342,6 +592,27 @@ Needs ADR 1220 P3 and P4 (the writer, the index, the stamp conversion).
 - **Tests.** `test/adr1221-namespace-growth.test.ts` (10). Sabotage witness:
   storing a timeout as a measured day with no groups reddens the timeout and
   throw tests (2 of 10 red); restored by copy.
+
+### P1, first half (2026-12-23): the age-out/class overlap, measured and pinned
+
+- **Measured** on a booted app (`createApp`, `memory://`): **67** `kvAgeOut`
+  registrations. **64** of them sit on a namespace whose declaration names a
+  non-permanent class, so two lanes already delete those rows on two clocks
+  (the shorter wins). The other 3 are on a permanent-class namespace or on a
+  prefix that is not a collection. D7 assumed a minority overlapped. In fact
+  almost every age-out store already has a class, so P7's folds are mostly
+  "drop the registration" plus a TTL check, not new declarations.
+- **Pinned** in `test/steward/adr1182-data-catalog-ratchet.test.ts` case 3
+  (upstream only: an operator's own registrations must not redden the shipped
+  suite): `KV_AGE_OUT_CEILING = 67` only goes down, and
+  `AGE_OUT_CLASS_OVERLAP` is the exact list, so a fold removes a name and a new
+  overlap cannot land silently. This is also D7's "count only goes down"
+  ratchet, which did not exist yet; it pins live registrations, not
+  `registerKvAgeOut(` call sites (65 of them; one call site registers several).
+- **Not done here.** D7's refusal at import waits until the list is empty or
+  P7 decides it can refuse new overlaps only. The second half of P1 (expired
+  rows per class on the reference install) still needs production read access.
+  The TTL-versus-window comparison per overlap is P7's per-store work.
 
 ## A+ exit test
 

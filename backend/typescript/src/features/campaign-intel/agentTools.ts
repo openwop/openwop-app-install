@@ -30,11 +30,11 @@
  */
 
 import { registerFeatureAgentTool } from '../../host/agentToolProvider.js';
-import { resolveFeatureToggle } from '../../host/agentToolKit.js';
+import { resolveFeatureToggle, untrustedToolError } from '../../host/agentToolKit.js';
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { listRecords } from '../campaign-connectors/performanceService.js';
 import { optimizeBudget, forecastCampaigns } from './intelligence.js';
-import { planBudget } from './budgetPlanner.js';
+import { planBudget, parseBudgetLimits, parseSplits, compareSplits } from './budgetPlanner.js';
 import { buildPacing } from './pacing.js';
 import { buildAttribution } from './attribution.js';
 import { orgScopeGranted } from './orgScope.js';
@@ -48,6 +48,8 @@ export const CAMPAIGN_INTEL_BUDGET_OPTIMIZE_TOOL_ID = 'openwop:campaign-intel.bu
 export const CAMPAIGN_INTEL_FORECAST_TOOL_ID = 'openwop:campaign-intel.forecast';
 export const CAMPAIGN_INTEL_PLAN_BUDGET_TOOL_ID = 'openwop:campaign-intel.plan-budget';
 export const CAMPAIGN_INTEL_PACING_TOOL_ID = 'openwop:campaign-intel.pacing';
+/** ADR 1305 D8 — several budget splits worked out side by side (`plan-budget` returns one). */
+export const CAMPAIGN_INTEL_COMPARE_SPLITS_TOOL_ID = 'openwop:campaign-intel.compare-splits';
 export const CAMPAIGN_INTEL_ATTRIBUTION_TOOL_ID = 'openwop:campaign-intel.attribution';
 /** ADR 0952 D8 — the Media Buyer widening of the analyst (allowlist +2). */
 export const CAMPAIGN_INTEL_CAPS_TOOL_ID = 'openwop:campaign-intel.caps';
@@ -109,7 +111,7 @@ function positiveInt(v: unknown, field: string): number | ToolResult {
 export function registerCampaignIntelAgentTools(): void {
   // ── Budget reallocation (read): rank platforms by ROAS, recommend a shift. ──
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: CAMPAIGN_INTEL_BUDGET_OPTIMIZE_TOOL_ID,
@@ -137,7 +139,7 @@ export function registerCampaignIntelAgentTools(): void {
 
   // ── Forecast + creative-fatigue (read). ─────────────────────────────────────
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: CAMPAIGN_INTEL_FORECAST_TOOL_ID,
@@ -165,7 +167,7 @@ export function registerCampaignIntelAgentTools(): void {
 
   // ── Goal-based budget planner ("$X → N conversions", deterministic). ────────
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: CAMPAIGN_INTEL_PLAN_BUDGET_TOOL_ID,
@@ -183,6 +185,15 @@ export function registerCampaignIntelAgentTools(): void {
           targetConversions: { type: 'integer', minimum: 1, description: 'The conversion goal for the horizon.' },
           horizonDays: { type: 'integer', minimum: 1, description: 'Planning horizon in days (default 90).' },
           platforms: { type: 'array', items: { type: 'string' }, description: 'Optional — restrict the plan to these platforms.' },
+          limits: {
+            type: 'array', maxItems: 20,
+            description: 'Optional — per-platform limits for the whole horizon, in minor units. Minimums are funded first; a platform at its maximum is held there and money left over is returned as unallocatedMinor, never spent past a limit.',
+            items: {
+              type: 'object',
+              properties: { platform: { type: 'string' }, minMinor: { type: 'integer', minimum: 0 }, maxMinor: { type: 'integer', minimum: 0 } },
+              required: ['platform'], additionalProperties: false,
+            },
+          },
         },
         required: ['orgId', 'totalBudgetMinor', 'targetConversions'],
         additionalProperties: false,
@@ -198,13 +209,93 @@ export function registerCampaignIntelAgentTools(): void {
       const horizonDays = positiveInt(input.horizonDays ?? 90, 'horizonDays');
       if (typeof horizonDays !== 'number') return horizonDays;
       const records = await listRecords(scope.tenantId, gate.orgId);
-      const plan = planBudget(records, {
-        totalBudgetMinor,
-        targetConversions,
-        horizonDays,
-        ...(Array.isArray(input.platforms) ? { platforms: input.platforms.filter((x): x is string => typeof x === 'string') } : {}),
-      });
-      return { content: JSON.stringify({ plan }) };
+      try {
+        const limits = parseBudgetLimits(input.limits);
+        const plan = planBudget(records, {
+          totalBudgetMinor,
+          targetConversions,
+          horizonDays,
+          ...(Array.isArray(input.platforms) ? { platforms: input.platforms.filter((x): x is string => typeof x === 'string') } : {}),
+          ...(limits ? { limits } : {}),
+        });
+        return { content: JSON.stringify({ plan }) };
+      } catch (err) {
+        // ADR 1305 D1 — a limit set the planner cannot honour is a typed failure the
+        // model can read and correct, never a plan that ignores the limits.
+        if (err instanceof OpenwopError && err.details?.reason === 'budget_limits_invalid') return untrustedToolError('validation_error', 'The budget limits cannot be honoured; the reason is below. Correct the limits and call again.', err.message, err.details);
+        throw err;
+      }
+    },
+  });
+
+  // ── ADR 1305 D8 — compare budget splits (read). The splits are the caller's; the
+  // figures are the planner's own model (falling returns, ranges, limits), so two
+  // splits a model proposes are never compared on numbers the model made up.
+  registerFeatureAgentTool({
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
+    effect: 'read',
+    def: {
+      name: CAMPAIGN_INTEL_COMPARE_SPLITS_TOOL_ID,
+      description:
+        'Compare up to 4 budget SPLITS side by side over the ACTUAL performance store. Each split names an amount per platform; '
+        + 'a platform a split leaves out gets nothing. Each comes back with expected conversions, a low-high range (each platform at '
+        + 'its worst and best recorded week, when the history has one), the change against the plan for the same goal, any platform '
+        + 'limit it crosses (said, never clamped) and the platforms it spends past their recorded history. Amounts use the planner\'s '
+        + 'fixed-point convention: hundredths of a major unit (cents for USD). Returns { plan, comparison }. Read-only.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          orgId: { type: 'string', description: 'The organization whose history informs the comparison.' },
+          totalBudgetMinor: { type: 'integer', minimum: 1, description: 'The budget of the plan the splits are compared against, in minor units (cents).' },
+          targetConversions: { type: 'integer', minimum: 1, description: 'The conversion goal for the horizon.' },
+          horizonDays: { type: 'integer', minimum: 1, description: 'Planning horizon in days (default 90).' },
+          limits: {
+            type: 'array', maxItems: 20,
+            description: 'Optional — per-platform limits for the whole horizon, in minor units, as plan-budget takes them. A split that crosses one is reported, not changed.',
+            items: {
+              type: 'object',
+              properties: { platform: { type: 'string' }, minMinor: { type: 'integer', minimum: 0 }, maxMinor: { type: 'integer', minimum: 0 } },
+              required: ['platform'], additionalProperties: false,
+            },
+          },
+          splits: {
+            type: 'array', minItems: 1, maxItems: 4,
+            description: 'The splits to compare. Each is a list of { platform, allocationMinor }; name only platforms with history.',
+            items: {
+              type: 'array', minItems: 1, maxItems: 20,
+              items: {
+                type: 'object',
+                properties: { platform: { type: 'string' }, allocationMinor: { type: 'integer', minimum: 0 } },
+                required: ['platform', 'allocationMinor'], additionalProperties: false,
+              },
+            },
+          },
+        },
+        required: ['orgId', 'totalBudgetMinor', 'targetConversions', 'splits'],
+        additionalProperties: false,
+      },
+    },
+    async run(input, scope) {
+      const gate = await readGate(scope, input.orgId, { content: JSON.stringify({ plan: null, comparison: [] }) });
+      if (isResult(gate)) return gate;
+      const totalBudgetMinor = positiveInt(input.totalBudgetMinor, 'totalBudgetMinor');
+      if (typeof totalBudgetMinor !== 'number') return totalBudgetMinor;
+      const targetConversions = positiveInt(input.targetConversions, 'targetConversions');
+      if (typeof targetConversions !== 'number') return targetConversions;
+      const horizonDays = positiveInt(input.horizonDays ?? 90, 'horizonDays');
+      if (typeof horizonDays !== 'number') return horizonDays;
+      const records = await listRecords(scope.tenantId, gate.orgId);
+      try {
+        const limits = parseBudgetLimits(input.limits);
+        const plan = planBudget(records, { totalBudgetMinor, targetConversions, horizonDays, ...(limits ? { limits } : {}) });
+        return { content: JSON.stringify({ plan, comparison: compareSplits(plan, horizonDays, parseSplits(input.splits, plan)) }) };
+      } catch (err) {
+        // Splits or limits the planner cannot read are a typed failure the model can
+        // correct, never a comparison that quietly drops a platform. The reason can
+        // name a platform the model sent, so it is fenced (TOC2CD-11), as above.
+        if (err instanceof OpenwopError && (err.details?.reason === 'budget_limits_invalid' || err.details?.field === 'splits')) return untrustedToolError('validation_error', 'The splits or budget limits cannot be read; the reason is below. Correct them and call again.', err.message, err.details);
+        throw err;
+      }
     },
   });
 
@@ -214,7 +305,7 @@ export function registerCampaignIntelAgentTools(): void {
   // numbers (the CFP-1 hallucination shape, one lane over). Same readGate,
   // same fail-empty posture as the three tools above. ───────────────────────
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: CAMPAIGN_INTEL_PACING_TOOL_ID,
@@ -237,7 +328,7 @@ export function registerCampaignIntelAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: CAMPAIGN_INTEL_ATTRIBUTION_TOOL_ID,
@@ -263,7 +354,7 @@ export function registerCampaignIntelAgentTools(): void {
   // The agent proposes; the approval decides. It has no tool that applies a plan,
   // activates a campaign or raises a cap.
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: CAMPAIGN_INTEL_CAPS_TOOL_ID,
@@ -295,7 +386,7 @@ export function registerCampaignIntelAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: CAMPAIGN_INTEL_PROPOSE_REALLOCATION_TOOL_ID,

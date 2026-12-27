@@ -20,7 +20,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, cleanup, waitFor, act, fireEvent } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import type { Anomaly, AttributionReport, BudgetRecommendation, CampaignForecast, PacingReport } from '../campaignIntelClient.js';
+import type { Anomaly, AttributionReport, BudgetRecommendation, CampaignForecast, CustomerCohortsReport, CustomerCohortsResult, PacingReport } from '../campaignIntelClient.js';
 
 // Typed against the client's return types, so a fixture that drifts fails tsc.
 const getBudget = vi.fn<() => Promise<BudgetRecommendation>>();
@@ -28,6 +28,7 @@ const getForecast = vi.fn<() => Promise<CampaignForecast[]>>();
 const getAttribution = vi.fn<() => Promise<AttributionReport>>();
 const getPacing = vi.fn<() => Promise<PacingReport>>();
 const getAnomalies = vi.fn<() => Promise<Anomaly[]>>();
+const getCustomerCohorts = vi.fn<(...a: unknown[]) => Promise<CustomerCohortsResult>>();
 
 vi.mock('../campaignIntelClient.js', async (orig) => {
   const actual = await orig<Record<string, unknown>>();
@@ -46,12 +47,19 @@ vi.mock('../campaignIntelClient.js', async (orig) => {
     getAdMap: vi.fn(async () => { throw new (actual.FeatureDisabledError as new (m: string) => Error)('not enabled'); }),
     // ADR 0952 D3 — the reallocation panel's read (no plans).
     listReallocations: vi.fn(async () => []),
+    // ADR 1305 D3 — the saved plans panel's read (none saved).
+    listPredictions: vi.fn(async () => ({ predictions: [] })),
+    // ADR 1305 D5 — the advice panel's read (nothing to advise).
+    getAdvice: vi.fn(async () => ({ items: [], benchmark: { kind: 'none' } })),
     // ADR 0952 D2 — the caps panel's read (no caps).
     listSpendCaps: vi.fn(async () => []),
+    // ADR 1343 D3 — the cohorts read; a case below sets its own answer.
+    getCustomerCohorts: (...a: unknown[]) => getCustomerCohorts(...a),
   };
 });
 
 import { CampaignIntelPage } from '../CampaignIntelPage.js';
+import { CustomerCohortsSection } from '../CustomerCohortsSection.js';
 import { listOrgs } from '../campaignIntelClient.js';
 import i18n from '../../../i18n/index.js';
 
@@ -84,6 +92,7 @@ beforeEach(() => {
   getForecast.mockResolvedValue([]);
   getPacing.mockResolvedValue({ rows: [], unplanned: 0, computedAt: '2026-07-01T00:00:00.000Z' } satisfies PacingReport);
   getAttribution.mockResolvedValue(attribution('USD', false));
+  getCustomerCohorts.mockReset().mockResolvedValue({ status: 'unavailable', reason: 'commerce_off' });
 });
 afterEach(cleanup);
 
@@ -305,5 +314,70 @@ describe('ANL-17: unreported is not zero in the attribution table', () => {
     getAttribution.mockResolvedValue({ ...attribution('USD', false), rows: [row({})] });
     await view();
     expect(cells().at(-1)).toBe(`${i18n.t('campaign-intel:colCpa')}$50`);
+  });
+});
+
+// ADR 1343 D3/D4 (ANL-12) — the server's cohorts, laid out without arithmetic of its
+// own. Red when: two currencies are shown as one sum; a month still running is not
+// marked; an average below the floor is shown as a figure; `unknown` is dropped;
+// the store being off reads as an empty table; the basis or source is not sent.
+describe('ADR 1343 — customers over time', () => {
+  const REPORT: CustomerCohortsReport = {
+    status: 'ok', basis: 'purchase', timeZone: 'UTC', openMonth: '2026-12', source: null,
+    cohorts: [{ cohort: '2026-09', size: 2, retention: [
+      { month: 0, active: 1, share: 0.5, open: false }, { month: 1, active: 0, share: 0, open: false },
+      { month: 2, active: 1, share: 0.5, open: false }, { month: 3, active: 1, share: 0.5, open: true },
+    ], value: [
+      { currency: 'EUR', totalMinor: 3000, customers: 1, perCustomerMinor: null },
+      { currency: 'USD', totalMinor: 400000, customers: 25, perCustomerMinor: 16000 },
+    ] }],
+    sources: [
+      { source: 'cpc', customers: 20, ltv: [{ months: 3, eligible: 20, value: [{ currency: 'USD', avgMinor: 4000 }] }, { months: 6, eligible: 20, value: [{ currency: 'USD', avgMinor: 4000 }] }, { months: 12, eligible: 0, value: [] }] },
+      { source: 'unknown', customers: 19, ltv: [{ months: 3, eligible: 19, value: [{ currency: 'USD', avgMinor: null }] }, { months: 6, eligible: 0, value: [] }, { months: 12, eligible: 0, value: [] }] },
+    ],
+    coverage: { ordersWithoutContact: 1, customers: 39, customersWithTouch: 3 },
+    minCustomersForAverage: 20, note: 'computed_from_data_held_today',
+  };
+  const t = (k: string, o: Record<string, unknown> = {}) => i18n.t(`campaign-intel:${k}`, o);
+
+  it('each currency is its own figure, the running month says so, and a small cell has no average', async () => {
+    getCustomerCohorts.mockResolvedValue(REPORT);
+    render(<CustomerCohortsSection orgId="org-1" />);
+    const card = await screen.findByTestId('customer-cohorts');
+    const values = screen.getAllByTestId('cohort-value').map((v) => v.textContent);
+    expect(values).toEqual([`€30.00 · ${t('cohortTooFew', { n: '1' })}`, `$4,000.00 · ${t('cohortPerCustomer', { value: '$160.00' })}`]);
+    expect(screen.getAllByTestId('cohort-open')).toHaveLength(1);
+    const cells = screen.getAllByTestId('cohort-row')[0]!.querySelectorAll('td');
+    expect(cells[5]!.textContent).toContain(t('cohortOpen'));
+    expect(cells[4]!.textContent).not.toContain(t('cohortOpen'));
+    const ltv = screen.getAllByTestId('ltv-row').map((r) => [...r.querySelectorAll('td')].map((c) => c.textContent));
+    expect(ltv[0]!.slice(2)).toEqual([`${t('colLtvAfter', { n: 3 })}$40.00`, `${t('colLtvAfter', { n: 6 })}$40.00`, `${t('colLtvAfter', { n: 12 })}${t('cohortTooFew', { n: '0' })}`]);
+    expect(ltv[1]![0]).toBe(`${t('colLtvSource')}${t('cohortSourceUnknown')}`);
+    expect(ltv[1]![2]).toBe(`${t('colLtvAfter', { n: 3 })}${t('cohortTooFew', { n: '19' })}`);
+    expect(card.textContent).toContain(t('cohortsHeldToday'));
+    // The months are in the zone the server says it used, and the line names it.
+    expect(screen.getByTestId('cohorts-coverage').textContent).toContain('UTC');
+  });
+
+  it('the coverage line names the zone the server answered, not the browser\'s', async () => {
+    getCustomerCohorts.mockResolvedValue({ ...REPORT, timeZone: 'Pacific/Auckland' });
+    render(<CustomerCohortsSection orgId="org-1" />);
+    expect((await screen.findByTestId('cohorts-coverage')).textContent).toContain('Pacific/Auckland');
+  });
+
+  it('the store being off is said, not shown as an empty table', async () => {
+    render(<CustomerCohortsSection orgId="org-1" />);
+    expect((await screen.findByTestId('cohorts-unavailable')).textContent).toContain(t('cohortsUnavailable'));
+    expect(screen.queryByRole('table')).toBeNull();
+  });
+
+  it('the basis and the source are sent to the server', async () => {
+    getCustomerCohorts.mockResolvedValue(REPORT);
+    render(<CustomerCohortsSection orgId="org-1" />);
+    await screen.findByTestId('customer-cohorts');
+    fireEvent.change(screen.getByLabelText(t('cohortBasisLabel')), { target: { value: 'signup' } });
+    await waitFor(() => expect(getCustomerCohorts).toHaveBeenLastCalledWith('org-1', expect.objectContaining({ basis: 'signup' })));
+    fireEvent.change(screen.getByLabelText(t('cohortSourceLabel')), { target: { value: 'cpc' } });
+    await waitFor(() => expect(getCustomerCohorts).toHaveBeenLastCalledWith('org-1', expect.objectContaining({ basis: 'signup', source: 'cpc' })));
   });
 });

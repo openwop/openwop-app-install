@@ -187,6 +187,81 @@
       "date": "2026-12-20",
       "count": 302,
       "why": "ADR 1256 (#7117, contacts per client): cdp's agent tools and surface read crm's contactViewer, so a CDP read shows only the contacts the caller's client may see. Backlog, not guarded. Measured 300 -> 302."
+    },
+    {
+      "date": "2026-12-21",
+      "count": 304,
+      "why": "ADR 1275 (#7236, a contact's campaign touches): campaign-intel's touch reader and the crm touches route read analytics' sessions and touch events. Backlog, not guarded. Measured 302 -> 304."
+    },
+    {
+      "date": "2026-12-22",
+      "count": 308,
+      "why": "ADR 1277 (#7243, funnel templates) creates its step pages through cms and binds forms, backend and picker; ADR 1279 (#7247, heat maps by layout) draws the layout with cms's renderer. Backlog, not guarded. Measured 304 -> 308."
+    },
+    {
+      "date": "2026-12-22",
+      "count": 309,
+      "why": "ADR 1289 D8 (#7270, ADS-10): campaign-connectors registers a forms submission sink that queues a consented lead as a server conversion. Backlog, not guarded. Measured 308 -> 309."
+    },
+    {
+      "date": "2026-12-22",
+      "count": 311,
+      "why": "ADR 1290 (#7282, paid offer conversions): funnels' step-experiment surface reads commerce orders, and the one-change version editor reads cms pages. Backlog, not guarded. Measured 309 -> 311."
+    },
+    {
+      "date": "2026-12-23",
+      "count": 313,
+      "why": "ADR 0352 D7 (#7506, media asset details): the asset dialog's persona and product pickers read campaign-brief and commerce. Both are GUARDED sites (toggle-gated fetch; assetDetailsDialog.test case 8 proves nothing is fetched with both off), not backlog. Measured 311 -> 313."
+    },
+    {
+      "date": "2026-12-24",
+      "count": 316,
+      "why": "ADR-1317 (#7355, page comments): CmsPage's PageComments and usePageComments read the comments thread, guarded on useFeatureAccess('comments'). ADR-1347 (#7328, hook verdicts): channelChecks reads campaign-brief's draft verdicts for the Review step. Backlog, not guarded. Measured 313 -> 316."
+    },
+    {
+      "date": "2026-12-24",
+      "count": 320,
+      "why": "ADR 1343 D3 (#7542, customer cohorts): campaign-intel's cohort read iterates commerce orders and reads analytics visit sources and crm contacts; the cohort section reads campaign-brief. The route answers commerce_off unless commerce is on, but no test pins the guards yet. Backlog. Measured 316 -> 320."
+    },
+    {
+      "date": "2026-12-24",
+      "count": 322,
+      "why": "ADR 1323 P3 (#7567, FRM-05): the contact page's form-suggestions routes read and accept a form's mapped values through forms. Both are GUARDED sites (the routes resolve the forms toggle first; forms-route.test proves the read lists nothing and the accept is 404 with forms off). Measured 320 -> 322."
+    },
+    {
+      "date": "2026-12-24",
+      "count": 323,
+      "why": "ADR 1326 P6b (#7570, a funnel on the client's own domain): funnelDocument.ts draws each step with publishing's prerender and HTML helpers, as docs and podcasts do. Backlog, same as those. Measured 322 -> 323 (after #7567; 320 -> 321 on its own)."
+    },
+    {
+      "date": "2026-12-24",
+      "count": 325,
+      "why": "ADR 1305 P2 (#7423, saved budget plans and forecasts): predictions.ts reads ad-performance records (campaign-connectors) and the campaign it is saved for (campaign-orchestration), like every other campaign-intel module. Backlog, same as those. Measured 323 -> 325 (after #7567 and #7570; 320 -> 322 on its own)."
+    },
+    {
+      "date": "2026-12-24",
+      "count": 329,
+      "why": "ADRs 1362, 1363 and 1366 (the customer site program, server half): the public site draws a page's menu, its styles and a release from cms pages; the site look asks who manages brands. Backlog, not guarded. Measured 325 -> 329."
+    },
+    {
+      "date": "2026-12-24",
+      "count": 333,
+      "why": "ADRs 1363, 1366 and 1367 (the customer site program, screens half): the site look previews with cms sections; the public share page shows a release; a record's long text uses the page editor's field; the page editor's preview asks publishing for the visitor's document. Backlog, not guarded. Measured 329 -> 333."
+    },
+    {
+      "date": "2026-12-24",
+      "count": 334,
+      "why": "ADR 1369 P3: the page search finds pages that lost visitors from the event store cms already reads for page tests. Backlog, not guarded. Measured 333 -> 334."
+    },
+    {
+      "date": "2026-12-24",
+      "count": 336,
+      "why": "ADR 1370 D5 and ADR 1364 D7: the public site reads which languages a page is served in for its address, and the editor's preview reads the list of section fields. Backlog, not guarded. Measured 334 -> 336."
+    },
+    {
+      "date": "2026-12-25",
+      "count": 337,
+      "why": "GEN-02 (ADR 1347 P6): when no topic is given, the search-article start reads the campaign's brief for a default one (its product and objective), as channelRetry and followUp read briefs. Backlog, not guarded. Measured 336 -> 337 (329 -> 330 on its own base)."
     }
   ],
   "auditCore": {
@@ -215,21 +290,25 @@
       ]
     },
     "analytics": {
-      "why": "Other features read its event store with no analytics toggle check: campaign-intel attribution, cdp identity, cms experiments, commerce recordEvent, crm lead signals, forms session linking, strategy metric sync.",
+      "why": "Other features read its event store with no analytics toggle check: campaign-intel attribution, cdp identity, cms experiments, commerce recordEvent, crm lead signals, forms session linking, strategy metric sync, crm contact touches (ADR 1275).",
       "sites": [
         "backend/typescript/src/features/campaign-intel/attribution.ts",
+        "backend/typescript/src/features/campaign-intel/contactTouches.ts",
         "backend/typescript/src/features/cdp/identityService.ts",
         "backend/typescript/src/features/cms/experimentSurface.ts",
         "backend/typescript/src/features/cms/pageExperimentsService.ts",
+        "backend/typescript/src/features/cms/surface.ts",
         "backend/typescript/src/features/commerce/commerceService.ts",
         "backend/typescript/src/features/crm/leadIntel/signals.ts",
+        "backend/typescript/src/features/crm/routes.ts",
         {
           "file": "backend/typescript/src/features/forms/formConversion.ts",
           "guard": "recordFormConversion resolves the 'analytics' toggle first and returns when it is off, which it is for a toggle the build never registered. The event writer and consent gate it imports still ship, unrun.",
           "test": "backend/typescript/test/page-test-conversions.test.ts"
         },
         "backend/typescript/src/features/forms/publicSubmit.ts",
-        "backend/typescript/src/features/strategy/metricSync.ts"
+        "backend/typescript/src/features/strategy/metricSync.ts",
+        "backend/typescript/src/features/campaign-intel/customerCohorts.ts"
       ]
     },
     "app-builder": {
@@ -254,6 +333,7 @@
         "backend/typescript/src/features/campaign-ops/clientService.ts",
         "backend/typescript/src/features/campaign-orchestration/campaignShowcaseSeed.ts",
         "backend/typescript/src/features/creative-briefs/render/renderService.ts",
+        "backend/typescript/src/features/custom-domains/routes.ts",
         "backend/typescript/src/features/email/demoContentMarketingSeed.ts",
         "backend/typescript/src/host/siteBrand.ts",
         "backend/typescript/src/host/systemBrand.ts"
@@ -277,6 +357,7 @@
         "backend/typescript/src/features/campaign-orchestration/preflight.ts",
         "backend/typescript/src/features/campaign-orchestration/progress.ts",
         "backend/typescript/src/features/campaign-orchestration/routes.ts",
+        "backend/typescript/src/features/campaign-orchestration/searchArticle.ts",
         "backend/typescript/src/features/campaign-orchestration/surface.ts",
         "backend/typescript/src/features/email/demoContentMarketingSeed.ts",
         "backend/typescript/src/features/funnels/generateService.ts",
@@ -292,7 +373,14 @@
           "file": "frontend/react/src/features/campaign-orchestration/CampaignDetailPage.tsx",
           "guard": "ADR 1246 P6: the page lazy-imports campaign-brief's BriefStepEditor and mounts it on the Brief step only while useFeatureVisible('campaign-brief') is true, which it is not for a toggle the build never registered (fail-closed). The editor's chunk still ships, unrun.",
           "test": "frontend/react/src/features/campaign-orchestration/__tests__/campaignGuidedFlow.test.tsx"
-        }
+        },
+        {
+          "file": "frontend/react/src/features/media/AssetDetailsDialog.tsx",
+          "guard": "ADR 0352 D7 (#7506): the persona picker calls listPersonas only while byId['campaign-brief'].enabled is true, which it is not for a toggle the build never registered (fail-closed); the picker is not rendered then. The client module still ships, unrun.",
+          "test": "frontend/react/src/features/media/__tests__/assetDetailsDialog.test.tsx"
+        },
+        "backend/typescript/src/features/campaign-orchestration/channelChecks.ts",
+        "frontend/react/src/features/campaign-intel/CustomerCohortsSection.tsx"
       ]
     },
     "campaign-channels": {
@@ -309,6 +397,7 @@
         "backend/typescript/src/features/campaign-intel/attribution.ts",
         "backend/typescript/src/features/campaign-intel/budgetPlanner.ts",
         "backend/typescript/src/features/campaign-intel/pacing.ts",
+        "backend/typescript/src/features/campaign-intel/predictions.ts",
         "backend/typescript/src/features/campaign-intel/reallocation.ts",
         "backend/typescript/src/features/campaign-intel/reconciliation.ts",
         "backend/typescript/src/features/campaign-intel/resultsSections.ts",
@@ -354,6 +443,7 @@
         "backend/typescript/src/features/campaign-intel/adOwnership.ts",
         "backend/typescript/src/features/campaign-intel/attribution.ts",
         "backend/typescript/src/features/campaign-intel/pacing.ts",
+        "backend/typescript/src/features/campaign-intel/predictions.ts",
         "backend/typescript/src/features/campaign-intel/reallocation.ts",
         "backend/typescript/src/features/campaign-intel/spendCaps.ts",
         "backend/typescript/src/features/campaign-intel/utmGovernance.ts",
@@ -396,7 +486,7 @@
       ]
     },
     "cms": {
-      "why": "The public site is built on cms pages (host/systemSite*, featuresPage, comparisonPage, marketing pages, ADR 0027); publishing, docs, funnels, comments, media, sharing, campaign-intel and campaign-orchestration read pages; appMigrations moves pages onto the entities kernel; two demo seeders write pages; the frontend site and docs pages render cms content, and other frontend features use its client and SYSTEM_SITE_ORG. The dashboard tile is toggle-guarded. Group C.",
+      "why": "The public site is built on cms pages (host/systemSite*, featuresPage, comparisonPage, marketing pages, ADR 0027); publishing, docs, funnels, comments, media, sharing, campaign-intel and campaign-orchestration read pages; appMigrations moves pages onto the entities kernel; two demo seeders write pages; the frontend site and docs pages render cms content, and other frontend features use its client and SYSTEM_SITE_ORG. The dashboard tile is toggle-guarded. Group C; funnel templates create their step pages through cms (ADR 1277); the heat map draws the page layout visitors saw with cms's renderer (ADR 1279); experiments' one-change version editor copies a cms page version (ADR 1290).",
       "sites": [
         "backend/typescript/src/features/campaign-intel/adMap.ts",
         "backend/typescript/src/features/campaign-orchestration/variants/variantSetService.ts",
@@ -409,12 +499,19 @@
         "backend/typescript/src/features/funnels/experimentSurface.ts",
         "backend/typescript/src/features/funnels/formsAttributionSink.ts",
         "backend/typescript/src/features/funnels/funnelsService.ts",
+        "backend/typescript/src/features/funnels/routes.ts",
+        "backend/typescript/src/features/funnels/templates.ts",
         "backend/typescript/src/features/media/routes.ts",
         "backend/typescript/src/features/publishing/assetGrantProvider.ts",
+        "backend/typescript/src/features/publishing/fieldMarks.ts",
+        "backend/typescript/src/features/publishing/pageChecks.ts",
         "backend/typescript/src/features/publishing/publishingService.ts",
+        "backend/typescript/src/features/publishing/releasePreviewRoutes.ts",
         "backend/typescript/src/features/publishing/routes.ts",
         "backend/typescript/src/features/publishing/sectionHtml.ts",
         "backend/typescript/src/features/publishing/sectionMarkdown.ts",
+        "backend/typescript/src/features/publishing/siteLanguage.ts",
+        "backend/typescript/src/features/publishing/siteRuntime.ts",
         "backend/typescript/src/host/appMigrations.ts",
         "backend/typescript/src/host/comparisonPage.ts",
         "backend/typescript/src/host/featuresPage.ts",
@@ -424,20 +521,25 @@
         "backend/typescript/src/host/systemSiteBlog.ts",
         "backend/typescript/src/host/systemSiteDocs.ts",
         "backend/typescript/src/host/systemSiteSeo.ts",
+        "frontend/react/src/features/analytics/HeatLayout.tsx",
         "frontend/react/src/features/comments/CommentsPage.tsx",
+        "frontend/react/src/features/custom-domains/SiteLookPanel.tsx",
         {
           "file": "frontend/react/src/features/dashboard/tiles/ContentStatusTile.tsx",
           "guard": "dashboard/allTiles.ts gives this tile owningFeatureToggle 'cms', and resolveTiles drops it when useFeatureVisible('cms') is false, which it is for a toggle the build never registered (fail-closed). The tile's lazy chunk and the client it imports still ship, unrun.",
           "test": "frontend/react/src/features/dashboard/__tests__/resolveTiles.test.ts"
         },
         "frontend/react/src/features/docs/docsToc.ts",
+        "frontend/react/src/features/entities/EntitiesPage.tsx",
         "frontend/react/src/features/experiments/ExperimentDetailPage.tsx",
         "frontend/react/src/features/experiments/ExperimentsPage.tsx",
+        "frontend/react/src/features/experiments/OneChangeVersion.tsx",
         "frontend/react/src/features/funnels/FunnelDetailPage.tsx",
         "frontend/react/src/features/funnels/viewer/FunnelViewerPage.tsx",
         "frontend/react/src/features/media/MediaLibraryPage.tsx",
         "frontend/react/src/features/publishing/PublishingPage.tsx",
         "frontend/react/src/features/publishing/publishingClient.ts",
+        "frontend/react/src/features/sharing/SharedSharePage.tsx",
         "frontend/react/src/features/site/BlogPage.tsx",
         "frontend/react/src/features/site/BlogPostPage.tsx",
         "frontend/react/src/features/site/CatalogView.tsx",
@@ -455,11 +557,21 @@
         "backend/typescript/src/features/priority-matrix/priorityMatrixService.ts",
         "frontend/react/src/features/document-editor/DocumentEditorSurface.tsx",
         "frontend/react/src/features/document-editor/DocumentToolbarExtras.tsx",
-        "frontend/react/src/features/slides/definition.tsx"
+        "frontend/react/src/features/slides/definition.tsx",
+        {
+          "file": "frontend/react/src/features/cms/PageComments.tsx",
+          "guard": "ADR-1317 (#7355): CmsPage renders PageComments and calls usePageComments with enabled=false unless useFeatureAccess('comments').enabled, which it is not for a toggle the build never registered (fail-closed); off, no control shows and no thread is read.",
+          "test": "frontend/react/src/features/cms/__tests__/CmsPage.test.tsx"
+        },
+        {
+          "file": "frontend/react/src/features/cms/usePageComments.ts",
+          "guard": "ADR-1317 (#7355): CmsPage renders PageComments and calls usePageComments with enabled=false unless useFeatureAccess('comments').enabled, which it is not for a toggle the build never registered (fail-closed); off, no control shows and no thread is read.",
+          "test": "frontend/react/src/features/cms/__tests__/CmsPage.test.tsx"
+        }
       ]
     },
     "commerce": {
-      "why": "campaign-connectors, campaign-orchestration, creative-briefs, crm, funnels, sharing and strategy read products, orders or quotes; appMigrations moves products onto the kernel; routes/ucpRefMerchant.ts serves the reference UCP merchant; five demo seeders write catalog rows; campaign-orchestration's detail page reads products.",
+      "why": "campaign-connectors, campaign-orchestration, creative-briefs, crm, funnels, sharing and strategy read products, orders or quotes; appMigrations moves products onto the kernel; routes/ucpRefMerchant.ts serves the reference UCP merchant; five demo seeders write catalog rows; campaign-orchestration's detail page reads products; funnels' step experiments read paid offer orders (ADR 1290).",
       "sites": [
         "backend/typescript/src/features/campaign-connectors/catalogFeed.ts",
         "backend/typescript/src/features/campaign-orchestration/campaignLinks.ts",
@@ -469,11 +581,18 @@
         "backend/typescript/src/features/crm/leadIntel/signals.ts",
         "backend/typescript/src/features/crm/signTargets.ts",
         "backend/typescript/src/features/email/demoContentMarketingSeed.ts",
+        "backend/typescript/src/features/funnels/experimentSurface.ts",
         "backend/typescript/src/features/funnels/funnelStats.ts",
         "backend/typescript/src/features/funnels/funnelsService.ts",
         "backend/typescript/src/features/strategy/metricSync.ts",
         "backend/typescript/src/routes/ucpRefMerchant.ts",
-        "frontend/react/src/features/campaign-orchestration/CampaignDetailPage.tsx"
+        "frontend/react/src/features/campaign-orchestration/CampaignDetailPage.tsx",
+        {
+          "file": "frontend/react/src/features/media/AssetDetailsDialog.tsx",
+          "guard": "ADR 0352 D7 (#7506): the product picker calls listProductsPage only while byId.commerce.enabled is true, which it is not for a toggle the build never registered (fail-closed); the picker and the shot role are not rendered then. The client module still ships, unrun.",
+          "test": "frontend/react/src/features/media/__tests__/assetDetailsDialog.test.tsx"
+        },
+        "backend/typescript/src/features/campaign-intel/customerCohorts.ts"
       ]
     },
     "commerce-connect": {
@@ -518,7 +637,8 @@
         "backend/typescript/src/host/smsAdapter.ts",
         "frontend/react/src/features/dealers/dealersClient.ts",
         "frontend/react/src/features/sales-commissions/commissionsClient.ts",
-        "frontend/react/src/features/sales-maps/SalesMapsPage.tsx"
+        "frontend/react/src/features/sales-maps/SalesMapsPage.tsx",
+        "backend/typescript/src/features/campaign-intel/customerCohorts.ts"
       ]
     },
     "csm": {
@@ -617,7 +737,6 @@
         "backend/typescript/src/features/campaign-ops/reports/sectionSources.ts",
         "backend/typescript/src/features/campaign-orchestration/campaignLinks.ts",
         "backend/typescript/src/features/campaign-orchestration/variants/variantSetService.ts",
-        "backend/typescript/src/features/crm/bookingService.ts",
         "backend/typescript/src/features/crm/segmentsService.ts",
         "backend/typescript/src/features/sharing/shareCodeMail.ts"
       ]
@@ -635,8 +754,9 @@
       ]
     },
     "forms": {
-      "why": "crm, email, funnels, service-desk and webinars register form submission sinks or read forms; routes/formContentSeam.ts creates forms; the content-marketing seeder writes forms; cms' section renderer lazy-loads the public form renderer; the funnels and webinars pages list forms; cms' pre-publish checklist reads the forms list to say whether each form section's form is published (PAG-12; a failed read is 'unknown', never 'missing').",
+      "why": "campaign-connectors, crm, email, funnels, service-desk and webinars register form submission sinks or read forms; routes/formContentSeam.ts creates forms; the content-marketing seeder writes forms; cms' section renderer lazy-loads the public form renderer; the funnels and webinars pages list forms; cms' pre-publish checklist reads the forms list to say whether each form section's form is published (PAG-12; a failed read is 'unknown', never 'missing'); funnel templates bind an opt-in step to one of the org's forms (ADR 1277).",
       "sites": [
+        "backend/typescript/src/features/campaign-connectors/leadConversion.ts",
         "backend/typescript/src/features/crm/formsSubmissionSink.ts",
         "backend/typescript/src/features/email/demoContentMarketingSeed.ts",
         "backend/typescript/src/features/email/formsConsentSink.ts",
@@ -644,6 +764,7 @@
         "backend/typescript/src/features/funnels/funnelsService.ts",
         "backend/typescript/src/features/funnels/routes.ts",
         "backend/typescript/src/features/funnels/stepOutcome.ts",
+        "backend/typescript/src/features/funnels/templates.ts",
         "backend/typescript/src/features/service-desk/intake.ts",
         "backend/typescript/src/features/webinars/formsSubmissionSink.ts",
         "backend/typescript/src/features/webinars/routes.ts",
@@ -651,8 +772,19 @@
         "frontend/react/src/features/cms/SectionRenderer.tsx",
         "frontend/react/src/features/cms/useFormSectionStates.ts",
         "frontend/react/src/features/funnels/FunnelDetailPage.tsx",
+        "frontend/react/src/features/funnels/FunnelTemplatePicker.tsx",
         "frontend/react/src/features/funnels/viewer/FunnelViewerPage.tsx",
-        "frontend/react/src/features/webinars/WebinarsPage.tsx"
+        "frontend/react/src/features/webinars/WebinarsPage.tsx",
+        {
+          "file": "backend/typescript/src/features/crm/formContactMap.ts",
+          "guard": "crm/routes.ts formsOn: both form-suggestions routes resolve the 'forms' toggle first (resolveOne, plan-checked); off (as it is for a toggle the build never registered) the read returns no suggestions and the accept is 404, so formContactMap's forms reads never run. The forms package still ships, unrun.",
+          "test": "backend/typescript/test/forms-route.test.ts"
+        },
+        {
+          "file": "backend/typescript/src/features/crm/routes.ts",
+          "guard": "crm/routes.ts formsOn: both form-suggestions routes resolve the 'forms' toggle first (resolveOne, plan-checked); off (as it is for a toggle the build never registered) the read returns no suggestions and the accept is 404, so formContactMap's forms reads never run. The forms package still ships, unrun.",
+          "test": "backend/typescript/test/forms-route.test.ts"
+        }
       ]
     },
     "funnels": {
@@ -704,14 +836,16 @@
       ]
     },
     "publishing": {
-      "why": "docs and podcasts reuse its HTML document and prerender helpers; host/systemSiteBlog.ts and host/systemSiteSeo.ts write SEO; the cms page edits SEO through its client. Group C.",
+      "why": "docs, podcasts and funnels (a funnel step drawn on the client's own domain, ADR 1326 P6b) reuse its HTML document and prerender helpers; host/systemSiteBlog.ts and host/systemSiteSeo.ts write SEO; the cms page edits SEO through its client. Group C.",
       "sites": [
         "backend/typescript/src/features/docs/routes.ts",
+        "backend/typescript/src/features/funnels/funnelDocument.ts",
         "backend/typescript/src/features/podcasts/podcastPrerender.ts",
         "backend/typescript/src/features/podcasts/publicRoutes.ts",
         "backend/typescript/src/host/systemSiteBlog.ts",
         "backend/typescript/src/host/systemSiteSeo.ts",
-        "frontend/react/src/features/cms/CmsPage.tsx"
+        "frontend/react/src/features/cms/CmsPage.tsx",
+        "frontend/react/src/features/cms/SitePreview.tsx"
       ]
     },
     "recommendations": {
@@ -739,6 +873,21 @@
         "frontend/react/src/features/advisory-board/AdvisoryBoardPage.tsx",
         "frontend/react/src/features/priority-matrix/PriorityListPage.tsx",
         "frontend/react/src/features/projects/ProjectDetailPage.tsx"
+      ]
+    },
+    "team-intent-ledger": {
+      "why": "Strategy's roll-up and the campaign page's ledger section reuse the ledger's client and tab (they imported them from projects until the ledger's frontend left it, core-shrink W2c). campaign-ops' client context no longer imports it: it reads a project's decisions through host/projectDecisionLedger.ts, which the ledger registers (W2c).",
+      "sites": [
+        {
+          "file": "frontend/react/src/features/campaign-orchestration/CampaignLedgerSection.tsx",
+          "guard": "Its only renderer, CampaignDetailPage, mounts it only while useFeatureVisible('team-intent-ledger') is true, which it is not for a toggle the build never registered (fail-closed). The section's chunk and the ledger tab it imports still ship, unrun.",
+          "test": "frontend/react/src/features/campaign-orchestration/__tests__/campaignGuidedFlow.test.tsx"
+        },
+        {
+          "file": "frontend/react/src/features/strategy/StrategyLedgerRollup.tsx",
+          "guard": "The roll-up renders nothing and calls no client unless useFeatureVisible('team-intent-ledger') is true, which it is not for a toggle the build never registered (fail-closed). The ledger client it imports still ships, unrun.",
+          "test": "frontend/react/src/features/strategy/__tests__/strategyLedgerRollup.test.tsx"
+        }
       ]
     },
     "territories": {
@@ -775,21 +924,6 @@
         "backend/typescript/src/features/service-desk/delivery.ts",
         "backend/typescript/src/features/service-desk/intake.ts",
         "backend/typescript/src/features/service-desk/tickets.ts"
-      ]
-    },
-    "team-intent-ledger": {
-      "why": "Strategy's roll-up and the campaign page's ledger section reuse the ledger's client and tab (they imported them from projects until the ledger's frontend left it, core-shrink W2c). campaign-ops' client context no longer imports it: it reads a project's decisions through host/projectDecisionLedger.ts, which the ledger registers (W2c).",
-      "sites": [
-        {
-          "file": "frontend/react/src/features/campaign-orchestration/CampaignLedgerSection.tsx",
-          "guard": "Its only renderer, CampaignDetailPage, mounts it only while useFeatureVisible('team-intent-ledger') is true, which it is not for a toggle the build never registered (fail-closed). The section's chunk and the ledger tab it imports still ship, unrun.",
-          "test": "frontend/react/src/features/campaign-orchestration/__tests__/campaignGuidedFlow.test.tsx"
-        },
-        {
-          "file": "frontend/react/src/features/strategy/StrategyLedgerRollup.tsx",
-          "guard": "The roll-up renders nothing and calls no client unless useFeatureVisible('team-intent-ledger') is true, which it is not for a toggle the build never registered (fail-closed). The ledger client it imports still ships, unrun.",
-          "test": "frontend/react/src/features/strategy/__tests__/strategyLedgerRollup.test.tsx"
-        }
       ]
     }
   }

@@ -12,12 +12,14 @@ import type { BackendFeature } from '../types.js';
 import { registerPortabilityRoutes } from './routes.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { registerSubjectExporter } from '../../host/subjectExport.js';
-import { erasePortabilitySubject, exportPortabilitySubject } from './portabilityService.js';
+import { registerDerivedScheduledJobIds } from '../../host/scheduledJobFireGates.js';
+import { erasePortabilitySubject, exportPortabilitySubject, IMPORTED_JOB_PREFIX } from './portabilityService.js';
 
 export const portabilityFeature: BackendFeature = {
   id: 'portability',
   registerRoutes: (deps) => {
     registerPortabilityRoutes(deps);
+    registerDerivedScheduledJobIds('portability', (jobId) => jobId.startsWith(IMPORTED_JOB_PREFIX));
     // CHAN-F19 #6 (ADR 0464 §9) — a DSAR deletes the person's private-prompt import claims.
     registerSubjectEraser(erasePortabilitySubject);
     registerSubjectExporter(exportPortabilitySubject, { mirrors: ['erasePortabilitySubject'] }); // ADR 1170 P2

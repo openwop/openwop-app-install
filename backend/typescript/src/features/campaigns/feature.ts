@@ -6,8 +6,12 @@
  * never the authority — ADR 0001 §3.4). There is NO route, service, surface, pack,
  * or wire: the console mounts the existing Campaign Studio owners (Briefs, Campaigns,
  * Performance, Intelligence) as tabs and adds nothing to the protocol surface.
- * Opt-in: OFF ⇒ the four campaign features keep their standalone Marketing nav; ON ⇒
- * they collapse into the one console (`nav.hiddenWhenFeature: 'campaigns'`).
+ * OFF ⇒ the campaign features keep their standalone Marketing nav; ON ⇒ they
+ * collapse into the one console (`nav.hiddenWhenFeature: 'campaigns'`).
+ * CORRECTED (ADR 1154 D9, 2026-12-22): the toggle now chooses only the MENU
+ * LAYOUT. The campaign page is always guided; the console entry shows only while
+ * a campaign page is on; a page's own entry hides only while that entry is usable
+ * (visible and not locked by the plan).
  *
  * Mirrors the `models` / `chat-deployment` hub-anchor precedent (ADR 0145). NOTE the
  * anchor id is `campaigns`, NOT `campaign-studio` — the latter is a DIFFERENT feature
@@ -26,28 +30,16 @@ export const campaignsFeature: BackendFeature = {
     id: 'campaigns',
     label: 'Campaign Studio console',
     description:
-      'One console for the Campaign Studio chain — Briefs, Campaigns, Performance, and Intelligence behind one nav entry. ON ⇒ they collapse into this console; OFF ⇒ each appears as its own Marketing nav item. (Distinct from the in-chat Campaign Studio canvas.)',
+      'The Campaign Studio menu layout. ON: one Campaign Studio menu entry, shown while at least one campaign page is on, that opens the guided home. OFF: each campaign page has its own Marketing menu entry. Either way a campaign opens on its guided path. (Distinct from the in-chat Campaign Studio canvas.)',
     category: 'Marketing',
-    // ADR 1154 P6 (user decision 2026-12-01): on by default, with the guided
-    // flow below, so a workspace using campaign features gets one entry.
+    // ADR 1154 P6 (user decision 2026-12-01): on by default, so a workspace
+    // using campaign features gets one entry.
     status: 'on',
     bucketUnit: 'tenant',
     salt: 'campaigns',
   },
-  // ADR 1154 D9 — the guided flow rode the console's toggle and this id.
-  // CORRECTED (ADR 1154 P6 step 3, 2026-12-20): the tabs it switched to are
-  // retired, so no reader checks this id any more; the guided flow follows
-  // `campaigns` alone. It stays declared until its removal is decided (removing
-  // it means adding it to RETIRED_TOGGLE_IDS, which deletes stored overrides at
-  // boot). The id is a literal so the distribution generator sees it.
-  extraToggleDefaults: [{
-    id: 'campaigns.guided',
-    label: 'Campaign Studio guided flow (retired)',
-    description:
-      'Retired: the guided flow is always on with the Campaign Studio console, and this switch no longer changes anything.',
-    category: 'Marketing',
-    status: 'on',
-    bucketUnit: 'tenant',
-    salt: 'campaigns-guided',
-  }],
+  // ADR 1154 D9 — `campaigns.guided` (the guided flow's own switch) is RETIRED
+  // (user decision 2026-12-20; correction 2026-12-22): nothing has read it since
+  // the tabs were retired, and the campaign page is always guided. It is listed
+  // in RETIRED_TOGGLE_IDS so stored overrides of it are deleted at boot.
 };

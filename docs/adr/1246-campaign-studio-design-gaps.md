@@ -1,6 +1,6 @@
 # ADR 1246 — Campaign Studio: close the gaps to the guided-flow design
 
-Status: Accepted (2026-12-14, user decisions in session). P1 in progress.
+Status: implemented (2026-12-22; P1–P8 merged and live, production walk on f31ea526a8). Accepted 2026-12-14, user decisions in session.
 
 Extends: ADR 1154 (Campaign Studio guided flow). Composes: ADR 0001 (feature
 packages), ADR 0058 (chat-drivable = agent + nodes), ADR 0073 (`EmbeddedChatPanel`),
@@ -472,13 +472,51 @@ ADR 1154 P6 step 3 (retire the six tabs and old nav entries) stays under ADR 115
 
 ### Implementation record
 
-| Phase | PR | Commit | Tests |
+| Phase | PR | Merge commit | Tests |
 |---|---|---|---|
-| P1a | — | — | `backend/typescript/test/adr1246-campaign-results.test.ts` |
-| P2 scheduled launch (backend) | — | — | `backend/typescript/test/adr1246-p2-scheduled-launch.test.ts` |
-| P3 (0570 follow-up) | — | — | `backend/typescript/test/adr0570-plan-link-routes.test.ts`, `frontend/react/src/features/campaign-studio/__tests__/planCampaignLink.test.tsx`, `frontend/react/src/features/campaign-orchestration/__tests__/campaignPlansSection.test.tsx` |
-| P7 backend (follow-up, suggested experiment) | — | — | `backend/typescript/test/adr1246-p5-start-channel.test.ts` (P7-1..5), `backend/typescript/test/adr1246-campaign-results.test.ts` (P7 cases) |
-| P8 names, Live, copy pass (production walk and "implemented" still to come) | — | — | `backend/typescript/test/campaign-orchestration.test.ts` ("guided-flow names … exactly one Analyst"), `frontend/react/src/features/campaign-orchestration/__tests__/campaignGuidedFlow.test.tsx` ("an active campaign shows Live") |
+| P1a results read | #6819 | `6be45148d0` | `backend/typescript/test/adr1246-campaign-results.test.ts` |
+| P1b Measure results panel | #6851 | `ab78f2bbd9` | `frontend/react/src/features/campaign-orchestration/__tests__/campaignResultsPanel.test.tsx` |
+| P1c `campaign-intel` on in production | — (toggle, user yes in session 87; ON at `/feature-toggles`, `campaign-intel.multi-touch` left off) | — | seen live on the walk below ("Budget across all campaigns" on Measure) |
+| P2 launch-check registry (backend) | #6852 | `076f9a41ae` | `backend/typescript/test/adr1246-p2-preflight-checks.test.ts`, `backend/typescript/test/preflight-channel-features.test.ts` |
+| P2 one Launch screen (frontend) | #6857 | `29518f0dff` | `frontend/react/src/features/campaign-orchestration/__tests__/campaignStepDepth.test.tsx` |
+| P2 "Launch later" / scheduled start | #6963 | `4e624d2618` | `backend/typescript/test/adr1246-p2-scheduled-launch.test.ts` |
+| P3 reason codes | #6967 | `5ded64596a` | `backend/typescript/test/adr1154-p2-campaign-progress.test.ts` |
+| P3 overview reads, never stores | #6968 | `257c244fab` | campaign-orchestration overview cases |
+| P3 (0570 follow-up) plan↔campaign link UI | #7034 | `70b08809ec` | `backend/typescript/test/adr0570-plan-link-routes.test.ts`, `frontend/react/src/features/campaign-studio/__tests__/planCampaignLink.test.tsx`, `frontend/react/src/features/campaign-orchestration/__tests__/campaignPlansSection.test.tsx` |
+| P4 Home view filter and counts (backend) | #7015 | `3bf9e9a0a5` | campaign-orchestration home cases |
+| P4 Home as designed (frontend) | #7016 | `a5f502426a` | `frontend/react/src/features/campaigns/__tests__/campaignStudioHome.test.tsx` |
+| P5 Generate, `startChannel` + `scheduleLaunch` surfaces (backend) | #7017 | `bee1af8d0c` | `backend/typescript/test/adr1246-p5-start-channel.test.ts` |
+| P5 Create workspace (frontend) | #7018 | `25e9218ec5` | `frontend/react/src/features/campaign-orchestration/__tests__/createWorkspace.test.tsx` |
+| P5 follow-up: a re-entered start is `resumed` only once its run exists | #7106 | `7c14747eb8` | `adr1246-p5-start-channel.test.ts` (7b, 8) |
+| P6 brief draft beside the brief (backend) | #7020 | `0bfa2714f3` | brief draft cases (autosave never demotes a confirmed brief; viewer refused) |
+| P6 one shared BriefEditor, Brief step in the campaign (frontend) | #7071 | `c794fd9e85` | `frontend/react/src/features/campaign-brief/__tests__/briefEditor.test.tsx` |
+| P7 follow-up campaign + suggested experiment (backend) | #7123 | `bdb3dd2688` | `adr1246-p5-start-channel.test.ts` (P7-1..5, P7-2b: a stale parent core message stays stale), `adr1246-campaign-results.test.ts` (P7 cases), `adr0942-p2-action-classes.test.ts` |
+| P7 cross-tenant coverage for the follow-up route | #7158 | `6169485064` | `backend/typescript/test/adr1185-iso10-cross-tenant-routes.test.ts` |
+| P7 Measure's suggested experiment and follow-up (frontend) | #7119 | `dc7b7d38cf` | `campaignResultsPanel.test.tsx`, `experimentsCreate.test.tsx` |
+| P8 names, Live status, four-locale copy pass | #7126 | `3641488e5b` | `backend/typescript/test/campaign-orchestration.test.ts` ("guided-flow names … exactly one Analyst"), `campaignGuidedFlow.test.tsx` ("an active campaign shows Live") |
+| P8 copy finish: "core message" everywhere, honest campaign chip | this PR | — | `briefEditor.test.tsx` (linked-campaign chip cases) |
+| ADR 1154 P6: homes for Operations, Performance, Intelligence | #7160, #7159 | `b17eee8f18`, `ad46370188` | `backend/typescript/test/adr1154-p2-campaign-progress.test.ts` (attention cases), Home / Review / Measure cases |
+| ADR 1154 P6 step 3: six tabs retired | #7211 | `ead53947ee` | hub and guided-flow cases (under ADR 1154) |
+
+**Production walk (P8), 2026-12-22, live commit `f31ea526a8`**, from a signed-in
+browser on app.openwop.dev:
+- the Home shows Needs you with a client request (an Open request link) and the
+  campaigns on the six-step path, and the Library with the Playbooks, Client
+  requests, Import and sync results, and Cross-campaign intelligence cards;
+- the campaign page's step rail works, Brief through Measure;
+- Measure shows Import results (`/campaign-performance?…&open=import`), Connect a
+  platform (`&open=sync`) and Budget across all campaigns
+  (`/campaign-intelligence?org=…`);
+- Start a follow-up campaign made a draft follow-up whose approved core message
+  carried over; it opened on its Brief step with the inline editor and appeared on
+  the Home at Brief, step 1 of 6;
+- the old `/campaign-studio?tab=campaign-ops` link opened `/campaign-ops`;
+- no console errors.
+
+Two copy defects found on the walk are fixed in the PR that marks this ADR
+implemented: the Brief step's core-message card still read "Messaging kernel", and
+the brief's campaign chip said "Finalized →" on a draft campaign (every brief has a
+draft campaign from ignition, ADR 0941), now "Campaign →" unless `finalizedAt` is set.
 
 > **DECIDED 2026-12-19 (user, release manager session 76): ADR 0570 is superseded
 > by ADR 0941 + this ADR (P3/P5), and its one missing piece is built here under P3.**
@@ -512,9 +550,74 @@ ADR 1154 P6 step 3 (retire the six tabs and old nav entries) stays under ADR 115
 | Section shapes drift from their owners | Each owner declares its own section type (module augmentation); the parity test pins the shared arithmetic. |
 | Splitting the brief page breaks `/campaign-brief` | One component on both pages; existing brief tests stay green. |
 
+## Addition 2026-12-22: the Studio menu, goal start and the step screens
+
+User decision: the design's eight menu sections appear only inside Campaign Studio, and the design's look goes to the whole app (that half
+is an addition to ADR 1267).
+
+**Studio menu.** Studio is a per-browser-tab mode. A campaign page enters it, pages in the shared section list keep it, and "Leave
+Campaign Studio" or any other page ends it. Reload keeps it; a shared link follows its address. The menu is a `studio` projection of
+`resolveNav`, drawn by the one `Sidebar`. It ignores `hiddenWhenFeature` only: toggles, plan locks, permissions, admin tier and hidden
+entries still apply. The command palette stays app-wide.
+
+- From 840px the labelled rail is the default, as drawn, and Studio remembers its own expanded choice. A section with several entries
+  opens them below it in the rail (`NavRailSection`), one section at a time; a section with one entry is a plain link.
+- An admin does not see the second admin menu on Pages, Media or Knowledge while in Studio. The access check does not change, and one
+  visible way to the admin area stays.
+- The section list is one module, shared with the "All pages" page and its Campaign Studio filter.
+
+**Goal start.** The goal box opens the one chat, scoped to the Brief Strategist, with the text filled in and not sent. `create-brief`
+gains an optional, validated goal number, budget and dates, and returns a link to the campaign. No new agent, chain or chat.
+
+**Drawn but not built; no control is shown for these.**
+
+- Plan: ten-week timeline, "Confirm plan", budget split by channel (no screen lets anyone enter a split).
+- Create: Pictures card, "Draft everything left".
+- Review: claim marks, version compare, one-click fixes.
+- Launch: test event, launch without one channel.
+- Draft run: stop all, budget cap.
+- Setup: test event.
+
+Lessons and review comments are covered by #7307 and #7309.
+
 ## Open questions
 
 - [x] Which analyst agent keeps the "Analyst" label (P8): Campaign Intelligence
       Analyst (decided in P8; see the D8 as-built note).
 - [x] `launchAt` scheduler: the existing scheduler, as a one-shot job with a fire
       gate (decided in P2; see the D5 correction note).
+
+## P9 — Material 3 layout of the shared frame (added 2026-12-22)
+
+Status: Accepted (2026-12-22, user direction). Layout only: no route, read, permission
+or stored field changes, and every action that was on these pages is still on them. It
+sits here, not in ADR 1267, because it decides how the studio is arranged; the look
+comes from ADR 1267's tokens, and no token is added.
+
+- **Step track.** `ui/StepRail` keeps its props and its semantics (a named `nav` of
+  links). It is now one connected track. All five server states stay visible, in words
+  and with one glyph each: the drawing has only three, and drawing "needs you" or
+  "unknown" as "not started" would hide them.
+- **Header.** `CampaignDetailPage` uses `ui/PageHeader`. On a step the title is the step
+  and the campaign is named under it and in the breadcrumb.
+- **Closing bar.** `StudioActionBar` ends every guided page. It holds the "Next" line
+  that sat under the rail, plus links to the step before, the overview and the step
+  after. Those links are plain navigation to pages the track already reaches. The bar is
+  not sticky: a fixed bar would cover focused fields and the chat launcher.
+- **Overview.** The next step leads; linked work sits beside what is decided, what is
+  ahead and activity. Each decided row has a "Change" link to the step that settles it.
+- **Home.** A start card, "Needs you" as tinted cards, the campaigns as a list of cards
+  (it was a table that scrolled sideways on a phone) and the Library with icons.
+- **The start card asks for a name, not a goal.** The drawing asks "What do you want to
+  achieve?" and offers "Draft the campaign". Nothing drafts a campaign from a sentence,
+  and `POST …/campaigns` takes only a client, a name and a product, so a typed goal
+  would be lost or misfiled. The card fills in the existing "New campaign" dialog.
+
+Not built, because the feature behind it does not exist: "Start from a page or file" and
+"Copy a past campaign" on the home, and a Pause button (the status menu does it). The
+phone drawing's floating "New campaign" button is left out: the chat launcher already
+holds that corner.
+
+Tests: `StepRail.test.tsx` (five glyphs), `campaignGuidedFlow.test.tsx` (step title,
+closing bar with and without a progress read), `campaignOverview.test.tsx` ("Change"
+links), `campaignStudioHome.test.tsx` (start card, list rows).

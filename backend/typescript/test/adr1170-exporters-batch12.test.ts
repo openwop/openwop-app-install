@@ -105,7 +105,7 @@ describe('ADR 1170 P2 — exporter batch 12', () => {
     const { T, T2 } = seed();
     const sa = uniq('sess-a');
     const vh = uniq('vh-a');
-    await recordEvent({ tenantId: T, orgId: 'org-1', raw: { type: 'pageview', path: '/pricing?email=x', sessionKey: sa, clickIds: { gclid: 'g-alice' }, owx: 'OWX-SECRET-TOKEN' }, visitorHash: vh });
+    await recordEvent({ tenantId: T, orgId: 'org-1', raw: { type: 'pageview', path: '/pricing?email=x', sessionKey: sa, clickIds: { gclid: 'g-alice' }, owx: 'OWX-SECRET-TOKEN' }, visitorHash: vh, device: 'mobile', country: 'DE' });
     await recordEvent({ tenantId: T, orgId: 'org-1', raw: { type: 'event', name: 'signup' }, visitorHash: vh });
     await recordEvent({ tenantId: T, orgId: 'org-1', raw: { type: 'pageview', path: '/bob', sessionKey: uniq('sess-b') } });
     await recordEvent({ tenantId: T2, orgId: 'org-1', raw: { type: 'pageview', path: '/t2', sessionKey: sa } });
@@ -113,7 +113,8 @@ describe('ADR 1170 P2 — exporter batch 12', () => {
     const ev = rows(s, 'analyticsEvents');
     expect(ev).toHaveLength(2);
     expect(ev).toEqual(expect.arrayContaining([
-      expect.objectContaining({ type: 'pageview', path: '/pricing', sessionKey: sa, clickIds: { gclid: 'g-alice' } }),
+      // ADR 1276 — the device class and country stored on the row are in the copy.
+      expect.objectContaining({ type: 'pageview', path: '/pricing', sessionKey: sa, clickIds: { gclid: 'g-alice' }, device: 'mobile', country: 'DE' }),
       expect.objectContaining({ type: 'event', name: 'signup' }),
     ]));
     expect(JSON.stringify(s)).not.toMatch(new RegExp(`OWX-SECRET|${vh}|/bob|/t2|visitorHash|owx`));

@@ -15,7 +15,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Server } from 'node:http';
 import { createApp } from '../src/index.js';
 import { createSecretConnection, revokeConnection } from '../src/features/connections/connectionsService.js';
-import { setInboundConfig, getInboundConfig, disableInboundForRevokedConnection } from '../src/features/connections/inboundWebhooks.js';
+import { setInboundConfig, getInboundConfig, disableInboundForRevokedConnection, resolveInboundSigningSecret } from '../src/features/connections/inboundWebhooks.js';
 import { createSyncSource, getSyncSource, pauseSourcesForRevokedConnection } from '../src/features/knowledge-sync/knowledgeSyncService.js';
 import { createGmailSync, getGmailSync, pauseGmailSyncsForRevokedConnection } from '../src/features/crm/gmailSyncService.js';
 import { getJob } from '../src/host/schedulingService.js';
@@ -34,6 +34,22 @@ beforeAll(async () => {
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => res()); });
 });
 afterAll(async () => { await new Promise<void>((res) => server.close(() => res())); });
+
+describe('an inbound config is saved by its own tenant only', () => {
+  it('another tenant gets a 404 and nothing is written', async () => {
+    const connectionId = 'conn-lc-owned';
+    const other = 'conn-lc-t2';
+    await setInboundConfig({ tenantId: T, connectionId, provider: 'slack', workflowId: 'wf-1', signingSecret: 'ss-own' });
+    await expect(setInboundConfig({ tenantId: other, connectionId, provider: 'slack', workflowId: 'wf-9', signingSecret: 'ss-other' }))
+      .rejects.toMatchObject({ code: 'not_found', httpStatus: 404 });
+    expect(await getInboundConfig(T, connectionId)).toMatchObject({ tenantId: T, workflowId: 'wf-1' });
+    expect(await resolveInboundSigningSecret(connectionId, T)).toBe('ss-own');
+    expect(await resolveInboundSigningSecret(connectionId, other)).toBeNull();
+    // Its own tenant still re-configures it.
+    await setInboundConfig({ tenantId: T, connectionId, provider: 'slack', workflowId: 'wf-2', signingSecret: 'ss-new' });
+    expect((await getInboundConfig(T, connectionId))?.workflowId).toBe('wf-2');
+  });
+});
 
 describe('connection revoke disables dependents (ADR 0285)', () => {
   it('inbound config disabled, sources + gmail syncs paused; bystanders intact; idempotent', async () => {

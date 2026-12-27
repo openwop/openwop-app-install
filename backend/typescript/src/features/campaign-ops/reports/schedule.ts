@@ -15,7 +15,7 @@
  * - The run acts for the person who set the schedule (`orgScopeSubject`), and
  *   is bound to the client by the surface's `bindRunToClient`.
  */
-import { deleteJob, getJob, registerJob, type ScheduledJob, type ScheduleSkipReason } from '../../../host/schedulingService.js';
+import { deleteJob, getJob, registerJob, updateJob, type ScheduledJob, type ScheduleSkipReason } from '../../../host/schedulingService.js';
 import { OpenwopError } from '../../../types.js';
 import { getClient } from '../clientService.js';
 import { getDefinition } from './reportService.js';
@@ -34,8 +34,9 @@ export function reportJobId(tenantId: string, orgId: string, definitionId: strin
   return `${REPORT_JOB_PREFIX}${tenantId}:${orgId}:${definitionId}`;
 }
 
-/** Arm, re-arm or remove the definition's job to match its schedule. */
-export async function syncReportSchedule(def: ReportDefinition, actor: string): Promise<void> {
+/** Arm, re-arm or remove the definition's job to match its schedule. An edit that
+ *  leaves the schedule alone keeps a pause; `resume` is what turns it back on. */
+export async function syncReportSchedule(def: ReportDefinition, actor: string, opts: { resume?: boolean } = {}): Promise<void> {
   const jobId = reportJobId(def.tenantId, def.orgId, def.definitionId);
   if (!def.schedule) {
     const prior = await getJob(jobId);
@@ -48,6 +49,7 @@ export async function syncReportSchedule(def: ReportDefinition, actor: string): 
     cronExpr: def.schedule.cron,
     workflowId: CLIENT_REPORT_CHAIN_ID,
     enabled: true,
+    keepPause: opts.resume !== true,
     featureId: 'campaign-ops',
     timezone: def.period.timezone,
     metadata: { purpose: REPORT_JOB_PURPOSE, orgId: def.orgId, definitionId: def.definitionId, orgScopeSubject: actor, [CAMPAIGN_OPS_RUN_STAMP]: { orgId: def.orgId, definitionId: def.definitionId, definitionVersion: def.version } },
@@ -56,6 +58,17 @@ export async function syncReportSchedule(def: ReportDefinition, actor: string): 
   if (!res.ok) {
     throw new OpenwopError('validation_error', `The report schedule was refused: ${res.error.message}`, 400, { reason: 'report_schedule_invalid', field: 'schedule.cron' });
   }
+}
+
+/** Pause or resume a report's schedule. Resuming re-arms the job, so it pins the
+ *  current version and acts for the person who resumed it. */
+export async function setReportSchedulePaused(def: ReportDefinition, paused: boolean, actor: string): Promise<void> {
+  const none = (): OpenwopError => new OpenwopError('conflict', 'This report has no schedule.', 409, { reason: 'report_not_scheduled' });
+  if (!def.schedule) throw none();
+  if (!paused) return syncReportSchedule(def, actor, { resume: true });
+  const jobId = reportJobId(def.tenantId, def.orgId, def.definitionId);
+  const job = await getJob(jobId);
+  if (!job || job.tenantId !== def.tenantId || !(await updateJob(jobId, { enabled: false, pausedBy: 'person' }))) throw none();
 }
 
 export function ownsReportJob(job: ScheduledJob): boolean {

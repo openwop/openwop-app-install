@@ -24,7 +24,7 @@
 
 import { sendErrorBody } from '../middleware/errorEnvelope.js';
 import type { Express, Request, Response } from 'express';
-import { resolveMediaAsset, storeMediaAsset } from '../host/inMemorySurfaces.js';
+import { mediaCopyOf, resolveMediaAsset, storeMediaAsset } from '../host/inMemorySurfaces.js';
 import { ALLOWED_UPLOAD_MIME, storableContentType } from '../host/allowedUploadMime.js';
 import { DurableCollection } from '../host/hostExtPersistence.js';
 import { declareCollection } from '../host/dataCatalog.js';
@@ -181,7 +181,10 @@ export function registerMediaAssetRoutes(app: Express): void {
   app.get('/host/openwop-app/assets/:token', async (req, res) => {
     const token = req.params.token ?? '';
     const mode = assetAccessMode();
-    const entry = await resolveMediaAsset(token);
+    const found = await resolveMediaAsset(token);
+    // ADR 1370 D2 — a smaller copy is reached through its original only (`?w=`), so the
+    // decision below is the original's and withdrawing the image withdraws every size.
+    const entry = found?.copyOf ? null : found;
     // ADR 1211 — the resolved row goes in, so the owner scope reads its stamp
     // without a second read.
     const decision = mode === 'off' ? null : await decideAssetRead(req, token, entry?.tenantId ?? '', entry);
@@ -199,13 +202,15 @@ export function registerMediaAssetRoutes(app: Express): void {
       sendErrorBody(res, 404, { error: 'not_found', message: 'asset not found or expired' });
       return;
     }
+    const width = typeof req.query.w === 'string' && /^\d{1,5}$/.test(req.query.w) ? Number(req.query.w) : 0;
+    const served = (width > 0 ? await mediaCopyOf(entry, width) : null) ?? entry;
     res.status(200);
-    for (const [k, v] of Object.entries(assetServeHeaders(entry.contentType))) res.setHeader(k, v);
+    for (const [k, v] of Object.entries(assetServeHeaders(served.contentType))) res.setHeader(k, v);
     // D4 — a shared cache must never hold bytes a revocation should stop: only a
     // public-grant read is shareable, and briefly. The rest is per-browser, by cookie.
-    res.setHeader('Cache-Control', decision ? assetCacheControl(decision) : 'private, max-age=300');
+    res.setHeader('Cache-Control', decision ? assetCacheControl(decision, entry.contentType) : 'private, max-age=300');
     res.vary('Cookie');
-    res.send(Buffer.from(entry.contentBase64, 'base64'));
+    res.send(Buffer.from(served.contentBase64, 'base64'));
   });
 
   // First-class chat-attachment upload — ALWAYS ON, quota-bounded. Tenant from

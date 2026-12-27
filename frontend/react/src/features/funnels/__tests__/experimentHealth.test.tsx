@@ -70,7 +70,7 @@ const LANDING: Page = {
 
 const view = (): void => {
   render(
-    <MemoryRouter initialEntries={['/funnels/f1']}>
+    <MemoryRouter initialEntries={['/funnels/f1?tab=results']}>
       <Routes><Route path="/funnels/:funnelId" element={<FunnelDetailPage />} /></Routes>
     </MemoryRouter>,
   );
@@ -174,7 +174,7 @@ describe('EXP-04 — a step split can share another step\'s visitor groups (edit
 
   const view = (): void => {
     render(
-      <MemoryRouter initialEntries={['/funnels/f1']}>
+      <MemoryRouter initialEntries={['/funnels/f1?tab=results']}>
         <Routes><Route path="/funnels/:funnelId" element={<FunnelDetailPage />} /></Routes>
       </MemoryRouter>,
     );

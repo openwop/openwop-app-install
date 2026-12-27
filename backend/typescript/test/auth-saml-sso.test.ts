@@ -16,7 +16,7 @@
 import { afterEach, describe, expect, it, beforeAll, afterAll } from 'vitest';
 import express, { type Express } from 'express';
 import http from 'node:http';
-import { samlSettings, samlConfigured } from '../src/host/auth/samlSso.js';
+import { samlSettings, samlSettingsFor, samlConfigured } from '../src/host/auth/samlSso.js';
 import { registerSamlSsoRoutes } from '../src/routes/authSamlSso.js';
 import { errorEnvelopeMiddleware } from '../src/middleware/errorEnvelope.js';
 
@@ -59,6 +59,10 @@ describe('SAML SSO config + gating', () => {
     // bare base64 → wrapped PEM
     expect(s!.idpCert).toBe('-----BEGIN CERTIFICATE-----\nMIIBdummybase64certbodywithoutpemheaders0000000000\n-----END CERTIFICATE-----');
     expect(samlConfigured()).toBe(true);
+    // ADR-1345 — the lane-aware form returns the same value for the environment's
+    // provider, with no workspace connection on it.
+    expect(samlSettingsFor('env')).toEqual(s);
+    expect(Object.keys(s!).sort()).toEqual(['callbackUrl', 'entryPoint', 'idpCert', 'issuer', 'tenantId']);
   });
 
   it('wraps a long single-line cert body at 64 columns (whitespace stripped)', () => {

@@ -80,7 +80,7 @@ export const REPLAY_PUT_DEADLINE_MS = 60_000;
 export const REPLAY_SETTLE_AFTER_MS = 10 * 60_000;
 /** Backends whose `put` honours the abort signal (or completes synchronously),
  * so the deadline above is a real bound. Any other backend keeps its receipts. */
-const SETTLEABLE_BACKENDS = new Set(['gcs', 's3', MEMORY_BACKEND]);
+const SETTLEABLE_BACKENDS = new Set(['gcs', 's3', 'azure', MEMORY_BACKEND]);
 
 export interface ReplayFlags { rage?: boolean; dead?: boolean; error?: boolean; converted?: boolean }
 
@@ -123,7 +123,7 @@ const sessions = new DurableCollection<StoredRecording>(
   (r) => r.tenantId,
 );
 declareCollection('analytics:replay', { // ADR 1169 P2
-  owner: 'analytics', description: 'The index row of one recorded session replay: consented subject key, session key, page ids, times, size, chunk receipts and flags, or an erased identity fence; content lives in blob storage', tenantKey: 'indexed', pii: ['subjectKey', 'sessionKey', 'pageIds'], erasure: 'eraser', retention: { kind: 'event', days: 30 },
+  owner: 'analytics', description: 'The index row of one recorded session replay: consented subject key, session key, page ids, times, size, chunk receipts and flags, or an erased identity fence; content lives in blob storage', tenantKey: 'indexed', pii: ['subjectKey', 'sessionKey', 'pageIds'], erasure: 'eraser', eraser: 'eraseSubjectReplays', retention: { kind: 'event', days: 30 },
 });
 // CHAN-F19 follow-up C (ADR 0464 §9) — the consented visitor's subject key and session; eraseSubjectReplays tombstones the row.
 declarePiiFields('analytics:replay', ['subjectKey', 'sessionKey', 'pageIds'], { maskGloballyByFieldName: false });
@@ -189,7 +189,7 @@ type PendingToggleWrite = { writeId: string; scope: string; rows: Record<string,
 const GLOBAL_WRITE_SCOPE = '*';
 const toggleWrites = new DurableCollection<PendingToggleWrite>('analytics:replay-toggle-writes', (w) => `${w.scope}:${w.writeId}`);
 declareCollection('analytics:replay-toggle-writes', { // ADR 1169 P2
-  owner: 'analytics', description: 'A pending replay toggle write, keyed by tenant or the global scope, copying the written toggle rows including beta cohort principals and the saver', tenantKey: 'id-prefix', pii: ['rows'], erasure: 'eraser', retention: { kind: 'scratch', hours: 1 },
+  owner: 'analytics', description: 'A pending replay toggle write, keyed by tenant or the global scope, copying the written toggle rows including beta cohort principals and the saver', tenantKey: 'id-prefix', pii: ['rows'], erasure: 'eraser', eraser: 'eraseReplayToggleWriteSubject', retention: { kind: 'scratch', hours: 1 },
 });
 
 function replayRows(write: ToggleWrite): Record<string, ToggleConfig | null> | null {
@@ -454,7 +454,7 @@ const subjectHash = (tenantId: string, subjectKey: string): string =>
 const pointerId = (p: Pick<SubjectPointer, 'tenantId' | 'subjectHash' | 'orgId' | 'sessionId'>): string => `${p.tenantId}:${p.subjectHash}:${p.orgId}:${p.sessionId}`;
 const subjectPointers = new DurableCollection<SubjectPointer>('analytics:replay-subject', pointerId, undefined, (p) => p.tenantId);
 declareCollection('analytics:replay-subject', { // ADR 1169 P2
-  owner: 'analytics', description: 'A pointer from a digest of a recorded identity to one replay session, read by erasure instead of a scan', tenantKey: 'indexed', pii: ['subjectHash'], erasure: 'eraser', retention: { kind: 'operational', days: 31 },
+  owner: 'analytics', description: 'A pointer from a digest of a recorded identity to one replay session, read by erasure instead of a scan', tenantKey: 'indexed', pii: ['subjectHash'], erasure: 'eraser', eraser: 'eraseSubjectReplays', retention: { kind: 'operational', days: 31 },
   // ADR 1237 P5: the path erasure takes to analytics:replay. Deleted with its session, and pruned once no live session holds it.
   // Declared against `replayId` (the replay row's full key), never the bare `sessionId`:
   // analytics:replay keys rows `${tenantId}:${orgId}:${sessionId}`, so a bare id read every
@@ -793,7 +793,7 @@ type PlaybackGrant = { tenantId: string; orgId: string; sessionId: string; viewe
 const grantKey = (g: Pick<PlaybackGrant, 'tenantId' | 'orgId' | 'sessionId' | 'viewer'>): string => `${g.tenantId}:${g.orgId}:${g.sessionId}:${g.viewer}`;
 const playbackGrants = new DurableCollection<PlaybackGrant>('analytics:replay-playback-grant', grantKey, undefined, (g) => g.tenantId);
 declareCollection('analytics:replay-playback-grant', { // ADR 1169 P2
-  owner: 'analytics', description: 'A ten minute audited grant for one viewer to play back one recording', tenantKey: 'indexed', pii: ['viewer'], erasure: 'eraser', retention: { kind: 'scratch', hours: 1 },
+  owner: 'analytics', description: 'A ten minute audited grant for one viewer to play back one recording', tenantKey: 'indexed', pii: ['viewer'], erasure: 'eraser', eraser: 'eraseReplayMemberSubject', retention: { kind: 'scratch', hours: 1 },
 });
 // Colon form since census wave F: the store namespace, so the census sees it; eraseReplayMemberSubject deletes a viewer's grants.
 declarePiiFields('analytics:replay-playback-grant', ['viewer'], { maskGloballyByFieldName: false });

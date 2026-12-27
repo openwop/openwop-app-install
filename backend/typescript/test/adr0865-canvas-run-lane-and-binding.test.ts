@@ -22,7 +22,7 @@ import {
 import { isPrivilegedCanvasType, registerCanvasTypeOwner } from '../src/host/canvasTypeOwnership.js';
 import { onCanvasStateWrite, __resetCanvasLifecycleHooks } from '../src/host/canvasLifecycle.js';
 import { createMember, createWorkspace } from '../src/host/accessControlService.js';
-import { DurableCollection } from '../src/host/hostExtPersistence.js';
+import { DurableCollection, hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { makeDataIntegrationAdapter } from '../src/host/dataIntegrationAdapter.js';
 import { OpenwopError } from '../src/types.js';
 import { createProject, setProjectVisibility } from '../src/features/projects/projectsService.js';
@@ -68,6 +68,23 @@ describe('ADR 0865 B17 — the run-lane canvas gate (ctx.canvas)', () => {
     expect(await codeOf(canvasOf({ tenantId: WS, actingUserId: VIEWER }).write(c.canvasId, { a: 2 }))).toBe('forbidden_scope');
     expect((await canvasOf({ tenantId: WS, actingUserId: VIEWER }).read(c.canvasId)).state).toEqual({ a: 1 }); // read is still allowed
     expect((await canvasOf(member()).write(c.canvasId, { a: 2 })).newVersion).toBe(2);
+  });
+
+  it('24b: a child run in a trial workspace writes a canvas for the person its parent runs for', async () => {
+    const own = 'anon:adr0865-trial';
+    const me = 'session:adr0865-trial';
+    const now = new Date().toISOString();
+    const put = (runId: string, metadata: Record<string, unknown>, parentRunId?: string) => hostExtStorage().insertRun({
+      runId, workflowId: 'wf.adr0865', tenantId: own, status: 'running', inputs: {}, metadata, configurable: {}, ...(parentRunId ? { parentRunId } : {}), createdAt: now, updatedAt: now,
+    });
+    await put('adr0865-parent', { actingUserId: me, personalTenant: own });
+    await put('adr0865-parent-other', { actingUserId: 'session:adr0865-other', personalTenant: own });
+    await put('adr0865-child', { orgScopeSubject: me }, 'adr0865-parent');
+    await put('adr0865-child-other', { orgScopeSubject: me }, 'adr0865-parent-other');
+    const c = await createCanvasForTenant(own, { canvasTypeId: 'doc', initialState: { a: 1 } });
+    const inRun = (runId: string) => canvasOf({ tenantId: own, runId, orgScopeSubject: me });
+    expect((await inRun('adr0865-child').write(c.canvasId, { a: 2 })).newVersion).toBe(2);
+    expect(await codeOf(inRun('adr0865-child-other').write(c.canvasId, { a: 3 }))).toBe('forbidden_scope');
   });
 
   it('25: a private project\'s canvas answers a non-member reader the SAME canvas_not_found as a missing id', async () => {

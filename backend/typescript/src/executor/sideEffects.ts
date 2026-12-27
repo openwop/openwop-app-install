@@ -76,6 +76,7 @@
 import { MANIFEST_DECLARED_TYPE_IDS, MANIFEST_FAST_PATH_SERVED } from './sideEffectFloor.generated.js';
 import { featureSideEffectingNodeTypes } from '../host/featureContributions.js';
 import { adopterDeclaredTypeIds, adopterServedTypeIds } from '../host/adopterPackManifest.js';
+import { readLoopbackMarker } from './loopback.js';
 import { getNodeRegistry } from './nodeRegistry.js';
 import type { NodeModule } from './types.js';
 
@@ -455,6 +456,39 @@ export class ExecutionOrdinals {
     }
     return ord;
   }
+}
+
+/** `nodeId → the failed executions the source RETRIED`. */
+export type SourceRetryIndex = Map<string, Set<number>>;
+
+/**
+ * ADR 0772 D2 — which failed executions a source run went on to retry: `n` failed, and
+ * `n+1` started with no loopback marker re-arming the node in between. With a marker,
+ * `n+1` is a loop REVISIT (ADR 1058): the failure stood, the gate opened, and a person
+ * sent the work back. A replay must reach that gate again before it starts `n+1`.
+ */
+export function indexSourceRetries(events: ReadonlyArray<{ type: string; nodeId?: string; payload: unknown }>): SourceRetryIndex {
+  const retried: SourceRetryIndex = new Map();
+  const ord = new ExecutionOrdinals();
+  /** Nodes whose last execution failed and that nothing has re-armed since. */
+  const failed = new Map<string, number>();
+  for (const { type, nodeId, payload } of events) {
+    if (!nodeId) continue;
+    if (type === 'node.started') {
+      ord.start(nodeId);
+      const n = failed.get(nodeId);
+      if (n === undefined) continue;
+      failed.delete(nodeId);
+      retried.set(nodeId, (retried.get(nodeId) ?? new Set<number>()).add(n));
+    } else if (type === 'node.failed') {
+      const n = ord.terminal(nodeId, 'failed');
+      if (n !== undefined) failed.set(nodeId, n);
+    } else if (type === 'node.completed') {
+      ord.terminal(nodeId, 'completed');
+      for (const id of readLoopbackMarker(payload)?.rearmed ?? []) failed.delete(id);
+    }
+  }
+  return retried;
 }
 
 /** The actual non-orphan terminal at (nodeId,n), preserving event provenance.

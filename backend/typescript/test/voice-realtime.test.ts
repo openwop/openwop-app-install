@@ -34,7 +34,7 @@ import { hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { subscribeConversationMessages } from '../src/host/chatMessageBus.js';
 import type { VoiceAuthoritySnapshot } from '../src/features/voice/voiceAuthority.js';
 import * as hostExt from '../src/host/hostExtPersistence.js';
-import { registerFeatureAgentTool } from '../src/host/agentToolProvider.js';
+import { __unregisterFeatureAgentTool, registerFeatureAgentTool } from '../src/host/agentToolProvider.js';
 /** ADR 0893 D4 — a live call holds its opener's authority snapshot; this one passes every check while `voice` is ON. */
 const ALLOW_AUTHORITY: VoiceAuthoritySnapshot = { tenantId: 'default', toggleSubject: { tenantId: 'default' }, lane: 'wildcard', scopeEscape: true };
 
@@ -180,7 +180,7 @@ describe('ADR 0141 RT-2 — tool bridge (allowlist + firewall gate)', () => {
     // whose allowlist is empty, so honouring the body was ALSO denied — 8fw4g1-vr-bodyagent
     // stayed green.)
     registerFeatureAgentTool({
-      contentTrust: 'trusted',
+      contentTrust: 'trusted', contentOrigin: 'workspace',
       effect: 'read', // test probe (ADR 0784)
       def: { name: RTV3_TOOL, description: 'test probe — answers ok', inputSchema: { type: 'object' } },
       run: async () => ({ content: 'rtv3-ok' }),
@@ -194,6 +194,9 @@ describe('ADR 0141 RT-2 — tool bridge (allowlist + firewall gate)', () => {
     const res = await post(`${RT}/tool-call`, { sessionId: hostSessionId, agentId: 'probe.rtv3.broad-agent', callId: 'c2', name: RTV3_TOOL, arguments: {} });
     expect(res.status).toBe(200);
     expect((await res.json() as { status: string }).status).toBe('denied');
+    // ADR 1237 P2: the probe must not outlive this file. A warm worker keeps the tool
+    // registry, and schema-read-exemption-completeness then counted it as a real tool.
+    __unregisterFeatureAgentTool(RTV3_TOOL);
   });
 
   it('400s a tool-call with no tool name (before the session check)', async () => {

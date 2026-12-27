@@ -29,8 +29,9 @@ import type { Storage } from '../src/storage/storage.js';
 import { assertResumeMatchesSchema } from '../src/host/resumeSchemaValidation.js';
 import { requestSubjectV2 } from '../src/host/runOwner.js';
 import { resolveAndResume, decideTokenProjector } from '../src/routes/interrupts.js';
-import type { InterruptRecord } from '../src/types.js';
+import type { InterruptRecord, RunRecord } from '../src/types.js';
 import { getSuspendManager, setSuspendBackend } from '../src/executor/suspendManager.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 const ANSWERS = { type: 'object', required: ['answers'], additionalProperties: false, properties: { answers: { type: 'array', items: { type: 'string' } } } };
 
@@ -78,7 +79,7 @@ describe('ADR 0932 (1) — resumeSchema is enforced', () => {
     const now = new Date().toISOString();
     await storage.insertRun({ runId: 'r-legacy-schema', workflowId: 'wf', tenantId: 't-0932', status: 'waiting-approval', inputs: {}, metadata: {}, configurable: {}, createdAt: now, updatedAt: now });
     await Reflect.apply(storage.insertInterrupt, storage, [{ interruptId: 'i-legacy-schema', runId: 'r-legacy-schema', nodeId: 'n', kind: 'clarification', token: 'legacy-tok', data: {}, resumeSchema: [], createdAt: now }]);
-    await expect(resolveAndResume(storage, {} as never, 'i-legacy-schema', 'anything', { subjectRef: 'u-author' }))
+    await expect(resolveAndResume(storage, {} as never, 'i-legacy-schema', 'anything', { decider: actor('u-author') }))
       .rejects.toMatchObject({ code: 'validation_error', details: { field: 'resumeSchema' } });
     expect((await storage.getInterrupt('i-legacy-schema'))?.resolvedAt).toBeUndefined();
   });
@@ -88,7 +89,7 @@ describe('ADR 0932 (1) — resumeSchema is enforced', () => {
     await storage.insertRun({ runId: 'r-0932', workflowId: 'wf', tenantId: 't-0932', status: 'waiting-approval', inputs: {}, metadata: {}, configurable: {}, createdAt: now, updatedAt: now });
     const rec: InterruptRecord = { interruptId: 'i-0932', runId: 'r-0932', nodeId: 'n', kind: 'clarification', token: 'tok', data: {}, resumeSchema: ANSWERS, createdAt: now };
     await storage.insertInterrupt(rec);
-    await expect(resolveAndResume(storage, {} as never, 'i-0932', { answers: 42 }, { subjectRef: 'u-author' })).rejects.toMatchObject({ code: 'validation_error', details: { field: 'resumeValue' } });
+    await expect(resolveAndResume(storage, {} as never, 'i-0932', { answers: 42 }, { decider: actor('u-author') })).rejects.toMatchObject({ code: 'validation_error', details: { field: 'resumeValue' } });
     expect((await storage.getInterrupt('i-0932'))?.resolvedAt).toBeUndefined();
   });
 });
@@ -112,18 +113,19 @@ describe('ADR 0932 (2) — the resolvedBy Subject helper is spec-valid', () => {
 
 describe('ADR 0932 (3) — a declared ACL scopes the resume token for every kind', () => {
   const clar = (data: unknown): InterruptRecord => ({ interruptId: 'i', runId: 'r', nodeId: 'n', kind: 'clarification', token: 't', data, createdAt: '' });
+  const run: RunRecord = { runId: 'r', workflowId: 'wf', tenantId: 't-0932', status: 'waiting-input', inputs: {}, metadata: {}, configurable: {}, createdAt: '', updatedAt: '' };
 
   it('a clarification with approverRefs gives its token only to a listed caller', async () => {
     const it2 = clar({ approverRefs: ['u-author'] });
-    expect(await decideTokenProjector(req('u-viewer'), 't-0932', true)(it2)).toBe(false);
-    expect(await decideTokenProjector(req('u-author'), 't-0932', true)(it2)).toBe(true);
+    expect(await decideTokenProjector(req('u-viewer'), run, true)(it2)).toBe(false);
+    expect(await decideTokenProjector(req('u-author'), run, true)(it2)).toBe(true);
   });
 
   it('a clarification with no ACL keeps today\'s behaviour (base scope suffices)', async () => {
-    expect(await decideTokenProjector(req('u-viewer'), 't-0932', true)(clar({}))).toBe(true);
+    expect(await decideTokenProjector(req('u-viewer'), run, true)(clar({}))).toBe(true);
   });
 
   it('without the base scope, nobody gets it', async () => {
-    expect(await decideTokenProjector(req('u-author'), 't-0932', false)(clar({ approverRefs: ['u-author'] }))).toBe(false);
+    expect(await decideTokenProjector(req('u-author'), run, false)(clar({ approverRefs: ['u-author'] }))).toBe(false);
   });
 });

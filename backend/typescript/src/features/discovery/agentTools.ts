@@ -92,7 +92,7 @@ function fromServiceError(e: unknown): { content: string; isError: true } {
 
 export function registerDiscoveryAgentTools(): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read', // ADR 0784: a derived-index refresh is not a user-visible change
     def: {
       name: DISCOVERY_SEARCH_TOOL_ID,
@@ -124,7 +124,7 @@ export function registerDiscoveryAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: DISCOVERY_LIST_COLLECTIONS_TOOL_ID,
@@ -153,7 +153,7 @@ export function registerDiscoveryAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: DISCOVERY_LIST_RULES_TOOL_ID,
@@ -178,7 +178,7 @@ export function registerDiscoveryAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: DISCOVERY_CREATE_COLLECTION_TOOL_ID,
@@ -237,7 +237,7 @@ export function registerDiscoveryAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: DISCOVERY_CREATE_RULE_TOOL_ID,

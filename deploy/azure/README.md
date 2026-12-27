@@ -22,6 +22,22 @@ identity** wraps/unwraps the DEK via Key Vault
 | Edge / SSE | ACA ingress (streams; SSE-safe) |
 | App identity (users) | anon cookie; set `OPENWOP_OIDC_*` for Entra ID / any OIDC |
 
+## First: the preflight
+
+Before anything is deployed, name what the configuration is missing:
+
+```bash
+node scripts/pack-preflight.mjs --pack azure --tier small-team --env-file my.env
+```
+
+It reads files and environment only (no cloud call, nothing sent) and never
+prints a value. Exit 1 lists the required settings still missing; "Check by
+hand" lists what only the platform can show (backups, bucket versioning, the
+vector extension). The tiers and the settings are in
+`deploy/pack-requirements.json` (ADR 1217 D1). After the deploy, run
+`node scripts/doctor.mjs` against the running install: the preflight checks the
+configuration, the doctor checks what the install observes.
+
 ## Deploy
 
 ```bash
@@ -44,8 +60,14 @@ az deployment group create \
   --parameters \
       image=openwopacr.azurecr.io/openwop-app:latest \
       dbAdminPassword="$(openssl rand -base64 24 | tr '+/' '-_')" \
-      sessionSecret="$(openssl rand -base64 32)"
+      sessionSecret="$(openssl rand -base64 32)" \
+      byokEncryptionKey="$(cat byok.key)"
 ```
+
+`byok.key` is the local BYOK key: `openssl rand -hex 32 > byok.key`, made once
+and kept outside Azure. Key Vault wraps tenant secrets; this key seals host-wide
+ones (billing keys, OAuth client secrets), and a restored database cannot open
+them without it. Leave the parameter out and host-wide secrets cannot be stored.
 
 The deployment outputs `backendUrl` (check `…/readiness`) and `byokKeyUri`.
 
@@ -95,6 +117,20 @@ server is created; it cannot be changed later. To delete the server, remove the
 lock first (`dbDeleteLock=false`, or delete the lock in the portal).
 
 Rehearse a restore: `scripts/restore-drill.sh --tier <your tier> --pitr on`.
+
+## Media and file storage
+
+Off by default, because a storage account is spend. Pass
+`enableBlobStorage=true` and `main.bicep` creates a storage account (public
+access off, HTTPS and TLS 1.2+ only) with a private `media` container. The
+container app then gets `OPENWOP_SURFACE_BLOB=azure`, the account and container
+names, and the account key as a container app secret.
+
+- Versioning and a lifecycle rule (ADR 1218 D3) are not set. They let you
+  restore a deleted file, and they also keep deleted personal data for as long
+  as the rule says. Decide that for your install, then add them to the account.
+- Bytes already stored in the database move to the container by the
+  `media-bytes-to-object-storage` conversion after the next boot (Data Health).
 
 ## Alerts
 

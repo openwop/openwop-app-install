@@ -69,7 +69,7 @@ export interface Job {
 
 const jobs = new DurableCollection<Job>('campaign-ops:job', (j) => `${j.tenantId}::${j.orgId}::${j.jobId}`, undefined, (j) => j.tenantId);
 declareCollection('campaign-ops:job', { // ADR 1169 P2
-  owner: 'campaign-ops', description: 'An execution job for an approved change set: approval, approved hash, acting user, per asset steps with observed state and resolutions, and the outcome', tenantKey: 'indexed', pii: ['actingUserId', 'steps'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'never deleted outside the demo seed' },
+  owner: 'campaign-ops', description: 'An execution job for an approved change set: approval, approved hash, acting user, per asset steps with observed state and resolutions, and the outcome', tenantKey: 'indexed', pii: ['actingUserId', 'steps'], erasure: 'eraser', eraser: 'eraseCampaignOpsSubject', retention: { kind: 'permanent', reason: 'never deleted outside the demo seed' },
 });
 const nowIso = (): string => new Date().toISOString();
 

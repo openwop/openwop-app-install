@@ -4,6 +4,7 @@
  * questions and decision references. Changes are proposed, and the owner accepts.
  */
 import { authedHeaders, config, fetchOpts } from '../../client/config.js';
+import { STORAGE_PREFIXES, prefixedSpec, readRaw, removeRaw } from '../../platform/storage.js';
 
 export interface LedgerState {
   goal?: string;
@@ -71,12 +72,11 @@ export async function markSeen(projectId: string, version: number): Promise<numb
 
 /** The pre-D1 per-browser value, read ONCE to carry it to the server, then removed. */
 export function takeLegacySeenVersion(projectId: string): number | null {
-  try {
-    const key = `team-ledger:seen:${projectId}`;
-    const v = Number(window.localStorage.getItem(key));
-    window.localStorage.removeItem(key);
-    return Number.isInteger(v) && v > 0 ? v : null;
-  } catch { return null; }
+  const spec = prefixedSpec(STORAGE_PREFIXES.teamLedgerSeen, projectId);
+  const raw = readRaw(spec);
+  removeRaw(spec);
+  const v = Number(raw);
+  return Number.isInteger(v) && v > 0 ? v : null;
 }
 /** ADR 0853 D2 — record a decision (a decision-record + a proposed delta; the owner may accept at once). */
 export interface RecordDecisionInput {

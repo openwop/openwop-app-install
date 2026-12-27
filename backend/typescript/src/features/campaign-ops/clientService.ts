@@ -10,6 +10,7 @@ import { declareCollection } from '../../host/dataCatalog.js';
 import { randomUUID } from 'node:crypto';
 import { createOrg, getOrg, getWorkspace, isWorkspaceRootPair } from '../../host/accessControlService.js';
 import { cleanString } from '../../host/boundedStrings.js';
+import { assertPlanRoom } from '../../host/planLimitsSeam.js';
 import { OpenwopError } from '../../types.js';
 import type { ApprovalPolicyMode, ClientAccount, ClientMode, ClientStatus, ExternalAgentsAccess } from './types.js';
 import { NEW_CLIENT_PRESET, bindClientPresetIfAbsent, deleteBindingsForOrg } from '../../host/autonomyPolicy/index.js';
@@ -25,7 +26,7 @@ const clients = new DurableCollection<ClientAccount>(
   (c) => c.tenantId,
 );
 declareCollection('campaign-ops:client', { // ADR 1169 P2
-  owner: 'campaign-ops', description: 'The campaign ops record of a client org: display name, status, mode, approval policy, house and synthetic flags, outside agent access and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the client is deleted, which frees the house slot and deletes its autonomy bindings' },
+  owner: 'campaign-ops', description: 'The campaign ops record of a client org: display name, status, mode, approval policy, house and synthetic flags, outside agent access and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseCampaignOpsSubject', retention: { kind: 'permanent', reason: 'kept until the client is deleted, which frees the house slot and deletes its autonomy bindings' },
 });
 
 /**
@@ -71,10 +72,21 @@ export async function listClients(tenantId: string): Promise<ClientAccount[]> {
     .sort((a, b) => Number(b.house === true) - Number(a.house === true) || a.displayName.localeCompare(b.displayName));
 }
 
+/** ADR-1346 D1 — the plan limit this feature enforces. Every client counts, the firm's
+ *  own business included; archived and sample clients do not. */
+export const PLAN_LIMIT_CLIENTS = 'clients';
+
+async function assertClientRoom(tenantId: string): Promise<void> {
+  await assertPlanRoom(tenantId, PLAN_LIMIT_CLIENTS, 'clients', async () => (await listClients(tenantId)).filter((c) => !c.synthetic && c.status !== 'archived').length);
+}
+
 /**
  * Create a client account. With `orgId`, adopt an existing org of this tenant;
  * without it, create the org. The workspace root can never be a client (it is the
  * agency's own house account, ADR 0921 D1). One record per org.
+ *
+ * Without `orgId` this makes `createdBy` an OWNER. A route that calls it for a person
+ * asks `requireClientCreator` (`routes.ts`) first.
  */
 export async function createClient(input: {
   tenantId: string;
@@ -88,6 +100,10 @@ export async function createClient(input: {
 }): Promise<ClientAccount> {
   const displayName = cleanString(input.name, 120, '').trim();
   if (!displayName) throw new OpenwopError('validation_error', 'A client needs a name.', 400, { field: 'name' });
+  // Before the org is made, so a refusal leaves nothing behind. An org that is already a
+  // client adds none: it gets the 409 below.
+  const { tenantId } = input;
+  if (!input.synthetic && !(input.orgId && (await getClient(tenantId, input.orgId)))) await assertClientRoom(tenantId);
   let orgId = input.orgId;
   if (orgId) {
     const org = await getOrg(orgId);
@@ -142,6 +158,8 @@ export async function updateClient(
 ): Promise<ClientAccount | null> {
   const cur = await getClient(tenantId, orgId);
   if (!cur) return null;
+  // ADR-1346 — bringing an archived client back takes a slot, like a new one.
+  if (cur.status === 'archived' && patch.status && patch.status !== 'archived' && !cur.synthetic) await assertClientRoom(tenantId);
   const next: ClientAccount = { ...cur, updatedAt: nowIso() };
   if (patch.status) next.status = patch.status;
   if (patch.mode) next.mode = patch.mode;

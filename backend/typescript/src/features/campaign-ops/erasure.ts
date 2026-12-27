@@ -22,9 +22,9 @@ import { dropReportLinksOfCollaborator, eraseReportLinkSenders, reportLinksSentB
 import { eraseClientNoteProposalDeciders, noteProposalsDecidedBy } from './clientMemory.js';
 import { contextSourcesEditedBy, eraseClientContextSourceEditors } from './clientContext.js';
 import { eraseRequestActors, requestActorRows } from './requestService.js';
-import { purgeCollaboratorsForOrg, registerCollaboratorEraseHook, registerCollaboratorPurgeHook, type ExternalCollaborator } from '../../host/externalCollaborators.js';
+import { eraseExternalCollaboratorSubject, purgeCollaboratorsForOrg, registerCollaboratorEraseHook, registerCollaboratorPurgeHook, type ExternalCollaborator } from '../../host/externalCollaborators.js';
 import { purgeLinksForResource } from '../sharing/sharingService.js';
-import { eraseIntakesOfCollaborator, purgeIntakesForOrg } from './collaboration/intake.js';
+import { eraseIntakeReviewers, eraseIntakesOfCollaborator, intakesReviewedBy, purgeIntakesForOrg } from './collaboration/intake.js';
 import { getRetentionHold } from '../../host/retentionHold.js';
 import { createLogger } from '../../observability/logger.js';
 
@@ -39,6 +39,12 @@ export async function eraseCampaignOpsSubject(tenantId: string, subjectKey: stri
   rowsTouched += (await guard.row(() => eraseClientCreators(tenantId, forms, ERASED_USER_REF), 'eraseClientCreators')) ?? 0;
   rowsTouched += (await guard.row(() => eraseAssetCreators(tenantId, forms, ERASED_USER_REF), 'eraseAssetCreators')) ?? 0;
   rowsTouched += (await guard.row(() => eraseApproverCreators(tenantId, forms, ERASED_USER_REF), 'eraseApproverCreators')) ?? 0;
+  // `eraseApproverCreators` adopts pre-ADR 0958 P1 approver rows into collaborator
+  // records first. The collaborator eraser runs BEFORE this one (registration
+  // order), so a record the adoption just minted would keep the person's email.
+  // Run it again for this subject: it is idempotent, and it reaches only records
+  // that still match.
+  rowsTouched += (await guard.row(async () => (await eraseExternalCollaboratorSubject(tenantId, subjectKey)).rowsTouched, 'eraseAdoptedApprovers')) ?? 0;
   rowsTouched += (await guard.row(() => eraseClientDecisionWriters(tenantId, forms, ERASED_USER_REF), 'eraseClientDecisionWriters')) ?? 0;
   rowsTouched += (await guard.row(() => eraseAgentBindingEditors(tenantId, forms, ERASED_USER_REF), 'eraseAgentBindingEditors')) ?? 0;
   rowsTouched += (await guard.row(() => eraseReportActors(tenantId, forms, ERASED_USER_REF), 'eraseReportActors')) ?? 0;
@@ -48,13 +54,14 @@ export async function eraseCampaignOpsSubject(tenantId: string, subjectKey: stri
   rowsTouched += (await guard.row(() => eraseRequestActors(tenantId, forms, ERASED_USER_REF), 'eraseRequestActors')) ?? 0; // CHAN-F19 #3 — change requests
   rowsTouched += (await guard.row(() => eraseChangeSetCreators(tenantId, forms, ERASED_USER_REF), 'eraseChangeSetCreators')) ?? 0; // Data A+ — change set authors
   rowsTouched += (await guard.row(() => eraseJobActors(tenantId, forms, ERASED_USER_REF), 'eraseJobActors')) ?? 0; // Data A+ — job actors and step resolvers
+  rowsTouched += (await guard.row(() => eraseIntakeReviewers(tenantId, forms, ERASED_USER_REF), 'eraseIntakeReviewers')) ?? 0; // Data A+ — who accepted or rejected an intake
   guard.done();
   return { rowsTouched };
 }
 
 /**
  * ADR 1170 P2 — the access-export mirror of `eraseCampaignOpsSubject`, through the
- * read half of each of the twelve helpers the eraser calls (same tenant, same
+ * read half of each of the thirteen helpers the eraser calls (same tenant, same
  * forms). Each row names what the person did, never another person's id (a client
  * approver or link recipient is `other-participant`). Left out: link URLs and
  * grants, a binding's credential ref, idempotency keys, report snapshots, asset
@@ -78,6 +85,7 @@ export async function exportCampaignOpsSubject(tenantId: string, subjectKey: str
     campaignChangeRequests: await requestActorRows(tenantId, forms),
     campaignChangeSetsCreated: await changeSetsCreatedBy(tenantId, forms),
     campaignJobs: await jobActorRows(tenantId, forms),
+    campaignIntakesReviewed: await intakesReviewedBy(tenantId, forms),
   };
   return Object.fromEntries(Object.entries(sections).filter(([, rows]) => rows.length > 0));
 }

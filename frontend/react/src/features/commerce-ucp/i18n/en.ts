@@ -52,4 +52,5 @@ export const messages = {
   noMatchTitle: 'No matches',
   noMatchBody: 'Nothing matches the current search.',
   clearFilters: 'Clear filters',
+  workspaceOnlyNotice: "You signed in through this workspace's own sign-on, so you cannot create a shop agent client. Ask an owner or admin who signs in directly.",
 } as const;

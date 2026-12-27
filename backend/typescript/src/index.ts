@@ -19,16 +19,22 @@ import express, { type Express } from 'express';
 import { createTracer, shutdownTracer } from './observability/tracer.js';
 import { createMetrics, shutdownMetrics } from './observability/metrics.js';
 import { createLogger } from './observability/logger.js';
+import { buildDataCatalog } from './host/dataCatalog.js';
 import { startEventLoopLagProbe } from './observability/saturationProbe.js';
 import { APP_VERSION } from './version.js';
 import { recordAppVersion } from './host/appVersion.js';
-import { applyInstallRunRetentionDefault, applyInstallChainPackSignatureDefault } from './host/runRetentionDefault.js';
+import { applyInstallRunRetentionDefault, applyInstallChainPackSignatureDefault, applyInstallVectorScanLimitDefault } from './host/runRetentionDefault.js';
 import { startBackgroundAppJobs } from './host/appMigrations.js';
 import { startBackfills } from './host/backfill/backfillRunner.js';
+import { startHostExtIndexReconciler } from './host/hostExtIndexes.js';
+import { registerOrphanCleanupJob } from './host/orphanCleanup.js';
 import { startAnalyticsExporter } from './host/analytics/analyticsExporter.js';
+import { startAnalyticsRollups } from './host/analytics/analyticsRollups.js';
 import { registerTenantKeyBackfills } from './host/backfill/tenantKeyBackfills.js';
 import { registerMediaBytesBackfill, registerMediaLegacyRowsBackfill } from './host/backfill/mediaBytesBackfill.js';
 import { registerKvNamespaceBackfill } from './host/backfill/kvNamespaceBackfill.js';
+import { registerKvExpiryBackfill } from './host/backfill/kvExpiryBackfill.js';
+import { registerRunCostHistoryBackfill } from './host/backfill/runCostHistoryBackfill.js';
 import { registerKvJsonCopyBackfill } from './host/backfill/kvJsonCopyBackfill.js';
 import { tryDurableStorage } from './host/durable/durableStore.js';
 import { logWebhookEgressPosture } from './host/webhookEgressGuard.js';
@@ -51,6 +57,7 @@ import { corsMiddleware } from './middleware/cors.js';
 import { csrfOriginGuard } from './middleware/csrf.js';
 import { keyVendorGate } from './middleware/keyVendorGate.js';
 import { customDomainMiddleware } from './middleware/customDomain.js';
+import { pagesHostRobotsHeader } from './host/pagesHost.js';
 import { protocolVersionMiddleware, retiredVendorTwinPath } from './middleware/protocolVersion.js';
 import { mountScopedBodyParsers } from './middleware/scopedBodyParsers.js';
 import { registerConformanceSeamAlias } from './routes/conformanceSeams.js';
@@ -101,6 +108,7 @@ import { initInMemorySurfaces } from './host/inMemorySurfaces.js';
 import { initDurableSurfaces } from './host/durable/durableKv.js';
 import { registerS3BlobAdapter, verifyS3BlobBackend } from './host/blob/s3Blob.js';
 import { registerGcsBlobAdapter, verifyGcsBlobBackend } from './host/blob/gcsBlob.js';
+import { registerAzureBlobAdapter, verifyAzureBlobBackend } from './host/blob/azureBlob.js';
 import { registerOpenSearchAdapter } from './host/search/openSearchSearch.js';
 import { registerPgVectorAdapter, verifyPgVectorBackend } from './host/vector/pgVectorVector.js';
 import { registerPgSqlAdapter, verifyPgSqlBackend } from './host/sql/pgSql.js';
@@ -137,6 +145,7 @@ import { registerOAuthClientLocalCiphertextStore } from './features/connections/
 import { registerOperatorMcpServer } from './host/mcpOperatorServer.js';
 import { bootstrapKmsFromEnv } from './byok/kmsEncryption.js';
 import { readDeployPosture, deployProfile } from './host/deployPosture.js';
+import { samlTenantOwnerWarning } from './routes/ssoTenantOwners.js';
 import { serverStartupErrors } from './host/startupChecks.js';
 import { workspaceReadinessWarning } from './host/workspaceReadiness.js';
 import {
@@ -292,6 +301,7 @@ export async function createApp(config: AppConfig): Promise<Express> {
   // operator says otherwise; an older install keeps them forever, as before.
   await applyInstallRunRetentionDefault(storage, { durable: storageDurability(config.storageDsn) === 'durable' });
   await applyInstallChainPackSignatureDefault(storage, { durable: storageDurability(config.storageDsn) === 'durable' });
+  await applyInstallVectorScanLimitDefault(storage); // ADR 1225 D4
   const hostSuite = createHostAdapterSuite({ storage });
   // ADR 0935 — a parallel dispatch wave that suspended on a waiting child joins
   // when its last child finishes. App construction, like the recovery above.
@@ -429,6 +439,9 @@ export async function createApp(config: AppConfig): Promise<Express> {
   // host.blob over Google Cloud Storage, keyless (OPENWOP_SURFACE_BLOB=gcs;
   // ADR 0867 phase 2b). See host/blob/gcsBlob.ts.
   registerGcsBlobAdapter();
+  // host.blob over Azure Blob Storage, SharedKey-signed (OPENWOP_SURFACE_BLOB=azure;
+  // ADR 1219 D8). See host/blob/azureBlob.ts.
+  registerAzureBlobAdapter();
   // Optional scale engines: real full-text (OPENWOP_SURFACE_SEARCH=opensearch)
   // and vector (OPENWOP_SURFACE_VECTOR=pgvector). Each registers its adapter and
   // fails fast at boot if selected-but-unconfigured. See host/search, host/vector.
@@ -701,6 +714,8 @@ export async function createApp(config: AppConfig): Promise<Express> {
   // router on the first app.use and reads `case sensitive routing` then, so mounting
   // earlier made /RUNS reach the /runs handler (path-case-routing, train 288).
   app.use(errorCacheGuard());
+  // ADR 1349 — the pages host is noindex on every answer, whichever layer makes it.
+  app.use(pagesHostRobotsHeader());
 
   // Firebase Hosting → Cloud Run rewrite preserves the `/api` source
   // prefix when proxying (e.g. browser hits `/api/v1/runs`, backend
@@ -962,6 +977,14 @@ async function main(): Promise<void> {
 
   const app = await createApp(config);
 
+  // ADR 1217 D3 (WL-11) — an operator's own store with no declaration works, but
+  // nothing declares its erasure or retention. Once per boot, first 20 names;
+  // Data Health's `undeclared-collections` check carries the same list.
+  {
+    const undeclared = buildDataCatalog().entries.filter((e) => !e.declared).map((e) => e.namespace).sort();
+    if (undeclared.length > 0) log.info('collections_undeclared', { count: undeclared.length, namespaces: undeclared.slice(0, 20) });
+  }
+
   // ADR 0867 — a selected storage ENGINE must work before this process takes
   // traffic. Each check is a no-op unless its backend is selected; a failure
   // exits here, so the revision fails its startup probe and never serves.
@@ -970,6 +993,7 @@ async function main(): Promise<void> {
     await verifyPgVectorBackend();
     await verifyS3BlobBackend();
     await verifyGcsBlobBackend();
+    await verifyAzureBlobBackend();
   } catch (err) {
     log.error('storage_engine_boot_check_failed', { error: err instanceof Error ? err.message : String(err) });
     process.exit(1);
@@ -1028,6 +1052,10 @@ async function main(): Promise<void> {
   void backfillApprovalIndexes().catch((err) =>
     log.warn('approval index backfill failed', { error: err instanceof Error ? err.message : String(err) }),
   );
+  // A shared SAML tenant with no owner: say so and name the route that seats one.
+  void samlTenantOwnerWarning()
+    .then((warning) => { if (warning) log.warn('saml_tenant_has_no_owner', { hint: warning }); })
+    .catch((err) => log.warn('saml tenant owner check failed', { error: err instanceof Error ? err.message : String(err) }));
   // Drop stored toggle configs for features that GRADUATED off their toggle
   // (users/connections/assistant/profiles) — without this their admin-saved row
   // lingers in the store and reappears as a live toggle. Fire-and-forget.
@@ -1250,11 +1278,18 @@ async function main(): Promise<void> {
       registerMediaBytesBackfill(); // ADR 1168 — applies only where object storage is selected (ADR 1235 E1: registered everywhere)
       registerMediaLegacyRowsBackfill(); // RI-1 — legacy rows out of the media library namespace, every host
       registerKvNamespaceBackfill(storage); // ADR 1180 P3 — ns / tenant_id stamps on pre-column feature-store rows
+      registerKvExpiryBackfill(storage); // ADR 1220 P4 — expires_at stamps on rows written before the P3 writer
+      registerRunCostHistoryBackfill(); // ADR 1226 P6 — run.cost outbox rows for runs stamped before the lane (applies only while the outbox is on)
       registerKvJsonCopyBackfill(storage); // ADR 1180 P7 — JSONB copy of pre-column feature-store values (applies on Postgres only)
+      registerOrphanCleanupJob(); // ADR 1222 D5 P7b — applies only while an operator-confirmed cleanup waits
       startBackfills(storage);
+      // ADR 1220 D3 (P7a) — build the catalog's declared feature-store indexes, one at a time.
+      startHostExtIndexReconciler(storage);
       // ADR 1192 (ANA-3) — drain the analytics outbox into Parquet. A no-op tick
       // while the outbox is empty; the optional engine loads only when there is work.
       startAnalyticsExporter(storage);
+      // ADR 1226 D3 (P3) — daily rollups of closed days, beside the events.
+      startAnalyticsRollups(storage);
     }
   });
   // ADR 0335 Phase 1 — attach the collaboration WebSocket to the http.Server

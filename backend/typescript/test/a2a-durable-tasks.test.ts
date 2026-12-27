@@ -85,7 +85,8 @@ afterEach(() => {
   setA2aPushSink(null);
 });
 
-const DURABLE = { agentCard: CARD, durableTasks: true } as const;
+// No tenant here, so the records carry none: only the operator reads those back.
+const DURABLE = { agentCard: CARD, durableTasks: true, operator: true } as const;
 
 describe('ADR 0035 / RFC 0100 — durable A2A Tasks', () => {
   it('message/send persists an A2ATaskState (taskId == runId)', async () => {

@@ -22,7 +22,7 @@
 
 import { inboundText, notifyInboundMessage } from '../../host/inboundMessageObservers.js';
 import { createHmac, timingSafeEqual, createPublicKey, verify as cryptoVerify } from 'node:crypto';
-import { OpenwopError } from '../../types.js';
+import { OpenwopError, type InterruptRecord } from '../../types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { onWorkflowForked } from '../../host/workflowsRegistry.js';
@@ -31,12 +31,15 @@ import { setSecret, resolveSecret, removeSecret } from '../../byok/secretResolve
 import { registerCredentialRefConsumer } from '../../host/credentialRefRegistry.js';
 import { createLogger } from '../../observability/logger.js';
 import { startWorkflowRun } from '../../host/runStarter.js';
+import { markRunUntrustedContext } from '../../host/approvalTrust.js';
 import { isAuthoredByOtherTenant } from '../../host/workflowOwnership.js';
 import { deliver, registerSubscription, rekeySubscription, setSubscriptionState, makeDedupKey, hostDerivedSubscriptionId, type SubscriptionSource } from '../../host/triggerBridgeService.js';
 import { getConnection } from './connectionsService.js';
 import type { Storage } from '../../storage/storage.js';
 import type { HostAdapterSuite } from '../../host/index.js';
-import { resolveAndResume } from '../../routes/interrupts.js';
+import { checkExternalEventCorrelation, needsNamedApprover, resolveAndResume } from '../../routes/interrupts.js';
+import { assertResumeMatchesSchema } from '../../host/resumeSchemaValidation.js';
+import { isDispatchWaitInterrupt } from '../../host/dispatchWaitAll.js';
 import { pairConnection } from './messagingOutbound.js';
 import {
   ingestExternalEvent,
@@ -290,6 +293,10 @@ export async function setInboundConfig(input: {
   mode?: 'workflow' | 'conversation';
 }): Promise<InboundConfig> {
   const existing = await store.get(input.connectionId);
+  // The route checks the connection; the row is checked here, before any write.
+  if (existing && existing.tenantId !== input.tenantId) {
+    throw new OpenwopError('not_found', 'Connection not found.', 404, { connectionId: input.connectionId });
+  }
   const streamProvider = isStreamInbound(input.provider);
   const observerOnly = inboundObserverOnly(input.provider);
   const streamSource: 'stream' | 'change' = input.streamSource ?? 'stream';
@@ -932,7 +939,15 @@ export async function handleInboundEvent(
       // still open AND waiting on an interrupt, feed the message INTO it (resolve +
       // resume) rather than starting a new run. Inside the dedup wrapper, so a
       // redelivered message never double-resumes.
-      const resume = await pickResumeInterrupt(deps.storage, input.connectionId);
+      const answer: InboundAnswer = { message: normalizedEvent ?? null, source: config.provider };
+      const resume = await pickResumeInterrupt(deps.storage, input.connectionId, answer);
+      if (resume && resume.interruptId === null) {
+        // The run waits on something a message does not answer. No second run
+        // starts, and the message is recorded the way this lane records every
+        // unhandled one: the delivery row's `nofire:` sentinel plus a log line.
+        log.warn('inbound message answers no open step of the active run — not fired', { connectionId: input.connectionId, runId: resume.runId, deliveryId, openKinds: resume.openKinds });
+        return `nofire:${deliveryId}`;
+      }
       if (resume) {
         // ADR 0778 (grade-code `APCD-5`) — no try/catch here, deliberately. The
         // resolve path now answers 409 when a DIFFERENT message won this
@@ -942,7 +957,11 @@ export async function handleInboundEvent(
         // this attempt, and `deliver`'s retry calls `fire` again, which re-picks:
         // the gate the run suspended on next, or — the run still busy — the same
         // path any message arriving mid-run takes.
-        await resolveAndResume(deps.storage, deps.hostSuite, resume.interruptId, { message: normalizedEvent ?? null, source: config.provider }, { capabilityToken: true });
+        // ADR 1009 — the message is content from outside the workspace, so the run is
+        // marked BEFORE it resumes: no later step may read the answer unmarked. A failed
+        // mark throws like the 409 above, and the retry marks and resumes together.
+        await markRunUntrustedContext(deps.storage, resume.runId);
+        await resolveAndResume(deps.storage, deps.hostSuite, resume.interruptId, answer, { capabilityToken: true });
         await sessions.put({ connectionId: input.connectionId, activeRunId: resume.runId, updatedAt: nowIso() });
         return resume.runId; // resumed the in-flight conversation
       }
@@ -967,6 +986,9 @@ export async function handleInboundEvent(
               deliveryId,
               ...(eventId ? { eventId } : {}),
             },
+            // RFC 0020 §D / ADR 1009 — started from outside the workspace, like every
+            // other trigger (`triggerIngestionService`, `channel-ingress`).
+            trustBoundary: 'untrusted',
           },
           inputs: { event: normalizedEvent ?? null },
         });
@@ -998,19 +1020,86 @@ export async function handleInboundEvent(
   return { status: 'accepted', runId, deduped: result.outcome === 'deduped' || result.outcome === 'skipped' };
 }
 
+/** What a message resolves an interrupt with. */
+interface InboundAnswer { message: unknown; source: string }
+
+/** Clarification profiles that put a question to the person writing. A question with
+ *  no profile is the workflow's own (`core.clarificationGate`, `core.interrupt`). */
+const MESSAGE_QUESTION_PROFILES: ReadonlySet<string> = new Set(['openwop-chat']);
+
+/** The fields of a plain question. Anything else on it (a form, buttons, named
+ *  people, a child run, an operator's confidence check) needs more than a message.
+ *  `artifactId` and `revisionId` are the preview the executor adds to every step that
+ *  has input (ADR 0083). */
+const QUESTION_FIELDS: ReadonlySet<string> = new Set([
+  'question', 'questions', 'prompt', 'title', 'description', 'schema', 'contextType', 'chatId', 'locale',
+  'kind', 'reason', 'profile', 'key', 'resumeKey', 'durable', 'timeoutMs', 'deadlineSeconds',
+  'artifactId', 'revisionId',
+]);
+
+const isText = (v: unknown): boolean => typeof v === 'string' && v.trim() !== '';
+
+/** Is this a plain question the workflow asks the person writing? A positive list: a
+ *  clarification of a kind added later is not answerable by message until it is named here. */
+function asksTheWriter(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const d = raw as Record<string, unknown>;
+  // `__` fields are the host's own bookkeeping; a field set to null or undefined is absent.
+  if (Object.keys(d).some((k) => !k.startsWith('__') && d[k] != null && !QUESTION_FIELDS.has(k))) return false;
+  if (d.profile != null && !(typeof d.profile === 'string' && MESSAGE_QUESTION_PROFILES.has(d.profile))) return false;
+  if (d.reason != null && d.reason !== 'clarification') return false;
+  return isText(d.question) || isText(d.prompt)
+    || (Array.isArray(d.questions) && d.questions.some((q) => isText(q) || isText((q as { question?: unknown } | null)?.question)));
+}
+
+/** Would the resolver refuse this message whatever it says? A declared schema the
+ *  message does not match, or a sub-workflow's own gate mirrored onto this run. */
+function alwaysRefused(it: Pick<InterruptRecord, 'data' | 'resumeSchema'>, answer: InboundAnswer): boolean {
+  if ((it.data as { childRunId?: unknown } | null | undefined)?.childRunId != null) return true;
+  try { assertResumeMatchesSchema(it.resumeSchema, answer); } catch { return true; }
+  return false;
+}
+
+/** May this message answer this interrupt (ADR 0175 Phase 3, corrected 2026-12-23)?
+ *  Three things only: a plain question the workflow asks, a conversation, and an
+ *  external event whose correlation this message carries. Never one put to named people. */
+function messageMayAnswer(it: Pick<InterruptRecord, 'kind' | 'data' | 'resumeSchema'>, answer: InboundAnswer): boolean {
+  if (needsNamedApprover(it.data) || alwaysRefused(it, answer)) return false;
+  switch (it.kind) {
+    case 'clarification': return asksTheWriter(it.data);
+    case 'conversation': return true;
+    case 'external-event': {
+      const correlation = (it.data as { correlation?: unknown } | null | undefined)?.correlation;
+      return !isDispatchWaitInterrupt(it) && correlation !== null && typeof correlation === 'object'
+        && Object.keys(correlation).length > 0 && checkExternalEventCorrelation(it.data, answer) === null;
+    }
+    default: return false;
+  }
+}
+
 /**
- * Phase-3 resume DECISION (pure of `resolveAndResume`): a connection resumes its active
- * run when that run is non-terminal AND has an open interrupt awaiting input. Returns the
- * `{ runId, interruptId }` to resume, or null to start a new run. Exported for unit tests.
+ * Phase-3 resume DECISION (pure of `resolveAndResume`), for a connection whose active run
+ * is non-terminal and has an open interrupt:
+ *  - the FIRST interrupt a message may answer → resume it;
+ *  - none it may answer → `interruptId: null`: the run is still the connection's, so
+ *    the caller neither resolves anything nor starts a second run.
+ * Null = no such run or nothing open: start a new run. Exported for unit tests.
  */
-export async function pickResumeInterrupt(storage: Storage, connectionId: string): Promise<{ runId: string; interruptId: string } | null> {
+export async function pickResumeInterrupt(
+  storage: Storage,
+  connectionId: string,
+  answer: InboundAnswer = { message: null, source: '' },
+): Promise<{ runId: string; interruptId: string } | { runId: string; interruptId: null; openKinds: string[] } | null> {
   const session = await sessions.get(connectionId);
   if (!session?.activeRunId) return null;
   const run = await storage.getRun(session.activeRunId);
   if (!run || TERMINAL_RUN.has(run.status)) return null;
   const open = await storage.listOpenInterrupts(session.activeRunId);
   if (open.length === 0) return null;
-  return { runId: session.activeRunId, interruptId: open[0]!.interruptId };
+  const pick = open.find((it) => messageMayAnswer(it, answer));
+  return pick
+    ? { runId: session.activeRunId, interruptId: pick.interruptId }
+    : { runId: session.activeRunId, interruptId: null, openKinds: [...new Set(open.map((it) => it.kind))] };
 }
 
 /** Test-only: seed a connection's active-run session (ADR 0175 Phase 3). */

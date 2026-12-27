@@ -188,6 +188,14 @@ export async function deleteProject(id: string): Promise<DeleteProjectReceipt> {
   return asJson<DeleteProjectReceipt>(await fetch(`${base}/${encodeURIComponent(id)}`, fetchOpts({ method: 'DELETE', headers: authedHeaders() })), 'deleteProject');
 }
 
+/** Why the server refused to delete a project whose sources go with it: they include
+ *  documents this person cannot open, or a synced folder still fills them. */
+export function deleteRefusalOf(e: unknown): { reason: 'restricted_documents'; count: number } | { reason: 'sync_source_exists' } | null {
+  const details = (e as { body?: { details?: { reason?: unknown; count?: unknown } } } | null)?.body?.details;
+  if (details?.reason === 'restricted_documents' && typeof details.count === 'number') return { reason: 'restricted_documents', count: details.count };
+  return details?.reason === 'sync_source_exists' ? { reason: 'sync_source_exists' } : null;
+}
+
 /** Set the project's assigned-workflow portfolio (the pool its schedules + board
  *  trigger lanes draw on). PATCHes `workflows`; returns the updated project. */
 export async function updateWorkflows(id: string, workflows: string[]): Promise<Project> {

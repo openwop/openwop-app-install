@@ -36,6 +36,9 @@ vi.mock('../mcpAccessClient.js', async (orig) => ({
   revokeMcpKey: vi.fn<McpClient['revokeMcpKey']>(),
 }));
 
+const session = vi.hoisted(() => ({ workspaceOnly: false }));
+vi.mock('../../client/useWorkspaceOnlySession.js', () => ({ useWorkspaceOnlySession: () => session.workspaceOnly }));
+
 import { McpAccessPage } from '../McpAccessPage.js';
 import { getMcpExposure, setMcpToolDisabled, createMcpKey, type McpExposureView, type McpToolEntry } from '../mcpAccessClient.js';
 
@@ -52,7 +55,7 @@ const view = (over: Partial<McpExposureView> = {}): McpExposureView => ({
 });
 const renderPage = () => render(<MemoryRouter><McpAccessPage /></MemoryRouter>);
 
-beforeEach(() => { vi.clearAllMocks(); canWrite.value = true; });
+beforeEach(() => { vi.clearAllMocks(); canWrite.value = true; session.workspaceOnly = false; });
 afterEach(cleanup);
 
 describe('McpAccessPage', () => {
@@ -72,6 +75,14 @@ describe('McpAccessPage', () => {
     expect(await screen.findByText(/doesn’t accept AI client connections yet/)).toBeTruthy();
     expect(document.body.textContent).not.toContain('OPENWOP_MCP_SERVER_ENABLED');
     // No keys to hand out for a server that does not accept connections.
+    expect(screen.queryByRole('button', { name: 'Create key' })).toBeNull();
+  });
+
+  it('a session from the workspace\'s own sign-on (ADR-1345) is told why it cannot create a key', async () => {
+    session.workspaceOnly = true;
+    mGet.mockResolvedValueOnce(view());
+    renderPage();
+    expect(await screen.findByText(/signed in through this workspace.s own sign-on.*Ask an owner or admin who signs in directly/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Create key' })).toBeNull();
   });
 

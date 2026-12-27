@@ -46,6 +46,15 @@ export function registerFixtureSuite(id: string, suite: AgentEvalSuite): void {
   fixtures.set(`${CONFORMANCE_SUITE_PREFIX}${id}`, suite);
 }
 
+/** Test-only (ADR 1237 P2): snapshot the fixture table; the returned function puts it
+ *  back exactly. A warm worker restores the worker-start snapshot before each file, so a
+ *  probe fixture an earlier file registered is never advertised to a later one (boot
+ *  reloads the vendored fixtures; `loadConformanceEvalSuites` has no latch). */
+export function __snapshotFixtureSuites(): () => void {
+  const saved = new Map(fixtures);
+  return () => { fixtures.clear(); for (const [k, v] of saved) fixtures.set(k, v); };
+}
+
 export function resolveFixtureSuite(ref: string): AgentEvalSuite | null {
   if (!conformanceEvalFixturesEnabled()) return null;
   if (unlistedFixtureSuites().has(ref.slice(CONFORMANCE_SUITE_PREFIX.length))) return null;

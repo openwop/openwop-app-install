@@ -7,7 +7,8 @@
  * Sabotages (each run, each red): search matching the name only reds 1 and the
  * rule case; any-word (OR) matching reds the rule case; "Finished" including
  * running tests reds 2 and the rule case; the count showing the total reds 1 and
- * 3; a filter that matches nothing rendering an empty table reds 3. Resetting the
+ * 3; a filter that matches nothing rendering an empty table reds 3; the create
+ * form shown before New test, or counts left off the options, red 4. Resetting the
  * filter on a workspace switch is not tested here.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -75,6 +76,20 @@ describe('EXP-20 — experiment list search and filter', () => {
     expect(screen.getByTestId('experiments-count').textContent).toBe('Showing 0 of 5');
     fireEvent.click(screen.getByRole('button', { name: 'Clear search and filter' }));
     await waitFor(() => expect(names()).toHaveLength(5));
+  });
+
+  it('4. the list comes first: each status shows its count, and the create form opens from New test (ADR 1267)', async () => {
+    render(<MemoryRouter><ExperimentsPage /></MemoryRouter>);
+    await screen.findByRole('link', { name: 'Hero headline' });
+    expect(screen.getByRole('option', { name: 'Running (1)' })).toBeTruthy();
+    expect(screen.getByRole('option', { name: 'Finished (2)' })).toBeTruthy();
+    expect(screen.getByRole('option', { name: 'All (5)' })).toBeTruthy();
+    expect(screen.queryByRole('form', { name: 'New experiment' })).toBeNull();
+    const open = screen.getByRole('button', { name: 'New test' });
+    expect(open.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(open);
+    expect(open.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByRole('form', { name: 'New experiment' })).toBeTruthy();
   });
 
   it('the rule: every word must match; groups map to statuses', () => {

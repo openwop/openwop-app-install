@@ -37,8 +37,8 @@ export const SYSTEM_SITE_SLUG = 'home';
 const SYSTEM_SITE_PAGE_ID = 'page:host-site-home';
 const SYSTEM_ACTOR = 'system';
 /** Bump when DEFAULT_SECTIONS changes — a redeploy then refreshes the live page
- *  IF it has never been human-edited (see `doEnsure`). `seed-content-version-
- *  ratchet.test.ts` reds a content change without a bump. 10: the evidence
+ *  IF it has never been human-edited (see `doEnsure`).
+ *  `seed-content-version-ratchet.test.ts` reds a content change without a bump. 10: the evidence
  *  stats band counts up (ADR 1038 D3). */
 export const SEED_VERSION = 10;
 

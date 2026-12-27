@@ -146,7 +146,7 @@ describe('ADR 0835 D4 — who may answer an app-builder review over MCP', () => 
     const m = await members();
     const out = await nodeFor(m.tenantId)({ actingUserId: m.editorId, inputs: { interruptId: 'int-review', value: { action: 'approve' } } });
     expect(out.status, JSON.stringify(out)).toBe('success');
-    expect(resolved).toEqual([{ interruptId: 'int-review', value: { action: 'approve' }, reviewer: { subjectRef: m.editorId } }]);
+    expect(resolved).toEqual([{ interruptId: 'int-review', value: { action: 'approve' }, reviewer: { decider: { ref: m.editorId, grantIds: [m.editorId], refuseIds: [m.editorId], person: m.editorId }, sessionLane: false } }]);
   });
 
   it('refuses a gate the chain does not own, even on a chain copy', async () => {

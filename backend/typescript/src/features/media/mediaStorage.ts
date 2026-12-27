@@ -12,7 +12,7 @@
  * horizon rather than the 7-day scratch TTL.
  */
 
-import { storeMediaAsset, deleteMediaAsset, resolveMediaAsset, readMediaAssetHead, listMediaAssetTokens, extendMediaAssetExpiry, capMediaAssetExpiry, type MediaOwner } from '../../host/inMemorySurfaces.js';
+import { storeMediaAsset, setMediaAssetCopies, deleteMediaAsset, resolveMediaAsset, readMediaAssetHead, listMediaAssetTokens, extendMediaAssetExpiry, capMediaAssetExpiry, type MediaOwner } from '../../host/inMemorySurfaces.js';
 export type { MediaOwner } from '../../host/inMemorySurfaces.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { assetServeUrl } from '../../host/assetServePath.js';
@@ -48,6 +48,11 @@ export async function put(
   // In this impl the storage ref IS the capability token; a real backend would
   // return a bucket key for `storageRef` and mint a separate signed serve URL.
   return { storageRef: stored.token, serveToken: stored.token, sizeBytes: stored.bytes };
+}
+
+/** ADR 1370 D2 — store these smaller copies of an image, in place of any it had. */
+export async function setCopies(tenantId: string, storageRef: string, copies: ReadonlyArray<{ width: number; contentBase64: string; contentType: string }>): Promise<boolean> {
+  return setMediaAssetCopies(tenantId, storageRef, copies);
 }
 
 /** #5928 ask 4 — the first `maxBytes` of a stored asset's bytes (an image header), or

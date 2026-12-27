@@ -45,6 +45,9 @@ vi.mock('../commerceUcpClient.js', async (importOriginal) => {
   return { ...orig, ...api };
 });
 
+const session = vi.hoisted(() => ({ workspaceOnly: false }));
+vi.mock('../../../client/useWorkspaceOnlySession.js', () => ({ useWorkspaceOnlySession: () => session.workspaceOnly }));
+
 import { CommerceUcpPage } from '../CommerceUcpPage.js';
 import type { UcpClient } from '../commerceUcpClient.js';
 import { messages as en } from '../i18n/en.js';
@@ -64,6 +67,7 @@ function view(): void {
 beforeEach(() => {
   vi.clearAllMocks();
   access.enabled = true;
+  session.workspaceOnly = false;
   api.listOrgs.mockResolvedValue([ORG]);
   api.listUcpClients.mockResolvedValue({ clients: [], settlement: 'demo' });
 });
@@ -130,6 +134,15 @@ describe('HV-1 — a failed client read never offers to mint an OAuth credential
     // Both CTAs are back — the empty state is reachable and actionable.
     // EXACTLY two: the header action and the empty-state CTA.
     expect(screen.queryAllByRole('button', { name: en.newClient })).toHaveLength(2);
+  });
+
+  it('OWN SIGN-ON (ADR-1345): says why no client can be created here, and offers none', async () => {
+    session.workspaceOnly = true;
+    view();
+
+    expect(await screen.findByText(en.noClients)).toBeTruthy();
+    expect(screen.getByText(en.workspaceOnlyNotice)).toBeTruthy();
+    expect(screen.queryAllByText(en.newClient)).toHaveLength(0);
   });
 
   it('HEALTHY: real clients render, and neither designed state appears', async () => {

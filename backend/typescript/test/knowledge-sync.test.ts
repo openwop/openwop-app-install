@@ -27,12 +27,16 @@ import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import {
-  createSyncSource, listSyncSources, getSyncSource, setSyncStatus, deleteSyncSource,
-  listFileStates, upsertFileState, diffFolder, syncDocumentId,
+  createSyncSource, listSyncSources, getSyncSource, setSyncStatus, deleteSyncSource, knowledgeSyncJobId,
+  listFileStates, upsertFileState, diffFolder, syncDocumentId, removeSyncSource, mutateSource,
   type RemoteFile, type SyncFileState, type SyncSource,
 } from '../src/features/knowledge-sync/knowledgeSyncService.js';
+import { getJob } from '../src/host/schedulingService.js';
+import { PREAUTHORIZED_CALLER } from '../src/host/subjectAccess.js';
+import { createNotebook, deleteNotebook } from '../src/features/notebooks/notebooksService.js';
+import { getProject } from '../src/features/projects/projectsService.js';
 import { upsertOAuthConnection } from '../src/features/connections/connectionsService.js';
-import { createCollection, ingestDocument, getDocument } from '../src/features/kb/kbService.js';
+import { createCollection, deleteCollection, getCollection, ingestDocument, getDocument, setDocumentList, KB_MAINTENANCE_CALLER } from '../src/features/kb/kbService.js';
 
 const NOW = '2026-06-22T00:00:00.000Z';
 
@@ -134,6 +138,7 @@ afterAll(async () => { await new Promise<void>((res) => server.close(() => res()
 interface KsBody {
   error?: string;
   message?: string;
+  details?: { reason?: string; count?: number };
   orgId?: string;
   source?: SyncSource;
   sources?: Array<SyncSource & { syncedDocuments?: number }>;
@@ -141,6 +146,7 @@ interface KsBody {
   removing?: boolean;
   remaining?: number;
   documentsRemoved?: number;
+  documentsKept?: number;
   user?: { userId: string };
 }
 interface Res { status: number; body: KsBody | undefined }
@@ -381,6 +387,170 @@ describe('ADR 1101 — removal, resume and rebind through the routes', () => {
     expect(await listFileStates(id)).toEqual([]);
   });
 
+  /** Files f1..fN synced into the source's collection; the ones in `restricted` may be
+   *  opened by owners and admins only. And an editor of the org, who may not open those. */
+  async function withRestricted(who: string, files: number, restricted: number[]) {
+    const s = await seededSource(who);
+    const docIds: string[] = [];
+    for (let i = 1; i <= files; i++) {
+      const documentId = syncDocumentId(s.id, `f${i}`);
+      docIds.push(documentId);
+      await ingestDocument(s.tenantId, s.orgId, s.userId, s.collectionId, { title: `Secret title ${i}`, text: `synced file ${i}` }, { documentId, contentTrust: 'untrusted' }, { subject: s.userId });
+      await upsertFileState({ sourceId: s.id, externalFileId: `f${i}`, documentId, revision: 'r1', tenantId: s.tenantId });
+      if (restricted.includes(i)) await setDocumentList(s.tenantId, s.orgId, s.collectionId, documentId, 'restrictedTo', [], s.userId, { subject: s.userId });
+    }
+    const editor = client();
+    const editorId = String((await editor.post('/host/openwop-app/test/login', { email: uniqEmail(who), tenantId: s.tenantId })).body?.user?.userId);
+    const added = await s.c.post(`/host/openwop-app/test/orgs/${encodeURIComponent(s.orgId)}/members`, { displayName: 'Editor', subject: editorId, roles: ['editor'] });
+    expect(added.status, JSON.stringify(added.body)).toBe(201);
+    const left = async () => (await Promise.all(docIds.map(async (d) => await getDocument(s.tenantId, s.orgId, s.collectionId, d, KB_MAINTENANCE_CALLER) ? d : null))).filter((d) => d !== null);
+    return { ...s, docIds, editor, editorId, left };
+  }
+
+  it('ADR 1285: Remove leaves the documents the person may not open, counts them without naming them, and an owner finishes it', async () => {
+    const f = await withRestricted('ks-remove-kept', 3, [2]);
+    const r = await f.editor.del(`${KS}/${f.id}`);
+    expect(r.status, JSON.stringify(r.body)).toBe(202);
+    expect(r.body).toEqual({ deleted: false, removing: true, documentsRemoved: 2, remaining: 0, documentsKept: 1 });
+    expect(await f.left()).toEqual([f.docIds[1]]);
+    expect((await getSyncSource(f.tenantId, f.id))?.pausedReason, 'it never syncs again').toBe('removing');
+    expect((await listFileStates(f.id)).map((x) => x.documentId), 'its record stays').toEqual([f.docIds[1]]);
+    // Again as the same person: the same answer, and nothing more goes.
+    expect((await f.editor.del(`${KS}/${f.id}`)).body).toMatchObject({ deleted: false, documentsRemoved: 0, documentsKept: 1 });
+    expect(await f.left()).toEqual([f.docIds[1]]);
+    // The owner sees the source with what is left, and finishes.
+    expect((await f.c.get(`${KS}?orgId=${f.orgId}`)).body?.sources?.[0]).toMatchObject({ id: f.id, syncedDocuments: 1 });
+    const done = await f.c.del(`${KS}/${f.id}`);
+    expect(done.status, JSON.stringify(done.body)).toBe(200);
+    expect(done.body).toMatchObject({ deleted: true, documentsRemoved: 1 });
+    expect(await f.left()).toEqual([]);
+    expect(await getSyncSource(f.tenantId, f.id)).toBeNull();
+  });
+
+  it('ADR 1285: documents that stay do not use up a batch, and one already deleted by hand is not counted as staying', async () => {
+    const f = await withRestricted('ks-remove-batch', 4, [1, 2]);
+    await f.c.del(`/host/openwop-app/kb/orgs/${encodeURIComponent(f.orgId)}/collections/${encodeURIComponent(f.collectionId)}/documents/${encodeURIComponent(f.docIds[3]!)}`);
+    expect(await f.left(), 'control: one was deleted by hand').toEqual(f.docIds.slice(0, 3));
+    const outcomes: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const out = await removeSyncSource(f.tenantId, f.id, { subject: f.editorId }, NOW, 1);
+      outcomes.push(out.status);
+      if (out.status === 'kept') { expect(out.kept).toBe(2); break; }
+    }
+    expect(outcomes.at(-1)).toBe('kept');
+    expect(await f.left()).toEqual(f.docIds.slice(0, 2));
+    expect((await listFileStates(f.id)).map((x) => x.documentId).sort()).toEqual(f.docIds.slice(0, 2).sort());
+  });
+
+  const collectionPath = (f: { orgId: string; collectionId: string }) => `/host/openwop-app/kb/orgs/${encodeURIComponent(f.orgId)}/collections/${encodeURIComponent(f.collectionId)}`;
+
+  it('ADR 1285: a collection with documents the person may not open is not deleted: a count, no names; an owner deletes it', async () => {
+    const f = await withRestricted('ks-col-restricted', 3, [1, 3]);
+    await deleteSyncSource(f.tenantId, f.id); // no sync source left, so only the documents decide
+    const r = await f.editor.del(collectionPath(f));
+    expect([r.status, r.body?.details], JSON.stringify(r.body)).toEqual([409, { reason: 'restricted_documents', count: 2 }]);
+    for (const leaked of ['Secret title', f.docIds[0]!, f.docIds[2]!]) expect(JSON.stringify(r.body)).not.toContain(leaked);
+    expect(await f.left(), 'nothing was touched').toEqual(f.docIds);
+    // A request with no resolved person may open no restricted document either.
+    await expect(deleteCollection(f.tenantId, f.orgId, f.collectionId, {})).rejects.toMatchObject({ httpStatus: 409, details: { reason: 'restricted_documents' } });
+    expect((await f.c.del(collectionPath(f))).status).toBe(204);
+    expect(await f.left()).toEqual([]);
+  });
+
+  it('a collection with a sync source is not deleted, in any state, not even by the owner; after Remove it is', async () => {
+    const f = await withRestricted('ks-col-source', 1, []);
+    const refused = async (when: string) => {
+      const r = await f.c.del(collectionPath(f));
+      expect([r.status, r.body?.message, r.body?.details?.reason], when).toEqual([409, 'Remove its synced folder first.', 'sync_source_exists']);
+      expect(await f.left(), when).toEqual(f.docIds);
+    };
+    await refused('active');
+    await setSyncStatus(f.tenantId, f.id, 'paused', NOW, { pausedReason: 'user' });
+    await refused('paused');
+    await setSyncStatus(f.tenantId, f.id, 'error', NOW, { lastError: 'x', lastErrorCode: 'sync_failed' });
+    await refused('error');
+    await mutateSource(f.tenantId, f.id, (cur) => ({ ...cur, status: 'paused', pausedReason: 'removing' }));
+    await refused('removing');
+    // A source of another collection does not count.
+    const other = await createCollection(f.tenantId, f.orgId, f.userId, { name: 'Other' });
+    expect((await f.c.del(collectionPath({ orgId: f.orgId, collectionId: other.collectionId }))).status).toBe(204);
+    expect((await f.c.del(`${KS}/${f.id}`)).status).toBe(200);
+    expect((await f.c.del(collectionPath(f))).status).toBe(204);
+  });
+
+  it('ADR 1285: turned off, a source that exists can still be listed and removed, with the same checks; every other route is refused', async () => {
+    const f = await withRestricted('ks-off-remove', 2, [2]);
+    const viewer = client();
+    const viewerId = String((await viewer.post('/host/openwop-app/test/login', { email: uniqEmail('ks-off-viewer'), tenantId: f.tenantId })).body?.user?.userId);
+    expect((await f.c.post(`/host/openwop-app/test/orgs/${encodeURIComponent(f.orgId)}/members`, { displayName: 'Viewer', subject: viewerId, roles: ['viewer'] })).status).toBe(201);
+    const before = await getSyncSource(f.tenantId, f.id);
+    await enableToggle(false);
+    try {
+      const listed = await f.c.get(`${KS}?orgId=${f.orgId}`);
+      expect(listed.status, JSON.stringify(listed.body)).toBe(200);
+      expect(listed.body?.sources).toMatchObject([{ id: f.id, syncedDocuments: 2, removeOnly: true }]);
+      const others: Array<[string, () => Promise<Awaited<ReturnType<typeof f.c.get>>>]> = [
+        ['create', () => f.c.post(KS, { orgId: f.orgId, connectionId: before!.connectionId, collectionId: f.collectionId, provider: 'google', externalFolderId: FOLDER_ID, cadence: 'daily' })],
+        ['browse', () => f.c.get(`${KS}/browse?orgId=${f.orgId}&connectionId=${before!.connectionId}`)],
+        ['read one', () => f.c.get(`${KS}/${f.id}`)],
+        ['pause', () => f.c.post(`${KS}/${f.id}/pause`, {})],
+        ['resume', () => f.c.post(`${KS}/${f.id}/resume`, {})],
+        ['settings', () => f.c.patch(`${KS}/${f.id}`, { includeMedia: false })],
+        ['reconnect', () => f.c.patch(`${KS}/${f.id}`, { connectionId: before!.connectionId })],
+        ['sync', () => f.c.post(`${KS}/${f.id}/sync`, {})],
+      ];
+      for (const [name, call] of others) {
+        const r = await call();
+        expect([r.status, r.body?.message], name).toEqual([404, 'Knowledge sync is not enabled for this tenant.']);
+      }
+      expect(await getSyncSource(f.tenantId, f.id), 'nothing changed').toEqual(before);
+      // The collection still waits for it, with the one text.
+      expect((await f.c.del(collectionPath(f))).body).toMatchObject({ message: 'Remove its synced folder first.', details: { reason: 'sync_source_exists' } });
+      // The same role check, and the same check per document.
+      expect((await viewer.del(`${KS}/${f.id}`)).status).toBe(403);
+      expect(await f.left()).toEqual(f.docIds);
+      expect((await f.editor.del(`${KS}/${f.id}`)).body).toMatchObject({ deleted: false, documentsRemoved: 1, documentsKept: 1 });
+      expect((await f.c.del(`${KS}/${f.id}`)).body, 'Finish removing').toMatchObject({ deleted: true, documentsRemoved: 1 });
+      expect((await f.c.get(`${KS}?orgId=${f.orgId}`)).status, 'nothing is left to list').toBe(404);
+      expect((await f.c.del(collectionPath(f))).status).toBe(204);
+    } finally { await enableToggle(true); }
+  });
+
+  it('an internal delete is stopped by neither', async () => {
+    for (const [i, caller] of [undefined, PREAUTHORIZED_CALLER, KB_MAINTENANCE_CALLER].entries()) {
+      const f = await withRestricted(`ks-col-internal${i}`, 1, [1]);
+      await deleteCollection(f.tenantId, f.orgId, f.collectionId, caller);
+      expect(await getCollection(f.tenantId, f.orgId, f.collectionId, KB_MAINTENANCE_CALLER)).toBeNull();
+      expect(await f.left()).toEqual([]);
+    }
+  });
+
+  it('ADR 1285: a notebook or project delete follows the same two rules for its sources; an internal one does not', async () => {
+    const f = await withRestricted('ks-col-notebook', 1, []);
+    for (const id of ['notebooks', 'projects']) {
+      const toggle = getToggleDefault(id);
+      if (toggle) await saveConfig({ ...toggle, status: 'on' }, 'test');
+    }
+    const nb = await createNotebook(f.tenantId, f.orgId, f.userId, { name: 'Research' });
+    const as = { subject: f.userId };
+    const doc = await ingestDocument(f.tenantId, f.orgId, f.userId, nb.collectionId, { title: 'Secret title', text: 'a source' }, {}, as);
+    await setDocumentList(f.tenantId, f.orgId, nb.collectionId, doc.documentId, 'restrictedTo', [], f.userId, as);
+    const doors = [`/host/openwop-app/projects/${nb.id}`, `/host/openwop-app/notebooks/${nb.id}`];
+    const refused = async (who: ReturnType<typeof client>, reason: string) => {
+      for (const door of doors) {
+        const r = await who.del(door);
+        expect([r.status, r.body?.details?.reason], `${door} ${JSON.stringify(r.body)}`).toEqual([409, reason]);
+        expect(JSON.stringify(r.body)).not.toContain('Secret title');
+      }
+      expect(await getProject(f.tenantId, nb.id), 'the project is still there').not.toBeNull();
+      expect(await getDocument(f.tenantId, f.orgId, nb.collectionId, doc.documentId, KB_MAINTENANCE_CALLER)).not.toBeNull();
+    };
+    await refused(f.editor, 'restricted_documents');
+    await mutateSource(f.tenantId, f.id, (cur) => ({ ...cur, collectionId: nb.collectionId }));
+    await refused(f.c, 'sync_source_exists');
+    expect(await deleteNotebook(f.tenantId, nb.id)).toMatchObject({ deleted: true, collectionDeleted: true });
+  });
+
   it('D5: Remove honours the tenant legal hold — nothing is deleted while one is set', async () => {
     const { c, orgId, tenantId, userId, collectionId, id } = await seededSource('ks-remove-hold');
     const documentId = syncDocumentId(id, 'f1');
@@ -412,7 +582,6 @@ describe('ADR 1101 — removal, resume and rebind through the routes', () => {
     // N3 — the normal setter cannot enter `removing`; only removal can. The test seeds
     // the state through the CAS writer (its own seam), with the lease released.
     await expect(setSyncStatus(tenantId, id, 'paused', NOW, { pausedReason: 'removing' })).rejects.toMatchObject({ httpStatus: 400 });
-    const { mutateSource } = await import('../src/features/knowledge-sync/knowledgeSyncService.js');
     await mutateSource(tenantId, id, (cur) => { const next = { ...cur, status: 'paused' as const, pausedReason: 'removing' as const }; delete next.syncStartedAt; return next; });
     const resume = await c.post(`${KS}/${id}/resume`);
     expect(resume.status).toBe(409);
@@ -423,6 +592,20 @@ describe('ADR 1101 — removal, resume and rebind through the routes', () => {
     expect(pause.status).toBe(409);
     expect((await c.patch(`${KS}/${id}`, { includeMedia: false })).status).toBe(409);
     expect((await getSyncSource(tenantId, id))?.pausedReason).toBe('removing');
+  });
+
+  it('pausing the job in Schedules pauses the source, and its own Resume starts both again', async () => {
+    const { c, tenantId, id } = await seededSource('ks-sched-pause');
+    const job = `/host/openwop-app/scheduler/jobs/${encodeURIComponent(knowledgeSyncJobId(id))}`;
+    expect((await c.patch(job, { enabled: false })).status).toBe(200);
+    expect((await c.get(`${KS}/${id}`)).body?.source).toMatchObject({ status: 'paused', pausedReason: 'user' });
+    expect((await c.post(`${KS}/${id}/resume`)).body?.source?.status).toBe('active');
+    expect((await getJob(knowledgeSyncJobId(id)))?.enabled).toBe(true);
+
+    // A source that stopped for another reason keeps it.
+    await setSyncStatus(tenantId, id, 'paused', NOW, { pausedReason: 'connection-revoked' });
+    expect((await c.patch(job, { enabled: false })).status).toBe(200);
+    expect((await getSyncSource(tenantId, id))?.pausedReason).toBe('connection-revoked');
   });
 
   it('D8: Resume re-arms a STOPPED source with a fresh retry count and no stale error', async () => {

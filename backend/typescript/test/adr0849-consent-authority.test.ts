@@ -274,11 +274,16 @@ describe('B3 — a write cannot carry an unbounded payload', () => {
 
 describe('D4 — an unreadable consent store never 500s a public lane', () => {
   it('pixels answer empty and conversions answer 202 consent_unreadable', async () => {
+    // ADR 1289 D3/D7 — both lanes read the consent TOKEN's subject, so mint one
+    // (before the store fails) to reach that read.
+    const minted = await call('POST', `/host/openwop-app/public-consent/${ws}`, null, { categories: { advertising: true } });
+    const token = String((minted.body as { subjectToken?: unknown }).subjectToken ?? '');
+    const ct = encodeURIComponent(token);
     consentReadFails = true;
     try {
-    const px = await call('GET', `/host/openwop-app/public/${ws}/pixels?vk=visitor-1`, null);
+    const px = await call('GET', `/host/openwop-app/public/${ws}/pixels?ct=${ct}`, null);
     expect([px.status, px.body]).toEqual([200, { pixels: [] }]);
-    const cv = await call('POST', `/host/openwop-app/public/${ws}/conversions`, null, { vk: 'visitor-1', eventName: 'purchase' });
+    const cv = await call('POST', `/host/openwop-app/public/${ws}/conversions`, null, { ct: token, eventName: 'purchase' }); // ADR 1289 D7
     expect([cv.status, cv.body]).toEqual([202, { recorded: false, reason: 'consent_unreadable' }]);
     } finally { consentReadFails = false; }
   });

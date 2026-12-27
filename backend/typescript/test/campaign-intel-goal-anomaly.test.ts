@@ -15,7 +15,8 @@
  *    half-open admits exactly one probe at a time.
  */
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { planBudget, scenarioShift, detectAnomalies, funnelByPlatform, topBottomPerformers } from '../src/features/campaign-intel/budgetPlanner.js';
+import { planBudget, parseBudgetLimits, scenarioShift, parseSplits, compareSplits, detectAnomalies, funnelByPlatform, topBottomPerformers } from '../src/features/campaign-intel/budgetPlanner.js';
+import { OpenwopError } from '../src/types.js';
 import { mappingWithPreset, parseCsv } from '../src/features/campaign-connectors/csvImport.js';
 import { reportConnectionFailure, reportConnectionSuccess, circuitStatus, __resetCircuitBreakers } from '../src/features/connections/connectionsService.js';
 import type { AdPlatform, CampaignPerformanceRecord } from '../src/features/campaign-connectors/types.js';
@@ -49,11 +50,14 @@ describe('planBudget (P1)', () => {
     const plan = planBudget([rec('google', '2026-06-01'), rec('meta', '2026-06-01')], {
       totalBudgetMinor: 20_000, targetConversions: 20, horizonDays: 7,
     });
-    expect(scenarioShift(plan, 'google', 'google', 0.2)).toBeNull();
-    expect(scenarioShift(plan, 'GOOGLE', 'google', 0.2)).toBeNull();
-    expect(scenarioShift(plan, 'google', 'meta', Number.NaN)).toBeNull();
-    expect(scenarioShift(plan, 'google', 'meta', Number.POSITIVE_INFINITY)).toBeNull();
-    expect(scenarioShift(plan, 'google', 'meta', 0.2)).toEqual({ expectedConversions: 20, delta: 0 });
+    expect(scenarioShift(plan, 'google', 'google', 0.2, 7)).toBeNull();
+    expect(scenarioShift(plan, 'GOOGLE', 'google', 0.2, 7)).toBeNull();
+    expect(scenarioShift(plan, 'google', 'meta', Number.NaN, 7)).toBeNull();
+    expect(scenarioShift(plan, 'google', 'meta', Number.POSITIVE_INFINITY, 7)).toBeNull();
+    expect(scenarioShift(plan, 'google', 'meta', 0.2, 7)).toEqual({
+      allocations: [{ platform: 'google', allocationMinor: 8_000 }, { platform: 'meta', allocationMinor: 12_000 }],
+      totalMinor: 20_000, expectedConversions: 20, delta: 0, limits: [], beyondHistory: [],
+    });
   });
 
   it('no history → infeasible with a note (structured noteCode + English mirror)', () => {
@@ -88,8 +92,8 @@ describe('planBudget (P1)', () => {
     expect(planBudget(records, { totalBudgetMinor: 100_000, targetConversions: 200, horizonDays: 28 }).verdict).toBe('infeasible');
 
     // Move 50% of meta (8334) to google: floor(91667/1000) + floor(8333/5000) = 92.
-    const sc = scenarioShift(p, 'meta', 'google', 0.5);
-    expect(sc).toEqual({ expectedConversions: 92, delta: 6 });
+    const sc = scenarioShift(p, 'meta', 'google', 0.5, 28);
+    expect([sc?.expectedConversions, sc?.delta, sc?.totalMinor]).toEqual([92, 6, 100_000]);
   });
 
   it('allocations sum EXACTLY to the budget — incl. 101 across two equal CPAs (largest remainder)', () => {
@@ -130,9 +134,11 @@ describe('planBudget range and confidence (INT-04)', () => {
     expect([p.confidenceDays, p.confidence]).toEqual([20, 'low']);
     // One deep, cheap platform takes most of the budget; a thin, dear one takes little.
     const mixed = [...days('google', 1, 70, { spend: 10, conversions: 1 }), ...days('meta', 1, 7, { spend: 90, conversions: 1 })];
-    const q = planBudget(mixed, GOAL);
-    // Weights 9:1 → google 90,000 × 70 days + meta 10,000 × 7 days = 63.7 → 64.
-    expect(q.platforms.map((x) => [x.platform, x.allocationMinor, x.dataPoints])).toEqual([['google', 90_000, 70], ['meta', 10_000, 7]]);
+    // A budget inside both platforms' history (ADR 1305 D2 lowers a plan that spends
+    // past it; that has its own case below).
+    const q = planBudget(mixed, { ...GOAL, totalBudgetMinor: 20_000 });
+    // Weights 9:1 → google 18,000 × 70 days + meta 2,000 × 7 days = 63.7 → 64.
+    expect(q.platforms.map((x) => [x.platform, x.allocationMinor, x.dataPoints])).toEqual([['google', 18_000, 70], ['meta', 2_000, 7]]);
     expect([q.confidenceDays, q.confidence]).toEqual([64, 'high']);
     // The bands themselves: 21 and 60 days.
     expect(planBudget(days('google', 1, 21, {}), GOAL).confidence).toBe('medium');
@@ -183,6 +189,152 @@ describe('planBudget range and confidence (INT-04)', () => {
     const s2 = planBudget(skew, GOAL);
     expect(s2.platforms[0]).toMatchObject({ historicalCpaMinor: 2750, cpaRangeMinor: { best: 1000, worst: 2750 } });
     expect(s2.expectedRange).toEqual({ low: s2.expectedConversions, high: 100 });
+  });
+});
+
+// ADR 1305 D1 (INT-03) — platform limits are inputs to the one planner.
+describe('planBudget limits (ADR 1305 D1)', () => {
+  const day = (i: number): string => `2026-${String(Math.floor(i / 28) + 3).padStart(2, '0')}-${String((i % 28) + 1).padStart(2, '0')}`;
+  const hist = (platform: AdPlatform, spend: number, conversions: number, n = 14) => Array.from({ length: n }, (_, i) => rec(platform, day(i), { spend, conversions }));
+  // google costs 10 a conversion, meta 90: weights 9:1.
+  const two = [...hist('google', 10, 1), ...hist('meta', 90, 1)];
+  const GOAL = { totalBudgetMinor: 100_000, targetConversions: 50, horizonDays: 28 };
+  const reason = (fn: () => unknown): unknown => { try { fn(); return 'no error'; } catch (e) { return e instanceof OpenwopError ? [e.httpStatus, e.details?.reason, e.details?.limitsReason, e.details?.platform] : e; } };
+  const alloc = (p: ReturnType<typeof planBudget>) => p.platforms.map((x) => [x.platform, x.allocationMinor]);
+
+  it('a maximum holds and the rest is split again; a minimum is funded first; the sum is exact', () => {
+    expect(alloc(planBudget(two, GOAL))).toEqual([['google', 90_000], ['meta', 10_000]]);
+    const capped = planBudget(two, { ...GOAL, limits: [{ platform: 'Google', maxMinor: 50_000 }] });
+    expect(alloc(capped)).toEqual([['google', 50_000], ['meta', 50_000]]);
+    expect(capped.platforms[0]!.limit).toEqual({ maxMinor: 50_000, atMin: false, atMax: true });
+    expect(capped.unallocatedMinor).toBe(0);
+    // meta's 30,000 first, then 9:1 of the other 70,000.
+    const floored = planBudget(two, { ...GOAL, limits: [{ platform: 'meta', minMinor: 30_000 }] });
+    expect(alloc(floored)).toEqual([['google', 63_000], ['meta', 37_000]]);
+    // Odd totals still sum exactly, and no remainder lifts a platform past its maximum.
+    const odd = planBudget([...hist('google', 10, 1), ...hist('meta', 10, 1)], { ...GOAL, totalBudgetMinor: 101, limits: [{ platform: 'google', maxMinor: 30 }] });
+    expect(alloc(odd)).toEqual([['google', 30], ['meta', 71]]);
+  });
+
+  it('money the maximums leave over is shown, never spent past a limit, and pacing spends only what is allocated', () => {
+    const p = planBudget(two, { ...GOAL, limits: [{ platform: 'google', maxMinor: 20_000 }, { platform: 'meta', minMinor: 5_000, maxMinor: 10_000 }] });
+    expect(alloc(p)).toEqual([['google', 20_000], ['meta', 10_000]]);
+    expect(p.unallocatedMinor).toBe(70_000);
+    expect(p.platforms[1]!.limit).toEqual({ minMinor: 5_000, maxMinor: 10_000, atMin: false, atMax: true });
+    expect(p.pacing.reduce((s, w) => s + w.budgetMinor, 0)).toBe(30_000);
+    expect(planBudget(two, GOAL).unallocatedMinor).toBe(0);
+  });
+
+  it('a limit set it cannot honour is a typed 400 naming the platform, from the one parser or the planner', () => {
+    expect(reason(() => planBudget(two, { ...GOAL, limits: [{ platform: 'google', minMinor: 60_000 }, { platform: 'meta', minMinor: 50_000 }] })))
+      .toEqual([400, 'budget_limits_invalid', 'mins_above_total', undefined]);
+    expect(reason(() => planBudget(two, { ...GOAL, limits: [{ platform: 'tiktok', maxMinor: 1 }] })))
+      .toEqual([400, 'budget_limits_invalid', 'platform_without_history', 'tiktok']);
+    expect(reason(() => parseBudgetLimits([{ platform: 'meta', minMinor: 10, maxMinor: 5 }]))).toEqual([400, 'budget_limits_invalid', 'min_above_max', 'meta']);
+    expect(reason(() => parseBudgetLimits([{ platform: 'meta', maxMinor: 5 }, { platform: 'META', minMinor: 1 }]))).toEqual([400, 'budget_limits_invalid', 'duplicate_platform', 'META']);
+    const malformed: Array<[unknown, string | undefined]> = [
+      [[{ platform: 'meta', maxMinor: -1 }], 'meta'], [[{ platform: 'meta', maxMinor: 1.5 }], 'meta'], [[{ platform: 'meta', maxMinor: '5' }], 'meta'],
+      [[{ platform: 'meta' }], 'meta'], [[{ maxMinor: 5 }], undefined], ['x', undefined],
+      [Array.from({ length: 21 }, (_, i) => ({ platform: `p${i}`, maxMinor: 1 })), undefined],
+    ];
+    for (const [bad, platform] of malformed) {
+      expect(reason(() => parseBudgetLimits(bad)), JSON.stringify(bad).slice(0, 60)).toEqual([400, 'budget_limits_invalid', 'malformed', platform]);
+    }
+    expect(parseBudgetLimits(undefined)).toBeUndefined();
+    expect(parseBudgetLimits([{ platform: ' meta ', maxMinor: 0 }])).toEqual([{ platform: 'meta', maxMinor: 0 }]);
+  });
+});
+
+// ADR 1305 P3 (INT-05) — splits compared side by side on the plan's own model: each
+// with a range, its change against the plan, and any limit it crosses said.
+describe('split comparison (ADR 1305 P3)', () => {
+  const day = (i: number): string => `2026-${String(Math.floor(i / 28) + 3).padStart(2, '0')}-${String((i % 28) + 1).padStart(2, '0')}`;
+  // google: a $10 week then a $20 week ($15 overall); meta: $50 throughout.
+  const g = Array.from({ length: 14 }, (_, i) => rec('google', day(i), { spend: i < 7 ? 10 : 20, conversions: 1 }));
+  const m = Array.from({ length: 14 }, (_, i) => rec('meta', day(i), { spend: 50, conversions: 1 }));
+  const GOAL = { totalBudgetMinor: 100_000, targetConversions: 50, horizonDays: 28 };
+  const reason = (fn: () => unknown): unknown => { try { fn(); return 'no error'; } catch (e) { return e instanceof OpenwopError ? [e.httpStatus, e.details?.field, e.details?.reason, e.details?.platform] : e; } };
+
+  it('two splits compare with ranges, the change against the plan, the limit crossed and spend past history', () => {
+    const plan = planBudget([...g, ...m], { ...GOAL, limits: [{ platform: 'google', maxMinor: 60_000 }] });
+    expect(plan.expectedConversions).toBe(48); // google 60,000 / 1,500 = 40, meta 40,000 / 5,000 = 8
+    const [all, half] = compareSplits(plan, 28, parseSplits([[{ platform: 'Google', allocationMinor: 100_000 }], [{ platform: 'google', allocationMinor: 50_000 }, { platform: 'meta', allocationMinor: 50_000 }]], plan));
+    expect(all).toEqual({
+      allocations: [{ platform: 'google', allocationMinor: 100_000 }, { platform: 'meta', allocationMinor: 0 }],
+      totalMinor: 100_000, expectedConversions: 66, delta: 18,
+      range: { low: 50, high: 100 },
+      limits: [{ platform: 'google', bound: 'max', limitMinor: 60_000, allocationMinor: 100_000 }],
+      // 25,000 a week against a highest week of 14,000: past 1.5×.
+      beyondHistory: ['google'],
+    });
+    expect(half).toEqual({
+      allocations: [{ platform: 'google', allocationMinor: 50_000 }, { platform: 'meta', allocationMinor: 50_000 }],
+      totalMinor: 100_000, expectedConversions: 43, delta: -5,
+      range: { low: 35, high: 60 }, limits: [], beyondHistory: [],
+    });
+    // The what-if shift is the same model: 20% of google's 60,000 to meta.
+    expect(scenarioShift(plan, 'google', 'meta', 0.2, 28)).toEqual({
+      allocations: [{ platform: 'google', allocationMinor: 48_000 }, { platform: 'meta', allocationMinor: 52_000 }],
+      totalMinor: 100_000, expectedConversions: 42, delta: -6, range: { low: 34, high: 58 }, limits: [], beyondHistory: [],
+    });
+    // A minimum crossed is said too.
+    const floored = planBudget([...g, ...m], { ...GOAL, limits: [{ platform: 'meta', minMinor: 30_000 }] });
+    expect(scenarioShift(floored, 'meta', 'google', 0.5, 28)?.limits).toEqual([{ platform: 'meta', bound: 'min', limitMinor: 30_000, allocationMinor: floored.platforms[1]!.allocationMinor - Math.round(floored.platforms[1]!.allocationMinor * 0.5) }]);
+  });
+
+  it('splits it cannot read are a typed 400 naming the reason', () => {
+    const plan = planBudget([...g, ...m], GOAL);
+    const ok = { platform: 'google', allocationMinor: 1 };
+    expect(reason(() => parseSplits(Array.from({ length: 5 }, () => [ok]), plan))).toEqual([400, 'splits', 'too_many_splits', undefined]);
+    expect(reason(() => parseSplits([[{ platform: 'tiktok', allocationMinor: 1 }]], plan))).toEqual([400, 'splits', 'platform_without_history', 'tiktok']);
+    expect(reason(() => parseSplits([[ok, { platform: 'GOOGLE', allocationMinor: 2 }]], plan))).toEqual([400, 'splits', 'duplicate_platform', 'GOOGLE']);
+    for (const bad of [[], [[]], 'x', [[{ platform: 'google', allocationMinor: -1 }]], [[{ platform: 'google', allocationMinor: 1.5 }]], [[{ platform: 'google' }]], [ok]]) {
+      expect(reason(() => parseSplits(bad, plan)), JSON.stringify(bad)).toEqual([400, 'splits', 'malformed', undefined]);
+    }
+  });
+});
+
+// ADR 1305 D2 (INT-03) — falling returns are measured from the platform's own
+// weeks, or said to be unmeasured; never a guessed curve.
+describe('planBudget falling returns (ADR 1305 D2)', () => {
+  const day = (i: number): string => `2026-${String(Math.floor(i / 28) + 3).padStart(2, '0')}-${String((i % 28) + 1).padStart(2, '0')}`;
+  /** Full weeks, each seven days: `[spendPerDay, conversionsOverTheWeek]`. */
+  const weeks = (platform: AdPlatform, spec: Array<[number, number]>) => spec.flatMap(([spend, conv], w) =>
+    Array.from({ length: 7 }, (_, d) => rec(platform, day(w * 7 + d), { spend, conversions: Math.floor(conv / 7) + (d < conv % 7 ? 1 : 0) })));
+  const LOW: [number, number] = [10, 7]; // 70 a week for 7 conversions
+  const HIGH: [number, number] = [20, 10]; // 140 a week for 10
+  const eight = weeks('google', [LOW, LOW, LOW, LOW, HIGH, HIGH, HIGH, HIGH]);
+
+  it('measured: spend past the highest week buys conversions at the marginal cost, and a split past 1.5× it is less sure', () => {
+    const p = planBudget(eight, { totalBudgetMinor: 100_000, targetConversions: 50, horizonDays: 28 });
+    const g = p.platforms[0]!;
+    // Average 840 / 68 = 12.35; marginal (140 − 70) / (10 − 7) = 23.33; highest week 140.
+    expect([g.returns, g.historicalCpaMinor, g.marginalCpaMinor, g.highestWeekMinor]).toEqual(['measured', 1235, 2333, 14_000]);
+    // 56,000 (four highest weeks) at 1235 = 45.3, the other 44,000 at 2333 = 18.9 → 64, not the flat 80.
+    expect(g.expectedConversions).toBe(64);
+    expect([g.beyondHistory, g.confidence, p.confidence]).toEqual([true, 'low', 'low']); // 56 days → medium, lowered
+    // ADR 1305 P3 — a compared split uses the same curve: 64, not the flat 80.
+    expect(compareSplits(p, 28, parseSplits([[{ platform: 'google', allocationMinor: 100_000 }]], p))[0]!.expectedConversions).toBe(64);
+    const inside = planBudget(eight, { totalBudgetMinor: 40_000, targetConversions: 10, horizonDays: 28 });
+    expect([inside.platforms[0]!.expectedConversions, inside.platforms[0]!.beyondHistory, inside.confidence]).toEqual([32, false, 'medium']);
+  });
+
+  it('not measured with under 8 full weeks or without a 1.3× step: today\'s average throughout, no curve', () => {
+    for (const recs of [weeks('google', [LOW, LOW, LOW, HIGH, HIGH, HIGH, HIGH]), weeks('google', [LOW, LOW, LOW, LOW, [12, 8], [12, 8], [12, 8], [12, 8]])]) {
+      const g = planBudget(recs, { totalBudgetMinor: 100_000, targetConversions: 50, horizonDays: 28 }).platforms[0]!;
+      expect(g.returns).toBe('not_measured');
+      expect(g.marginalCpaMinor).toBeUndefined();
+      expect(g.expectedConversions).toBe(Math.floor(100_000 / g.historicalCpaMinor));
+    }
+  });
+
+  it('extra spend that bought nothing buys nothing; a marginal cost is never cheaper than the average', () => {
+    const flat = planBudget(weeks('google', [LOW, LOW, LOW, LOW, [20, 7], [20, 7], [20, 7], [20, 7]]), { totalBudgetMinor: 100_000, targetConversions: 50, horizonDays: 28 }).platforms[0]!;
+    expect([flat.returns, flat.marginalCpaMinor]).toEqual(['measured', null]);
+    // Only the 56,000 up to the highest weeks' rate counts: 56,000 / 1500 = 37.
+    expect([flat.historicalCpaMinor, flat.expectedConversions]).toEqual([1500, 37]);
+    const steep = planBudget(weeks('google', [LOW, LOW, LOW, LOW, [20, 30], [20, 30], [20, 30], [20, 30]]), { totalBudgetMinor: 100_000, targetConversions: 50, horizonDays: 28 }).platforms[0]!;
+    expect(steep.marginalCpaMinor).toBe(steep.historicalCpaMinor);
   });
 });
 

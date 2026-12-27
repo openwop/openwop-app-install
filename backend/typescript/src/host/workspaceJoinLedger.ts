@@ -186,7 +186,7 @@ export async function autoJoinDefaultWorkspaces(
       // added someone manually AND no ledger record exists, and one extra row is
       // a far smaller cost than an unbounded scan on a sign-in path.
       await createMember({ orgId: t.orgId, tenantId: t.tenantId, displayName, subject });
-      await setActiveWorkspace(subject, t.tenantId);
+      await setActiveWorkspace(subject, t.tenantId, 'auto-join');
       joined += 1;
       log.info('workspace_auto_joined', { featureId: t.featureId, orgId: t.orgId, workspaceId: t.tenantId });
     } catch (err) {

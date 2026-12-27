@@ -17,6 +17,7 @@ import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { emitHostEvent } from '../../host/hostEventDispatcher.js';
 import { listWatchedSegments, resolveSegmentMembers } from '../crm/segmentsService.js';
+import { applyOrgAudience, orgAudience } from '../crm/contactAudience.js';
 import { createLogger } from '../../observability/logger.js';
 import { tenantFeatureCheck } from '../../host/tenantFeatureGate.js';
 import { isErasureTombstoned } from '../consent/consentService.js';
@@ -39,7 +40,7 @@ interface SnapshotRow {
 
 const snapshots = new DurableCollection<SnapshotRow>('cdp:segment-snapshot', (r) => r.key, undefined, (r) => r.tenantId);
 declareCollection('cdp:segment-snapshot', { // ADR 1169 P2
-  owner: 'cdp', description: 'The member contact ids of one watched segment at the last entry pass', tenantKey: 'indexed', pii: ['memberIds'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'overwritten each pass while the segment is watched; no delete path' },
+  owner: 'cdp', description: 'The member contact ids of one watched segment at the last entry pass', tenantKey: 'indexed', pii: ['memberIds'], erasure: 'eraser', eraser: 'eraseSegmentSnapshotSubject', retention: { kind: 'permanent', reason: 'overwritten each pass while the segment is watched; no delete path' },
 });
 const snapKey = (tenantId: string, segmentId: string): string => `${tenantId}::${segmentId}`;
 
@@ -143,7 +144,10 @@ export async function sweepSegmentEntries(storage: Storage, now: number = Date.n
       // `claimOnce` returns `{ claimed, existing }` — always truthy, so the gate is
       // `.claimed` (W35-CDP-CLAIM-1: `!claim` never skipped, and every instance emitted).
       if (!claim.claimed) continue;
-      const members = await resolveSegmentMembers(seg.tenantId, seg.segmentId);
+      // ADR 1256 P4 (Q2) — `crm.segment.entered` carries no org, so only a journey with no
+      // client binds it, and that journey is the workspace's own lane: it reaches the
+      // workspace's contacts under the ONE rule (`orgAudience`), never a client's.
+      const members = applyOrgAudience(await orgAudience(seg.tenantId, seg.tenantId), await resolveSegmentMembers(seg.tenantId, seg.segmentId)).reached;
       const prior = await snapshots.get(snapKey(seg.tenantId, seg.segmentId));
       const currentIds = await withoutErased(seg.tenantId, members.map((c) => c.contactId), prior ? prior.memberIds : null);
       const fresh = prior && now - Date.parse(prior.at) <= SNAPSHOT_RESEED_AFTER_MS ? prior : null;

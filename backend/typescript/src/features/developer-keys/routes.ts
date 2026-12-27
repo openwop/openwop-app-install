@@ -19,6 +19,7 @@ import { DEVELOPER_KEYS_BASE, LEAKED_KEYS_PATH } from './paths.js';
 import { invalidateTenantKeyPolicyCache } from './tenantKeyPolicyCache.js';
 import { appendAudit } from '../../host/auditChainService.js';
 import { getNotificationEmitter } from '../../notifications/emitter.js';
+import { refuseKeyFromWorkspaceSso } from '../../host/recentAuth.js';
 import { isSuperadmin } from '../../host/superadmin.js';
 import { createLogger } from '../../observability/logger.js';
 
@@ -106,6 +107,7 @@ export function registerDeveloperKeysRoutes({ app }: RouteDeps): void {
     try {
       const subject = await requirePrincipal(req);
       refuseKeyPrincipal(req);
+      refuseKeyFromWorkspaceSso(req); // ADR-1345: the key would outlive the connection
       assertMayIssueDurableKey(subject);
       const b = (req.body ?? {}) as { name?: unknown; scopes?: unknown; expiresAt?: unknown };
       const tenantId = tenantOf(req);
@@ -148,6 +150,7 @@ export function registerDeveloperKeysRoutes({ app }: RouteDeps): void {
     try {
       const subject = await requirePrincipal(req);
       refuseKeyPrincipal(req);
+      refuseKeyFromWorkspaceSso(req); // a rotated key is a new one
       // ADR 0833 D2 — rotation hands the CALLER a fresh plaintext for a key
       // whose `createdBy` is the original owner, so the mint-time refusal in
       // `issueApiKey` never sees the break-glass session. Refused here.

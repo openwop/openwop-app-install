@@ -28,11 +28,14 @@ import { registerSubjectExporter } from '../../host/subjectExport.js';
 import { registerPromptsShareResolvers } from './shareResolver.js';
 import { registerPromptsPortabilityProvider } from './portabilityProvider.js';
 import { PROMPTS_LABEL } from './routes.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportPromptsData } from './promptLibraryService.js';
 
 export const promptsFeature: BackendFeature = {
   id: 'prompts',
   requiredPacks: ['feature.prompts.nodes'], // NP-HOLE-PROMPTS-1
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('prompts', exportPromptsData); // ADR 1227 P5 — read-only workspace export
     registerPromptsShareResolvers(); // core-shrink S2 — this feature owns its share-link resolver(s)
     registerPromptLibraryRoutes(deps);
     registerPromptsPortabilityProvider(); // core-shrink W2 — the RFC 0098 `prompt-template` kind

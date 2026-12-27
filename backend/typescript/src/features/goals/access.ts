@@ -13,7 +13,7 @@
 import type { Request } from 'express';
 import { OpenwopError } from '../../types.js';
 import type { Scope } from '../../host/accessControlService.js';
-import { tenantOf } from '../../host/requestSubject.js';
+import { isOwnPersonalWorkspace, tenantOf } from '../../host/requestSubject.js';
 import { callerHoldsTenantScope, requireFeatureEnabled } from '../featureRoute.js';
 
 /** Core-shrink Wave 1 (ADR 1241) — the goals toggle id (= the feature id and the
@@ -60,10 +60,11 @@ export function isGoalsOperator(req: Request): boolean {
  * rides separately as `causedBy`, the narrowing-only `orgScopeSubject` of every
  * fired run (ADR 0879 D7). An operator credential names nobody.
  */
-export function goalActorOf(req: Request): { actingUserId?: string; causedBy?: string } {
+export function goalActorOf(req: Request): { actingUserId?: string; causedBy?: string; personalTenant?: string } {
   const auth = req.principal?.auth;
   if (auth?.kind === 'api-key') return { ...(req.principal?.principalId ? { actingUserId: req.principal.principalId } : {}), causedBy: auth.issuer };
   if (isGoalsOperator(req)) return {};
   const person = req.userId ?? req.principal?.principalId;
-  return person ? { actingUserId: person } : {};
+  // In their own personal workspace the job says so, as a run they start does (ADR 0627 D3).
+  return person ? { actingUserId: person, ...(isOwnPersonalWorkspace(req) ? { personalTenant: tenantOf(req) } : {}) } : {};
 }

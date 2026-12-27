@@ -115,7 +115,7 @@ it('held actual exchange ACK cannot start the dependent event-tail GET after ret
 it('held actual event tail produces no returned conversation after retirement', async () => {
   const a = lease(), polled = deferred<{ events: RunEventDoc[]; isTerminal: boolean }>(); f.poll.mockReturnValueOnce(polled.promise);
   const pending = resultOf(sendConversationTurn('A', 'gate', { content: 'Tail in flight' }, 8, a.lifetime));
-  await flush(); expect(f.poll).toHaveBeenCalledWith('A', 8); a.retire();
+  await flush(); expect(f.poll).toHaveBeenCalledWith('A', 8, 1000); a.retire();
   polled.resolve({ events: [event('conversation.exchanged', { turn: { messageId: 'late', from: 'assistant', role: 'agent', content: 'Late', turnIndex: 1, ts: 0 } })], isTerminal: false });
   expect(await pending).toHaveProperty('error'); expect(f.poll).toHaveBeenCalledTimes(1);
 });
@@ -130,7 +130,7 @@ it('current actual gate retries and exchange still reconstructs its tail and not
   f.poll.mockResolvedValueOnce({ events: [{ ...event('conversation.exchanged', { turn }), sequence: 9 }], isTerminal: false });
   expect(await sendConversationTurn('conversation', 'gate', { content: 'Current prompt' }, 8, current.lifetime))
     .toEqual({ turns: [turn], lastSeq: 9, notice: { code: 'deep_run_budget_exceeded', limit: 2 } });
-  expect(f.poll).toHaveBeenCalledWith('conversation', 8); expect(vi.getTimerCount()).toBe(0);
+  expect(f.poll).toHaveBeenCalledWith('conversation', 8, 1000); expect(vi.getTimerCount()).toBe(0);
 });
 
 it('already retired helper entries dispatch no create, exchange or tail request', async () => {

@@ -210,7 +210,8 @@ it('serves the exact completed 1.5.2 nth outcomes after a genuine cold 1.6.0 upg
       { nodeId: 'chat', typeId: CHAT, config: { provider: 'google', model: MODEL, systemPrompt: TASK } },
     ],
     edges: [{ edgeId: 'evidence', sourceNodeId: 'source', sourceOutput: 'content', targetNodeId: 'chat', targetInput: 'input' }],
-    metadata: { expandedFrom: { nodePins: { [CHAT]: '1.5.2' } } },
+    // A pin names the node's own version (1.0.0 in pack 1.5.2, 1.1.0 in pack 1.6.0).
+    metadata: { expandedFrom: { nodePins: { [CHAT]: '1.0.0' } } },
   };
   const registered = await client.post('/host/openwop-app/workflows', definition);
   expect(registered.status, JSON.stringify(registered.body)).toBe(201); expect(registered.body.workflowId).toBe(definition.workflowId);
@@ -224,7 +225,7 @@ it('serves the exact completed 1.5.2 nth outcomes after a genuine cold 1.6.0 upg
   expect(sourceState.provider).toHaveLength(2);
   expect(record(sourceRow.metadata).owner).toBeDefined(); expect(sourceRow.tenantId).toBe(OPERATOR);
   expect(record(sourceRow.metadata).definitionRevision).toBe(registered.body.revision);
-  expect(record(record(record(record(source.revision).definition).metadata).expandedFrom).nodePins).toEqual({ [CHAT]: '1.5.2' });
+  expect(record(record(record(record(source.revision).definition).metadata).expandedFrom).nodePins).toEqual({ [CHAT]: '1.0.0' });
   expect(record(sourceRow.metadata).nodePinMismatches).toBeUndefined();
   assert(Array.isArray(source.records)); expect(source.records).toHaveLength(2);
   expect(source.records.map(record).map(r => record(r.effect)).sort((a, b) => text(a.nodeId).localeCompare(text(b.nodeId))).map(e => [e.nodeId, e.attempt, e.completed])).toEqual([
@@ -275,7 +276,7 @@ it('serves the exact completed 1.5.2 nth outcomes after a genuine cold 1.6.0 upg
   expect(currentChatRequest.systemInstruction).toEqual({ parts: [{ text: TASK }] });
   expect(stored(positive, currentBare).records).toHaveLength(2); expect(stored(positive, sourceBare)).toEqual(source);
   expect(currentEvents.filter(e => e.type === 'provider.usage')).toHaveLength(2);
-  expect(record(record(stored(positive, currentBare).run).metadata).nodePinMismatches).toEqual([{ typeId: CHAT, pinned: '1.5.2', installed: '1.6.0' }]);
+  expect(record(record(stored(positive, currentBare).run).metadata).nodePinMismatches).toEqual([{ typeId: CHAT, pinned: '1.0.0', installed: '1.1.0' }]);
   console.info('adr1151 actual cold-upgrade observations', JSON.stringify({ oldPid, freshPid: fresh.proc.pid, sourceId, forkId, currentId,
     selected: positive.selected, sourceRecords: source.records, sourceOutcomes: source.outcomes,
     replayCounters: { bodyEntries: after.bodyEntries, provider: after.provider, invocationWrites: after.invocationWrites,

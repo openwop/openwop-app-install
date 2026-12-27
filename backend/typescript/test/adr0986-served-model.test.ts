@@ -61,6 +61,7 @@ vi.mock('../src/providers/managedProvider.js', async (importOriginal) => {
 import { dispatchChat } from '../src/providers/dispatch.js';
 import { dispatchReply } from '../src/host/exchange/dispatchTurn.js';
 import { runConversationAgentToolTurn } from '../src/host/conversationToolLoop.js';
+import { createModelCallLog, modelsCalledSuffix } from '../src/host/exchange/modelsCalled.js';
 import type { ResolvedAgentManifest } from '../src/executor/agentRegistry.js';
 import type { ProviderPolicyResolver } from '../src/host/index.js';
 import { recordTurnAttribution, getTurnAttribution } from '../src/host/turnAttribution.js';
@@ -92,8 +93,10 @@ afterAll(() => {
 
 describe('dispatchReply reports what answered', () => {
   it('managed: the user-facing tier, marked managed', async () => {
-    const out = await dispatchReply(run({ credentialRef: 'managed:openwop-free' }), [{ role: 'user', content: 'hi' }]);
+    const noted = vi.fn();
+    const out = await dispatchReply(run({ credentialRef: 'managed:openwop-free' }), [{ role: 'user', content: 'hi' }], undefined, undefined, undefined, undefined, undefined, noted);
     expect(out.served).toEqual({ provider: 'openwop-free', model: 'openwop-free', managed: true });
+    expect(noted, 'the managed tier never reports a model it called').not.toHaveBeenCalled();
   });
 
   it('BYOK: the model that answered after a class bump fell back, not the bumped one', async () => {
@@ -103,15 +106,20 @@ describe('dispatchReply reports what answered', () => {
     expect(bumped).not.toBe(selected);
     failures = [new Error('google_429: quota'), new Error('google_429: quota')]; // the bump + its one retry
     vi.mocked(dispatchChat).mockClear();
+    const called = createModelCallLog();
     const out = await dispatchReply(
       run({ provider: 'google', model: selected, credentialRef: 'byok:google' }),
       [{ role: 'user', content: 'hi' }], undefined, undefined, undefined,
-      { conversationType: 'group', agentModelClass: 'reasoning' },
+      { conversationType: 'group', agentModelClass: 'reasoning' }, undefined, called.note,
     );
     expect(out.served).toEqual({ provider: 'google', model: selected });
     // The bump really ran: asked for twice, then the selection answered.
     expect(failures).toEqual([]);
     expect(vi.mocked(dispatchChat).mock.calls.map(([req]) => req.model)).toEqual([bumped, bumped, selected]);
+    // What a failure of this turn would name: both models, the retry not listed twice.
+    expect(called.called).toEqual([`google/${bumped}`, `google/${selected}`]);
+    expect(modelsCalledSuffix(called.called)).toBe(` (google/${bumped}, then google/${selected})`);
+    expect(modelsCalledSuffix([]), 'no call, no name').toBe('');
   });
 });
 
@@ -119,14 +127,39 @@ describe('the tool loop reports what answered', () => {
   const agent: ResolvedAgentManifest = { agentId: 'a', persona: 'P', modelClass: 'general', systemPrompt: 'sp', packName: 'test.s986', packVersion: '0.0.1', toolAllowlist: [] };
   const policyResolver: ProviderPolicyResolver = { async resolveForRun() { return []; } };
   it('managed: the tier, marked managed — the same row the single completion lands on', async () => {
+    const noted = vi.fn();
     const out = await runConversationAgentToolTurn({
+      onModelCall: noted,
       run: run({ credentialRef: 'managed:openwop-free' }),
       agent,
       systemPrompt: 'sp', history: [], runId: 'r-served', nodeId: 'n', conversationId: 'c',
       policyResolver,
     });
     expect(out?.text).toBe('tool-loop answer');
+    expect(noted, 'the managed tier never reports a model it called').not.toHaveBeenCalled();
     expect(out?.served).toEqual({ provider: 'openwop-free', model: 'openwop-free', managed: true });
+  });
+  it('a model the workspace\'s policy refused was not called, so the failure does not list it', async () => {
+    const turn = (mode: 'disabled' | 'optional', noted: () => void) => runConversationAgentToolTurn({
+      onModelCall: noted,
+      run: run({ provider: 'anthropic', model: 'claude-haiku-4-5', credentialRef: 'byok:anthropic' }),
+      agent,
+      systemPrompt: 'sp', history: [], runId: 'r-served', nodeId: 'n', conversationId: 'c',
+      policyResolver: { resolveForRun: async () => [{ provider: 'anthropic', mode }] },
+    });
+    const fetched = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{}', { status: 400 }));
+    try {
+      const refused = vi.fn();
+      const out = await turn('disabled', refused);
+      expect(out?.error?.code).toBe('provider_policy_denied');
+      expect(out?.error?.message).not.toContain('(anthropic/');
+      expect(refused).not.toHaveBeenCalled();
+      expect(fetched).not.toHaveBeenCalled();
+      // CONTROL: the same turn, allowed, is called and named.
+      const allowed = vi.fn();
+      expect((await turn('optional', allowed))?.error?.message).toMatch(/ \(anthropic\/claude-haiku-4-5\)$/);
+      expect(allowed).toHaveBeenCalledWith('anthropic', 'claude-haiku-4-5');
+    } finally { fetched.mockRestore(); }
   });
 });
 

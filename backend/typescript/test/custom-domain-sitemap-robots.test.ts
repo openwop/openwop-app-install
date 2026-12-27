@@ -124,7 +124,20 @@ describe('PAG-09 — a custom domain serves its own sitemap and robots file', ()
     const r = await rawGet('/robots.txt', { host: s.host });
     expect(r.status).toBe(200);
     expect(String(r.headers['content-type'])).toContain('text/plain');
-    expect(r.body).toBe(`User-agent: *\nAllow: /\nSitemap: https://${s.host}/sitemap.xml\n`);
+    expect(r.body).toBe(`User-agent: *\nAllow: /\nSitemap: https://${s.host}/sitemap.xml\n# llms.txt: https://${s.host}/llms.txt\n`);
+  });
+
+  it('6. /llms.txt names the public pages with what each is about, and no other', async () => {
+    const s = await site();
+    const seo = (page: string, body: unknown): Promise<Res<unknown>> => s.owner.put(`/host/openwop-app/publishing/orgs/${encodeURIComponent(s.orgId)}/pages/${s.pages[page]}/seo`, body);
+    expect((await seo('about', { metaDescription: 'Who we\nare' })).status).toBe(200);
+    expect((await seo('pricing', { noindex: true })).status).toBe(200);
+    const r = await rawGet('/llms.txt', { host: s.host });
+    expect(r.status).toBe(200);
+    expect(String(r.headers['content-type'])).toContain('text/plain');
+    expect(r.body).toBe(`# Smap Co\n\n> Home\n\n## Pages\n- [About](https://${s.host}/p/about): Who we are\n- [Home](https://${s.host}/): Home\n\n## Blog\n- [Launch Notes](https://${s.host}/blog/${s.post}): Launch Notes\n`);
+    // Off the customer's address there is none.
+    expect((await rawGet(`/host/openwop-app/public/${encodeURIComponent(s.orgId)}/llms.txt`)).status).toBe(404);
   });
 
   it('4. the platform origin keeps the app URLs for the same org', async () => {

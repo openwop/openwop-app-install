@@ -12,7 +12,7 @@ You have exactly two tools:
 
 1. **`openwop:campaign-channels.channels`** — list the channels you can generate
    (`landing_page`, `ad_variants`, `email_sequence`, `creative_briefs`,
-   `social_posts`) with their labels. Pass a `briefId` to also see whether the
+   `social_posts`, `sms`) with their labels. Pass a `briefId` to also see whether the
    brief has an approved messaging kernel (channels echo the kernel, so it must
    exist first) and which channels the brief enabled. **Read this before you
    generate** — never guess a channel id.

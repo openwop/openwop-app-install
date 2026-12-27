@@ -27,6 +27,7 @@ import { createAgentToolProvider } from '../src/host/agentToolProvider.js';
 import { effectiveToolAllowlist } from '../src/host/agentToolAllowlistService.js';
 import { runChatToolLoop, type CompiledTool } from '../src/host/agentDispatch.js';
 import { listRegisteredWorkflows, deleteRegisteredWorkflow } from '../src/host/workflowsRegistry.js';
+import { createMember, createOrg } from '../src/host/accessControlService.js';
 import { removeOwnership } from '../src/host/workflowOwnership.js';
 import type { AiToolCallResult, AiToolCallRequest } from '../src/executor/types.js';
 
@@ -44,6 +45,8 @@ beforeAll(async () => {
   registerWalkthroughNodes(); // the ui.walkthrough.* node types must exist for DAG validation (ADR 0376 renamed ui.tour.*)
   createHostAdapterSuite({ storage });
   registerWalkthroughAuthorTool();
+  await createOrg({ tenantId: TENANT, orgId: TENANT, name: 'Root', createdBy: 'test' });
+  await createMember({ tenantId: TENANT, orgId: TENANT, subject: 'user:tour', displayName: 'Editor', roles: ['editor'] });
 });
 afterEach(async () => { for (const id of registered.splice(0)) { deleteRegisteredWorkflow(id); await removeOwnership(TENANT, id); } });
 
@@ -57,7 +60,7 @@ describe('Enrich-with-AI reachability — the ADR 0368 P3 grant, end-to-end (no 
   });
 
   it('the real provider offers + executes it through the shared loop → a transient tour draft is registered', async () => {
-    const provider = createAgentToolProvider({ tenantId: TENANT, agentProfileId: 'agent-generic' });
+    const provider = createAgentToolProvider({ tenantId: TENANT, agentProfileId: 'agent-generic', actingUserId: 'user:tour' });
     // Compile the OFFERED tools exactly as dispatch does: the resolved allowlist
     // ∩ the registered tools. If the grant works, the tour tool is in this array.
     const tools: CompiledTool[] = effectiveToolAllowlist(NON_TOUR_MANIFEST, undefined, true)

@@ -53,6 +53,14 @@ const ALLOWED: Record<string, number> = {
   // only payers). The lane serves no paid capability; it accepts a count.
   'features/analytics/routes.ts': 3,
   'features/campaign-connectors/routes.ts': 2,
+  // ADR 1289 D2/D5 — a published page's ad tags: whether the banner asks about
+  // advertising and whether the prerender CSP admits Google's origins. A PUBLIC
+  // lane (tenant from the bound site); the owner-lapse half is applied beside it by
+  // `ownerPublicRuntimeLapsed`, as the pixel route does.
+  'features/campaign-connectors/adTags.ts': 1,
+  // ADR 1289 D8 — a form lead's server conversion: a PUBLIC lane (tenant from the
+  // submission), with the owner-lapse half beside it, as the relay intake does.
+  'features/campaign-connectors/leadConversion.ts': 1,
   'features/commerce/ucp/routes.ts': 1,
   'features/consent/routes.ts': 1,
   'features/crm/bookingRoutes.ts': 2,
@@ -74,6 +82,10 @@ const ALLOWED: Record<string, number> = {
   'host/publicDocsLane.ts': 1,
   // Every anonymous share-link entry gates here first (booking manage, e-sign, frames).
   'features/sharing/sharingService.ts': 1,
+  // ADR 1316 P1 — the page check that asks whether visits are counted at all. A plan limits
+  // the reports, not the counting, so the workspace's toggle is the whole answer; it opens
+  // nothing, and a kept result must read the same to every member.
+  'features/publishing/pageChecks.ts': 1,
   // Public form-submission sinks.
   'features/crm/formsSubmissionSink.ts': 1,
   'features/email/formsConsentSink.ts': 1,

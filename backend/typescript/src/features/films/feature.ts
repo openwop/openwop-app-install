@@ -3,7 +3,7 @@ import { registerCanvasEditorRoutes } from '../canvasEditorRoutes.js';
 import { registerArtifactType } from '../../host/artifactTypes.js';
 import { FILM_SCHEMA, blankFilm, validateFilm, audienceFilm, type FilmSpec } from '../../../../../contracts/films.js';
 import { installFilmRegistry } from '../filmSceneRegistry.js';
-import { getAsset, viewAsset } from '../media/mediaService.js';
+import { readAssetAs, viewAsset } from '../media/mediaService.js';
 import { registerFilmPerformanceRoutes } from './performances.js';
 import { OpenwopError } from '../../types.js';
 
@@ -50,7 +50,7 @@ export const filmsFeature: BackendFeature = {
             const ids = [...new Set(film.scenes.flatMap(s => s.elements.filter(e => e.kind === 'image').map(e => e.assetId!)))];
             const assetUrls: Record<string, string> = {};
             for (const id of ids) {
-              const asset = await getAsset(tenantId, orgId, id);
+              const asset = await readAssetAs(tenantId, orgId, id, user.userId); // ADR 1211 D5.1
               if (asset?.contentType.startsWith('image/')) assetUrls[id] = viewAsset(asset).serveUrl;
             }
             res.setHeader('Cache-Control', 'no-store');

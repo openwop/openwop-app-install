@@ -1,6 +1,6 @@
 {
   "name": "@openwop/app-web",
-  "version": "0.26.1",
+  "version": "0.27.0",
   "private": true,
   "type": "module",
   "description": "OpenWOP application frontend — React SPA consuming @openwop/openwop.",
@@ -113,6 +113,7 @@
   },
   "overrides": {
     "esbuild": "^0.28.1",
-    "katex": "$katex"
+    "katex": "$katex",
+    "parse5": "^8.1.1"
   }
 }

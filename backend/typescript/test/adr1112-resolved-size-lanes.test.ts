@@ -24,6 +24,7 @@ import { getApproval, findLatestContentApprovalForPage, getContentApprovalHandle
 import { createPage, createSharedSection, getPage, transitionPage, updateSharedSection } from '../src/features/cms/cmsService.js';
 import { queueContentApproval, registerContentApprovalGate } from '../src/features/cms/contentApproval.js';
 import { checkArmPromotable, createExperiment, startExperiment } from '../src/features/cms/pageExperimentsService.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 type Raw = Record<string, unknown>;
 const milestones = Array.from({ length: 12 }, (_, i) => ({ id: `m${i + 1}`, label: `Milestone ${i + 1}`, startWeek: i * 4, weeks: 4, floatDays: 3 }));
@@ -66,7 +67,7 @@ describe('ADR 1112 Phase E — resolved size on the lanes beside transitionPage'
     const row = await findLatestContentApprovalForPage(T, page.pageId);
     expect(row?.status).toBe('pending');
     const decide = getContentApprovalHandler();
-    const err = await decide!(T, row!.approvalId, 'approved', { decidedByUserId: 'u-admin' }).then(() => null, (e: unknown) => e);
+    const err = await decide!(T, row!.approvalId, 'approved', { decider: actor('u-admin') }).then(() => null, (e: unknown) => e);
     tooLarge(err);
     const after = await getApproval(row!.approvalId);
     expect(after?.status).toBe('pending');

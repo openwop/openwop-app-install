@@ -155,6 +155,14 @@ async function authorizeContent(req: Request, scope: Scope): Promise<void> {
   }
 }
 
+/** The same question as `authorizeContent`, answered rather than thrown. */
+async function holdsContentScope(req: Request, scope: Scope): Promise<boolean> {
+  try { await authorizeContent(req, scope); return true; } catch (err) {
+    if (err instanceof OpenwopError && err.code === 'forbidden_scope') return false;
+    throw err;
+  }
+}
+
 /**
  * The content base locale IS the advertised `content.baseLocale`. An org whose
  * stored base differs holds its `data` in another language, so writing the
@@ -279,7 +287,7 @@ export function registerContentProtocolRoutes(app: Express): void {
       if (publish) {
         // The editor's direct-publish rule, verbatim: admin tier, and never a
         // bypass of an org that gates publishing on review.
-        await authorizeContent(req, 'host:members:manage');
+        await authorizeContent(req, 'host:content:publish');
         if (await isApprovalGateOn(tenantId, orgId, planExemptScopeOfRequest(req, tenantId))) {
           throw new OpenwopError('conflict', 'Publishing is gated on approval — create the page as a draft and submit it for review.', 409, { gate: 'cms-approval-gate' });
         }
@@ -332,12 +340,14 @@ export function registerContentProtocolRoutes(app: Express): void {
         data: body.data as Record<string, unknown>,
         baseLocale,
         actor,
+        // ADR 1365 D5 — an API key meets the design lock too.
+        mayDesign: () => holdsContentScope(req, 'host:content:design'),
         // Decided on the row being written (re-run on the retry): the editor's
         // PATCH rule — drafts are editor-tier, anything else admin-tier, and a
         // published page is refused while the org gates publishing on review.
         authorize: async (page) => {
           if (page.status === 'draft') return;
-          await authorizeContent(req, 'host:members:manage');
+          await authorizeContent(req, 'host:content:publish');
           if (page.status === 'published' && await liveEditGateActive(tenantId, orgId, planExemptScopeOfRequest(req, tenantId))) {
             throw new OpenwopError('conflict', 'Publishing is gated on approval — unpublish this page before editing it, then submit it for review.', 409, { gate: 'cms-approval-gate', status: page.status });
           }
@@ -382,9 +392,9 @@ export function registerContentProtocolRoutes(app: Express): void {
       }
       // Decided on the row `deletePage` is about to remove (no earlier read).
       const authorize = async (row: Page): Promise<void> => {
-        if (row.status !== 'draft') await authorizeContent(req, 'host:members:manage');
+        if (row.status !== 'draft') await authorizeContent(req, 'host:content:publish');
       };
-      if (!(await deletePage(tenantId, orgId, pageId, { authorize }))) {
+      if (!(await deletePage(tenantId, orgId, pageId, { authorize, actor }))) {
         throw new OpenwopError('not_found', 'Page not found.', 404, { pageId });
       }
       res.status(204).end();

@@ -6,6 +6,7 @@
  *                                 an experiment controls served base content)
  *   start/stop/promote          → host:members:manage (they change what the
  *                                 PUBLIC surface serves — the publish tier)
+ *   one-change version (ADR 1290) → host:members:manage (content an arm serves)
  * Promote respects the `cms-approval-gate`: a gated org gets restore + submit
  * (the inbox stays the only publish path) and an honest `pendingApproval: true`.
  *
@@ -15,11 +16,11 @@
 import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { launchSubjectOf, requireString } from '../featureRoute.js';
-import { requireCmsScope } from './cmsScope.js';
+import { denyIfTranslator, holdsCmsScope, requireCmsScope } from './cmsScope.js';
 import { planExemptScopeOfRequest } from '../../host/operatorPlanExemption.js';
-import { getLocaleGrant } from './cmsService.js';
 import {
   createExperiment,
+  createOneChangeVersion,
   deleteExperiment,
   experimentResults,
   getExperiment,
@@ -36,17 +37,21 @@ export function registerPageExperimentRoutes(deps: RouteDeps): void {
   const BASE = '/host/openwop-app/cms/orgs/:orgId/pages/:pageId/experiments';
 
   // ADR 0205 D1 — a translator grant is overlay-only; experiment writes steer
-  // base content on the public surface, so grant-holders are 403 (mirrors the
-  // cms routes' denyIfTranslator).
-  const denyIfTranslator = async (tenantId: string, orgId: string, subject: string): Promise<void> => {
-    if (await getLocaleGrant(tenantId, orgId, subject)) {
-      throw new OpenwopError('forbidden_scope', 'Your translator grant covers locale overlays only.', 403, {});
-    }
-  };
+  // base content on the public surface, so grant-holders are 403 (`denyIfTranslator`).
 
   function notFound(experimentId: string): never {
     throw new OpenwopError('not_found', 'Experiment not found.', 404, { experimentId });
   }
+
+  // ADR 1290 (EXP-02) — a test version that changes one section of the live page.
+  app.post('/host/openwop-app/cms/orgs/:orgId/pages/:pageId/one-change-versions', async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await requireCmsScope(req, 'host:members:manage');
+      await denyIfTranslator(tenantId, orgId, user.userId);
+      const body = (req.body ?? {}) as { sectionId?: unknown; fields?: unknown };
+      res.status(201).json(await createOneChangeVersion({ tenantId, orgId, pageId: req.params.pageId, sectionId: body.sectionId, fields: body.fields, actor: user.userId, mayDesign: () => holdsCmsScope(req, 'host:content:design') }));
+    } catch (err) { next(err); }
+  });
 
   app.get(BASE, async (req, res, next) => {
     try {

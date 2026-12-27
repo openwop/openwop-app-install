@@ -272,6 +272,38 @@ and every future lane. The node route's own call stays as a cheap early exit.
 - **No keyboard trap.** `ApprovalCard` stops trapping focus in an inline card
   (WCAG 2.1.2): it focuses on mount without trapping.
 
+### D11 — An approval is decided by a value that says so (added 2026-12-23)
+
+`resolveAndResume` refuses an `approval` resume value that names no decision, or an
+action the gate does not offer, on every lane, before any claim: `400 validation_error`, reason
+`approval_action_required`. The gate stays open. The host's own expiry is
+preclaimed and unaffected.
+
+- **A gate that lists its actions:** `action` is one of them. `approve` and `accept` are
+  two spellings of one action; nothing else is equated. `override` is an action like any
+  other: a single-approver gate takes it only when it lists it.
+- **`core.approvalGate` and `core.interrupt`:** `action` is required. The host reads
+  nothing else there. With no list, only the known actions count.
+- **A gate whose node shapes its own answer:** `action`, or the older field that
+  node documents: `decision` (`core.hitl.approval-request`,
+  `core.chat.approvalGate`), `approved`, or the low-confidence card's `ratified` /
+  `rejected`. When the gate lists its actions, the older field must name one.
+- **An `action` and an older field that disagree** decide nothing: a `decision` that is not
+  the same decision, an `approved` or `editedArtifact` beside an action that does not
+  accept, or `approved: false` / `rejected: true` beside one that does.
+- **A quorum gate** already refused anything but accept or reject; unchanged.
+
+Survey before the change: the SPA's approval cards, `/reviews`, the emailed form,
+the CLI's documented examples and every approval resume in the conformance suite
+send `action`. The CLI sends `{}` when `--data-json` is omitted; on an approval
+that is now a 400.
+
+App Builder's `resolve-paused-task` tool passes `sessionLane: false`, so ADR 1009's
+rule for runs with outside content covers it. Its own review and clarification
+gates still answer over MCP: nothing in the design and repair chains marks a run.
+
+Tests: `adr1009-approval-trust.test.ts` § "ADR 0778 D11", `adr0835-mcp-resolve.test.ts`.
+
 ## Corrections from the adversarial `/architect` pass (before any code)
 
 The pre-implementation review returned **5 Blockers, 4 High, 5 Medium**. Every one is
@@ -467,3 +499,17 @@ Reconciled in `holdsDecideFloor`:
 - **Undeclared (`*`) key:** never takes the memberless arm.
 
 Both arms were sabotaged red.
+
+**Correction to D2 and C3 (2026-12-23), always on:**
+- **Chat turns and clarifications (C3).** They are answerable without
+  `approvals:respond` on every host. C3 named only `requireInterruptDecider`; the entry
+  ask ahead of it, on the node route and on `/reviews`, now reads the kind too. On
+  `/reviews` it also asks for `runs:read` in the run's client (ADR 1121). Who may
+  take part in a conversation is still the conversation's own check.
+- **Refinement and cancellation.** Their answer steers the run, so it takes
+  `runs:cancel` for a cancellation and `runs:create` for a refinement. It is asked in the run's client, or in the workspace when the run is for
+  no client. The person the run acts for may always answer (`runControlAnswerer`). A feature's run grant (ADR 0975 D1) stands in. The
+  resume token and `canDecide` follow the same answer. A declared ACL still governs.
+
+Witnesses: `adr0778-decide-authority` § "ADR 0778 D2 correction" and
+`conversation-resolve-authz` "a Viewer who may see a conversation".

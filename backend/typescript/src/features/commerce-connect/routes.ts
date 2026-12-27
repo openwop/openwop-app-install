@@ -14,7 +14,7 @@
  */
 import type { Request } from 'express';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
-import { requireFeatureEnabled, requireTenantScope, tenantOf, optionalString, requireString, publicBaseUrl, authorizeOrgScope } from '../featureRoute.js';
+import { deciderIdentityOf, requireFeatureEnabled, requireTenantScope, tenantOf, optionalString, requireString, publicBaseUrl, authorizeOrgScope } from '../featureRoute.js';
 import { isNonRootWorkspaceOrg } from '../../host/accessControlService.js';
 import { requireSuperadmin } from '../../host/superadmin.js';
 import { appendAudit } from '../../host/auditChainService.js';
@@ -371,7 +371,7 @@ export function registerCommerceConnectRoutes(deps: RouteDeps): void {
       const decisionDeps = { storage: deps.storage, hostSuite: deps.hostSuite };
       const decideCtx = {
         tenantId: approval.tenantId,
-        decidedBy: req.userId ?? req.principal?.principalId,
+        decider: await deciderIdentityOf(req),
         decidedBySuperadmin: true,
         ...(reason ? { note: reason } : {}),
       };

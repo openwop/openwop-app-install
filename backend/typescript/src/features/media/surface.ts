@@ -28,9 +28,11 @@ import { allowedUploadMimeList, storableContentType } from '../../host/allowedUp
 import * as mediaStorage from './mediaStorage.js';
 import { withOrgCapacity, createAsset, findAssetByContentHash, selectAssets, viewAsset, parseServeToken, groundingForGenerated, stampGroundingIfAbsent, cleanLineage, resolveAssetOwnerSubject, assetReadFilter, type MediaAssetView } from './mediaService.js';
 import { PREAUTHORIZED_CALLER } from '../../host/subjectAccess.js';
+import { actingPersonOnce } from '../../host/actingRun.js';
 
 export function buildMediaSurface(scope: BundleScope): FeatureSurface {
   const tenantId = scope.tenantId;
+  const behind = actingPersonOnce(scope);
 
   /** ADR 0818 §4 — a run acting FOR a person gets that person's authority in
    *  the org: the routes' own predicate (`assertOrgScope`, CMNT-4), so a
@@ -119,11 +121,14 @@ export function buildMediaSurface(scope: BundleScope): FeatureSurface {
       //  - a source owned by a project keeps that project (no `ownerSubject` arg needed);
       //    naming a DIFFERENT project is refused, and so is a caller without write on it;
       //  - an unstamped or root-stamped source takes the library's owner.
-      // `ownerSubject` from args is checked against the run's person (an actorless run
-      // needs no write check, as for `orgId`; the project must still be in the org).
+      // `ownerSubject` from args is checked against the run's person, or in a sub-workflow
+      // the person of the run that started it, or on a board card whoever pressed Run. A run
+      // with nobody behind it needs no write check, as for `orgId`; the project must still
+      // be in the org.
       const notFound = (): OpenwopError => new OpenwopError('not_found', 'Asset bytes not found for this tenant.', 404, {});
       if (entry.orgId && entry.orgId !== tenantId && entry.orgId !== orgId) throw notFound();
-      const caller = scope.actingUserId ? { subject: scope.actingUserId } : PREAUTHORIZED_CALLER;
+      const who = await behind();
+      const caller = who ? { subject: who.subject } : PREAUTHORIZED_CALLER;
       const named = await resolveAssetOwnerSubject(tenantId, orgId, args.ownerSubject, caller);
       if (entry.ownerSubject && named && named.id !== entry.ownerSubject.id) throw notFound();
       if (entry.ownerSubject && entry.orgId !== orgId) throw notFound(); // a project's bytes stay in its org

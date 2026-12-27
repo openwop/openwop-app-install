@@ -33,7 +33,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createApp } from '../src/index.js';
-import { createWorkspace, createMember, ensurePersonalWorkspace } from '../src/host/accessControlService.js';
+import { createWorkspace, createMember, ensurePersonalWorkspace, ensureWorkspaceRootWithOwner } from '../src/host/accessControlService.js';
 import { userIdFor } from '../src/features/users/usersService.js';
 import { listChain } from '../src/host/auditChainService.js';
 import { getSetCookies } from './headerCookies.js';
@@ -251,7 +251,7 @@ describe('USERS-19 — a SAML-shaped session (personal === active, non-personal 
       beforeAll(async () => {
         // Found the tenant's workspace under a THIRD subject so the seam's
         // "first login founds + owns" branch never gives the member a row.
-        await ensurePersonalWorkspace({ tenantId: SAML_TENANT, ownerSubject: `oidc:saml-founder-${SAML_TENANT}`, name: 'SAML tenant' });
+        await ensureWorkspaceRootWithOwner({ tenantId: SAML_TENANT, ownerSubject: `oidc:saml-founder-${SAML_TENANT}`, name: 'SAML tenant' });
         await createMember({ orgId: SAML_TENANT, tenantId: SAML_TENANT, displayName: 'SAML admin', subject: userIdFor(SAML_TENANT, SAML_ADMIN), roles: ['admin'] });
         const admin = await login(SAML_ADMIN, SAML_TENANT, false);
         const created = await call(admin, 'POST', USERS, { principalId: `saml:target-${SAML_TENANT}` });

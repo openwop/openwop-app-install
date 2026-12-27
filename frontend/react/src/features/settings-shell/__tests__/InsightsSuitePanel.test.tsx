@@ -18,12 +18,14 @@ import { InsightsSuiteSaveError, type InsightsSuiteState } from '../../insights-
 const mocks = vi.hoisted(() => ({
   getInsightsSuite: vi.fn<() => Promise<InsightsSuiteState | null>>(),
   saveInsightsSuite: vi.fn<(body: unknown) => Promise<unknown>>(),
+  resumeInsightsSchedule: vi.fn<() => Promise<void>>(),
 }));
 
 vi.mock('../../insights-suite/insightsSuiteClient.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../insights-suite/insightsSuiteClient.js')>()),
   getInsightsSuite: mocks.getInsightsSuite,
   saveInsightsSuite: mocks.saveInsightsSuite,
+  resumeInsightsSchedule: mocks.resumeInsightsSchedule,
 }));
 
 const saved = (over: Partial<InsightsSuiteState> = {}): InsightsSuiteState => ({
@@ -37,6 +39,7 @@ const saved = (over: Partial<InsightsSuiteState> = {}): InsightsSuiteState => ({
 beforeEach(() => {
   mocks.getInsightsSuite.mockReset();
   mocks.saveInsightsSuite.mockReset();
+  mocks.resumeInsightsSchedule.mockReset();
   mocks.saveInsightsSuite.mockResolvedValue({});
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
@@ -90,15 +93,32 @@ describe('InsightsSuitePanel', () => {
     expect(mocks.saveInsightsSuite.mock.calls[0]![0], 'an unrelated edit replaced the custom cron with Monday 06:00').toMatchObject({ scheduleCron: '0 9 1 * *', businessUnit: 'CA' });
   });
 
-  it('says a saved schedule that is not armed is not running, and only offers a save to an editor', async () => {
+  it('says a saved schedule that is not armed is not running, and offers Resume to the person it runs as', async () => {
     mocks.getInsightsSuite.mockResolvedValue(saved({ scheduleArmed: false }));
     render(<InsightsSuitePanel />);
-    await waitFor(() => expect(screen.getByText(/paused or removed in Schedules\. Save here/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Saving other settings does not start it/)).toBeTruthy());
+    mocks.resumeInsightsSchedule.mockRejectedValueOnce(new InsightsSuiteSaveError('refused', 409, undefined, 'not_resumed'));
+    fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
+    await waitFor(() => expect(screen.getByText(/could not be started\. Turn it off and save/)).toBeTruthy());
+    // Someone saved meanwhile: show what is saved now.
+    const loads = mocks.getInsightsSuite.mock.calls.length;
+    mocks.resumeInsightsSchedule.mockRejectedValueOnce(new InsightsSuiteSaveError('refused', 409, undefined, 'changed'));
+    fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
+    await waitFor(() => expect(mocks.getInsightsSuite.mock.calls.length).toBe(loads + 1));
+    mocks.resumeInsightsSchedule.mockResolvedValueOnce(undefined);
+    fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
+    await waitFor(() => expect(screen.queryByText(/saved but not running/)).toBeNull());
+    expect(mocks.saveInsightsSuite, 'Resume saved the form').not.toHaveBeenCalled();
+    cleanup();
+    mocks.getInsightsSuite.mockResolvedValue(saved({ scheduleArmed: false, runsAsYou: false }));
+    render(<InsightsSuitePanel />);
+    await waitFor(() => expect(screen.getByText(/After you take it over/)).toBeTruthy());
+    expect(screen.queryByRole('button', { name: 'Resume' })).toBeNull();
     cleanup();
     mocks.getInsightsSuite.mockResolvedValue(saved({ scheduleArmed: false, canWrite: false }));
     render(<InsightsSuitePanel />);
     await waitFor(() => expect(screen.getByText(/paused or removed in Schedules\.$/)).toBeTruthy());
-    expect(screen.queryByText(/Save here/), 'a read-only viewer was told to save').toBeNull();
+    expect(screen.queryByRole('button', { name: 'Resume' }), 'a read-only viewer was offered Resume').toBeNull();
   });
 
   it('a custom cron hides the day and time pickers until the person chooses to replace it', async () => {

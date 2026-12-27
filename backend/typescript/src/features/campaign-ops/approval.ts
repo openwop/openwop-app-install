@@ -36,6 +36,7 @@ import { createHash } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
 import { getCustomRole, hasDistinctScopeHolder, resolveEffectiveAccess } from '../../host/accessControlService.js';
 import { selfApprovalBlockedCore } from '../../host/approvalSelfCheck.js';
+import { isAnyOfThem, recordedIdentity, type DeciderIdentity } from '../../host/approvalIdentity.js';
 import { isEligibleApprover } from '../../host/approverResolution.js';
 import { registerApprovalVoteHooks, type ApprovalDecisionCtx, type VoteLane } from '../../host/approvalDecision.js';
 import { clearDecisions, eraseReviewDecisionsForSubject, listGateDecisions, type ReviewDecision } from '../../host/reviewDecisionLedger.js';
@@ -310,14 +311,14 @@ const CLIENT_APPROVER_PREFIX = 'client-approver:';
  * requester too, because `canonicalDecider` resolves a delegated key to its issuer.
  * A sole approver is not locked out (the helper's rule).
  */
-async function selfApprovalBlocked(tenantId: string, approval: PendingApproval, decider: string): Promise<boolean> {
+async function selfApprovalBlocked(tenantId: string, approval: PendingApproval, decider: DeciderIdentity): Promise<boolean> {
   const orgId = approval.orgId ?? '';
   const req = approval.changeSetRequestId ? await getRequest(tenantId, orgId, approval.changeSetRequestId) : null;
   const submitters = [approval.changeSetProposedBy, req?.createdBy].filter((s): s is string => typeof s === 'string' && s !== '');
   return selfApprovalBlockedCore({
     tenantId,
     approvalId: approval.approvalId,
-    decidedBy: decider,
+    decider,
     submitters,
     otherApproverExists: (d, exclude) => hasDistinctScopeHolder(tenantId, 'approvals:respond', d, { orgId, alsoExclude: exclude }),
     logTag: 'campaign_change_set',
@@ -325,16 +326,11 @@ async function selfApprovalBlocked(tenantId: string, approval: PendingApproval, 
 }
 
 /** Is `decider` one of the change's requesters (whether or not someone else could approve)? */
-async function isChangeRequester(tenantId: string, approval: PendingApproval, decider: string): Promise<boolean> {
+async function isChangeRequester(tenantId: string, approval: PendingApproval, decider: DeciderIdentity): Promise<boolean> {
   const orgId = approval.orgId ?? '';
   const req = approval.changeSetRequestId ? await getRequest(tenantId, orgId, approval.changeSetRequestId) : null;
   const submitters = [approval.changeSetProposedBy, req?.createdBy].filter((s): s is string => typeof s === 'string' && s !== '');
-  if (submitters.length === 0) return false;
-  return selfApprovalBlockedCore({
-    tenantId, approvalId: approval.approvalId, decidedBy: decider, submitters,
-    otherApproverExists: async () => true,
-    logTag: 'campaign_change_set',
-  });
+  return isAnyOfThem(tenantId, decider, submitters);
 }
 
 /**
@@ -344,7 +340,7 @@ async function isChangeRequester(tenantId: string, approval: PendingApproval, de
  * agent (MCP), and only in their own session (the H5 rule in the vote check).
  * Returns the refusal, `'sole'` for an allowed sole-approver vote, or `null`.
  */
-async function agencySelfVote(tenantId: string, approval: PendingApproval, decider: string): Promise<'separation-of-duties' | 'sole' | null> {
+async function agencySelfVote(tenantId: string, approval: PendingApproval, decider: DeciderIdentity): Promise<'separation-of-duties' | 'sole' | null> {
   if (await selfApprovalBlocked(tenantId, approval, decider)) return 'separation-of-duties';
   if (!isTwoPartyRow(approval) || !(await isChangeRequester(tenantId, approval, decider))) return null;
   const req = approval.changeSetRequestId ? await getRequest(tenantId, approval.orgId ?? '', approval.changeSetRequestId) : null;
@@ -378,7 +374,7 @@ export async function agencyStandInRefusal(
   // ADR 1258 D3 — a sender who cannot edit no longer kills the link: the change
   // is then written as its author. A row with no recorded author keeps the rule.
   if (!changeSetAuthorOf(approval) && !access.scopes.includes('workspace:write')) return 'cannot_write';
-  if (await selfApprovalBlocked(tenantId, approval, subject)) return 'separation-of-duties';
+  if (await selfApprovalBlocked(tenantId, approval, await recordedIdentity(tenantId, subject))) return 'separation-of-duties';
   return null;
 }
 
@@ -392,7 +388,7 @@ const clientDecisions = new DurableCollection<ClientDecision>(
   (d) => d.tenantId,
 );
 declareCollection('campaign-ops:client-decision', { // ADR 1169 P2
-  owner: 'campaign-ops', description: 'Who a client approved change is written under: approval, client approver id, the sending member and time', tenantKey: 'indexed', pii: ['approverId', 'writesAs'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'never deleted' },
+  owner: 'campaign-ops', description: 'Who a client approved change is written under: approval, client approver id, the sending member and time', tenantKey: 'indexed', pii: ['approverId', 'writesAs'], erasure: 'eraser', eraser: 'eraseCampaignOpsSubject', retention: { kind: 'permanent', reason: 'never deleted' },
 });
 // Census wave E: `writesAs` is a member (`eraseClientDecisionWriters`), `approverId` a
 // collaborator (`eraseClientDecisionApprover`). The decision itself is the agency's record.
@@ -477,8 +473,8 @@ async function checkChangeSetVote(approval: PendingApproval, ctx: ApprovalDecisi
   const twoParty = isTwoPartyRow(approval);
   let decidedBy: string;
   if (lane.party === 'agency') {
-    if (!ctx.decidedBy) throw new OpenwopError('forbidden_scope', 'A signed-in member is required to decide an approval.', 403, {});
-    decidedBy = ctx.decidedBy;
+    if (!ctx.decider) throw new OpenwopError('forbidden_scope', 'A signed-in member is required to decide an approval.', 403, {});
+    decidedBy = ctx.decider.ref;
     // Review H5 — the agency's approve is a person in their own session, never
     // an API key or a delegated (MCP) key: ADR 0942 D10.3 "no external effect
     // unattended from MCP", and the sole-admin rule's `not_a_person`. A reject
@@ -562,8 +558,8 @@ async function checkChangeSetVote(approval: PendingApproval, ctx: ApprovalDecisi
   // approve while someone else on the client can. A client approver is never a
   // requester (they have no session), so this is the member lane only; the
   // client lane's stand-in check above holds the sender to the same rule.
-  if (lane.party === 'agency') {
-    const self = await agencySelfVote(tenantId, approval, decidedBy);
+  if (lane.party === 'agency' && ctx.decider) {
+    const self = await agencySelfVote(tenantId, approval, ctx.decider);
     if (self === 'separation-of-duties') {
       throw new OpenwopError('forbidden', 'You asked for this change, so someone else has to approve it.', 403, { reason: 'separation-of-duties' });
     }
@@ -597,7 +593,7 @@ async function staleChangeSetVotes(approval: PendingApproval, votes: ReviewDecis
     // ADR 0924 P2b — the agency voter of a two-party row writes the change.
     // ADR 1258 D2 — with a recorded author, a voter who cannot edit still counts.
     if (isTwoPartyRow(approval) && !changeSetAuthorOf(approval) && !access.scopes.includes('workspace:write')) { out.push({ vote, reason: 'cannot_write' }); continue; }
-    if ((await agencySelfVote(tenantId, approval, vote.reviewerRef)) === 'separation-of-duties') out.push({ vote, reason: 'separation-of-duties' });
+    if ((await agencySelfVote(tenantId, approval, await recordedIdentity(tenantId, vote.reviewerRef))) === 'separation-of-duties') out.push({ vote, reason: 'separation-of-duties' });
   }
   return out;
 }

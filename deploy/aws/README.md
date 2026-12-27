@@ -20,6 +20,22 @@ the AWS backend added in `backend/typescript/src/byok/kmsBackends.ts`).
 | Edge / SSE | ALB (streams by default; 4000s idle timeout for long runs) |
 | Identity | anon cookie; set `OPENWOP_OIDC_*` for Cognito/any OIDC |
 
+## First: the preflight
+
+Before anything is deployed, name what the configuration is missing:
+
+```bash
+node scripts/pack-preflight.mjs --pack aws --tier small-team --env-file my.env
+```
+
+It reads files and environment only (no cloud call, nothing sent) and never
+prints a value. Exit 1 lists the required settings still missing; "Check by
+hand" lists what only the platform can show (backups, bucket versioning, the
+vector extension). The tiers and the settings are in
+`deploy/pack-requirements.json` (ADR 1217 D1). After the deploy, run
+`node scripts/doctor.mjs` against the running install: the preflight checks the
+configuration, the doctor checks what the install observes.
+
 ## Deploy
 
 ```bash
@@ -35,8 +51,16 @@ docker push "$REPO:latest"
 # 2. Apply the infra.
 cd deploy/aws
 terraform init
-terraform apply -var="image=$REPO:latest" -var="region=$REGION"
+# The local BYOK key seals host-wide secrets (billing keys, OAuth client
+# secrets); KMS wraps tenant secrets. Generate it once and keep a copy outside
+# AWS: a restored database cannot open those secrets without it.
+openssl rand -hex 32 > byok.key && chmod 600 byok.key
+terraform apply -var="image=$REPO:latest" -var="region=$REGION" \
+  -var="byok_encryption_key=$(cat byok.key)"
 ```
+
+Leave `byok_encryption_key` out and the plan still applies, with a warning;
+host-wide secrets then cannot be stored.
 
 `terraform output backend_url` prints the ALB URL; check `…/readiness`.
 
@@ -87,6 +111,23 @@ first. `terraform destroy` takes a final snapshot unless
 `db_skip_final_snapshot = true` (only for a throwaway stack).
 
 Rehearse a restore: `scripts/restore-drill.sh --tier <your tier> --pitr on`.
+
+## Media and file storage
+
+Off by default, because a bucket is spend. Set `enable_blob_storage = true` and
+`blob.tf` creates a private S3 bucket (public access blocked, SSE-S3), an IAM
+user that can only get, put, delete and list in it, and its access key. The task
+definition then gets `OPENWOP_SURFACE_BLOB=s3`, the bucket, the region and the
+key id, and the secret key from Secrets Manager.
+
+- The app's S3 adapter signs with a static key; it does not read the ECS task
+  role, so the IAM user is how it gets access. The secret key is also in the
+  Terraform state, like the database password: keep the state private.
+- Versioning and a lifecycle rule (ADR 1218 D3) are not set. They let you
+  restore a deleted file, and they also keep deleted personal data for as long
+  as the rule says. Decide that for your install, then add them to the bucket.
+- Bytes already stored in the database move to the bucket by the
+  `media-bytes-to-object-storage` conversion after the next boot (Data Health).
 
 ## Alerts
 

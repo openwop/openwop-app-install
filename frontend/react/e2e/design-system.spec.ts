@@ -242,9 +242,11 @@ test.describe('design-system — coarse pointer + forced colors', () => {
     await expect(page.locator('[data-gallery="buttons"]')).toBeVisible({ timeout: 60_000 });
     expect(await page.evaluate(() => matchMedia('(forced-colors: active)').matches), 'forced-colors emulation is not active').toBe(true);
     const buttons = page.locator('[data-gallery="buttons"] button');
-    // The buttons specimen row in GalleryPage.tsx: 5 variants + small/disabled/loading
-    // + the icon button + the with-glyph button.
-    await expect(buttons).toHaveCount(10);
+    // A floor, not an exact count: the gallery gains specimens (10 became 18 with the
+    // Material 3 icon and text buttons). Every button found is checked below; the floor
+    // only proves the page rendered them.
+    await expect.poll(() => buttons.count()).toBeGreaterThanOrEqual(18);
+    const total = await buttons.count();
     const styles = await buttons.evaluateAll((els) => els.map((el) => {
       const cs = getComputedStyle(el);
       return { label: el.getAttribute('aria-label') ?? el.textContent?.trim() ?? '', adjust: cs.forcedColorAdjust, opacity: Number(cs.opacity) };
@@ -253,7 +255,7 @@ test.describe('design-system — coarse pointer + forced colors', () => {
       expect(s.adjust, `"${s.label}" opts out of forced colors`).not.toBe('none');
       expect(s.opacity, `"${s.label}" is transparent under forced colors`).toBeGreaterThan(0);
     }
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < total; i++) {
       await expect(buttons.nth(i)).toBeVisible();
       await expect(buttons.nth(i)).toHaveAccessibleName(/\S/);
     }

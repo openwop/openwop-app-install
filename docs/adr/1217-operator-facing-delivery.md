@@ -1,6 +1,8 @@
 # ADR 1217 — Operator-facing delivery: packs, runbooks, upgrade notes, and operator-added features
 
-Status: Accepted (P1 implemented 2026-12-05; P2–P10 open)
+Status: Accepted (P1 implemented 2026-12-05; P2–P9 implemented 2026-12-23, see each decision's IMPLEMENTED note; P10, a live Compose install and a dump-and-restore move, open: it needs Colima machine time)
+
+> **CORRECTED 2026-12-25:** this line still said "P3, P4, P6–P10 open" after the IMPLEMENTED notes for P3 (#7429), P4, P6, P7, P8 and P9 were written into this file on 2026-12-23. The notes were right and the status line was not.
 Date: 2026-12-03
 Plan tasks: WL-9, WL-10, WL-11, WL-13, WL-15, MAN-3, MAN-12, MAN-13
 
@@ -152,6 +154,18 @@ An existing install moves by dump and restore, with the sidecar's dump, and the
 README gives the steps. MinIO `latest` in the base file is left as it is for the
 same reason: an upgrade must not swap an operator's image.
 
+> **IMPLEMENTED 2026-12-23 (P7, branch `feat/adr1217-p7-compose-small-team`).**
+> `deploy/compose/docker-compose.small-team.yml` implements D2. Choices D2 left open:
+> - **MinIO** is `minio/minio:RELEASE.2025-04-22T22-12-26Z`. Its profile and published ports are `!reset`, so the console is not on the host by default.
+> - **The bucket** is made by a one-shot `minio-init` (`minio/mc`, also a dated tag), because the app does not create buckets.
+> - **Credentials have no default.** `OPENWOP_BLOB_S3_ACCESS_KEY_ID` and `…_SECRET_ACCESS_KEY` are required (`:?`), so a small-team install never runs on `minioadmin`.
+> - `!reset` needs **Compose 2.24** or newer, and the README says so.
+> - **The README** adds the dump-and-restore move for an existing install. It also says the sidecar dumps the database only, so `miniodata` needs its own off-host copy.
+>
+> **Tests:** case 3b in `adr1201-deploy-pack-tiers.test.ts`. The base images are unchanged. The override uses pgvector `pg16`, dated MinIO and mc tags, no `minioadmin` and never `production`. The README has the move steps.
+>
+> **Not run here:** `docker compose config` or `up`, because this machine has no Compose plugin. The live install is P10.
+
 ### D3 — An operator's own collection is never red; it is reported
 
 1. **The constructor stays.** `new DurableCollection(...)` without a declaration
@@ -205,6 +219,17 @@ it when it exists. Malformed declarations fail at import, as upstream's do.
 The plan's MAN-3 meant this codemod for upstream's own migration. Upstream is at
 zero undeclared without it. Its remaining user is the operator.
 
+> **IMPLEMENTED 2026-12-23 (P3, branch `feat/adr1217-p3-draft-declarations`).**
+> - **The script:** `scripts/draft-collection-declarations.mjs` runs `src/scripts/draftCollectionDeclarations.ts` with the `tsx` CLI, as `npm run dev` does, so it needs no build. tsx's in-process register hook could not load `pptxgenjs`, a CommonJS/ESM cycle. It writes `src/adopter/collectionDeclarations.draft.ts`, and writes nothing when nothing is undeclared.
+> - **What it writes for each undeclared, registered namespace:** one call. The draft is valid TypeScript, and every field a person decides carries a `REVIEW:` marker: description, pii, erasure, retention and references. The owner and tenant key get one only when they cannot be read mechanically.
+> - **The import:** `gen-adopter-features.mjs` imports `src/adopter/collectionDeclarations.ts` when it exists, before the adopter features, so its `declareCollection` calls run before any catalog is built.
+> - **One addition to D5:** the generator **refuses that file while any `REVIEW:` marker remains**. A rename without a review is a typed failure naming the first marker's line, not a guess the teardown walk acts on.
+> - **Tests:** three cases in `adopter-feature-seam.test.ts`.
+>   - The draft contents: what is read mechanically, and the `REVIEW:` markers.
+>   - The draft is not imported.
+>   - A renamed draft is refused, and a reviewed file is imported first.
+> - **Run on this repo** it boots and drafts 0, which matches upstream being at zero undeclared.
+
 ### D6 — "Upgrading from" notes are checked against the manifest, and the banner shows what the app can observe (WL-15)
 
 **Notes.** `check-migration-integrity.mjs` gains a rule for the `latest` entry:
@@ -215,6 +240,13 @@ contains every conversion id and every `operatorActions` sentence verbatim. The
 release skill generates the block's body from
 `upgrade-plan.mjs <previous> --json`, then edits around it. The rule applies
 from the first release cut after it lands. Published notes are not rewritten.
+
+> **IMPLEMENTED 2026-12-23 (P8, branch `feat/adr1217-p8-upgrading-notes-rule`).**
+> - **The rule:** `upgradingNotesProblems` in `scripts/upgrade-plan.mjs`, called by `check-migration-integrity.mjs`.
+> - **"The first release cut after it lands"** is the constant `UPGRADING_NOTES_FROM = '0.26.2'`.
+> - **Measured:** with the floor lowered to 0.26.1, the rule flags 0.26.1's own notes. They paraphrase its `operatorActions` sentence instead of quoting it, which is what the floor exempts.
+> - **"Verbatim" ignores whitespace**, so a sentence may wrap across Markdown lines. The block must sit inside the release's own `## [X.Y.Z]` section.
+> - **Tests:** five cases in `adr1215-release-manifest.test.ts`. The `cut-app-release` skill says to paste the sentences, not paraphrase them.
 
 **Banner (ADR 1167 P3).** A superadmin sees one shell banner when the shallow
 Data Health report has at least one `attention` check: "N things on this install
@@ -228,6 +260,18 @@ need an operator", linking to `/data-health`.
 - `info` and `unknown` never raise it. A running conversion is not an operator
   action.
 - `OPENWOP_DATA_HEALTH_BANNER=off` hides it. The page is unaffected.
+
+> **IMPLEMENTED 2026-12-23 (P9, branch `feat/adr1217-p9-data-health-banner`).**
+> - **Component:** `chrome/DataHealthBanner.tsx`, mounted beside `RateLimitBanner`.
+> - **The off switch:** the report gains `banner: boolean`, which is false under `OPENWOP_DATA_HEALTH_BANNER=off`, because the SPA cannot read the backend's env. The route and the store are unchanged.
+> - **Dismissal:** kept in `sessionStorage`, keyed to the sorted `id/code` set of attention checks.
+> - **Tests:** five cases in `dataHealthPage.test.tsx`:
+>   - shown on one attention check;
+>   - hidden on info and unknown only;
+>   - no request for a non-superadmin or before access resolves;
+>   - hidden on `banner: false`;
+>   - re-shown when the code set changes.
+> - **Sabotage:** count `info` as attention.
 
 **What the banner cannot show.** A release's `operatorActions` are sentences in
 a manifest the image does not contain. They reach the operator through the
@@ -255,6 +299,26 @@ satisfy it.
   those are instructions too.
 - **First fix:** `ARCHITECTURE.md:122` points to `docs/data-catalog.json` and the
   catalog page instead of the stripped research file.
+
+> **IMPLEMENTED 2026-12-23 (P4, branch `feat/adr1217-p4-shipped-links`).**
+> `scripts/check-shipped-links.mjs <unpacked bundle>` runs from
+> `check-whitelabel-build.sh` on its own unpack, before the build-smoke skip.
+> - **Run on a real bundle**, it found 14 paths that did not ship:
+>   - three steward assessments in `README.md`;
+>   - four `ARCHITECTURE.md` lines, including `:122`;
+>   - a script that moved (`frontend/react/scripts/check-auth-frame-src.mjs`, three docs);
+>   - a retired script still in backticks in `DEPLOY.md`;
+>   - a wrong path in the Render README;
+>   - `scripts/deploy.env`, which the operator creates from its `.example`.
+>
+>   Each is fixed at its source.
+> - **Two rules this section did not foresee:**
+>   - A path an operator creates from a shipped `<path>.example` resolves.
+>   - A line marked `(upstream only` is a deliberate pointer to the upstream repo and is not checked. The steward reports `ARCHITECTURE.md` cites are such pointers, and moving them into the bundle would ship steward meta.
+> - **Tests:** two cases in `operator-doc-routes.test.ts`.
+>   - The repo itself, with the prefixes `build-whitelabel-zip.sh` deletes (read from the script) treated as absent, names no stripped or missing path.
+>   - A fixture shows a stripped link, a stripped backticked path and an action path are flagged, while a marked line, a fenced block and a `.example` file are not.
+> - **Sabotage:** drop the README's `(upstream only` marker, and the first case goes red with three paths.
 
 ### D8 — `feature-data-map.md` becomes a pointer (MAN-12)
 
@@ -321,7 +385,9 @@ changes no existing install.
 | Phase | Commit | Test |
 |---|---|---|
 | P1 (D4, MAN-13) | branch `fix/catalog-ratchet-steward-lane` (this PR) | `test/steward/adr1182-data-catalog-ratchet.test.ts` holds the old cases 1, 2 and 2b unchanged (exact match, `UNDECLARED_CEILING = 0`, `SCHEMALESS_CEILING = 607`, declared-but-never-registered, `OPENWOP_UPDATE_DATA_CATALOG=1`). `test/adr1169-data-catalog.test.ts` (shipped) registers an undeclared `adopter-fixture:widget` before building the catalog and passes: cases 1 (builds, sorted), 1b (every upstream namespace still registered equals its committed entry), 1c (the operator collection is printed as "your collections, not in the upstream catalog" and reported `declared: false`), 1d (a changed upstream entry is caught), and validation cases 3–5. The same fixture in the pre-split file reddened cases 1, 2 and 2b (the schemaless count also rises to 608), and reddens the steward copy the same way. |
+| P2 (D3, WL-11) | branch `feat/adr1217-p2-undeclared-collections` | `undeclaredCollectionsCheck` in `features/data-health/service.ts`: `none` is `ok`, `found` is `info` (never `attention`), at most 20 names indexed `ns0`… with the full count. Boot log line `collections_undeclared { count, namespaces }` once in `main()`. Page strings in four locales. Tests: `adr1167-data-health.test.ts` (a test-registered store `t1217:operator-widgets` shows as `info` with its name; the 20-name cap), `dataHealthPage.test.tsx` (localized, list with an ellipsis past 20, never a warning chip), and the alert-coverage count 26 → 27. Sabotage: `found` returns `attention`, which reddens the CHECK_CODES scan and the data-health case. The action names `declareCollection`, not the codemod: P3 (the drafting script) does not exist yet, so the action changes when it lands. |
 | P5 (D8, MAN-12) | branch `docs/feature-data-map-pointer` (#6649, after #6655) | `docs/research/feature-data-map.md` is now a pointer to `docs/data-catalog.json`, the `/data-catalog` page and ADR 1182. The old body is at `e0841337d`. It landed before P4: the pointer links only to shipped files (`docs/data-catalog.json`, `docs/adr/`) and to its two companions beside it, so P4's shipped-link check has nothing new to catch. P4 still owns the `ARCHITECTURE.md` link fix. Docs only, no test run. |
+| P6 (D1, WL-9) | branch `feat/adr1217-p6-pack-preflight` | `scripts/pack-preflight.mjs` (no dependencies, shipped) reads `deploy/pack-requirements.json`: eight requirements with a level per tier, and per pack its default tier, the settings its template injects (`sets`, placeholders only) and a line saying where to set each requirement. Checked from files and environment: Postgres, the 64-hex BYOK key (or ephemeral mode), the KMS key, a durable blob store (`OPENWOP_SURFACE_BLOB` s3 or gcs with its bucket), and the declared tier with the app's own contradictions. Printed under "Check by hand", never deciding the exit code: backups, bucket versioning and lifecycle, the vector extension. Exit 0, 1 or 2. Each pack README now opens with it and closes on `doctor.mjs`. Tests: three cases in `adr1201-deploy-pack-tiers.test.ts` (the test file cap forbids a new `adr1217-pack-requirements.test.ts`): (5) every pack has a line for every requirement and every requirement a level for every tier; (6) the tier contradictions match `recoveryTierStartupErrors` over 40 environments; (7) per tier, a complete configuration passes, a malformed key fails without being printed, AWS production names the missing bucket, and a declared tier that contradicts `--tier` is named. Sabotage: delete one pack's `where` line (5 red); drop the 64-hex test (7 red). **Found by the first run:** the AWS, Azure and GCP packs never set `OPENWOP_BYOK_ENCRYPTION_KEY`. A KMS key wraps signed-in tenant secrets, but host-wide secrets are still sealed by the local key (`byok/encryption.ts`), so the preflight reports the key missing on those packs. The fix belongs in the templates, not in the preflight. |
 
 ## A+ exit test
 

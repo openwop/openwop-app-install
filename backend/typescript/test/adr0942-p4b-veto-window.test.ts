@@ -59,6 +59,7 @@ import type { WorkflowDefinition } from '../src/executor/types.js';
 import type { Principal, RunRecord } from '../src/types.js';
 import { nodes as orchestrationNodes } from '../../../packs/feature.campaign-orchestration.nodes/index.mjs';
 import { bareRunId } from './support/bareRunId.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 let TENANT = '';
 const GATE = 'feature.campaign-orchestration.nodes.autonomy-gate';
@@ -270,7 +271,7 @@ describe('ADR 0942 P4b — the veto window is a timer, never an approval', () =>
     const { run, interruptId, status } = await gateRun();
     if (!interruptId) throw new Error('expected a waiting gate');
     expect(status).not.toBe('completed');
-    await expect(resolveAndResume(storage, hostSuite, interruptId, { elapsed: true }, { subjectRef: U.admin2 }))
+    await expect(resolveAndResume(storage, hostSuite, interruptId, { elapsed: true }, { decider: actor(U.admin2) }))
       .rejects.toMatchObject({ httpStatus: 403, details: { reason: 'autonomy_veto_window' } });
     const principal: Principal = { principalId: U.requester, tenants: [TENANT], token: '' };
     const deps = { storage, hostSuite, principal };

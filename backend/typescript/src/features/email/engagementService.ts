@@ -123,7 +123,7 @@ interface EngagementToken {
  */
 const tokens = new DurableCollection<EngagementToken>('email:engagement-token', (t) => t.token, undefined, (t) => t.tenantId);
 declareCollection('email:engagement-token', { // ADR 1169 P2
-  owner: 'email', description: 'An opaque click, open, unsubscribe or preferences link token for one campaign recipient: contact id, lower-cased address, target URL and the claiming analytics session', tenantKey: 'indexed', pii: ['email', 'contactId', 'claimedBySession'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'click and open tokens are purged by a tenant confidential-pii retention policy when set; unsubscribe and preferences tokens are kept forever because they back the live opt-out links' },
+  owner: 'email', description: 'An opaque click, open, unsubscribe or preferences link token for one campaign recipient: contact id, lower-cased address, target URL and the claiming analytics session', tenantKey: 'indexed', pii: ['email', 'contactId', 'claimedBySession'], erasure: 'eraser', eraser: 'emailEraser', retention: { kind: 'permanent', reason: 'click and open tokens are purged by a tenant confidential-pii retention policy when set; unsubscribe and preferences tokens are kept forever because they back the live opt-out links' },
 });
 
 export interface EngagementEvent {
@@ -146,7 +146,7 @@ export interface EngagementEvent {
 }
 const events = new DurableCollection<EngagementEvent>('email:engagement', (e) => `${e.tenantId}::${e.id}`);
 declareCollection('email:engagement', { // ADR 1169 P2
-  owner: 'email', description: 'One engagement event of a campaign recipient: click, open or unsubscribe, with the contact, URL and time', tenantKey: 'id-prefix', pii: ['contactId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'opens and clicks are purged by a tenant confidential-pii retention policy when set; unsubscribes are kept forever as the opt-out record' },
+  owner: 'email', description: 'One engagement event of a campaign recipient: click, open or unsubscribe, with the contact, URL and time', tenantKey: 'id-prefix', pii: ['contactId'], erasure: 'eraser', eraser: 'emailEraser', retention: { kind: 'permanent', reason: 'opens and clicks are purged by a tenant confidential-pii retention policy when set; unsubscribes are kept forever as the opt-out record' },
 });
 
 /**
@@ -164,7 +164,7 @@ const byContact = new DurableCollection<EngagementEvent>(
   (e) => e.tenantId,
 );
 declareCollection('email:engagement-by-contact', { // ADR 1169 P2
-  owner: 'email', description: 'A per-contact copy of one engagement event, keyed so one contact\'s history is a prefix read', tenantKey: 'indexed', pii: ['contactId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'opens and clicks are purged by a tenant confidential-pii retention policy when set; unsubscribes are kept forever like the events they copy' },
+  owner: 'email', description: 'A per-contact copy of one engagement event, keyed so one contact\'s history is a prefix read', tenantKey: 'indexed', pii: ['contactId'], erasure: 'eraser', eraser: 'emailEraser', retention: { kind: 'permanent', reason: 'opens and clicks are purged by a tenant confidential-pii retention policy when set; unsubscribes are kept forever like the events they copy' },
 });
 const contactIndexKey = (e: Pick<EngagementEvent, 'tenantId' | 'contactId' | 'at' | 'id'>): string => `${e.tenantId}::${e.contactId}::${e.at}::${e.id}`;
 

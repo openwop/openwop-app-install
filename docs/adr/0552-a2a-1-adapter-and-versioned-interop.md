@@ -377,6 +377,17 @@ Two things grew that are worth naming:
   permissive-resolver trap), the 0.3 arm is `legacy` (unbound records stay
   readable, so no existing peer loses a task it holds) and still refuses a
   record BOUND to another tenant.
+  > **CORRECTED 2026-12-23: the 0.3 arm no longer reads unbound records for a
+  > tenant.** The choice above protected peers that still held such a task. A
+  > read-only check of production found the newest one is from 2026-10-04 and that
+  > no task points at a run that still exists (old runs are deleted, so this does
+  > not show they never had one). No live run is behind any of them. A record with no tenant now answers "task not found" on every 0.3 method,
+  > as it always did at 1.0, except to the wildcard operator key
+  > (`A2aCaller.operator`), which may still read it and resume it. A resume binds
+  > it to the operator tenant and carries over neither its context id nor its push
+  > target. The arm is named `operator`. The rows are not
+  > deleted or rewritten here; the retention window (`sweepAgedA2aRows`, 90 days
+  > after a finished task's last update) applies to them as before.
 - `host/runCancel.ts` — the cancel recipe extracted from `routes/runs.ts` so
   A2A's `CancelTask` drives it instead of a second one. The child cascade is
   normative (`interrupt-profiles.md` §`openwop-interrupt-cascade-cancel`), so a

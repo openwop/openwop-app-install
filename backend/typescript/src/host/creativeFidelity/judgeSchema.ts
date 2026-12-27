@@ -2,7 +2,7 @@
  * ADR 0945 D3 stage B — the judge's closed answer schema. The prompt is BUILT
  * from these constants (`judgePrompt`) and the parser accepts exactly them, so
  * the schema the model is shown and the schema the host enforces cannot drift
- * (pinned by `adr0945-p2-judge-parity.test.ts`, the promptCatalogParity shape).
+ * (pinned by `adr0945-p2-fidelity-judge.test.ts`, the promptCatalogParity shape).
  */
 export const FIDELITY_ATTRIBUTES = ['logo', 'colour', 'shape', 'label_text', 'proportions', 'part_count', 'extra_or_missing_parts'] as const;
 export type FidelityAttribute = (typeof FIDELITY_ATTRIBUTES)[number];

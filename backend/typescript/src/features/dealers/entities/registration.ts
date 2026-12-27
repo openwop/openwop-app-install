@@ -91,7 +91,7 @@ const MAX = { title: 200, company: 200, perDealerRegistrations: 2000 } as const;
 const log = createLogger('dealers.registration');
 const registrations = new DurableCollection<DealRegistration>('dealers:registration', (r) => r.regId, validateRegistration, (r) => r.tenantId);
 declareCollection('dealers:registration', { // ADR 1169 P2
-  owner: 'dealers', description: 'One deal a dealer registered through the partner portal: deal title, customer company name, status and who decided it', tenantKey: 'indexed', pii: ['decidedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'business record, kept until its dealer is deleted' }, references: [{ field: 'dealerId', target: 'dealers:dealer', onDelete: 'cascade' }],
+  owner: 'dealers', description: 'One deal a dealer registered through the partner portal: deal title, customer company name, status and who decided it', tenantKey: 'indexed', pii: ['decidedBy'], erasure: 'eraser', eraser: 'eraseSubjectDealers', retention: { kind: 'permanent', reason: 'business record, kept until its dealer is deleted' }, references: [{ field: 'dealerId', target: 'dealers:dealer', onDelete: 'cascade' }],
 });
 const tokens = new DurableCollection<PartnerToken>('dealers:partner-token', (t) => t.token, validatePartnerToken, (t) => t.tenantId);
 declareCollection('dealers:partner-token', { // ADR 1169 P2

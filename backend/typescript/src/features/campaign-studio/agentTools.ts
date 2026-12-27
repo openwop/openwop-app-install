@@ -228,7 +228,7 @@ async function renderCampaign(tenantId: string, args: RenderCampaignArgs): Promi
 export function registerCampaignStudioAgentTools(): void {
   // ── The campaign-state read path: the model READS the current campaign. ──
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     // ADR 0604 (TOCC-2) — closed world: an elided enum/id list here makes the
     // model author against a catalog that is not this host's.
@@ -277,7 +277,7 @@ export function registerCampaignStudioAgentTools(): void {
 
   // ── The deliverable path: normalize → validate → persist → real reference. ──
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: CAMPAIGN_STUDIO_RENDER_TOOL_ID,

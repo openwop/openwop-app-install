@@ -32,8 +32,12 @@ import { analyticsLocalDir, createLocalAnalyticsStore, __setAnalyticsFileStoreFo
 import {
   analyticsExportSettings, exportAnalyticsBatch, purgeTenantAnalyticsFiles, readAnalyticsExportState, runAnalyticsExportTick,
   sweepOrphanAnalyticsPrefixes, ANALYTICS_EXPORT_STATE_KEY, ORPHAN_SWEEP_MAX_TENANTS,
+  analyticsSubjectRefs, eraseAnalyticsOutboxSubject, exportAnalyticsOutboxSubject,
 } from '../src/host/analytics/analyticsExporter.js';
-import { batchIdFor, partFileKey, tenantPrefix } from '../src/host/analytics/analyticsLayout.js';
+import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
+import { registeredSubjectEraserIds } from '../src/host/subjectErasure.js';
+import { subjectExportCoverage } from '../src/host/subjectExport.js';
+import { batchIdFor, partFileKey, rollupFileKey, tenantPrefix, ROLLUP_NAMES } from '../src/host/analytics/analyticsLayout.js';
 import { analyticsQueryLimits, eventCountsByTypeAndDay, __resetAnalyticsQueryStateForTests } from '../src/host/analytics/analyticsQuery.js';
 import { analyticsExportCheck } from '../src/features/data-health/service.js';
 import { RETENTION_HOLD_KV_PREFIX } from '../src/host/retentionHold.js';
@@ -170,6 +174,14 @@ describe('PQ-1 residual / PQ-9 / PQ-10 — the orphan sweep on a default install
     const left = (await store.list('analytics/')).map((e) => e.key);
     expect(left.some((k) => k.startsWith(tenantPrefix('anon:old')))).toBe(false);
     expect(left.some((k) => k.startsWith(tenantPrefix('anon:week')))).toBe(true);
+  });
+
+  it('ADR 1226 D3: an anon tenant whose only files left are rollups is swept too', async () => {
+    const store = memStore();
+    for (const r of ROLLUP_NAMES) await store.put(rollupFileKey('2026-11-01', 'anon:rollups-only', r), Buffer.from('x'));
+    const r = await sweepOrphanAnalyticsPrefixes(storage, { store, env: {}, now: NOW() });
+    expect(r).toMatchObject({ outcome: 'swept', purged: 1 });
+    expect(await store.list('analytics/')).toEqual([]);
   });
 
   it('PQ-10: the sweep never deletes the tenant\'s outbox rows; since review PR #6455 a pending row anchors its files', async () => {
@@ -485,5 +497,32 @@ describe('PQ-2 / W3WF-1 — the exporter worker is named', () => {
   it('runUnderWorkerContract carries { job: analytics-export }', async () => {
     const src = await readFile(new URL('../src/host/analytics/analyticsExporter.ts', import.meta.url), 'utf8');
     expect(src).toContain("}, { job: 'analytics-export' })");
+  });
+});
+
+/**
+ * ADR 1186 D7 / ANA-7a — the outbox subject eraser and its export mirror.
+ * Red when: the eraser matches a bare id or a ref prefix, touches another
+ * tenant's rows, skips exported rows, or is not registered with a mirror.
+ */
+describe('ANA-7a — the outbox subject eraser', () => {
+  it('matches only the key\'s prefixed forms, exactly, in its own tenant; the export shows the same rows first', async () => {
+    initHostExtPersistence(storage);
+    expect(analyticsSubjectRefs('u1')).toContain('user:u1');
+    expect(analyticsSubjectRefs('u1')).not.toContain('u1');
+    expect(analyticsSubjectRefs('contact:c9')).toContain('contact:c9');
+    const t = 'org:ana7a'; const other = 'org:ana7a-other';
+    const ev = (tenantId: string, subjectRef: string, key: string): AnalyticsOutboxRow => ({ ...row(tenantId, key), subjectRef });
+    await storage.appendAnalyticsOutbox([ev(t, 'user:u1', '1'), ev(t, 'user:u1', '2'), ev(t, 'user:u10', '3'), ev(t, 'run:r1', '4'), ev(other, 'user:u1', '5')]);
+    const [first] = await storage.listAnalyticsOutboxForSubject!(t, ['user:u1'], 10);
+    await storage.markAnalyticsOutboxExported([first!.id], NOW().toISOString());
+    const exported = await exportAnalyticsOutboxSubject(t, 'u1');
+    expect((exported.analyticsOutboxEvents as unknown[] | undefined)?.length).toBe(2);
+    expect(await eraseAnalyticsOutboxSubject(t, 'u1')).toEqual({ rowsTouched: 2 });
+    expect(await exportAnalyticsOutboxSubject(t, 'u1')).toEqual({});
+    expect((await storage.listAnalyticsOutboxForSubject!(t, ['user:u10', 'run:r1'], 10)).length).toBe(2);
+    expect((await storage.listAnalyticsOutboxForSubject!(other, ['user:u1'], 10)).length).toBe(1);
+    expect(registeredSubjectEraserIds()).toContain('eraseAnalyticsOutboxSubject');
+    expect(subjectExportCoverage().covered).toContain('eraseAnalyticsOutboxSubject');
   });
 });

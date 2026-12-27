@@ -102,7 +102,7 @@ import { useOrgEffectiveAccess } from '../../client/useEffectiveAccess.js';
 import { Notice } from '../../ui/Notice.js';
 import {
   readThread, postComment, updateComment, deleteComment, CommentsHttpError,
-  type Comment, type CommentWrite, type ResourceType, type ThreadViewer,
+  type Comment, type CommentAnchor, type CommentWrite, type ResourceType, type ThreadViewer,
 } from './commentsClient.js';
 
 /** An org member the composer can mention (ADR 0881 D5) — from the cached directory. */
@@ -196,7 +196,9 @@ const STATUS_KEY: Record<Comment['status'], string> = { open: 'statusOpen', reso
  * this subtree. `onSubmit` resolves `true` only on a real 201, which is also
  * what clears the box — a failed post keeps the author's text.
  */
-function Composer({ disabled, reason, posting, onSubmit, members }: {
+function Composer({ label, disabled, reason, posting, onSubmit, members }: {
+  /** ADR-1317 D6 — names what the comment will be pinned to; absent for the whole resource. */
+  label?: string | undefined;
   disabled: boolean; reason: string | null; posting: boolean;
   onSubmit: (body: string, mentions: string[]) => Promise<boolean>;
   members: readonly Mentionable[];
@@ -207,10 +209,10 @@ function Composer({ disabled, reason, posting, onSubmit, members }: {
   const inert = disabled || posting || draft.trim().length === 0;
   return (
     <div className="surface-card u-p-4 surface-form">
-      <label className="u-grid u-gap-1"><span className="u-label-sm">{t('addCommentLabel')}</span>
+      <label className="u-grid u-gap-1"><span className="u-label-sm">{label ?? t('addCommentLabel')}</span>
         <textarea
           rows={2} value={draft} onChange={(e) => setDraft(e.target.value)}
-          placeholder={t('newCommentPlaceholder')} aria-label={t('newCommentAria')}
+          placeholder={t('newCommentPlaceholder')} aria-label={label ?? t('newCommentAria')}
           // CMNT-UX-8 — the server truncates at 4000 and returns 201; without a
           // cap here the loss is invisible until the refetch, unexplained.
           maxLength={BODY_MAX}
@@ -304,7 +306,28 @@ function EditBox({ initial, busy, onSave, onCancel }: {
   );
 }
 
-export function CommentsPanel({ orgId, resourceType, resourceId }: { orgId: string; resourceType: ResourceType; resourceId: string }): JSX.Element {
+/** ADR-1317 D6 — the optional parts a surface with pins supplies. A mount that passes
+ *  none of them gets the whole thread, as before. */
+export interface CommentsPanelPins {
+  /** New root comments are pinned here. A reply takes its thread's pin. */
+  anchor?: CommentAnchor | undefined;
+  /** Which threads (roots) to list. Memoize it. Replies follow their root. */
+  filter?: ((root: Comment) => boolean) | undefined;
+  /** `false` lists threads without offering a new one; replying and resolving stay. */
+  composer?: boolean;
+  composerLabel?: string | undefined;
+  /** Replaces the empty state's sentence. */
+  emptyBody?: string | undefined;
+  /** What a root is pinned to, in the surface's own words (a section's name). */
+  pinLabel?: ((root: Comment) => string | null) | undefined;
+  /** Told the whole thread after every successful read, so counts elsewhere stay true. */
+  onThread?: ((comments: Comment[]) => void) | undefined;
+}
+
+export function CommentsPanel({
+  orgId, resourceType, resourceId,
+  anchor, filter, composer = true, composerLabel, emptyBody, pinLabel, onThread,
+}: { orgId: string; resourceType: ResourceType; resourceId: string } & CommentsPanelPins): JSX.Element {
   const { t } = useTranslation('comments');
   const f = useFormat();
   // Locale-aware timestamp; falls back to the raw ISO if it can't be parsed.
@@ -379,11 +402,15 @@ export function CommentsPanel({ orgId, resourceType, resourceId }: { orgId: stri
   // activation" independent of render.
   const inFlight = useRef(false);
 
+  // Held in a ref so a caller's inline callback can never re-run the read.
+  const onThreadRef = useRef(onThread);
+  useEffect(() => { onThreadRef.current = onThread; }, [onThread]);
+
   const load = useCallback((opts?: { keepList?: boolean }) => {
     if (opts?.keepList) setRefreshing(true);
     else { setComments(null); setFailed(false); setGone(false); }
     return readThread(orgId, resourceType, resourceId)
-      .then((r) => { setComments(r.comments); setViewer(r.viewer); setFailed(false); setGone(false); })
+      .then((r) => { setComments(r.comments); setViewer(r.viewer); setFailed(false); setGone(false); onThreadRef.current?.(r.comments); })
       // NEVER `setComments([])` here: that is the false-empty. `null` + `failed`
       // keeps "we do not know what is here" distinguishable from "there is
       // nothing here", which is the whole point.
@@ -423,6 +450,8 @@ export function CommentsPanel({ orgId, resourceType, resourceId }: { orgId: stri
       // CM2UX-8 — a refused MENTION is a stale directory (someone left the org), not
       // bad text; say so, and drop the cached directory so the picker refreshes.
       if (e.status === 400 && e.field === 'mentions') { invalidateOrgMembers(orgId); return t('writeMentionInvalid'); }
+      // ADR-1317 D6 — the pinned section left the page while the comment was typed.
+      if (e.status === 400 && e.field === 'anchor') return t('writePinInvalid');
       if (e.status === 400) return t('writeInvalid');
     }
     return t(fallbackKey);
@@ -451,7 +480,7 @@ export function CommentsPanel({ orgId, resourceType, resourceId }: { orgId: stri
     inFlight.current = true;
     setPosting(true);
     try {
-      const w = await postComment(orgId, { resourceType, resourceId, body: body.trim(), ...(parentId ? { parentId } : {}), ...(mentions.length ? { mentions } : {}) });
+      const w = await postComment(orgId, { resourceType, resourceId, body: body.trim(), ...(parentId ? { parentId } : anchor ? { anchor } : {}), ...(mentions.length ? { mentions } : {}) });
       const partial = reportUnnotified(w);
       setReplyTo('');
       // CMNT-UX-3 — announce the outcome. Nothing in the success path said
@@ -466,7 +495,7 @@ export function CommentsPanel({ orgId, resourceType, resourceId }: { orgId: stri
       reresolveIfGone(e);
       return false;
     } finally { inFlight.current = false; setPosting(false); }
-  }, [orgId, resourceType, resourceId, load, t, refusalCopy, reresolveIfGone, reportUnnotified]);
+  }, [orgId, resourceType, resourceId, anchor, load, t, refusalCopy, reresolveIfGone, reportUnnotified]);
 
   const saveEdit = useCallback(async (c: Comment, body: string): Promise<boolean> => {
     if (inFlight.current) return false;
@@ -523,7 +552,7 @@ export function CommentsPanel({ orgId, resourceType, resourceId }: { orgId: stri
   // in `Composer` / `ReplyBox`; the index makes the render itself linear.
   // (Deliberately NOT virtualization or pagination — a bounded first page is a
   // backend change and is tracked separately.)
-  const roots = useMemo(() => (comments ?? []).filter((c) => !c.parentId), [comments]);
+  const roots = useMemo(() => (comments ?? []).filter((c) => !c.parentId && (filter?.(c) ?? true)), [comments, filter]);
   const replyIndex = useMemo(() => {
     const m = new Map<string, Comment[]>();
     for (const c of comments ?? []) {
@@ -568,6 +597,11 @@ export function CommentsPanel({ orgId, resourceType, resourceId }: { orgId: stri
     const foreignReplies = !isReply && (replyIndex.get(c.commentId) ?? []).some((r) => r.authorId !== c.authorId);
     const canDelete = viewer === null || viewer.canModerate || (mine && !foreignReplies);
     const resolver = c.resolvedOnBehalfOf ?? c.resolvedBy;
+    // ADR-1317 D6 — a pinned page comment always says so. A surface that knows the
+    // section names it; the `/comments` hub does not, and says only that there is a pin.
+    const pin = isReply || !c.anchor ? null
+      : pinLabel ? pinLabel(c)
+        : resourceType === 'cms_page' ? t('pinnedToSection', { version: c.anchor.subjectVersion }) : null;
     return (
       <div key={c.commentId} className={`surface-inset u-gap-1 u-flex u-flex-col${isReply ? ' u-ml-2' : ''}`}>
         <div className="u-flex u-gap-2 u-items-center u-wrap">
@@ -576,6 +610,7 @@ export function CommentsPanel({ orgId, resourceType, resourceId }: { orgId: stri
           <span className="u-label-sm">{when(c.createdAt)}</span>
           {c.editedAt ? <span className="u-label-sm" title={when(c.editedAt)}>{t('edited')}</span> : null}
         </div>
+        {pin ? <span className="u-label-sm">{pin}</span> : null}
         {editing === c.commentId
           ? <EditBox initial={c.body} busy={rowBusy} onSave={(b) => saveEdit(c, b)} onCancel={() => { setEditing(''); refocusEdit(c.commentId); }} />
           : <div>{c.body}</div>}
@@ -621,13 +656,16 @@ export function CommentsPanel({ orgId, resourceType, resourceId }: { orgId: stri
 
   return (
     <div className="u-gap-2 u-flex u-flex-col">
-      <Composer
-        disabled={failed || readOnly}
-        posting={posting}
-        reason={failed ? t('composerBlockedByFailure') : readOnly ? t('composerBlockedByReadOnly') : null}
-        onSubmit={(body, mentions) => add(body, mentions)}
-        members={members}
-      />
+      {composer ? (
+        <Composer
+          label={composerLabel}
+          disabled={failed || readOnly}
+          posting={posting}
+          reason={failed ? t('composerBlockedByFailure') : readOnly ? t('composerBlockedByReadOnly') : null}
+          onSubmit={(body, mentions) => add(body, mentions)}
+          members={members}
+        />
+      ) : null}
 
       {/* CMNT-UX-5 — the directory read failed, so the ids below are ids, not
           names. Say so; showing a raw subject id as though it were a person's
@@ -651,7 +689,7 @@ export function CommentsPanel({ orgId, resourceType, resourceId }: { orgId: stri
           action={<Button variant="quiet" size="sm" {...inertProps(false, refreshing)} onClick={retry}>{t('common:retry')}</Button>}
         />
       ) : roots.length === 0 ? (
-        <StateCard icon={<MessageSquareIcon />} title={t('noCommentsTitle')} body={t('noCommentsBody')} />
+        <StateCard icon={<MessageSquareIcon />} title={t('noCommentsTitle')} body={emptyBody ?? t('noCommentsBody')} />
       ) : (
         <div className="surface-card u-gap-2" aria-busy={refreshing || undefined}>
           {roots.map((r) => (

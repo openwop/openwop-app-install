@@ -27,6 +27,8 @@ import { recordEvent } from '../src/features/analytics/analyticsService.js';
 import { buildAttribution } from '../src/features/campaign-intel/attribution.js';
 import { createBrief, setKernel, updateBrief } from '../src/features/campaign-brief/briefService.js';
 import { finalizeFromBrief } from '../src/features/campaign-orchestration/campaignService.js';
+import { __withoutContactTouchReaderForTest } from '../src/host/contactTouches.js';
+import { createMember } from '../src/host/accessControlService.js';
 
 /** ADR 1256 P3 — a public form's contact lives in the FORM's client: find the address
  *  in whichever client holds it (the not-assigned namespace first). */
@@ -321,5 +323,105 @@ describe('ADR 0226 — attribution knownContactConversions', () => {
     expect(row).toBeTruthy();
     expect(row!.webConversions).toBe(3);
     expect(row!.knownContactConversions).toBe(1); // additive subset, never a replacement
+  });
+});
+
+// ADR 1275 (Campaign Studio CRM-03) — a contact's first, last and every campaign
+// touch: the marketing visits of the sessions linked to it, read from the analytics
+// events (no derived store), mapped by the attribution resolver, and shown only from
+// the org the contact belongs to.
+describe('ADR 1275 — a contact\'s campaign touches (CRM-03)', () => {
+  interface TouchRow { at: string; orgId: string; channel: string; campaignId: string | null; campaignName: string | null; utmCampaign?: string; source?: string; medium?: string; adRef?: string; path?: string }
+  interface TouchesBody { status: string; first: TouchRow | null; last: TouchRow | null; touches: TouchRow[]; total: number; linkedSessions: number }
+  const tick = (): Promise<void> => new Promise((r) => setTimeout(r, 5));
+  const FORM = { title: 'Join', createToContact: true, fields: [{ key: 'name', label: 'Name', type: 'text', required: true }, { key: 'email', label: 'Email', type: 'email', required: true }] };
+  const KERNEL = { headline: 'H', supportingStatement: 'S', proofPoints: ['p'], primaryCta: 'go', secondaryCta: '', tone: 'warm', channelTones: {}, sourceDocIds: [], generatedAt: '2026-07-01T00:00:00Z' };
+
+  it('form-to-contact: the ad visit before the form is the first touch (UTM, campaign, ad, page); a later email visit is the last', async () => {
+    const TT = `user:touch-${Date.now()}`;
+    const { owner, orgId } = await ownerWithOrg(TT);
+    // A campaign the utm_campaign resolves to, exactly as attribution resolves it.
+    const brief = await createBrief(TT, orgId, 'test', { name: 'Spring', objective: 'o', productName: 'p', personaIds: ['x'], messaging: { primaryValueProp: 'v' }, channels: [{ type: 'ad_variants', enabled: true, config: {} }], utm: { campaign: 'spring-sale' } });
+    await setKernel(TT, brief.id, KERNEL);
+    await updateBrief(TT, brief.id, { status: 'confirmed' }, 'test');
+    const campaign = await finalizeFromBrief(TT, { ...brief, kernel: KERNEL, status: 'confirmed' as const, utm: { campaign: 'spring-sale' } }, 'test');
+
+    // The visitor arrives from an ad, browses (the same UTMs re-sent: one visit), and a plain page view is no touch.
+    await recordEvent({ tenantId: TT, orgId, raw: { type: 'pageview', path: '/spring', sessionKey: 'sess-ad', utm: { source: 'google', medium: 'cpc', campaign: 'spring-sale', id: 'ad-42' } } });
+    await tick();
+    await recordEvent({ tenantId: TT, orgId, raw: { type: 'pageview', path: '/spring/pricing', sessionKey: 'sess-ad', utm: { source: 'google', medium: 'cpc', campaign: 'spring-sale', id: 'ad-42' } } });
+    await tick();
+    await recordEvent({ tenantId: TT, orgId, raw: { type: 'pageview', path: '/about', sessionKey: 'sess-ad' } });
+    // ...then submits the form in that session: the contact is captured and linked.
+    const form = (await owner.post<FormBody>(`/host/openwop-app/forms/orgs/${orgId}/forms`, FORM)).body;
+    expect((await owner.patch(`/host/openwop-app/forms/orgs/${orgId}/forms/${form.formId}/status`, { status: 'published' })).status).toBe(200);
+    expect((await pub.post(`/host/openwop-app/public-forms/${form.formId}/submit`, { values: { name: 'Tia', email: 'tia-touch@example.com' }, sessionKey: 'sess-ad' })).status).toBe(201);
+    const tia = await capturedContact(TT, 'tia-touch@example.com');
+    expect(tia, 'precondition: the submit created the contact').toBeTruthy();
+    // A later visit from the newsletter, in a session linked by an email click.
+    await tick();
+    await recordEvent({ tenantId: TT, orgId, raw: { type: 'pageview', path: '/spring', sessionKey: 'sess-mail', utm: { source: 'newsletter', medium: 'email', campaign: 'spring-sale' } } });
+    await linkSession(TT, 'sess-mail', tia!.contactId, 'email-click');
+    // A stranger's ad visit (not linked) is not this contact's.
+    await recordEvent({ tenantId: TT, orgId, raw: { type: 'pageview', path: '/spring', sessionKey: 'sess-other', utm: { source: 'meta', medium: 'paid_social', campaign: 'spring-sale' } } });
+
+    const r = await owner.get<TouchesBody>(`/host/openwop-app/crm/contacts/${tia!.contactId}/touches`);
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(r.body).toMatchObject({ status: 'ok', total: 2, linkedSessions: 2 });
+    expect(r.body.first).toMatchObject({ orgId, channel: 'cpc', source: 'google', medium: 'cpc', utmCampaign: 'spring-sale', adRef: 'ad-42', path: '/spring', campaignId: campaign.id, campaignName: campaign.name });
+    expect(r.body.last).toMatchObject({ channel: 'email', source: 'newsletter', campaignId: campaign.id, path: '/spring' });
+    expect(r.body.touches.map((t) => t.source)).toEqual(['google', 'newsletter']);
+  });
+
+  it('a form\'s contact shows only its org\'s touches; a not-assigned one shows the orgs the reader can read; a stranger gets 404', async () => {
+    // A shared workspace, not a `user:` one: there every signed-in caller owns a personal workspace and sees all.
+    const TT = `touch-iso-${Date.now()}`;
+    const { owner, orgId } = await ownerWithOrg(TT);
+    const other = (await owner.post<OrgBody>('/host/openwop-app/orgs', { name: 'Bravo' })).body.orgId;
+    const form = (await owner.post<FormBody>(`/host/openwop-app/forms/orgs/${orgId}/forms`, FORM)).body;
+    expect((await owner.patch(`/host/openwop-app/forms/orgs/${orgId}/forms/${form.formId}/status`, { status: 'published' })).status).toBe(200);
+    await recordEvent({ tenantId: TT, orgId, raw: { type: 'pageview', path: '/a', sessionKey: 'sess-iso', utm: { source: 'alpha-ad', medium: 'cpc', campaign: 'a-launch' } } });
+    await tick();
+    // The same visitor on the OTHER org's site.
+    await recordEvent({ tenantId: TT, orgId: other, raw: { type: 'pageview', path: '/b', sessionKey: 'sess-iso', utm: { source: 'bravo-secret', medium: 'cpc', campaign: 'b-launch' } } });
+    expect((await pub.post(`/host/openwop-app/public-forms/${form.formId}/submit`, { values: { name: 'Iso', email: 'iso-touch@example.com' }, sessionKey: 'sess-iso' })).status).toBe(201);
+    const iso = await capturedContact(TT, 'iso-touch@example.com');
+    expect(iso!.orgId, 'precondition: a form\'s contact belongs to the form\'s org (ADR 1256 P3)').toBe(orgId);
+    const url = `/host/openwop-app/crm/contacts/${iso!.contactId}/touches`;
+    // Even the admin, who can read both orgs, sees only the contact's own org.
+    const r = await owner.get<TouchesBody>(url);
+    expect(r.body.touches.map((t) => t.source)).toEqual(['alpha-ad']);
+    expect(JSON.stringify(r.body)).not.toContain('bravo-secret');
+
+    // A not-assigned contact with the same visitor: the admin sees every org...
+    const loose = await owner.post<{ contactId: string; orgId?: string }>('/host/openwop-app/crm/contacts', { name: 'Loose', email: 'loose-touch@example.com' });
+    expect(loose.status, JSON.stringify(loose.body)).toBe(201);
+    expect(loose.body.orgId, 'precondition: not assigned').toBeUndefined();
+    await linkSession(TT, 'sess-iso', loose.body.contactId, 'email-click');
+    const looseUrl = `/host/openwop-app/crm/contacts/${loose.body.contactId}/touches`;
+    expect((await owner.get<TouchesBody>(looseUrl)).body.touches.map((t) => t.source)).toEqual(['alpha-ad', 'bravo-secret']);
+    // ...and a workspace member who can read only the first org sees only its touch.
+    const member = client();
+    const m = await member.post<{ user: { userId: string } }>('/host/openwop-app/test/login', { email: `touch-member-${Date.now()}@acme.test`, tenantId: TT });
+    await createMember({ orgId: TT, tenantId: TT, displayName: 'Root reader', subject: m.body.user.userId, roles: ['viewer'] });
+    await createMember({ orgId, tenantId: TT, displayName: 'Alpha reader', subject: m.body.user.userId, roles: ['viewer'] });
+    const seen = await member.get<TouchesBody>(looseUrl);
+    expect(seen.status, JSON.stringify(seen.body)).toBe(200);
+    expect(seen.body.touches.map((t) => t.source)).toEqual(['alpha-ad']);
+
+    const stranger = client();
+    expect((await stranger.post('/host/openwop-app/test/login', { email: `touch-stranger-${Date.now()}@acme.test`, tenantId: TT })).status).toBe(201);
+    expect((await stranger.get(url)).status).toBe(404);
+  });
+
+  it('a build without the touch reader says unavailable, never "no touches"', async () => {
+    const TT = `user:touch-none-${Date.now()}`;
+    const { owner } = await ownerWithOrg(TT);
+    const c = await owner.post<{ contactId: string }>('/host/openwop-app/crm/contacts', { name: 'None', email: 'none-touch@example.com' });
+    const restore = __withoutContactTouchReaderForTest();
+    try {
+      expect((await owner.get(`/host/openwop-app/crm/contacts/${c.body.contactId}/touches`)).body).toEqual({ status: 'unavailable' });
+    } finally { restore(); }
+    expect((await owner.get<TouchesBody>(`/host/openwop-app/crm/contacts/${c.body.contactId}/touches`)).body).toMatchObject({ status: 'ok', first: null, last: null, total: 0 });
   });
 });

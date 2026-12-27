@@ -20,7 +20,7 @@
  * foreign-owner check or the revision-tenancy check is dropped; a pruned
  * revision is applied; malformed entries stop failing named; the HASH_RE
  * filter admits any string; `recordOwnership` writes blind instead of CAS;
- * `setPublishedRevision` succeeds on a missing row.
+ * `setPublishedRevision` succeeds on a missing row; a host-driver launch reads its pin.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { openStorage } from '../src/storage/index.js';
@@ -29,6 +29,7 @@ import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { workflowPinsDomain } from '../src/features/environments/domains/workflowPinsDomain.js';
 import { recordOwnership, getOwned, setPublishedRevision } from '../src/host/workflowOwnership.js';
 import { recordRevision } from '../src/host/workflowRevisions.js';
+import { resolveLaunchWorkflow } from '../src/host/resolveLaunchDefinition.js';
 import { revisionHashOf } from '../src/host/definitionHash.js';
 import type { WorkflowDefinition } from '../src/executor/types.js';
 
@@ -105,6 +106,23 @@ describe('workflow-pins config domain (ADR 0479)', () => {
     await workflowPinsDomain.import(T, { 'wf-a': hA1 });
     expect((await getOwned(T, 'wf-a'))?.publishedRevision).toBe(hA1); // restored
     expect((await getOwned(T, 'wf-b'))?.publishedRevision).toBe(hB1); // UNTOUCHED — apply-only
+  });
+
+  it('a restored pin moves an ordinary launch, and a host-driver workflow launches its head', async () => {
+    const TD = 'org:pins-driver';
+    const launched = async (workflowId: string): Promise<{ marker: unknown; launchResolved: string | undefined }> => {
+      const older = await seed(TD, workflowId, 'older');
+      await seed(TD, workflowId, 'head');
+      await workflowPinsDomain.import(TD, { [workflowId]: older });
+      expect((await getOwned(TD, workflowId))?.publishedRevision, `${workflowId}: the pin is on the row`).toBe(older);
+      const head = { workflowId, definition: def(workflowId, 'head') };
+      const r = await resolveLaunchWorkflow({ getWorkflow: async () => head }, TD, workflowId);
+      return { marker: (r?.definition.nodes[0]?.config as { marker?: unknown } | undefined)?.marker, launchResolved: r?.launchResolved };
+    };
+    expect(await launched('wf-pin-ordinary'), 'control: the pin is honoured').toEqual({ marker: 'older', launchResolved: 'published' });
+    for (const id of ['kb.reindex:org:pins-driver:o:c', 'crm-ops.gmail-sync:gmailsync:pins', 'knowledge-sync.run:pins']) {
+      expect(await launched(id), id).toEqual({ marker: 'head', launchResolved: 'head' });
+    }
   });
 
   it('a pruned/unknown revision fails NAMED, and valid siblings still apply (retry-safe)', async () => {

@@ -31,7 +31,7 @@ import { parseCron, computeNextFire } from '../../host/cronSchedule.js';
 import { getConversationMeta } from '../../host/conversationStore.js';
 import { isVisibleToAsync } from '../../host/conversationVisibility.js';
 import { registerScheduledJobReadGate } from '../../host/scheduledJobReadGates.js';
-import { registerScheduledJobFireGate } from '../../host/scheduledJobFireGates.js';
+import { registerDerivedScheduledJobIds, registerScheduledJobFireGate } from '../../host/scheduledJobFireGates.js';
 import { authorizeRunConversationWrite } from '../../host/runConversationWrite.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { hasWorkflowScope } from '../../host/workflowWriteAuthority.js';
@@ -70,7 +70,7 @@ export interface ScheduledChat {
 const chats = new DurableCollection<ScheduledChat>('schedchat:config', (c) =>
   c.channelId ? `${c.tenantId}:chan:${c.channelId}:${c.chatId}` : `${c.tenantId}:${c.orgId}:${c.chatId}`);
 declareCollection('schedchat:config', { // ADR 1169 P2
-  owner: 'scheduled-agent-chats', description: 'A scheduled agent chat of an org or channel: agent, prompt, target conversation, cron cadence, timezone, turn workflow, enabled flag and the creating user', tenantKey: 'id-prefix', pii: ['createdBy', 'prompt'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until deleted; an erased creator or deleted agent pauses the chat rather than deleting it' },
+  owner: 'scheduled-agent-chats', description: 'A scheduled agent chat of an org or channel: agent, prompt, target conversation, cron cadence, timezone, turn workflow, enabled flag and the creating user', tenantKey: 'id-prefix', pii: ['createdBy', 'prompt'], erasure: 'eraser', eraser: 'eraseScheduledChatsSubject', retention: { kind: 'permanent', reason: 'kept until deleted; an erased creator or deleted agent pauses the chat rather than deleting it' },
   references: [{ field: 'agentId', target: 'roster', onDelete: 'keep' }, { field: 'conversationId', target: 'chat:conversation', onDelete: 'keep' }, { field: 'workflowId', target: 'wfreg', onDelete: 'keep' }],
 });
 const jobIdOf = (chatId: string): string => `schedchat-${chatId}`;
@@ -181,6 +181,12 @@ registerScheduledJobFireGate('scheduled-agent-chats', {
   managedBy: { id: 'scheduled-chat', message: 'This schedule is a scheduled chat. Pause, resume or delete it from the Scheduled chats page.' },
   cadenceRefusal,
 });
+
+/** The chat tools' jobs (`agentTools.ts`): their owner edits them, but only the tools
+ *  mint their ids. */
+export const FOLLOWUP_JOB_PREFIX = 'followup:';
+export const RECURRING_JOB_PREFIX = 'recurring:';
+registerDerivedScheduledJobIds('chat-tools', (jobId) => jobId.startsWith(FOLLOWUP_JOB_PREFIX) || jobId.startsWith(RECURRING_JOB_PREFIX));
 
 const scopeSeg = (scope: ScheduledChatScope): string => ('orgId' in scope ? scope.orgId : `chan:${scope.channelId}`);
 const keyOf = (tenantId: string, scope: ScheduledChatScope, chatId: string): string => `${tenantId}:${scopeSeg(scope)}:${chatId}`;

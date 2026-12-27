@@ -23,7 +23,7 @@
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { stripComments } from './helpers/stripComments.js';
+import { stripComments, stripIfNamed } from './helpers/stripComments.js';
 
 const SRC = join(__dirname, '..', 'src');
 
@@ -40,6 +40,11 @@ function walk(dir: string, out: string[] = []): string[] {
  *  in prose is not counted (FW2-CD-3). `://` inside a URL string is left alone. */
 function code(path: string): string {
   return stripComments(readFileSync(path, 'utf8'));
+}
+
+/** The same, for a scan of the whole tree: '' for a file that names none of `words`. */
+function codeNaming(path: string, words: readonly string[]): string {
+  return stripIfNamed(readFileSync(path, 'utf8'), words);
 }
 
 const count = (text: string, re: RegExp): number => (text.match(re) ?? []).length;
@@ -76,15 +81,17 @@ describe('firewall lane census (ADR 0834 D1)', () => {
   const files = walk(SRC);
 
   it('buildFirewallHook( has exactly one production caller: host/laneFirewall.ts', () => {
-    const callers = files.filter((f) => count(code(f), /\bbuildFirewallHook\(/g) > count(code(f), /export function buildFirewallHook\(/g))
-      .map((f) => relative(SRC, f));
+    const callers = files.filter((f) => {
+      const c = codeNaming(f, ['buildFirewallHook']);
+      return count(c, /\bbuildFirewallHook\(/g) > count(c, /export function buildFirewallHook\(/g);
+    }).map((f) => relative(SRC, f));
     expect(callers).toEqual(['host/laneFirewall.ts']);
   });
 
   it('every executor constructor is adjudicated, with its lane firewall', () => {
     const seen: Record<string, [number, number]> = {};
     for (const f of files) {
-      const c = code(f);
+      const c = codeNaming(f, ['AgentToolProvider']); // both EXECUTOR spellings end in it
       const execs = count(c, EXECUTOR) - count(c, DEFINITION);
       if (execs > 0) seen[relative(SRC, f)] = [execs, count(c, LANE)];
     }

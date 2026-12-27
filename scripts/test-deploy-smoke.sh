@@ -368,6 +368,8 @@ grep -A3 'deploy_post_ship_gate "\${VERIFY_ARGS' "$DS" | grep -q 'POST_SHIP_RC=\
   && ok "deploy.sh exits with the gate's code (3 = rolled back, 4 = unconfirmed)" || bad "deploy.sh discards the gate's exit code"
 cg=$(nc 'deploy_canary_gate --new-rev'); sp=$(nc 'release_bus set-production --commit "\$SHA"')
 if [ -n "$pg" ] && [ -n "$cg" ] && [ -n "$sp" ] && [ "$pg" -lt "$cg" ] && [ "$cg" -lt "$sp" ]; then ok "deploy.sh: post-ship gate ($pg) → canary gate ($cg) → set-production ($sp)"; else bad "deploy.sh: order wrong (post-ship $pg, canary $cg, set-production $sp)"; fi
+ve=$(nc 'release_bus publish .*phase[^a-z]*verified')
+if [ -n "$ve" ] && [ -n "$pg" ] && [ -n "$cg" ] && [ "$pg" -lt "$ve" ] && [ "$ve" -lt "$cg" ]; then ok "deploy.sh announces 'verified' after the post-ship gate and before the canary ($pg < $ve < $cg; ADR 1253 P2)"; else bad "deploy.sh: 'verified' event missing or misplaced (post-ship $pg, verified $ve, canary $cg)"; fi
 grep -A3 'deploy_canary_gate --new-rev' "$DS" | grep -q 'CANARY_RC=\$?' && grep -q 'exit "\$CANARY_RC"' "$DS" \
   && ok "deploy.sh exits with the canary gate's code" || bad "deploy.sh discards the canary gate's exit code"
 grep -nE '^[^#]*deploy-canary\.mjs" rollback' "$DS" >/dev/null && bad "deploy.sh still calls a second rollback (deploy-canary.mjs rollback)" || ok "deploy.sh has ONE rollback path (no deploy-canary.mjs rollback)"

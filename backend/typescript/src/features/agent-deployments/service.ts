@@ -15,6 +15,7 @@
  *     promotes (`eval_gate_unmet`).
  */
 
+import { isAnyOfThem } from '../../host/approvalIdentity.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
@@ -31,7 +32,6 @@ import { effectivePolicy } from './policy.js';
 import { prefetchVersions } from './prefetch.js';
 import { RunLogClosedError } from '../../storage/runLogClosure.js';
 import { isTerminalRunStatus } from '@openwop/openwop';
-import { canonicalDecider } from '../../host/delegatedSubject.js';
 import { canonicalReviewerUserId } from '../../host/approverResolution.js';
 import { OpenwopError } from '../../types.js';
 import { createLogger } from '../../observability/logger.js';
@@ -640,8 +640,8 @@ function refuse(reason: string, message: string): OpenwopError {
 /** D13/D14 — the resolve route's hand-off for a gated transition's run. */
 export function deploymentApprovalHandler(storage: Storage): HostRunInterruptHandler {
   return {
-    async authorize({ run, resumeValue, decidedBy }) {
-      if (decidedBy === undefined) throw refuse('approval_requires_identity', 'A deployment approval must be decided by a signed-in person.');
+    async authorize({ run, resumeValue, decider }) {
+      if (decider === undefined) throw refuse('approval_requires_identity', 'A deployment approval must be decided by a signed-in person.');
       const p = pendingOf(run);
       const raw = (resumeValue as { action?: unknown } | null | undefined)?.action;
       const action = normalizeApprovalAction(typeof raw === 'string' ? raw : '');
@@ -649,10 +649,8 @@ export function deploymentApprovalHandler(storage: Storage): HostRunInterruptHan
       // Separation of duties, compared after canonicalisation: a delegated key
       // resolves to its issuer and a scheme-prefixed subject to its user.
       if (!p || p.requesterUnresolved) throw refuse('self_approval', 'Who asked for this change cannot be established, so it cannot be approved.');
-      const asked = new Set(p.requesterIds);
-      const decider = (await canonicalDecider(run.tenantId, decidedBy)) ?? decidedBy;
-      const user = await canonicalReviewerUserId(run.tenantId, decider);
-      if ([decidedBy, decider, user].some((id) => asked.has(id))) {
+      const user = await canonicalReviewerUserId(run.tenantId, decider.ref);
+      if (p.requesterIds.includes(user) || await isAnyOfThem(run.tenantId, decider, p.requesterIds)) {
         throw refuse('self_approval', 'The person who asked for this change cannot approve it.');
       }
     },

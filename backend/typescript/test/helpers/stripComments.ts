@@ -66,3 +66,22 @@ export function stripComments(src: string): string {
     if (k !== K.WhitespaceTrivia && k !== K.NewLineTrivia) prev = k;
   }
 }
+
+/**
+ * `stripComments(src)`, or `''` when `src` names none of `words`: the form for a
+ * scan of a whole source tree. A tree scan looks for one or two names that a
+ * handful of files carry, and tokenizing the other thousands is all of its cost
+ * (measured 2026-12-23 over 2,693 files, looking for `buildFirewallHook`: 2.3 s
+ * against 0.01 s under the recorder's count-mode coverage, same 4 matches).
+ *
+ * It is exact, not a guess. A comment becomes a space, so stripping never joins
+ * two pieces of text: a word with no whitespace that is in the stripped code is in
+ * the raw text too. The caller owes one thing: EVERY alternative of its pattern
+ * must contain one of `words`, or a file that matches only that alternative is missed.
+ */
+export function stripIfNamed(src: string, words: readonly string[]): string {
+  if (words.length === 0 || words.some((w) => w === '' || /\s/.test(w))) {
+    throw new Error('stripIfNamed: words must be non-empty and hold no whitespace');
+  }
+  return words.some((w) => src.includes(w)) ? stripComments(src) : '';
+}

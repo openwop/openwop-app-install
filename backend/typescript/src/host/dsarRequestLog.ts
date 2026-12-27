@@ -202,6 +202,25 @@ type DueNotifier = (due: readonly DsarStatusView[], now: number) => Promise<numb
 let dueNotifier: DueNotifier | null = null;
 export function setDsarDueNotifier(fn: DueNotifier | null): void { dueNotifier = fn; }
 
+/**
+ * ADR 1227 D7 — open requests past day 20 (`dueSoon`) or past their due date
+ * (`overdue`), across workspaces: counts only. The Data Health `subject-rights`
+ * check reads this; it is the same rule as the watch below.
+ */
+export async function dsarDueCounts(now: number = Date.now()): Promise<{ overdue: number; dueSoon: number }> {
+  const counts = { overdue: 0, dueSoon: 0 };
+  // Page by page: a count needs no more than one page of requests in memory (ADR 1180).
+  for (let afterId: string | undefined; ;) {
+    const page = await requests.listByPrefixPage('', { ...(afterId !== undefined ? { afterId } : {}), limit: 500 });
+    for (const r of dueDsarRequests(page.items, now)) {
+      if (r.urgency === 'overdue') counts.overdue += 1;
+      else if (r.urgency === 'due-soon') counts.dueSoon += 1;
+    }
+    if (page.lastId === undefined) return counts;
+    afterId = page.lastId;
+  }
+}
+
 /** One watch tick: drops expired partial keys, then one warning per tenant
  *  with due requests, then the in-app notices (ADR 1170 P4). Returns how many
  *  are due. */

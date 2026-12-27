@@ -98,11 +98,60 @@ describe('ADR 1242 P6 — azure alerts.bicep', () => {
 });
 
 describe('ADR 1242 D9 item 7 — every pack README states a D7 form', () => {
-  it.each(['aws', 'azure', 'gcp', 'compose'])('%s', (pack) => {
+  it.each(['aws', 'azure', 'gcp', 'compose', 'fly', 'render'])('%s', (pack) => {
     const lines = read(`deploy/${pack}/README.md`).split('\n').filter((l) => l.startsWith('Alerts: '));
     expect(lines).toHaveLength(1);
     const delivered = /^Alerts: delivered by `[^`]+`, tested `\d{4}-\d{2}-\d{2}`, record `docs\/qualification\/alert-drills\/([^`]+)`$/.exec(lines[0]!);
     expect(delivered !== null || /^Alerts: unobservable on this pack until .+\.$/.test(lines[0]!), lines[0]).toBe(true);
     if (delivered) expect(() => read(`docs/qualification/alert-drills/${delivered[1]}`)).not.toThrow();
+  });
+});
+
+describe('ADR 1242 P7 — the fly and render notifier, read as text', () => {
+  const IMAGE = read('deploy/notifier/Dockerfile');
+  const FLY = read('deploy/fly/fly.alerts.toml');
+  const RENDER = read('deploy/render/render.alerts.yaml');
+  const COMPOSE = read('deploy/compose/docker-compose.alerts.yml');
+
+  it('the image runs the one notifier script on a loop, with its state on /state', () => {
+    expect(IMAGE).toMatch(/^COPY scripts\/alert-notify\.mjs \/notify\/alert-notify\.mjs$/m);
+    expect(IMAGE).toContain('OPENWOP_ALERT_STATE_FILE=/state/');
+    expect(IMAGE).toContain('OPENWOP_ALERT_SILENCES=/state/');
+    expect(IMAGE).toContain('node /notify/alert-notify.mjs');
+    // The same default interval as the Compose sidecar.
+    expect(IMAGE).toContain('NOTIFY_INTERVAL_S=900');
+    expect(COMPOSE).toContain('OPENWOP_ALERT_NOTIFY_INTERVAL_S:-900');
+  });
+
+  it('fly: a second app built from the image, state on a volume, no public port, no secret in the file', () => {
+    expect(FLY).toMatch(/^\s*dockerfile = "deploy\/notifier\/Dockerfile"$/m);
+    expect(FLY).toMatch(/\[mounts\][^[]*destination = "\/state"/);
+    expect(FLY).toContain('OPENWOP_ALERT_STATE_FILE = "/state/');
+    expect(FLY).not.toMatch(/^\s*\[http_service\]/m);
+    expect(FLY).not.toMatch(/^\s*OPENWOP_ALERTS_TOKEN\s*=/m);
+    expect(FLY).not.toMatch(/^\s*OPENWOP_ALERT_WEBHOOK_URL\s*=/m);
+    expect(FLY).not.toMatch(/^app = "openwop-app"$/m);
+  });
+
+  it('render: a worker with a disk at /state, secrets unsynced, and not in the main Blueprint', () => {
+    expect(RENDER).toMatch(/type: worker/);
+    expect(RENDER).not.toMatch(/type: cron/);
+    expect(RENDER).toMatch(/dockerfilePath: \.\/deploy\/notifier\/Dockerfile/);
+    expect(RENDER).toMatch(/mountPath: \/state/);
+    for (const key of ['OPENWOP_ALERTS_URL', 'OPENWOP_ALERTS_TOKEN', 'OPENWOP_ALERT_WEBHOOK_URL']) {
+      expect(RENDER, key).toMatch(new RegExp(`key: ${key}\\n\\s+sync: false`));
+    }
+    expect(read('deploy/render/render.yaml')).not.toContain('alert-notify');
+    expect(read('deploy/fly/fly.toml')).not.toContain('alert-notify');
+  });
+
+  it('both READMEs name the backend switch, the spend, and the drill', () => {
+    for (const pack of ['fly', 'render']) {
+      const readme = read(`deploy/${pack}/README.md`);
+      expect(readme, pack).toContain('OPENWOP_ALERT_DELIVERY=notifier');
+      expect(readme, pack).toContain('costs money');
+      expect(readme, pack).toContain('scripts/alert-test.sh');
+      expect(ALERT_DELIVERY_FORMS).toContain('notifier');
+    }
   });
 });

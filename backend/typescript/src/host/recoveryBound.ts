@@ -14,7 +14,7 @@
  * actually causes the delay, and `recoveryBoundTerms()` returns the arithmetic
  * alongside the total so a reader can check the derivation rather than trust it.
  * Change a constant and the declared bound moves with it — which is the whole
- * point, and is why `recovery-bound.test.ts` asserts the total EQUALS the
+ * point, and is why `rfc0158-recovery-bound.test.ts` asserts the total EQUALS the
  * recomputed sum rather than a pinned number. A test pinning `750_000` would
  * pass while the mechanism drifted underneath it, and that is precisely the
  * "claim, not a bound" §B.5 forbids.

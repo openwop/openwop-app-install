@@ -189,8 +189,8 @@ const attentionPairs = Object.entries(declared).flatMap(([id, byCode]) =>
 
 describe('ADR 1242 D9 item 1 — CHECK_CODES is what the checks build', () => {
   it('scanned the checks (anti-vacuity)', () => {
-    expect(Object.keys(declared)).toHaveLength(26); // + run-child-integrity (ADR 1222), + storage-growth (ADR 1221 P6), + restore-drill (ADR 1242 P0b), + alerting (ADR 1242 P1b)
-    expect(attentionPairs).toHaveLength(39); // 36 literal (backups 2 + restore-drill 2, ADR 1242 P0b; alerting/evaluator-stalled, P1b; alerting/test-stale, P5) + analytics-export/engine-unavailable + collection-schemas/invalid + storage-growth/over-budget
+    expect(Object.keys(declared)).toHaveLength(35); // + value-cap (ADR 1220 P1), + tenant-index-agreement (ADR 1220 P10), + lock-fence (ADR 1223 P5), + subject-rights (ADR 1227 P7), + run-cost (ADR 1226 P5b), + class-retention (ADR 1221 P2b), + run-child-integrity (ADR 1222), + storage-growth (ADR 1221 P6), + restore-drill (ADR 1242 P0b), + alerting (ADR 1242 P1b), + undeclared-collections (ADR 1217 P2), + vector-search and search-embedder (ADR 1225 P5)
+    expect(attentionPairs).toHaveLength(46); // value-cap/refused (ADR 1220 P1); 42 literal (subject-rights uncovered and requests-due, ADR 1227 P7; run-cost/mismatch, ADR 1226 P5b; backups 2 + restore-drill 2, ADR 1242 P0b; alerting/evaluator-stalled, P1b; alerting/test-stale, P5; vector-search 3, ADR 1225 D5) + analytics-export/engine-unavailable + collection-schemas/invalid + storage-growth/over-budget
     expect(scanned.objects).toBeGreaterThanOrEqual(95); // 101 check objects in service.ts at P0a
   });
 
@@ -282,6 +282,8 @@ const PINNED_EXEMPTIONS = [
   'gauge:cms',
   'gauge:commerce-catalog-index',
   'gauge:run-children', // ADR 1242 D5 addition 2026-12-16 (ADR 1222's gauge)
+  'gauge:run-cost', // ADR 1242 D5 addition 2026-12-24 (ADR 1226 P5b's reconcile)
+  'gauge:tenant-index-agreement', // ADR 1242 D5 addition 2026-12-25 (ADR 1220 P10's agreement gauge)
   'gauge:tutorials',
   'log:pg_rls_enforce_blocked',
 ] as const;
@@ -338,9 +340,19 @@ describe('ADR 1242 D9 item 4 — log lines and integrity gauges', () => {
     expect(missing).toEqual([]);
   });
 
+  it('P4: every log-sourced signal is counted where it is logged (countAlertLogEvent beside the line)', () => {
+    const uncounted: string[] = [];
+    for (const s of ALERT_CATALOG) {
+      if (s.source.kind !== 'log') continue;
+      const msg = s.source.msg;
+      if (!OTHER_SRC.some((f) => f.text.includes(`countAlertLogEvent('${msg}')`))) uncounted.push(s.name);
+    }
+    expect(uncounted, 'a log signal with no counter can never fire').toEqual([]);
+  });
+
   it('every integrity gauge is registered by a literal name (the scan cannot be stepped around)', () => {
     expect(registeredGauges.length).toBe(gaugeCalls.length);
-    expect(registeredGauges).toEqual(['cms', 'commerce-catalog-index', 'run-children', 'tutorials']);
+    expect(registeredGauges).toEqual(['cms', 'commerce-catalog-index', 'run-children', 'run-cost', 'tenant-index-agreement', 'tutorials']);
   });
 
   it('every registered integrity gauge has a catalog entry or an exemption', () => {
@@ -461,7 +473,7 @@ describe('ADR 1242 D1 — the catalog is well formed', () => {
     // P5 landed data.alerting.test-stale with the alert-test report.
     const notYet = ['data.run-children.orphaned', 'data.lock.fenced', 'data.evaluator.silent'];
     expect(ALERT_CATALOG.map((s) => s.name).filter((n) => notYet.includes(n))).toEqual([]);
-    expect(ALERT_CATALOG).toHaveLength(30); // + data.backups.stale, data.drill.failed, data.drill.overdue (#6722), + data.storage.over-budget (ADR 1221 P6), + data.backups.report-missing (ADR 1242 P0b), + data.alerting.test-stale (P5)
+    expect(ALERT_CATALOG).toHaveLength(35); // + data.values.too-large (ADR 1220 P1), + data.privacy.uncovered-erasers, data.privacy.requests-due (ADR 1227 P7), + data.cost.run-mismatch (ADR 1226 P5b), + data.vector.degraded (ADR 1225 D5), + data.backups.stale, data.drill.failed, data.drill.overdue (#6722), + data.storage.over-budget (ADR 1221 P6), + data.backups.report-missing (ADR 1242 P0b), + data.alerting.test-stale (P5)
   });
 });
 

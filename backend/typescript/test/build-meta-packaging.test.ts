@@ -210,6 +210,34 @@ describe('build-meta packaging contract', () => {
     expect(lines.some((l) => l === '!build-meta/**' || l.startsWith('!build-meta/'))).toBe(true);
   });
 
+  it('a copy of scripts/deploy.env is gitignored, so it never rides the Cloud Build upload', () => {
+    // 2026-12-25: three hand-made `scripts/deploy.env.bak-*` backups (deploy
+    // config, one naming the deployer key) sat untracked in the shared checkout.
+    // `.gcloudignore` takes its exclusions from `.gitignore`, which named only
+    // `scripts/deploy.env`, so a deploy from that tree would have uploaded them;
+    // only preflight's dirty-tree refusal stood in the way. The rule is now
+    // `scripts/deploy.env.*` with the tracked example re-included.
+    // Matched by hand (last rule wins, `*` = any run of non-slash characters):
+    // the white-label zip has no `.git`, so `git check-ignore` is not available.
+    const rules = read('.gitignore').split('\n').map((l) => l.trim())
+      .filter((l) => /^!?scripts\/deploy\.env/.test(l));
+    const toRegex = (glob: string): RegExp =>
+      new RegExp(`^${glob.split('*').map((part) => part.replace(/[.?+^$()|[\]\\{}]/g, '\\$&')).join('[^/]*')}$`);
+    const isIgnored = (path: string): boolean => {
+      let ignored = false;
+      for (const rule of rules) {
+        const neg = rule.startsWith('!');
+        if (toRegex(neg ? rule.slice(1) : rule).test(path)) ignored = !neg;
+      }
+      return ignored;
+    };
+    for (const copy of ['scripts/deploy.env', 'scripts/deploy.env.bak-20261216-user-login', 'scripts/deploy.env.bak', 'scripts/deploy.env.old']) {
+      expect(isIgnored(copy), `${copy} is not gitignored, so .gcloudignore would upload it`).toBe(true);
+    }
+    expect(isIgnored('scripts/deploy.env.example'), 'the tracked example must stay visible').toBe(false);
+    expect(read('.gcloudignore').split('\n')[0]?.trim(), '.gcloudignore no longer includes .gitignore — re-read this test').toBe('#!include:.gitignore');
+  });
+
   it('preflight still guards the stamp — the ONLY check that catches a reused-checkout stale file', () => {
     // The gitignored commit.txt PERSISTS in a reused deploy tree, so skipping
     // the writer bakes the PREVIOUS deploy's SHA. `git status` cannot see it

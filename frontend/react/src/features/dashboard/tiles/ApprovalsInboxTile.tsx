@@ -6,6 +6,7 @@
  */
 import { useTranslation } from 'react-i18next';
 import { listApprovals, type PendingApproval } from '../../../agents/approvalsClient.js';
+import { contentReviewPath } from '../../../agents/contentReviewPath.js';
 import { SkeletonRows } from '../../../ui/Skeleton.js';
 import { formatRelativeTime } from '../../../i18n/format.js';
 import { useTileData } from '../useTileData.js';
@@ -27,9 +28,7 @@ export default function ApprovalsInboxTile({ compact }: DashboardTileProps): JSX
     // mounted (the inbox lives on `/profile`, the decide list on `/inbox`). A
     // content-publish row now deep-links to the page it is about — the same
     // affordance both inboxes gained; everything else reaches a decide surface.
-    to: a.kind === 'content-publish' && a.orgId && a.pageId
-      ? `/cms/p/${encodeURIComponent(a.orgId)}/${encodeURIComponent(a.pageId)}`
-      : '/inbox',
+    to: contentReviewPath(a) ?? '/inbox',
     meta: formatRelativeTime(a.createdAt),
     title: a.proposal,
   }));

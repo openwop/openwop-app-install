@@ -16,6 +16,7 @@
 
 import { createLogger } from '../observability/logger.js';
 import type { WorkflowDefinition } from '../executor/types.js';
+import { noteTestWipe, restoreArrayUnion } from './testWipes.js';
 
 const log = createLogger('host.runStartContext');
 
@@ -99,6 +100,8 @@ export function registerRunStartContributor(fn: RunStartContributor): void {
 
 /** Test/reset hook. */
 export function __resetRunStartContributors(): void {
+  const saved = [...contributors];
+  noteTestWipe('runStartContributors', () => restoreArrayUnion(contributors, saved));
   contributors.length = 0;
 }
 

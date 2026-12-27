@@ -30,6 +30,7 @@ import { getSegment, resolveSegmentMembers } from '../crm/segmentsService.js';
 import { checkChannelEligibility } from '../crm/channelEligibility.js';
 import { noteFirstSend, recordSends, senderPaused, warmupRemaining } from '../crm/senderHealth.js';
 import { assertSenderAuthenticated } from './senderAuth.js';
+import type { DomainAuth } from './domainAuth.js';
 import { emailLinkBase, linkBaseMissing, postalAddressMissing, instrumentBodyWithUnsubscribe, mintToken, renderHtmlBody, deleteSubjectEngagement, exportSubjectEngagementEvents } from './engagementService.js';
 import { deleteSubjectBounceCounts, exportSubjectBounceCount } from './bounceWebhooks.js';
 import { renderMarkdownBody } from './safeMarkdown.js';
@@ -102,6 +103,44 @@ export interface CampaignApprovalPin {
   contentHash: string;
   senderAddress: string;
   audienceHash: string;
+  /** ADR 0955 D9/D6 — a tested broadcast: the variant-set pin. Every variant's
+   *  template version and content, plus the sample and hold, so an edit to any of
+   *  them makes the live pin differ and the review reopens (this amends ADR 0905
+   *  D3; it is not a new kind). Absent on an untested campaign, whose pin is
+   *  byte-identical to before. */
+  test?: CampaignTestPin;
+}
+
+/** ADR 0955 D9 — what a broadcast test changes. One test changes one thing. */
+export const CAMPAIGN_TEST_KINDS = ['subject', 'content', 'send-time'] as const;
+export type CampaignTestKind = (typeof CAMPAIGN_TEST_KINDS)[number];
+export interface CampaignVariant {
+  variantId: string;
+  templateId: string;
+  /** `subject` tests only: the subject this variant sends instead of the template's. */
+  subject?: string;
+  /** `send-time` tests only: the recipient-local hour, `HH:MM`. */
+  sendAtLocal?: string;
+}
+/** ADR 0955 D9 — the test set on a draft campaign. The first variant is the control
+ *  and is the campaign's own template. `experimentId` names the ADR 0949 experiment
+ *  (surface `email.campaign`) once one is created for it; `epoch` is frozen at
+ *  approval by the send phase (P3b-1b). */
+export interface CampaignTest {
+  kind: CampaignTestKind;
+  variants: CampaignVariant[];
+  /** Percent of the audience in the test (1–100). 100 splits everyone and picks no winner. */
+  samplePct: number;
+  /** Hours to wait before the winner is decided (2–72). */
+  holdHours: number;
+  experimentId?: string;
+  epoch?: number;
+}
+export interface CampaignTestPin {
+  kind: CampaignTestKind;
+  samplePct: number;
+  holdHours: number;
+  variants: Array<{ variantId: string; templateId: string; templateVersion: number; contentHash: string; subject?: string; sendAtLocal?: string }>;
 }
 
 /** ADR 0905 D3 — the campaign's current (or last) send-review cycle. The approval
@@ -159,6 +198,8 @@ export interface Campaign {
    *  (its place, delay, other subject lines). Set once, when the draft is published;
    *  a record for the email page, never a schedule. */
   sequence?: CampaignSequenceStep;
+  /** ADR 0955 D9 (LIF-13) — a subject, content or send-time test; set in draft only. */
+  test?: CampaignTest;
   createdBy: string; createdAt: string; updatedAt: string;
 }
 
@@ -197,6 +238,9 @@ export interface SendLog { sendId: string; tenantId: string; campaignId: string;
    *  schedule's own time). Absent on every other send. */
   localBasis?: LocalSendBasis;
   localZone?: string;
+  /** ADR 0955 D9 — which test variant this person got (absent on an untested send).
+   *  The idempotency key never carries it, so a person can receive one variant only. */
+  variantId?: string;
 }
 
 /** ADR 1257 P2 — where a recipient-local send read the recipient's wall clock. */
@@ -371,7 +415,9 @@ export async function settleCampaignSendFromProvider(tenantId: string, ledgerKey
   return true;
 }
 declareCollection('email:sendlog', { // ADR 1169 P2
-  owner: 'email', description: 'One send attempt of a campaign to one CRM contact: status, error, generation and merge provenance', tenantKey: 'indexed', pii: ['contactId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it' },
+  owner: 'email', description: 'One send attempt of a campaign to one CRM contact: status, error, generation and merge provenance', tenantKey: 'indexed', pii: ['contactId'], erasure: 'eraser', eraser: 'emailEraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it' },
+  // ADR 1222 D9 — a contact delete keeps the send ledger; a merge moves it (`email-sendlog-relink`).
+  references: [{ field: 'contactId', target: 'crm:contact', onDelete: 'keep' }],
 });
 // ADR 0655 D9 (EM-18) — a per-contact send ledger is subject-linked behavioural data.
 declarePiiFields('email.sendlog', ['contactId'], { maskGloballyByFieldName: false });
@@ -412,7 +458,7 @@ const settings = new DurableCollection<EmailSettings>('email:settings', (s) => `
 // Census wave G — `updatedBy` is the member who last saved the org's email settings.
 declarePiiFields('email:settings', ['updatedBy'], { maskGloballyByFieldName: false });
 declareCollection('email:settings', { // ADR 1169 P2
-  owner: 'email', description: 'The email settings of an org: verified sender address, postal address for the marketing footer, extra approver roles and groups, and the last editor', tenantKey: 'id-prefix', pii: ['senderAddress', 'postalAddress', 'updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per org, overwritten in place' },
+  owner: 'email', description: 'The email settings of an org: verified sender address, postal address for the marketing footer, extra approver roles and groups, and the last editor', tenantKey: 'id-prefix', pii: ['senderAddress', 'postalAddress', 'updatedBy'], erasure: 'eraser', eraser: 'eraseEmailSettingsSubject', retention: { kind: 'permanent', reason: 'one row per org, overwritten in place' },
 });
 
 // ── ADR 0905 D7 — subscription topics (definitions; opt-outs are consent's) ──
@@ -584,16 +630,18 @@ export interface EmailMessage {
    *  `{sent:true}` WITHOUT calling the provider, so a resend delivered nothing
    *  and reported full success for the whole ledger TTL (default 30 days). */
   idempotencyKey?: string;
-  /** ADR 0402 — optional attachments (e.g. a booking's `.ics` calendar invite).
-   *  The console stub ignores them; a brokered provider carries them. */
-  attachments?: { filename: string; content: string; contentType: string }[];
   /** ADR 0848 D7 — RFC 8058 one-click unsubscribe: the SAME `/u/:token` URL the
    *  footer carries. A brokered provider turns it into the `List-Unsubscribe` +
    *  `List-Unsubscribe-Post` header pair. Absent on a test send (the adapter adds the
    *  footer and header to any marketing message without one) and on transactional mail. */
   listUnsubscribe?: { url: string };
 }
-export interface EmailProvider { id: string; send(msg: EmailMessage): Promise<void> }
+export interface EmailProvider {
+  id: string;
+  send(msg: EmailMessage): Promise<void>;
+  /** ADR 0955 D12 — the provider's answer on the sending domain's DKIM, when it can be asked. */
+  domainAuth?(domain: string): Promise<DomainAuth>;
+}
 /** The `'console'` id is the sentinel for "no real transport configured". LEAK-1:
  *  `sendCampaign` refuses to run on it (returns an honest 503) rather than logging
  *  a no-op as `sent`. A real deployment injects a connector-brokered provider —
@@ -601,29 +649,11 @@ export interface EmailProvider { id: string; send(msg: EmailMessage): Promise<vo
  *  identity — via `sendCampaign(..., { provider })`, per ADR 0193. */
 const CONSOLE_PROVIDER_ID = 'console';
 const stubProvider: EmailProvider = { id: CONSOLE_PROVIDER_ID, async send() { /* no real delivery — sendCampaign 503s before reaching this */ } };
-/** The active provider — v1 the console stub (no env-configured provider yet). */
-export function activeProvider(): EmailProvider { return stubProvider; }
-
-/**
- * Is a REAL email transport configured, or is `activeProvider()` still the
- * no-op console stub?
- *
- * WHY THIS IS EXPORTED. `sendCampaign` already refuses on the stub (LEAK-1
- * above) rather than logging a no-op as `sent` — but three other callers reach
- * `activeProvider().send()` directly and had no way to ask: e-signature
- * invitations (`crm/signService`) and booking confirmations + cancellations
- * (`crm/bookingService`). Each wrapped the call in a `catch` that only warns,
- * and two dispatch it with `void`, so a stub that never throws produced THREE
- * layers of silence: no-op send → swallowed error → discarded promise. A user
- * requested a signature or booked a meeting, the API reported success, and no
- * email existed. Found by a sweep for tests that pin defects — this one had no
- * test at all (`activeProvider` appeared in zero test files).
- *
- * Callers use this to tell the truth in their RESULT rather than only in a log.
- */
-export function emailTransportConfigured(): boolean {
-  return activeProvider().id !== CONSOLE_PROVIDER_ID;
-}
+/** The provider a campaign send falls back to when its caller injects none: the console
+ *  stub, which `sendCampaign` refuses to run on. It delivers nothing, so it is private to
+ *  this file: one-off mail (bookings, e-signature, receipts) goes through
+ *  `sendTransactional` in `host/transactionalEmail.ts`, which reports what was sent. */
+function activeProvider(): EmailProvider { return stubProvider; }
 
 /**
  * ADR 0848 D6 — contact DATA never becomes a LINK or a header line.
@@ -796,7 +826,7 @@ export async function updateTemplate(
       if (contentChanged) {
         await ensureVersionRow(next, opts.actor ?? existing.createdBy, opts.restoredFrom);
         // ADR 0905 D3 — the content a review approved is gone from the template.
-        await invalidateSendReviews(tenantId, orgId, (c) => c.templateId === templateId, 'the template changed');
+        await invalidateSendReviews(tenantId, orgId, (c) => c.templateId === templateId || !!c.test?.variants.some((v) => v.templateId === templateId), 'the template changed');
       }
       return next;
     }
@@ -1063,15 +1093,126 @@ export async function liveApprovalPin(tenantId: string, orgId: string, campaign:
   const tpl = await getTemplate(tenantId, orgId, campaign.templateId);
   if (!tpl) return null;
   const sender = (await getEmailSettings(tenantId, orgId))?.senderAddress.trim() ?? '';
+  let test: CampaignTestPin | undefined;
+  if (campaign.test) {
+    const variants: CampaignTestPin['variants'] = [];
+    for (const v of campaign.test.variants) {
+      const vt = v.templateId === tpl.templateId ? tpl : await getTemplate(tenantId, orgId, v.templateId);
+      if (!vt) return null; // a variant's template is gone: nothing can be approved or sent
+      variants.push({
+        variantId: v.variantId, templateId: vt.templateId, templateVersion: templateVersionOf(vt), contentHash: vt.contentHash ?? templateContentHash(vt),
+        ...(v.subject !== undefined ? { subject: v.subject } : {}), ...(v.sendAtLocal !== undefined ? { sendAtLocal: v.sendAtLocal } : {}),
+      });
+    }
+    test = { kind: campaign.test.kind, samplePct: campaign.test.samplePct, holdHours: campaign.test.holdHours, variants };
+  }
   return {
     templateId: tpl.templateId, templateVersion: templateVersionOf(tpl), contentHash: tpl.contentHash ?? templateContentHash(tpl),
     senderAddress: sender.toLowerCase(), audienceHash: await audienceHashOf(tenantId, campaign),
+    ...(test ? { test } : {}),
   };
 }
 
 export function samePin(a: CampaignApprovalPin | null | undefined, b: CampaignApprovalPin | null | undefined): boolean {
   return !!a && !!b && a.templateId === b.templateId && a.templateVersion === b.templateVersion && a.contentHash === b.contentHash
-    && a.senderAddress === b.senderAddress && a.audienceHash === b.audienceHash;
+    && a.senderAddress === b.senderAddress && a.audienceHash === b.audienceHash
+    // ADR 0955 D9 — the variant set is part of what was approved. Absent on both
+    // sides for an untested campaign, so its comparison is unchanged.
+    && testPinKey(a.test) === testPinKey(b.test);
+}
+
+/** The test pin as a fixed list of fields in a fixed order, so a pin that comes
+ *  back from storage with its keys in another order (a jsonb column, a
+ *  normalizer) still compares equal. Variant ORDER is kept: the control is first
+ *  and the arms are matched by position, so a reorder is a different test. */
+function testPinKey(p: CampaignTestPin | undefined): string {
+  if (!p) return 'null';
+  return JSON.stringify([p.kind, p.samplePct, p.holdHours, p.variants.map((v) =>
+    [v.variantId, v.templateId, v.templateVersion, v.contentHash, v.subject ?? null, v.sendAtLocal ?? null])]);
+}
+
+const VARIANT_ID = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const LOCAL_HOUR = /^([01]\d|2[0-3]):[0-5]\d$/;
+const testInvalid = (message: string, field: string): OpenwopError => new OpenwopError('validation_error', message, 400, { field });
+
+/** ADR 0955 D9 — parse a test body. Pure: template existence is checked by the setter. */
+export function parseCampaignTest(body: unknown, controlTemplateId: string): CampaignTest {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw testInvalid('A test is an object.', 'test');
+  const b = body as Record<string, unknown>;
+  for (const k of Object.keys(b)) if (!['kind', 'variants', 'samplePct', 'holdHours', 'experimentId'].includes(k)) throw testInvalid(`test.${k} is unknown.`, `test.${k}`);
+  const kind = b.kind;
+  if (typeof kind !== 'string' || !(CAMPAIGN_TEST_KINDS as readonly string[]).includes(kind)) throw testInvalid(`test.kind must be one of: ${CAMPAIGN_TEST_KINDS.join(', ')}.`, 'test.kind');
+  const k = kind as CampaignTestKind;
+  if (!Array.isArray(b.variants) || b.variants.length < 2 || b.variants.length > 4) throw testInvalid('A test has 2 to 4 variants.', 'test.variants');
+  const variants: CampaignVariant[] = b.variants.map((raw, i) => {
+    const f = `test.variants[${i}]`;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw testInvalid('A variant is an object.', f);
+    const v = raw as Record<string, unknown>;
+    for (const key of Object.keys(v)) if (!['variantId', 'templateId', 'subject', 'sendAtLocal'].includes(key)) throw testInvalid(`${f}.${key} is unknown.`, `${f}.${key}`);
+    if (typeof v.variantId !== 'string' || !VARIANT_ID.test(v.variantId)) throw testInvalid('A variant id is 1–32 lowercase letters, digits or hyphens.', `${f}.variantId`);
+    if (typeof v.templateId !== 'string' || !v.templateId.trim()) throw testInvalid('A variant names its template.', `${f}.templateId`);
+    const out: CampaignVariant = { variantId: v.variantId, templateId: v.templateId.trim() };
+    if (v.subject !== undefined) {
+      if (k !== 'subject') throw testInvalid('Only a subject test sets a subject per variant.', `${f}.subject`);
+      if (typeof v.subject !== 'string' || !v.subject.trim() || v.subject.length > 998 || /[\r\n]/.test(v.subject)) throw testInvalid('A subject is one line of 1–998 characters.', `${f}.subject`);
+      out.subject = v.subject.trim();
+    }
+    if (v.sendAtLocal !== undefined) {
+      if (k !== 'send-time') throw testInvalid('Only a send-time test sets a local hour per variant.', `${f}.sendAtLocal`);
+      if (typeof v.sendAtLocal !== 'string' || !LOCAL_HOUR.test(v.sendAtLocal)) throw testInvalid('A local hour is HH:MM.', `${f}.sendAtLocal`);
+      out.sendAtLocal = v.sendAtLocal;
+    }
+    return out;
+  });
+  if (new Set(variants.map((v) => v.variantId)).size !== variants.length) throw testInvalid('Variant ids must differ.', 'test.variants');
+  if (variants[0]!.templateId !== controlTemplateId) throw testInvalid("The first variant is the control: the campaign's own template.", 'test.variants[0].templateId');
+  // One test changes one thing.
+  const same = (f: (v: CampaignVariant) => string | undefined): boolean => new Set(variants.map(f)).size === 1;
+  if (k === 'subject') {
+    if (!same((v) => v.templateId)) throw testInvalid('A subject test sends one template; only the subject differs.', 'test.variants');
+    if (variants.some((v) => v.subject === undefined)) throw testInvalid('Every variant of a subject test sets its subject.', 'test.variants');
+    if (new Set(variants.map((v) => v.subject)).size !== variants.length) throw testInvalid('The subjects must differ.', 'test.variants');
+  } else if (k === 'content') {
+    if (new Set(variants.map((v) => v.templateId)).size !== variants.length) throw testInvalid('Each variant of a content test is a different template.', 'test.variants');
+  } else {
+    if (!same((v) => v.templateId)) throw testInvalid('A send-time test sends one template; only the hour differs.', 'test.variants');
+    if (variants.some((v) => v.sendAtLocal === undefined) || new Set(variants.map((v) => v.sendAtLocal)).size !== variants.length) throw testInvalid('Every variant of a send-time test sets a different local hour.', 'test.variants');
+  }
+  const samplePct = b.samplePct;
+  if (typeof samplePct !== 'number' || !Number.isInteger(samplePct) || samplePct < 1 || samplePct > 100) throw testInvalid('test.samplePct is a whole percent from 1 to 100.', 'test.samplePct');
+  const holdHours = b.holdHours;
+  if (typeof holdHours !== 'number' || !Number.isInteger(holdHours) || holdHours < 2 || holdHours > 72) throw testInvalid('test.holdHours is a whole number of hours from 2 to 72.', 'test.holdHours');
+  let experimentId: string | undefined;
+  if (b.experimentId !== undefined) {
+    if (typeof b.experimentId !== 'string' || !b.experimentId.trim() || b.experimentId.length > 128) throw testInvalid('test.experimentId is an experiment id.', 'test.experimentId');
+    experimentId = b.experimentId.trim();
+  }
+  return { kind: k, variants, samplePct, holdHours, ...(experimentId ? { experimentId } : {}) };
+}
+
+/** ADR 0955 D9 — set (or with `null`, clear) a campaign's test. Draft only: a test
+ *  on a campaign in review or approved would change what was approved, so it is
+ *  refused rather than silently reopening the review. Every variant's template
+ *  must exist in this org. */
+export async function setCampaignTest(tenantId: string, orgId: string, campaignId: string, body: unknown): Promise<Campaign> {
+  const current = await getCampaign(tenantId, orgId, campaignId);
+  if (!current) throw new OpenwopError('not_found', 'Campaign not found.', 404, {});
+  const test = body === null ? null : parseCampaignTest(body, current.templateId);
+  if (test) {
+    for (const [i, v] of test.variants.entries()) {
+      if (!(await getTemplate(tenantId, orgId, v.templateId))) throw testInvalid('That template does not exist in this workspace.', `test.variants[${i}].templateId`);
+    }
+  }
+  const moved = await updateCampaignRow(tenantId, orgId, campaignId, (cur) => {
+    if (cur.status !== 'draft') return null;
+    if (cur.templateId !== current.templateId) return null; // raced: re-validate
+    const { test: _old, ...rest } = cur;
+    return { ...rest, ...(test ? { test } : {}), updatedAt: new Date().toISOString() };
+  });
+  if (!moved || moved.before === moved.after) {
+    throw new OpenwopError('conflict', 'A test can be set only on a draft campaign. Withdraw the review first.', 409, { reason: 'campaign_not_draft', status: moved?.before.status ?? current.status });
+  }
+  return moved.after;
 }
 export async function listSends(tenantId: string, campaignId: string): Promise<SendLog[]> {
   return (await sendLogs.listForTenantIndexed(tenantId)).filter((s) => s.tenantId === tenantId && s.campaignId === campaignId).sort((a, b) => b.ts.localeCompare(a.ts));
@@ -1388,7 +1529,7 @@ async function sendCampaignSerialized(
     409, { campaignId, reason: paused === 'unreadable' ? 'sending_health_unreadable' : 'sending_paused' });
   }
   // ADR 0955 D7 — the sender-domain authentication precondition (SPF + DMARC), when on.
-  await assertSenderAuthenticated(tenantId, from);
+  await assertSenderAuthenticated(tenantId, from, provider.domainAuth?.bind(provider));
   // ADR 0955 D7 (P4b) — a new sender's warm-up ceiling, when on: over it the send DEFERS to the
   // next UTC day (the campaign keeps its state; nothing is dropped or skipped).
   const warmup = (await emailWarmupOn(tenantId)) ? await warmupRemaining(tenantId, campaign.orgId) : null;
@@ -1726,6 +1867,8 @@ async function deriveCampaignStats(tenantId: string, campaignId: string, generat
 export async function assertSendAllowed(
   tenantId: string, orgId: string, campaign: Campaign, resendRequested: boolean,
 ): Promise<{ resend: boolean; generation: number; approvedPin?: CampaignApprovalPin }> {
+  // ADR 0955 D9 (P3b-1a) — a tested campaign cannot send until the split send ships (P3b-1b, which removes this line): it would send only the control.
+  if (campaign.test) throw new OpenwopError('conflict', 'Sending a campaign with a test is not available yet. Remove the test to send it.', 409, { reason: 'email_test_not_available', campaignId: campaign.campaignId });
   // Approving a review opened on a SENT campaign authorises a resend.
   const resend = resendRequested || (campaign.status === 'approved' && campaign.review?.fromStatus === 'sent');
   const generation = resend ? (campaign.sendGeneration ?? 0) + 1 : (campaign.sendGeneration ?? 0);

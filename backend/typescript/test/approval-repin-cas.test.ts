@@ -20,7 +20,7 @@ import { initHostExtPersistence, DurableCollection } from '../src/host/hostExtPe
 import { openStorage } from '../src/storage/index.js';
 import {
   createContentApproval, resolveApproval, getApproval, repinContentApproval,
-  setApprovalProposal, listApprovals,
+  setApprovalProposal, listApprovals, backfillApprovalIndexes,
 } from '../src/host/approvalService.js';
 
 const T = 'tRepin';
@@ -102,5 +102,27 @@ describe('ADR 0672 D4 — repin cannot resurrect a decided row', () => {
 
     const id2 = await queue('p5');
     expect((await setApprovalProposal(id2, 'refreshed'))?.proposal, 'and still works while pending').toBe('refreshed');
+  });
+});
+
+describe('COS-1 for approvals — `approval` is a prefix of its index and SLA namespaces', () => {
+  const sla = new DurableCollection<{ key: string; tenantId: string; approvalId: string; firedRungs: string[] }>('approval:sla-row', (r) => r.key);
+
+  it('the boot backfill reads only approvals, and writes no `undefined` index row', async () => {
+    const id = await queue('p-cos1');
+    await sla.put({ key: `${T}:${id}`, tenantId: T, approvalId: id, firedRungs: [] });
+    expect(await backfillApprovalIndexes()).toBe(1);
+    expect(await backfillApprovalIndexes()).toBe(1);
+    const ixIds = (await ix.list()).map((r) => r.ixId).sort();
+    expect(ixIds).toEqual([`${T}:pending:${id}`]);
+  });
+
+  it('the boot backfill removes the junk earlier boots wrote, and keeps every real entry', async () => {
+    const id = await queue('p-cos1b');
+    await ix.put({ ixId: `undefined:undefined:${id}`, approvalId: id });
+    await ix.put({ ixId: `${T}:undefined:${id}`, approvalId: id });
+    await backfillApprovalIndexes();
+    expect((await ix.list()).map((r) => r.ixId).sort()).toEqual([`${T}:pending:${id}`]);
+    expect((await listApprovals(T, 'pending')).map((a) => a.approvalId)).toEqual([id]);
   });
 });

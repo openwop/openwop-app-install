@@ -35,6 +35,7 @@ import { APPROVAL_GONE_MESSAGE } from './heldCallCard.js';
 import type { ToolRoundObserver } from '../providers/googleToolRoundSession.js';
 import { getAgentRegistry, type ResolvedAgentManifest } from '../executor/agentRegistry.js';
 import { computeArgsHash, extractToolErrorCode, deriveToolErrorCode, CAPABILITY_PRECONDITION_CODES } from './toolHooks.js';
+import { defaultHoldMode, holdCallDigest, heldOutcome, refusedOutcome, cardOutcome, declinedOutcome, HOLD_APPROVAL_REQUIRED, HOLD_NO_APPROVER, HOLD_DECLINED, type UntrustedHoldMode } from './untrustedWriteHold.js';
 import { LeaseLostError } from './runEffectContext.js';
 import { scrubSecretShaped } from './redactSecrets.js';
 import { evaluateToolPermissionSet, agentToolPermissionsEnabled, type ToolPermissions } from './agentToolPermissions.js';
@@ -140,7 +141,13 @@ export interface AgentDispatchRequest {
   /** ADR 1001 D3 — continue a turn paused on a clarification instead of
    *  re-running it: the checkpointed transcript AFTER the first message (the
    *  first is rebuilt live, D3.4), then the host's fenced answer message. */
-  resumeFrom?: { transcriptTail: AiCallMessage[]; answerMessage: string };
+  resumeFrom?: {
+    transcriptTail: AiCallMessage[]; answerMessage: string;
+    /** ADR 1009 P2 — the paused turn had read outside content. */
+    outsideSeen?: boolean;
+  };
+  /** ADR 1009 P2b — the run creator's decision on the call the paused turn held. */
+  trustDecision?: { approved: boolean; call: { id: string; name: string; input: Record<string, unknown> } };
 }
 
 export interface AgentEvent {
@@ -212,6 +219,10 @@ export interface AgentDispatchResult {
    *  `adr1001-clarification-lane-ratchet`). The status union is deliberately
    *  NOT widened: every serialising caller would have to learn a new value. */
   clarification?: PendingClarification;
+  /** ADR 1009 P2b — the turn stopped on a call held for the run's creator. Set
+   *  ONLY under `deps.untrustedHold.mode === 'suspend'`, which only the run-lane
+   *  nodes pass (they suspend on it, `runClarifyingDispatch`). */
+  trustHold?: PendingTrustHold;
   /** toolAllowlist-filtered surface actually offered to the agent (§A14). */
   toolSurface: string[];
   confidence: number;
@@ -460,6 +471,14 @@ export interface LiveDispatchDeps {
   onUntrustedContext?: () => Promise<void>;
   /** RFC 0256 §B — passed to the loop's `onAdmission` (observation only). */
   onAdmission?: (admission: ToolAdmission) => void;
+  /** ADR 1009 P2b — the lane's hold mode (`suspend` only on the run lane with a
+   *  person to ask) and whether the turn starts on outside content. Absent ⇒
+   *  `refuse`. */
+  untrustedHold?: { mode: UntrustedHoldMode; startUntrusted?: boolean };
+  /** Overrides of the registered labels, for tools that are not built-ins
+   *  (the conformance fixture's two tools). */
+  toolEffect?: (toolName: string) => 'read' | 'write' | undefined;
+  toolOrigin?: (toolName: string) => 'outside' | 'workspace' | undefined;
   /** Provider/model resolution hints. Defaults to `preferManaged: true` so an
    *  agent can take a real turn with no BYOK setup. */
   modelOptions?: ResolveModelOptions;
@@ -695,8 +714,13 @@ async function buildInitialMessages(
   agent: ResolvedAgentManifest,
   req: AgentDispatchRequest,
   deps: LiveDispatchDeps,
-): Promise<{ messages: AiCallMessage[]; consumedUntrusted: boolean }> {
+): Promise<{ messages: AiCallMessage[]; consumedUntrusted: boolean; consumedOutside: boolean }> {
   const task = taskToMessage(req.task);
+  // ADR 1009 P2 — imported documents (an untrusted knowledge-base chunk: a Drive
+  // import or a trigger auto-ingest) are outside content. Memory, a twin's
+  // borrowed corpus, a hand-off note and context blocks are the workspace's own
+  // data: fenced (`consumedUntrusted`), but they do not mark the turn.
+  let consumedOutside = false;
 
   // Neutralize untrusted content so it cannot forge prompt structure (fake
   // "Task:" / section headers, a spoofed END marker) — collapse whitespace +
@@ -777,6 +801,7 @@ async function buildInitialMessages(
     }
     for (const c of filtered) {
       if (c.contentTrust === 'untrusted') {
+        if (c.kind === 'kb') consumedOutside = true;
         untrustedItems.push(c.title ? `- [${neutralize(c.title)}] ${neutralize(c.content)}` : `- ${neutralize(c.content)}`);
       }
     }
@@ -826,7 +851,7 @@ async function buildInitialMessages(
   // turn whose ONLY finding is "I could not read my memory" must still say so,
   // rather than short-circuiting to a bare task and answering as if nothing failed.
   if (!memoryRecall && !knowledgeBlock && !consumedUntrusted && degradedSources.length === 0) {
-    return { messages: [{ role: 'user', content: task }], consumedUntrusted: false };
+    return { messages: [{ role: 'user', content: task }], consumedUntrusted: false, consumedOutside: false };
   }
   const sections: string[] = [];
   if (degradedSources.length > 0) {
@@ -852,7 +877,7 @@ async function buildInitialMessages(
   for (const b of contextBlocks) sections.push(b); // ADR 0831 P2 — already fenced by their providers
   if (memoryRecall) sections.push(`Relevant memory from earlier runs:\n${memoryRecall}`);
   sections.push(`Task:\n${task}`);
-  return { messages: [{ role: 'user', content: sections.join('\n\n') }], consumedUntrusted };
+  return { messages: [{ role: 'user', content: sections.join('\n\n') }], consumedUntrusted, consumedOutside };
 }
 
 /** Persist a concise summary of a completed turn. Best-effort — a write
@@ -1014,7 +1039,8 @@ export async function runAgentDispatchLive(
   }
 
   const initial = await buildInitialMessages(agent, req, deps);
-  if (initial.consumedUntrusted) await deps.onUntrustedContext?.();
+  // ADR 1009 P2 (narrowed 2026-12-21) — only outside content marks the run.
+  if (initial.consumedOutside) await deps.onUntrustedContext?.();
   const request: AiCallRequest = {
     provider: resolved.provider,
     model: resolved.model,
@@ -1095,6 +1121,8 @@ export interface ToolLoopCarry {
   /** The per-turn limits and repeat guards, as the attempt left them. */
   guards: {
     continuations: number; pendingContinuation: string | undefined; announceNudged: boolean; toolOutputSeen: boolean;
+    /** ADR 1009 P2 — the turn has read content from outside the workspace. */
+    outsideSeen: boolean;
     writeGeneration: number; ranAtGeneration: Map<string, number>;
     refusedTools: Map<string, string>; refusedCalls: Map<string, string>;
     turnWrites: string[]; citationsByUrl: Map<string, AiCitation>;
@@ -1132,6 +1160,29 @@ export interface ChatToolLoopOpts {
    * treated as a write, which keeps the ADR 0975 D6 behaviour for it.
    */
   toolEffect?: (toolName: string) => 'read' | 'write' | undefined;
+  /** ADR 1009 P2 — where a tool's result comes from. Defaults to the registered
+   *  `BuiltinTool.contentOrigin`; an unknown tool counts as `outside`. */
+  toolOrigin?: (toolName: string) => 'outside' | 'workspace' | undefined;
+  /** ADR 1009 P2 — called once when a provider web search returns sources, so the
+   *  run lane marks the run as it does before an outside tool (the token and
+   *  key refusals of ADR 1009 P1 key on that mark). */
+  onOutsideContent?: () => Promise<void>;
+  /**
+   * ADR 1009 P2b (RFC 0256 §C) — the untrusted-write hold. Once the turn has read
+   * outside content, a call whose effect is not `read` is held (`mode`, see
+   * `UntrustedHoldMode`). Absent ⇒ `refuse` (or `off` under the kill switch): a
+   * caller that cannot ask anyone refuses, so no lane is left ungated by omission.
+   * `startUntrusted` — the turn starts on outside content (a channel message, a run
+   * across the boundary, imported documents, a continued transcript that had it).
+   * `approved` / `declined` — the person's decision on the call a paused turn held
+   * (run lane), by name and argument digest; `approved` lets that call through once.
+   */
+  untrustedHold?: {
+    mode: UntrustedHoldMode;
+    startUntrusted?: boolean;
+    approved?: { name: string; digest: string };
+    declined?: { name: string; digest: string };
+  };
   /**
    * ADR 0680 D3 — the tenant the loop runs for, threaded ONLY so the
    * `tool_output_compacted` savings telemetry can be attributed. Optional because
@@ -1211,6 +1262,15 @@ export interface ChatToolLoopOpts {
   onAdmission?: (admission: ToolAdmission) => void;
 }
 
+/** ADR 1009 P2b — a run-lane turn that stopped on a call held for the run's creator. */
+export interface PendingTrustHold {
+  call: { id: string; name: string; input: Record<string, unknown> };
+  /** `holdCallDigest(name, input)`: what a decision must match. */
+  digest: string;
+  /** The loop's messages up to the held call's outcome. */
+  messages: AiCallMessage[];
+}
+
 /** ADR 1001 D1 — a turn that stopped to ask the person something. */
 export interface PendingClarification {
   questions: LiftedQuestion[];
@@ -1267,6 +1327,8 @@ export interface ChatToolLoopResult {
   pendingApprovals?: PendingToolApproval[];
   /** ADR 1001 D1 — the turn stopped on an accepted clarification. */
   pendingClarification?: PendingClarification;
+  /** ADR 1009 P2b — the turn stopped on a call held for the run creator (mode `suspend`). */
+  pendingTrustHold?: PendingTrustHold;
   /** ADR 1001 D1 — set with `error.code === 'cap_breached'`: the numbers the
    *  node's `cap.breached` event carries (`observed` = the ATTEMPTED round). */
   capBreach?: { kind: 'clarification'; limit: number; observed: number };
@@ -1453,6 +1515,14 @@ export async function runChatToolLoop(
   let pendingAsk: PendingClarification | undefined;
   // ADR 1001 D4 — any tool ran this turn (its output is untrusted context).
   let toolOutputSeen = opts.carried?.guards.toolOutputSeen ?? false;
+  // ADR 1009 P2 — the turn has read OUTSIDE content (the narrowed D4 rule, user
+  // decision 2026-12-21). It decides the untrusted-write hold and who may answer a
+  // clarification. Reads of the workspace's own data do not set it.
+  let outsideSeen = opts.carried?.guards.outsideSeen ?? opts.untrustedHold?.startUntrusted === true;
+  const holdMode: UntrustedHoldMode = opts.untrustedHold?.mode ?? defaultHoldMode();
+  const originOf = opts.toolOrigin ?? ((name: string) => builtinAgentTool(name)?.contentOrigin);
+  let holdApprovedSpent = false;
+  let pendingHold: { call: { id: string; name: string; input: Record<string, unknown> }; digest: string } | undefined;
   // ADR 1001 D7 — a tool ended the turn (`openwop:ask-user`); its reply.
   let endTurnText: string | undefined;
   // ADR 0796 — the one-per-turn "you announced it, now call it" follow-up.
@@ -1534,7 +1604,7 @@ export async function runChatToolLoop(
         error: { code, message: err instanceof Error ? err.message : String(err) },
         carry: { messages: messages.slice(opts.messages.length), toolsRun: [...firewallSeen], pendingApprovals: [...pendingApprovals],
           rounds: priorRounds + round - (approvedCalls ? 1 : 0), roundsLeft: roundBudget - round,
-          guards: { continuations, pendingContinuation, announceNudged, toolOutputSeen, writeGeneration, ranAtGeneration, refusedTools, refusedCalls, turnWrites, citationsByUrl } },
+          guards: { continuations, pendingContinuation, announceNudged, toolOutputSeen, outsideSeen, writeGeneration, ranAtGeneration, refusedTools, refusedCalls, turnWrites, citationsByUrl } },
       };
     }
     const calls = out.toolCalls ?? [];
@@ -1568,6 +1638,12 @@ export async function runChatToolLoop(
     if (typeof out.content === 'string' && out.content) lastText = out.content;
     if (out.data !== undefined) lastData = out.data;
     for (const c of out.citations ?? []) { if (c.url && !citationsByUrl.has(c.url)) citationsByUrl.set(c.url, c); }
+    // ADR 1009 P2 / ADR 1012 — a provider web search that returned sources put the
+    // open web in front of the model before it wrote this round's calls.
+    if ((out.citations?.length ?? 0) > 0) {
+      if (!outsideSeen) await opts.onOutsideContent?.();
+      outsideSeen = true;
+    }
     if (calls.length === 0) {
       // ADR 0796 — an ANNOUNCED action with no tool call. A reply that ends on a
       // colon ("First batch — add the trigger:") is the model about to call a
@@ -1619,9 +1695,11 @@ export async function runChatToolLoop(
       // rest are recorded as not performed, never run behind the person's back.
       if (endTurnText !== undefined) {
         admit(call.name, 'ended-turn');
-        await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: 'turn_ended', message: 'The turn ended on a question before this call ran.' } });
+        await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: 'turn_ended', message: pendingHold ? 'The turn paused for an approval before this call ran.' : 'The turn ended on a question before this call ran.' } });
         // A run continues after the answer, so the model must not assume it ran.
-        appendOutcome(call.id, `Tool "${call.name}" was not run: your turn ended on your question. Call it again if you still need it.`);
+        appendOutcome(call.id, pendingHold
+          ? `Tool "${call.name}" was not run: your turn paused for an approval first. Call it again if you still need it.`
+          : `Tool "${call.name}" was not run: your turn ended on your question. Call it again if you still need it.`);
         continue;
       }
       // ADR 1006 — the run lane's ask. It stays in the loop instead of going
@@ -1669,7 +1747,7 @@ export async function runChatToolLoop(
         endTurnText = askText;
         pendingAsk = {
           questions: lifted.questions, data: lifted.data, resumeSchema: lifted.resumeSchema, digest: lifted.digest,
-          correlationId: clarificationCorrelationId(c.runId, c.nodeId, askRound), round: askRound, messages: [], untrusted: c.untrusted || toolOutputSeen,
+          correlationId: clarificationCorrelationId(c.runId, c.nodeId, askRound), round: askRound, messages: [], untrusted: c.untrusted || outsideSeen,
         };
         continue;
       }
@@ -1814,6 +1892,47 @@ export async function runChatToolLoop(
           continue;
         }
       }
+      // ADR 1009 P2b (RFC 0256 §C) — the untrusted-write hold, after every other gate
+      // (a call another gate refuses is never put to a person). The turn has read
+      // outside content and this call can change something (`effect` is not `read`;
+      // an unlabelled tool counts as a write): the run's creator decides it.
+      if (holdMode !== 'off' && outsideSeen && effectOf(call.name) !== 'read') {
+        const digest = holdCallDigest(call.name, call.input);
+        const decided = opts.untrustedHold;
+        if (decided?.declined && decided.declined.name === call.name && decided.declined.digest === digest) {
+          admit(call.name, 'refused');
+          await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: HOLD_DECLINED, message: 'The person who started this run declined this exact call.' } });
+          appendOutcome(call.id, declinedOutcome(call.name));
+          continue;
+        }
+        const approvedHere = !holdApprovedSpent && decided?.approved !== undefined && decided.approved.name === call.name && decided.approved.digest === digest;
+        if (approvedHere) {
+          holdApprovedSpent = true; // one approval, one call
+        } else if (holdMode === 'card') {
+          if (!opts.approvalGrant?.check(call.name, 'policy', call.input, approvalOccurrenceKey)) {
+            const held = pendingApprovals.find((p) => p.toolName === call.name);
+            if (!held) pendingApprovals.push({ toolName: call.name, callId: call.id, input: call.input, origin: 'policy' });
+            else held.origin = 'policy';
+            admit(call.name, 'held');
+            await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: HOLD_APPROVAL_REQUIRED, message: 'This call needs the person\'s approval: the turn read content from outside the workspace.' } });
+            appendOutcome(call.id, cardOutcome(call.name));
+            continue;
+          }
+        } else if (holdMode === 'suspend') {
+          admit(call.name, 'held');
+          await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: HOLD_APPROVAL_REQUIRED, message: 'This call waits for the person who started the run: the turn read content from outside the workspace.' } });
+          appendOutcome(call.id, heldOutcome(call.name));
+          pendingHold = { call: { id: call.id, name: call.name, input: call.input }, digest };
+          endTurnText = heldOutcome(call.name);
+          continue;
+        } else {
+          admit(call.name, 'refused');
+          await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: HOLD_NO_APPROVER, message: 'Refused: the turn read content from outside the workspace and no person can approve this call.' } });
+          appendOutcome(call.id, refusedOutcome(call.name));
+          refusedCalls.set(`${call.name}\u0000${computeArgsHash(call.input)}`, HOLD_NO_APPROVER);
+          continue;
+        }
+      }
       const callKey = `${call.name}\u0000${computeArgsHash(call.input)}`;
       if (ranAtGeneration.get(callKey) === writeGeneration) {
         admit(call.name, 'suppressed-repeat');
@@ -1850,6 +1969,10 @@ export async function runChatToolLoop(
         // below; unstructured throws fall back to `tool_execution_failed`.
         execOut = { content: `tool_execution_failed: ${err instanceof Error ? err.message : String(err)}`, isError: true, errorCode: extractToolErrorCode(err), fromThrow: true };
       }
+      // ADR 1009 P2 — a tool that brings in outside content (or has no label) makes
+      // the rest of the turn untrusted, whatever it returned: a failed read may still
+      // have read. Set after the call, so the call itself is judged on what came before.
+      if (originOf(call.name) !== 'workspace') outsideSeen = true;
       // ADR 0773 B.7 — the latest word from a tool that tracks unfinished work:
       // a string arms the follow-up, `null` (the work is done) disarms it.
       if (!execOut.isError && execOut.continueTurn !== undefined) pendingContinuation = execOut.continueTurn || undefined;
@@ -1925,6 +2048,15 @@ export async function runChatToolLoop(
       return {
         finalText: lastText, finalData: lastData, events, rounds,
         pendingClarification: { ...pendingAsk, messages: [...messages] },
+        ...(pendingApprovals.length ? { pendingApprovals } : {}),
+      };
+    }
+    // ADR 1009 P2b — a call held for the run's creator ends the loop the same way;
+    // the node checkpoints and suspends on it.
+    if (pendingHold) {
+      return {
+        finalText: lastText, finalData: lastData, events, rounds,
+        pendingTrustHold: { ...pendingHold, messages: [...messages] },
         ...(pendingApprovals.length ? { pendingApprovals } : {}),
       };
     }
@@ -2025,7 +2157,8 @@ export async function runToolLoop(
   const { provider, model, credentialRef, threshold, toolSurface, tools } = ctx;
   const validate = req.validateHandoff !== false;
   const initial = await buildInitialMessages(agent, req, deps);
-  if (initial.consumedUntrusted) await deps.onUntrustedContext?.();
+  // ADR 1009 P2 (narrowed 2026-12-21) — only outside content marks the run.
+  if (initial.consumedOutside) await deps.onUntrustedContext?.();
 
   // ADR 0102 — resolve the standing agent's tool permissions (empty for a
   // pack/manifest agent or when no tenant is supplied ⇒ the gate stays ungated).
@@ -2059,7 +2192,7 @@ export async function runToolLoop(
       // D4 — untrusted CONTEXT (the first message, or an earlier round's tool
       // output in the continued transcript). A person's answer is not counted
       // here: it decides who may answer the NEXT question only via context.
-      ...(req.clarification ? { clarification: { roundsUsed: req.clarification.roundsUsed, cap: req.clarification.cap, runId: req.clarification.runId, nodeId: req.clarification.nodeId, untrusted: initial.consumedUntrusted || req.clarification.untrustedContext === true } } : {}),
+      ...(req.clarification ? { clarification: { roundsUsed: req.clarification.roundsUsed, cap: req.clarification.cap, runId: req.clarification.runId, nodeId: req.clarification.nodeId, untrusted: initial.consumedOutside || req.clarification.untrustedContext === true } } : {}),
       // ADR 1006 — the ask is the host's to grant, frozen per run (ADR 1001 D5),
       // so it does not ride the agent's allowlist. The loop handles the call
       // before `validate` could run; the lift is its validator.
@@ -2074,6 +2207,20 @@ export async function runToolLoop(
       // collected as a pending approval (surfaced as an escalation below).
       ...(deps.firewall ? { firewall: deps.firewall } : {}),
       ...(deps.onAdmission ? { onAdmission: deps.onAdmission } : {}),
+      ...(deps.toolEffect ? { toolEffect: deps.toolEffect } : {}),
+      ...(deps.toolOrigin ? { toolOrigin: deps.toolOrigin } : {}),
+      ...(deps.onUntrustedContext ? { onOutsideContent: deps.onUntrustedContext } : {}),
+      // ADR 1009 P2b — the hold. A turn continued from a pause starts as untrusted
+      // as the transcript it continues; an approved held call runs first, as a host
+      // round (the ADR 1156 shape), and the approval lets exactly that call through.
+      untrustedHold: {
+        mode: deps.untrustedHold?.mode ?? defaultHoldMode(),
+        startUntrusted: deps.untrustedHold?.startUntrusted === true || initial.consumedOutside
+          || req.clarification?.untrustedContext === true || req.resumeFrom?.outsideSeen === true,
+        ...(req.trustDecision?.approved ? { approved: { name: req.trustDecision.call.name, digest: holdCallDigest(req.trustDecision.call.name, req.trustDecision.call.input) } } : {}),
+        ...(req.trustDecision && !req.trustDecision.approved ? { declined: { name: req.trustDecision.call.name, digest: holdCallDigest(req.trustDecision.call.name, req.trustDecision.call.input) } } : {}),
+      },
+      ...(req.trustDecision?.approved ? { approvedCalls: [{ id: `${req.trustDecision.call.id}-approved`, name: req.trustDecision.call.name, input: req.trustDecision.call.input }] } : {}),
     },
     { callAIWithTools: deps.callAIWithTools!, executeTool: deps.executeTool! },
   );
@@ -2120,6 +2267,13 @@ export async function runToolLoop(
         ...(loop.finalText ? { text: loop.finalText } : {}),
       },
     });
+  }
+
+  // ADR 1009 P2b — the turn stopped on a call held for the run's creator. Like a
+  // clarification, nothing is final; the node checkpoints and suspends.
+  if (loop.pendingTrustHold) {
+    events.push({ type: 'agent.decided', agentId: agent.agentId, decision: 'escalate', reason: 'awaiting_approval' });
+    return finish('escalated', { trustHold: loop.pendingTrustHold });
   }
 
   // ADR 1001 D1 — the turn stopped to ask a person. Nothing is final yet, so

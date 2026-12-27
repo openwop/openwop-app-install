@@ -95,7 +95,9 @@ export interface StepProgress {
   /** Machine codes naming what the step still lacks (brief fields, setup slots, `goal`, `plan`). */
   missing?: string[];
   /** Create: one entry per enabled channel, in the campaign's order. */
-  channels?: Array<{ channel: CampaignChannel; state: ChannelProgressState; runId?: string; at?: string }>;
+  channels?: Array<{ channel: CampaignChannel; state: ChannelProgressState; runId?: string; at?: string;
+    /** CMP-06 (ADR 1274 D3) — made from a core message the brief no longer holds. */
+    outOfDate?: true }>;
   /** Review: how many decisions are waiting on a person (as far as this caller may see). */
   waiting?: number;
 }
@@ -168,10 +170,23 @@ const finalizedBeforeOutcomesRecorded = (finalizedAt: string | undefined | null)
 export const channelOutcomesUnknown = (campaign: Pick<MarketingCampaign, 'finalizedAt' | 'ignitedAt'>): boolean =>
   (!campaign.finalizedAt && !campaign.ignitedAt) || finalizedBeforeOutcomesRecorded(campaign.finalizedAt);
 
-function createStep(campaign: MarketingCampaign, waiting: ProgressInputs['waiting']): { step: StepProgress; next: NextAction } {
+/**
+ * CMP-06 (ADR 1274 D3) — a channel's draft is out of date when it was made from a
+ * core message the brief no longer holds: a different one, none, or one marked stale
+ * because the brief changed. Unknown (no record of the core it was made from, or an
+ * unreadable brief) is never called out of date.
+ */
+export function channelOutOfDate(kernelAt: string | null | undefined, brief: ProgressInputs['brief']): boolean {
+  if (!kernelAt || !brief || brief === 'unknown') return false;
+  return brief.kernelStale === true || !brief.kernel || brief.kernel.generatedAt !== kernelAt;
+}
+
+function createStep(campaign: MarketingCampaign, waiting: ProgressInputs['waiting'], brief: ProgressInputs['brief']): { step: StepProgress; next: NextAction } {
   const channels = campaign.channels.map((channel) => {
     const o = campaign.channelState?.[channel];
-    return o ? { channel, state: o.state as ChannelProgressState, runId: o.runId, at: o.at } : { channel, state: 'not-started' as const };
+    return o
+      ? { channel, state: o.state as ChannelProgressState, runId: o.runId, at: o.at, ...(channelOutOfDate(o.kernelAt, brief) ? { outOfDate: true as const } : {}) }
+      : { channel, state: 'not-started' as const };
   });
   const states = channels.map((c) => c.state);
   const settled = (s: ChannelProgressState): boolean => s === 'approved' || s === 'published';
@@ -222,7 +237,7 @@ export function foldProgress(inputs: ProgressInputs): CampaignProgress {
   const brief = inputs.brief && inputs.brief !== 'unknown' && inputs.brief.orgId !== campaign.orgId ? null : inputs.brief;
   const b = briefStep(brief);
   const p = planStep(campaign);
-  const c = createStep(campaign, waiting);
+  const c = createStep(campaign, waiting, brief);
 
   const live = LIVE.has(campaign.status);
   const reviewBase: StepProgress = waiting === 'unknown'

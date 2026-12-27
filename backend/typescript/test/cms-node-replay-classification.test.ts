@@ -31,18 +31,18 @@ const PACK = JSON.parse(readFileSync(join(REPO, 'packs', 'feature.cms.nodes', 'p
   version: string; description: string; nodes: { typeId: string; role: string }[];
 };
 const id = (n: string): string => `feature.cms.nodes.${n}`;
-const WRITERS_SERVED = ['update-section-draft', 'submit-page', 'create-draft-page']; // + ADR 0948 P1
-const WRITER_HELD = 'translate-section';
-const READS = ['get-page', 'list-pages', 'get-draft-page'];
+const WRITERS_SERVED = ['update-section-draft', 'submit-page', 'create-draft-page', 'open-live-draft', 'add-section', 'set-page-seo', 'create-release', 'add-to-release', 'submit-release', 'store-translations', 'apply-page-edits', 'store-draft-pages']; // + ADR 0948 P1, ADR 1369 P1
+const WRITERS_HELD = ['translate-section', 'translate-page', 'suggest-page-edits', 'outline-pages', 'write-pages'];
+const READS = ['get-page', 'list-pages', 'get-draft-page', 'find-pages', 'get-release', 'list-components', 'run-page-checks'];
 
 describe('ADR 0668 D5 — CMS node replay classification', () => {
-  it('leg 1: the four writers declare side-effect; the three reads stay action', () => {
+  it('leg 1: every writer declares side-effect; every read stays action', () => {
     const byId = new Map(PACK.nodes.map((n) => [n.typeId, n.role]));
-    for (const n of [...WRITERS_SERVED, WRITER_HELD]) expect(byId.get(id(n)), n).toBe('side-effect');
+    for (const n of [...WRITERS_SERVED, ...WRITERS_HELD]) expect(byId.get(id(n)), n).toBe('side-effect');
     for (const n of READS) expect(byId.get(id(n)), n).toBe('action');
   });
 
-  it('leg 2: the three pure writers are floored AND replay-SERVED', () => {
+  it('leg 2: the pure writers are floored AND replay-SERVED', () => {
     for (const n of WRITERS_SERVED) {
       expect(MANIFEST_DECLARED_TYPE_IDS.has(id(n)), n).toBe(true);
       expect(MANIFEST_SIDE_EFFECT_FLOOR.has(id(n)), `${n} is floored`).toBe(true);
@@ -51,14 +51,18 @@ describe('ADR 0668 D5 — CMS node replay classification', () => {
     }
   });
 
-  it('leg 3: translate-section is floored but NOT served — a callAI node is held back on purpose', () => {
-    expect(MANIFEST_SIDE_EFFECT_FLOOR.has(id(WRITER_HELD)), 'floored').toBe(true);
-    expect(MANIFEST_FAST_PATH_SERVED.has(id(WRITER_HELD)),
-      'fast-pathing a callAI node would destroy RFC 0041 §B divergence injection',
-    ).toBe(false);
-    // ...and therefore it is NOT treated as side-effecting by the predicate that reads the
-    // SERVED set. This asymmetry is the whole point of the leg.
-    expect(isSideEffectingNode(id(WRITER_HELD))).toBe(false);
+  it('leg 3: the translating nodes are floored but NOT served — a callAI node is held back on purpose', () => {
+    // Which is why they do not write: `translate-page` leaves that to `store-translations`,
+    // and `suggest-page-edits` to `apply-page-edits`.
+    for (const n of WRITERS_HELD) {
+      expect(MANIFEST_SIDE_EFFECT_FLOOR.has(id(n)), `${n} floored`).toBe(true);
+      expect(MANIFEST_FAST_PATH_SERVED.has(id(n)),
+        `${n}: fast-pathing a callAI node would destroy RFC 0041 §B divergence injection`,
+      ).toBe(false);
+      // ...and therefore it is NOT treated as side-effecting by the predicate that reads the
+      // SERVED set. This asymmetry is the whole point of the leg.
+      expect(isSideEffectingNode(id(n))).toBe(false);
+    }
   });
 
   it('leg 4: the pack no longer claims "all role:action", and the feature pin matches', () => {

@@ -140,11 +140,54 @@ function checkValueSize(namespace: string, serialized: string): void {
   const bytes = Buffer.byteLength(serialized, 'utf8');
   if (bytes <= cap) return;
   const exempt = HOSTEXT_VALUE_CAP_EXEMPT.has(namespace);
+  const refused = mode === 'enforce' && !exempt;
+  countOverCap(namespace, bytes, exempt, refused);
   if (mode === 'warn') {
     logOverCap(namespace, bytes, cap, exempt);
     return;
   }
-  if (!exempt) throw new HostExtValueTooLargeError(namespace, bytes, cap);
+  if (refused) throw new HostExtValueTooLargeError(namespace, bytes, cap);
+}
+
+/**
+ * ADR 1220 D2 / P1 — the per-process over-cap counters behind the Data Health
+ * check `value-cap`. Counted only AFTER the size test, once per over-cap write,
+ * exempt or not; `refused` is the subset `enforce` threw on. Sizes and counts
+ * only, never content.
+ */
+interface ValueCapCount { overCap: number; refused: number; exempt: boolean; maxBytes: number; lastAt: string }
+const capCounts = new Map<string, ValueCapCount>();
+let capCountsSince = new Date().toISOString();
+
+function countOverCap(namespace: string, bytes: number, exempt: boolean, refused: boolean): void {
+  const c = capCounts.get(namespace) ?? { overCap: 0, refused: 0, exempt, maxBytes: 0, lastAt: '' };
+  c.overCap += 1;
+  if (refused) c.refused += 1;
+  c.maxBytes = Math.max(c.maxBytes, bytes);
+  c.lastAt = new Date().toISOString();
+  capCounts.set(namespace, c);
+}
+
+export interface HostExtValueCapSnapshot {
+  mode: HostExtValueCapMode;
+  cap: number;
+  /** When these counts started: this process's start, or the last test reset. */
+  since: string;
+  overCap: number;
+  refused: number;
+  /** Namespaces with an over-cap write, most writes first. */
+  namespaces: Array<{ namespace: string; overCap: number; refused: number; exempt: boolean; maxBytes: number; lastAt: string }>;
+}
+
+export function hostExtValueCapSnapshot(): HostExtValueCapSnapshot {
+  let overCap = 0; let refused = 0;
+  const namespaces: HostExtValueCapSnapshot['namespaces'] = [];
+  for (const [namespace, c] of capCounts) {
+    overCap += c.overCap; refused += c.refused;
+    namespaces.push({ namespace, ...c });
+  }
+  namespaces.sort((a, b) => b.refused - a.refused || b.overCap - a.overCap || a.namespace.localeCompare(b.namespace));
+  return { mode: hostExtValueCapMode(), cap: hostExtValueCapBytes(), since: capCountsSince, overCap, refused, namespaces };
 }
 
 /** Warn-mode log rate limit: one line per namespace per window. */
@@ -167,6 +210,8 @@ function logOverCap(namespace: string, bytes: number, cap: number, exempt: boole
 /** Test-only: forget the warn-mode log windows. */
 export function __resetHostExtValueCapLog(): void {
   capLogWindows.clear();
+  capCounts.clear();
+  capCountsSince = new Date().toISOString();
 }
 
 let storageRef: Storage | null = null;
@@ -214,8 +259,12 @@ const HOSTEXT_COLLECTIONS: Array<{
    *  `kvDelete` for index-free collections, and additionally cleans the
    *  tenant-index marker for indexed ones. */
   deleteById: (id: string) => Promise<boolean>;
+  /** ADR 1221 P3 — delete one row only while its stored text and version are
+   *  still `expected` / `version`; the namespace's cascade runs after a real
+   *  removal. Markers are left for read-side self-healing, as `compareAndDelete`. */
+  compareAndDeleteRaw: (id: string, expected: string, version: number) => Promise<boolean>;
   purge: (tenantId: string) => Promise<number>;
-  countFor: (tenantId: string, orgId?: string) => Promise<number>;
+  countFor: (tenantId: string, orgId?: string, skip?: (row: unknown) => boolean) => Promise<number>;
   /** ADR 1180 P3 — the row's tenant read through this collection's own
    *  validator and `tenantOf`; `null` when the collection has no `tenantOf`. */
   tenantFromRaw: ((raw: string) => string | null) | null;
@@ -290,6 +339,16 @@ export function registeredTenantNamespaces(): readonly string[] {
 /** ADR 1179 — every handle constructed per namespace prefix, in construction order. */
 const HOSTEXT_HANDLES = new Map<string, Array<{ indexed: boolean }>>();
 
+/** Test-only (ADR 1237 P2): forget a probe collection a test constructed, so a
+ *  warm worker's later files do not see it registered. Never a shipped namespace. */
+export function __forgetHostExtCollectionForTests(namespace: string): void {
+  const prefix = `hostext:${namespace}:`;
+  const at = HOSTEXT_COLLECTIONS.findIndex((c) => c.prefix === prefix);
+  if (at >= 0) HOSTEXT_COLLECTIONS.splice(at, 1);
+  HOSTEXT_HANDLES.delete(prefix);
+  HOSTEXT_DELETE_HOOKS.delete(prefix);
+}
+
 /** ADR 1179 — namespaces with more than one live handle, and whether their
  *  handles agree on tenant indexing. One handle per namespace is the rule; the
  *  registry slot (teardown, indexed purge) belongs to the LAST handle built, so
@@ -324,9 +383,9 @@ export function hostExtNamespaceIndexed(namespace: string): boolean | undefined 
  *  `hostextidx:` marker) instead of deleting raw kv rows underneath it. */
 export function hostExtCollectionForPrefix(
   prefix: string,
-): { indexed: boolean; deleteById: (id: string) => Promise<boolean> } | null {
+): { indexed: boolean; deleteById: (id: string) => Promise<boolean>; compareAndDeleteRaw: (id: string, expected: string, version: number) => Promise<boolean> } | null {
   const c = HOSTEXT_COLLECTIONS.find((e) => e.prefix === prefix);
-  return c ? { indexed: c.indexed, deleteById: c.deleteById } : null;
+  return c ? { indexed: c.indexed, deleteById: c.deleteById, compareAndDeleteRaw: c.compareAndDeleteRaw } : null;
 }
 
 /**
@@ -417,12 +476,14 @@ export async function countOrgHostExtRows(
   tenantId: string,
   orgId: string,
   excludeNamespacePrefixes: readonly string[] = [],
+  /** Rows to leave out, judged in the same read as the count. */
+  skip?: (namespace: string, row: unknown) => boolean,
 ): Promise<number> {
   if (!tenantId || !orgId) return 0;
   let total = 0;
   for (const c of HOSTEXT_COLLECTIONS) {
     if (excludeNamespacePrefixes.some((p) => c.prefix.startsWith(`hostext:${p}`))) continue;
-    total += await c.countFor(tenantId, orgId);
+    total += await c.countFor(tenantId, orgId, skip && ((row) => skip(c.prefix.slice('hostext:'.length, -1), row)));
   }
   return total;
 }
@@ -694,6 +755,45 @@ export function registerExpiresOf<T>(ns: string, expiresOf: (row: T) => string |
   EXPIRES_OF.set(ns, expiresOf as (row: unknown) => string | null | undefined);
 }
 
+/** ADR 1221 D2 — whether `ns` has a row-declared expiry (`registerExpiresOf`). */
+export function hasRowDeclaredExpiry(ns: string): boolean {
+  return EXPIRES_OF.has(ns);
+}
+
+/**
+ * ADR 1219 D4 / P6 — a namespace whose expired rows point at content outside kv
+ * (media's blob objects) is removed by its owner, never by a plain kv delete.
+ * The owner registers one handler; the row-expiry sweep
+ * (`runRowExpirySweepOnce`, `retentionClassSweep.ts`) pages the rows whose
+ * `expires_at` has passed and hands each key to it. The handler re-reads the
+ * row and decides on what it holds NOW, so a row extended after the page was
+ * read is kept: it returns `true` only when it removed the row.
+ *
+ * `held` is the set of tenants under a retention hold. The sweep already skips
+ * rows whose `tenant_id` column names one, but a namespace without `tenantOf`
+ * (media) stores no tenant column, so its rows reach the handler either way.
+ * The handler MUST read the row's own tenant and return `false` without
+ * removing anything when that tenant is in `held`.
+ */
+export type RowExpiryHandler = (key: string, nowMs: number, held: ReadonlySet<string>) => Promise<boolean>;
+const ROW_EXPIRY_HANDLERS = new Map<string, RowExpiryHandler>();
+export function registerRowExpiryHandler(ns: string, handler: RowExpiryHandler): void {
+  ROW_EXPIRY_HANDLERS.set(ns, handler);
+}
+export function rowExpiryHandlers(): ReadonlyMap<string, RowExpiryHandler> {
+  return new Map(ROW_EXPIRY_HANDLERS);
+}
+
+/** ADR 1220 D4 / P4 — what the `kv-expiry-stamp` conversion reaches: the
+ *  class windows (ms) of namespaces with no `expiresOf`, and the namespaces
+ *  that compute their own expiry. `expiresOf` wins over a class window, as in
+ *  {@link namespaceExpiresAt}. */
+export function expiryStampTargets(): { windows: ReadonlyMap<string, number>; computed: ReadonlyMap<string, (row: unknown) => string | null | undefined> } {
+  const windows = new Map<string, number>();
+  for (const [ns, ms] of EXPIRY_WINDOW_MS) if (!EXPIRES_OF.has(ns)) windows.set(ns, ms);
+  return { windows, computed: new Map(EXPIRES_OF) };
+}
+
 /** The `expiresAt` a primary-row write of `row` in `ns` carries (see above). */
 export function namespaceExpiresAt(ns: string, row: unknown, now: number = Date.now()): string | null | undefined {
   const own = EXPIRES_OF.get(ns);
@@ -784,8 +884,9 @@ export class DurableCollection<T> {
       prefix,
       indexed: this.tenantOf !== undefined,
       deleteById: (id: string) => this.delete(id),
+      compareAndDeleteRaw: (id: string, expected: string, version: number) => this.compareAndDeleteRaw(id, expected, version),
       purge: (tenantId: string) => this.purgeTenantRows(tenantId),
-      countFor: (tenantId: string, orgId?: string) => (this.shape.derived ? Promise.resolve(0) : this.countRowsFor(tenantId, orgId)),
+      countFor: (tenantId: string, orgId?: string, skip?: (row: unknown) => boolean) => (this.shape.derived ? Promise.resolve(0) : this.countRowsFor(tenantId, orgId, skip)),
       tenantFromRaw: this.tenantOf ? (raw: string) => this.tenantFromRaw(raw) : null,
       probe: {
         idOf: (item: unknown) => this.idOf(item as T),
@@ -1169,6 +1270,19 @@ export class DurableCollection<T> {
     return true;
   }
 
+  /** ADR 1221 P3 — `compareAndDelete` for a caller holding the stored TEXT and
+   *  version rather than a parsed entity (the class sweep reads raw rows and must
+   *  not round-trip them through this handle's validator). Same posture: a
+   *  concurrent replacement is never deleted, markers are left for read-side
+   *  self-healing, the namespace's cascade runs after a real removal. */
+  async compareAndDeleteRaw(id: string, expected: string, version: number): Promise<boolean> {
+    const removed = await kvWriteCompareAndDelete(this.name, this.key(id), expected, version);
+    if (!removed) return false;
+    const cascade = HOSTEXT_DELETE_HOOKS.get(this.prefix());
+    if (cascade) await cascade(id);
+    return true;
+  }
+
   private async deleteRow(id: string): Promise<boolean> {
     if (this.tenantOf) {
       // Clean the tenant-index marker. We need the row's tenant; one extra read on delete
@@ -1277,7 +1391,7 @@ export class DurableCollection<T> {
    *  rows for a tenant (optionally narrowed to rows whose JSON `orgId` matches).
    *  Same completeness stance as `purgeTenantRows` (FU-DATA-1 included): full RAW
    *  scan, exact filter, validator-rejected rows counted via the JSON probes. */
-  async countRowsFor(tenantId: string, orgId?: string): Promise<number> {
+  async countRowsFor(tenantId: string, orgId?: string, skip?: (row: unknown) => boolean): Promise<number> {
     if (!tenantId) return 0;
     let n = 0;
     for (const { value } of await scanCandidates(this.prefix(), orgId)) {
@@ -1287,6 +1401,7 @@ export class DurableCollection<T> {
       const rowTenant = row !== null && this.tenantOf ? this.tenantOf(row) : jsonTenantId(parsed);
       if (rowTenant !== tenantId) continue;
       if (orgId !== undefined && jsonOrgId(parsed) !== orgId) continue;
+      if (skip?.(parsed)) continue;
       n += 1;
     }
     return n;

@@ -32,6 +32,7 @@
  * (`runEffectContext.observedEffectKinds`).
  */
 
+import { isSamePerson } from './approvalIdentity.js';
 import { getNodeRegistry } from '../executor/nodeRegistry.js';
 import { getEventLog } from '../executor/eventLog.js';
 import type { NodeContext, NodeOutcome, WorkflowDefinition } from '../executor/types.js';
@@ -817,11 +818,11 @@ async function gateCompensationApproval(
  * precisely where it is the only control.
  */
 export function registerCompensationApprovalEligibility(): void {
-  registerApprovalEligibility('compensation-action', async (tenantId, decidedBy, approval, opts) => {
+  registerApprovalEligibility('compensation-action', async (tenantId, decider, approval, opts) => {
     if (opts?.isOperator) return;
     const requestedBy = approval.compensationAction?.requestedBy;
     const compensationId = approval.compensationAction?.compensationId;
-    if (!decidedBy) {
+    if (!decider) {
       throw new OpenwopError(
         'forbidden_scope',
         'Deciding a compensation action requires an identified approver — an inverse effect is a real effect.',
@@ -829,7 +830,7 @@ export function registerCompensationApprovalEligibility(): void {
         { compensationId },
       );
     }
-    if (requestedBy !== undefined && requestedBy === decidedBy) {
+    if (requestedBy !== undefined && await isSamePerson(tenantId, decider, requestedBy)) {
       throw new OpenwopError(
         'forbidden_scope',
         'Separation of duties: the person whose run committed this effect cannot approve undoing it (RFC 0151 §E).',
@@ -874,7 +875,7 @@ export function registerCompensationApprovalEligibility(): void {
           { compensationId },
         );
       }
-      if (startedBy !== undefined && startedBy === decidedBy) {
+      if (startedBy !== undefined && await isSamePerson(tenantId, decider, startedBy)) {
         throw new OpenwopError(
           'forbidden_scope',
           'Separation of duties: the operator who started this compensation cannot approve waiving it (RFC 0151 §E).',

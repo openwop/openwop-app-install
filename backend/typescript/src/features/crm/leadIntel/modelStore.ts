@@ -42,13 +42,13 @@ const versions = new DurableCollection<StoredModel>(
   (m) => m.tenantId,
 );
 declareCollection('crm:lead-model', { // ADR 1169 P2
-  owner: 'crm', description: 'One immutable version of a client lead scoring model, with its author', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'versions are immutable history; an erasure redacts the author' },
+  owner: 'crm', description: 'One immutable version of a client lead scoring model, with its author', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseCrmTaskAssignees', retention: { kind: 'permanent', reason: 'versions are immutable history; an erasure redacts the author' },
 });
 
 export interface ActiveModelPointer { tenantId: string; orgId: string; modelId: string; version: number; activatedBy: string; activatedAt: string }
 const active = new DurableCollection<StoredPointer>('crm:lead-model-active', (p) => `${p.tenantId}::${p.orgId}`, undefined, (p) => p.tenantId);
 declareCollection('crm:lead-model-active', { // ADR 1169 P2
-  owner: 'crm', description: 'The pointer to the model version that scores one client leads, and who activated it', tenantKey: 'indexed', pii: ['activatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one pointer per client; an erasure redacts the activator' },
+  owner: 'crm', description: 'The pointer to the model version that scores one client leads, and who activated it', tenantKey: 'indexed', pii: ['activatedBy'], erasure: 'eraser', eraser: 'eraseCrmTaskAssignees', retention: { kind: 'permanent', reason: 'one pointer per client; an erasure redacts the activator' },
 });
 
 const nowIso = (): string => new Date().toISOString();

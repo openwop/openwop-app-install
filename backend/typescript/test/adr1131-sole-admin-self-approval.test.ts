@@ -39,6 +39,8 @@ import {
 import type { WorkflowDefinition } from '../src/executor/types.js';
 import type { RunRecord } from '../src/types.js';
 import { nodes as orchestrationNodes } from '../../../packs/feature.campaign-orchestration.nodes/index.mjs';
+import { recordedIdentity } from '../src/host/approvalIdentity.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 const TENANT = 'default';
 const GATE = 'feature.campaign-orchestration.nodes.autonomy-gate';
@@ -132,7 +134,7 @@ describe('the sole-admin self-approval ADR (D1) — the sole admin may approve t
     const { run, interruptId } = await gateRun({ campaign: soloCampaign, actingUserId: 'u-solo' });
     if (!interruptId) throw new Error('expected an open gate');
     expect((await storage.getInterrupt(interruptId))?.data).toMatchObject({ autonomy: { actionClass: 'plan.approve' } });
-    await resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { subjectRef: 'u-solo', resolvedBy: session('u-solo') });
+    await resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { decider: actor('u-solo'), resolvedBy: session('u-solo') });
     await __awaitRunResumeChainForTests(run.runId);
     expect(await statusOf(run.runId)).toBe('completed');
     const rows = (await listChain(TENANT)).slice(before).filter((e) => e.kind === 'autonomy.self_approval.sole_admin');
@@ -143,9 +145,9 @@ describe('the sole-admin self-approval ADR (D1) — the sole admin may approve t
   it('the same vote without a session (API-key / host lane) is refused and the gate stays open', async () => {
     const { run, interruptId } = await gateRun({ campaign: soloCampaign, actingUserId: 'u-solo' });
     if (!interruptId) throw new Error('expected an open gate');
-    await expect(resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { subjectRef: 'u-solo' })).rejects.toMatchObject(REFUSED);
+    await expect(resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { decider: actor('u-solo') })).rejects.toMatchObject(REFUSED);
     const { key } = await issueApiKey({ scopes: ['*'], tenantId: TENANT, name: 'solo key', createdBy: 'u-solo' });
-    await expect(resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { subjectRef: `apikey:${key.keyId}`, resolvedBy: session(`apikey:${key.keyId}`) })).rejects.toMatchObject({ httpStatus: 403 });
+    await expect(resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { decider: await recordedIdentity(TENANT, `apikey:${key.keyId}`), resolvedBy: session(`apikey:${key.keyId}`) })).rejects.toMatchObject({ httpStatus: 403 });
     expect((await storage.getInterrupt(interruptId))?.resolvedAt).toBeUndefined();
     expect(await statusOf(run.runId)).toBe('waiting-approval');
   });
@@ -160,9 +162,9 @@ describe('the sole-admin self-approval ADR (D1) — the sole admin may approve t
     const { run, interruptId } = await gateRun({ campaign: own.campaign, actingUserId: 'u-solo-b' });
     if (!interruptId) throw new Error('expected an open gate');
     await createMember({ tenantId: TENANT, orgId: own.org, subject: 'u-second-admin', displayName: 'Second admin', roles: ['admin'] });
-    await expect(resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { subjectRef: 'u-solo-b', resolvedBy: session('u-solo-b') })).rejects.toMatchObject(REFUSED);
+    await expect(resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { decider: actor('u-solo-b'), resolvedBy: session('u-solo-b') })).rejects.toMatchObject(REFUSED);
     expect(await statusOf(run.runId)).toBe('waiting-approval');
-    await resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { subjectRef: 'u-second-admin', resolvedBy: session('u-second-admin') });
+    await resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { decider: actor('u-second-admin'), resolvedBy: session('u-second-admin') });
     await __awaitRunResumeChainForTests(run.runId);
     expect(await statusOf(run.runId)).toBe('completed');
   });
@@ -170,12 +172,12 @@ describe('the sole-admin self-approval ADR (D1) — the sole admin may approve t
   it('in the shared client org (other admins present) the requester stays refused even from a session', async () => {
     const { interruptId } = await gateRun();
     if (!interruptId) throw new Error('expected an open gate');
-    await expect(resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { subjectRef: 'u-requester', resolvedBy: session('u-requester') })).rejects.toMatchObject(REFUSED);
+    await expect(resolveAndResume(storage, hostSuite, interruptId, { action: 'approve' }, { decider: actor('u-requester'), resolvedBy: session('u-requester') })).rejects.toMatchObject(REFUSED);
   });
 });
 
 describe('the sole-admin self-approval ADR (D1) — the floors the escape never crosses', () => {
-  const base = () => ({ tenantId: TENANT, orgId: soloOrgId, gateId: `g-${n++}`, voter: 'u-solo', humanSession: true, submitters: [], refs: { approverRoleRefs: ['owner', 'admin'] }, quorum: false, surface: 'test' });
+  const base = () => ({ tenantId: TENANT, orgId: soloOrgId, gateId: `g-${n++}`, voter: actor('u-solo'), humanSession: true, submitters: [], refs: { approverRoleRefs: ['owner', 'admin'] }, quorum: false, surface: 'test' });
   const run = (metadata: Record<string, unknown> = {}, forkMode?: 'branch') => ({ tenantId: TENANT, metadata: { actingUserId: 'u-solo', ...metadata }, ...(forkMode ? { forkMode } : {}) });
 
   it('the baseline (person, admin, nobody else) is allowed — so each refusal below is the floor', async () => {
@@ -183,11 +185,11 @@ describe('the sole-admin self-approval ADR (D1) — the floors the escape never 
   });
   it('a non-admin requester is refused', async () => {
     await createMember({ tenantId: TENANT, orgId: soloOrgId, subject: 'u-solo-editor', displayName: 'Editor', roles: ['editor'] });
-    expect(await soleAdminSelfApproval({ ...base(), voter: 'u-solo-editor', runs: [run({ actingUserId: 'u-solo-editor' })] })).toEqual({ allowed: false, why: 'not_admin' });
+    expect(await soleAdminSelfApproval({ ...base(), voter: actor('u-solo-editor'), runs: [run({ actingUserId: 'u-solo-editor' })] })).toEqual({ allowed: false, why: 'not_admin' });
   });
   it.each([
     ['not a session', { humanSession: false }, 'not_a_person'],
-    ['an agent identity', { voter: 'agent:planner' }, 'not_a_person'],
+    ['an agent identity', { voter: actor('agent:planner') }, 'not_a_person'],
     ['a quorum gate', { quorum: true }, 'quorum'],
   ] as const)('%s is refused', async (_label, patch, why) => {
     expect(await soleAdminSelfApproval({ ...base(), ...patch, runs: [run()] })).toEqual({ allowed: false, why });

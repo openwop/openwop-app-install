@@ -10,14 +10,15 @@
  * - DNS answers are cached for 24 h per domain. "No such record" is a refusal
  *   (`sender_unauthenticated`); a DNS outage is its own refusal (`sender_auth_unverifiable`),
  *   never read as either a pass or a person's misconfiguration.
- * - **DKIM is NOT checked.** Its status lives in the email provider's domain-authentication API,
- *   which needs the provider credentials (ADR 0955 Q4 / the live-provider row: OPEN for David).
- *   Nothing here claims DKIM passed.
+ * - **DKIM** (ADR 0955 D12, P7): when the caller passes the provider's domain read
+ *   (`domainAuth.ts`), a DKIM answer of `failed` refuses (`sender_dkim_failed`). `pending` and
+ *   `unknown` do not refuse and are never read as passed: only SendGrid is read live today.
  */
 import { promises as dns } from 'node:dns';
 import { resolveToggle } from '../../host/featureToggles/service.js';
 import { OpenwopError } from '../../types.js';
 import { createLogger } from '../../observability/logger.js';
+import type { DomainAuth } from './domainAuth.js';
 
 const log = createLogger('email.sender-auth');
 
@@ -43,10 +44,11 @@ async function hasRecord(name: string, prefix: RegExp): Promise<boolean | 'unver
   }
 }
 
-/** SPF + DMARC for a domain, cached 24 h. */
-export async function checkSenderDomain(domain: string, now: number = Date.now()): Promise<Verdict> {
+/** SPF + DMARC for a domain, cached 24 h. `fresh` (the domain guide's rate-limited
+ *  refresh, ADR 0955 D12) skips the cache and stores the new answer. */
+export async function checkSenderDomain(domain: string, now: number = Date.now(), fresh = false): Promise<Verdict> {
   const d = domain.trim().toLowerCase();
-  const hit = cache.get(d);
+  const hit = fresh ? undefined : cache.get(d);
   if (hit && now - hit.at < TTL_MS) return hit;
   const [spf, dmarc] = await Promise.all([hasRecord(d, /^v=spf1(\s|$)/i), hasRecord(`_dmarc.${d}`, /^v=DMARC1(;|\s|$)/i)]);
   const unverifiable = spf === 'unverifiable' || dmarc === 'unverifiable';
@@ -59,7 +61,7 @@ export async function checkSenderDomain(domain: string, now: number = Date.now()
 }
 
 /** Throws a typed refusal when the toggle is on and the sending domain is not authenticated. */
-export async function assertSenderAuthenticated(tenantId: string, fromAddress: string): Promise<void> {
+export async function assertSenderAuthenticated(tenantId: string, fromAddress: string, readDkim?: (domain: string) => Promise<DomainAuth>): Promise<void> {
   let on: boolean;
   try { on = (await resolveToggle(SENDER_AUTH_TOGGLE, { tenantId }))?.enabled === true; }
   catch { on = true; } // a restriction fails closed
@@ -72,6 +74,12 @@ export async function assertSenderAuthenticated(tenantId: string, fromAddress: s
   }
   if (!v.ok) {
     throw new OpenwopError('validation_error', `${domain} does not publish ${v.missing.map((m) => m.toUpperCase()).join(' and ')}, so mailbox providers would reject or junk this campaign. Add the record${v.missing.length > 1 ? 's' : ''} at your DNS host, then send again.`, 400, { reason: 'sender_unauthenticated', domain, missing: v.missing });
+  }
+  if (readDkim) {
+    const d = await readDkim(domain);
+    if (d.status === 'failed') {
+      throw new OpenwopError('validation_error', `${domain} is not set up for DKIM signing in ${d.provider}, so this campaign would fail DMARC. Follow "Set up your sending domain" on the Email page, then send again.`, 400, { reason: 'sender_dkim_failed', domain, provider: d.provider });
+    }
   }
 }
 

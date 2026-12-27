@@ -2,7 +2,7 @@
 
 Status: Accepted (2026-10-20, Campaign Studio build order). P0 is built: the post store, its CAS state machine,
 the routes and erasure. Nothing publishes yet; every platform stays `unsupported` until David's vendor apps exist
-and pass sandbox verification. See § Implementation record.
+and pass sandbox verification. See § Implementation record. · **Addition 2026-12-22: accepted, phases open** (social completion)
 
 **Date:** 2026-10-19
 **Program:** Campaign Studio (ADRs 0941–0962), Tier 2. Plan: the program brief
@@ -383,3 +383,204 @@ ADR 0166's "RFC-gated" note is stale and gets a correction (S1).
   cross-channel content calendar, engagement read-back with null-not-zero honesty, and
   AI disclosure derived from provenance. Every platform ships disabled until its vendor
   app is approved and sandbox-verified.
+
+---
+
+## Addition 2026-12-22 — social publishing completion
+
+Status: Accepted (2026-12-22, user direction: build all planned work)
+Requirements: SOC-01 (R1), SOC-02, SOC-03, SOC-04 (R2), SOC-05, SOC-06 (R3)
+
+> Append this file to `0953-social-publishing-and-scheduling.md`, after its implementation
+> record. ADR 0953 owns social publishing. Its P0, P1a and P1b are built. This text makes
+> P2, P3 and P7 buildable, adds D11 to D16, and replaces the rows for P2 to P8 in its plan.
+> Paths are under `backend/typescript/src/` unless they start with another top folder.
+
+### Context: what is on main (`f3d6e28813`)
+
+- `features/social-publishing/postService.ts:21` holds `social:post`. Every write is a
+  compare-and-swap, and a content edit drops the approval. `routes.ts` offers only create,
+  read, edit, cancel and delete. Nothing submits, approves, schedules or publishes.
+- `host/socialAdapter.ts` (`makeSocialAdapter`) can publish to a Facebook Page and runs the
+  `social.post` policy check itself. No route, node or chain calls it.
+- There is no `frontend/react/src/features/social-publishing` folder, so there is no screen.
+- The chain `campaign-studio.channel.social-posts`
+  (`examples/workflow-chain-packs/campaign-channels/pack.json:643`) ends in
+  `publish-social-posts`, which writes a `campaign-social-calendar` document. That is a
+  second calendar beside `social:post`. D11 ends the split.
+- SOC-01's limits gap is closed: `scoreQuality` in
+  `packs/feature.campaign-channels.nodes/index.mjs` counts links and hashtags and reports
+  `limits_not_checked` for an unknown network. Side-by-side editing of one message remains.
+- `features/campaign-ops/collaboration/intake.ts:95` already stores a supplier's rights
+  (`IntakeRights`: licence, `termEndsAt`, credit, model releases). SOC-06 builds on it.
+
+### Decision
+
+#### D11. One calendar: `social:post` is the only record of a social post
+
+`publish-social-posts` creates `SocialPost` drafts through a new
+`ctx.features['social-publishing'].createDrafts` surface whenever the `social-publishing`
+toggle is on, **with or without a connected account**. This amends D6, which required a
+connected account. Reason: a post that will be downloaded still needs a date, an approval
+and a place on the calendar.
+
+- `accountRef` becomes optional. A post without one is a **manual** post. It can be
+  scheduled and approved, and it can never reach `publishing`.
+- The draft id is `sp:` plus the sha256 of `runId`, `nodeId` and the item index, so a
+  retried node converges on the same rows. `createDraft` gains an optional internal `postId`
+  that is accepted only from the surface and must carry that prefix.
+- With the toggle off, today's document is written unchanged. Existing documents are not
+  migrated. They stay readable as documents.
+
+#### D12. One message, adapted per network (SOC-01)
+
+`SocialPost` gains `groupId?: string` and `variantOf?: 'source'`. A group is the set of
+posts made from one message. No group store exists: a group is a filter over `social:post`.
+The composer shows one source text and one editor per network, each with the count from
+`postBodyCaps()` (`host/contentRules/channelSpecs.ts`). "Adapt for each network" runs the
+existing generate node with its `refineOp`, through the campaign's channel chain. There is
+no new model call site. Editing one network's text never changes the others.
+
+#### D13. Submit, approve, schedule, publish (SOC-02)
+
+- `POST …/posts/:postId/submit` runs the brand check below and then files an approval on the
+  existing approvals inbox. The feature registers a feature-owned kind,
+  `social-post-publish`, through `registerFeatureApprovalKind`
+  (`host/approvalKindRegistry.ts`). The row binds `contentHash`. Deciding uses the shared
+  approvals routes. `/social` shows the same buttons and calls the same routes.
+- An approved post with a date registers one `ONE_SHOT_CRON` job (`registerJob`,
+  `host/schedulingService.ts:610`), id `social:<postId>:<version>`, `featureId:
+  'social-publishing'`, owned by the person who scheduled it. It fires the chain
+  `social.publish-post` (new chain pack `examples/workflow-chain-packs/social-publishing`).
+- The chain's node `feature.social-publishing.nodes.publish-post` re-reads the post. It
+  refuses with `approval_stale` when the hash moved, and with a media rights code or
+  `disclosure_missing` under D16. It then calls `makeSocialAdapter().publishPost`, whose own
+  policy check still runs. The adapter's ledger key prevents a second post.
+- **Brand check on every publish.** Submit and `publish-post` both call `runPublishCheck`
+  (the ADR 0354 addition (publish checks inheritance persona), which creates it; it is not on main yet) with
+  `asset: { kind: 'social', id: postId, version: contentHash }`. Submit puts the digest and
+  findings on the approval row. `publish-post` runs it again, always before the adapter. The
+  result is the one other channels give: a block is `content_blocked`, a changed report is 409
+  `content_check_changed`, and a failed check
+  counts as a block under the ADR 0354 addition E1's fail-closed rule. Only a person with
+  `host:org:manage` can override, with a reason, through `contentOverride`. The record is
+  `contentCheck` on the post, for that version and digest only. A scheduled job may use a
+  matching override and can never make one. The social eraser and exporter cover `override.by`.
+- **Fail closed.** With no campaign policy bound, the approval is always required. The
+  autonomy preset can only relax a campaign's own posts, as D4 already says.
+
+#### D14. Download is a first-class result (SOC-03)
+
+`GET …/posts/:postId/export` returns a zip: the caption, the link with its UTM values, the
+alt text, the media at the network's size, and a text file with the scheduled time. It is
+available for every network at any status after `draft`. "Mark as posted" takes the public
+URL and sets `published` with `publishedVia: 'manual'`. Manual posts show the word
+"Posted by hand", never "Published". Each network shows why it cannot post by itself, using
+the adapter's typed reason (`not_connected`, `not_sandbox_verified`, `app_not_audited`).
+App review at each network is an outside step. No phase waits for one.
+
+#### D15. Results and comments (SOC-04, SOC-05)
+
+- Results follow D8 unchanged: `social:post-metric`, null when a network did not report.
+  Manual posts accept typed-in figures with `source: 'entered'`. The campaign results view
+  reads them through a registered section and shows the source of each number.
+- Comments and direct messages become **service-desk tickets**, not a new inbox.
+  `TICKET_CHANNELS` gains `social` and `TicketReplyChannel` gains
+  `{ kind: 'social'; connectionId; platform; threadRef }`
+  (`features/service-desk/ticketTypes.ts`). Inbound events use `registerInboundObserver`
+  (`features/connections/inboundWebhooks.ts:440`) with a new `meta-page` provider whose
+  signature check uses the app secret. A ticket is keyed by
+  `ticketIdFor(tenantId, 'social:<platform>:<threadRef>')`, so redelivery is a no-op.
+  The ticket goes to the client that owns the connected account, never the intake default.
+  `handling: 'ai-replies'` is refused on a social ticket: every reply needs a person.
+- A public reply is published content. It goes through `servicedesk.reply` on the action
+  queue (`features/service-desk/replyAction.ts`), and delivery adds one arm in
+  `delivery.ts` `attempt()` that calls a new adapter method `replyToThread`.
+
+#### D16. Creators, rights and disclosure (SOC-06)
+
+- A creator is a collaborator who submits files through the existing intake. There is no
+  creator store. Rights live on the asset as `MediaAsset.rights`
+  (ADR 1312 D1), filled from the accepted intake. That ADR's
+  gate in `host/socialAdapter.ts` refuses an ended, unreleased or unrecorded asset.
+- `SocialPost.partner?: { name; relationship: 'paid' | 'gifted' | 'affiliate' | 'none' }`.
+  Any value except `none` makes disclosure text mandatory. The text comes from the client's
+  brand kit, defaults to "Paid partnership" in the post's language, and is added by the
+  server at the start of the caption. An editor cannot remove it.
+- This feature asks that same decision (`rightsDecision`) earlier, so a person learns at
+  submit, not at publish: at submit, at approval and at scheduling. Scheduling checks the
+  scheduled date, so a licence that ends before it is refused. The adapter's refusal stays
+  the last word. Export runs the check too, because a downloaded post is posted by hand.
+
+### Matrix (changes to ADR 0953's own table)
+
+| Row | Answer |
+|---|---|
+| Feature-package | `features/social-publishing`, extended. Service desk and campaign-ops extended by their own fields |
+| Toggle + admin UI | Existing `social-publishing` (off, tenant). `dependsOn` gains `campaign-channels` with P3 |
+| Workflow surface | Chain pack `social-publishing`: `social.publish-post`, `social.metrics-sync` |
+| Node pack | New `packs/feature.social-publishing.nodes`: `create-drafts`, `get-post`, `publish-post`, `record-result`, `sync-metrics`. No existing pack may own these: `campaign-channels` nodes are draft-only by ADR 0166 |
+| AI-chat / envelopes | Tools named in D10. Envelopes: none (deleted by ADR 1007) |
+| Agent pack | None new. Copywriter and Producer allowlists, per D10 |
+| Public surface | None. Signed media links as built in P1b |
+| RBAC + isolation | `requireOrgScope`: read `workspace:read`, edit and submit `workspace:write`, decide by approval audience. A connection must belong to the post's client |
+| Replay / fork | `publish-post` is `side-effect`: a fork serves the recorded result. Job id and draft id are deterministic. The ledger is the last guard |
+| Frontend | New `features/social-publishing` folder, route `/social`, i18n in 4 languages |
+
+**RFC verdict:** host-only. Routes are under `/host/openwop-app/*`. No wire change.
+
+**Privacy.** `social:post` has an eraser. `partner.name` joins its declared personal fields
+and its exporter. Ticket erasure covers comment authors through `requester` and message
+bodies. Comment text is untrusted outside content and is fenced before a model reads it.
+
+### Phases (these replace P2 to P8 above)
+
+| Phase | One PR | Files | Done when | Extend | Sabotage |
+|---|---|---|---|---|---|
+| P2a | Submit, approve, stale refusal, `runPublishCheck` at submit with override | `social-publishing/{postService,routes,approval}.ts` | An edit after approval cannot publish. A viewer cannot submit | `social-publishing-posts.test.ts` | Remove the hash compare |
+| P2b | Scheduler job, node pack, `social.publish-post`, brand check at fire time | same, `social-publishing/{surface,erasure}.ts` (`runPublishCheck` call, `contentCheck`), `packs/feature.social-publishing.nodes`, chain pack, `host/autonomyPolicy/actionClasses.ts` | Rescheduling leaves one job. A double fire posts once. A post the brand check blocks, or one whose check fails while the brand's policy is not `off`, never reaches the adapter. A matching override publishes; an override for an older version does not | `social-publishing-posts.test.ts`, `adr0953-p1-social-adapter.test.ts` | Drop the version from the job id. Remove the `runPublishCheck` call from `publish-post`: the blocked post reaches the adapter (red) |
+| P3a | D11 drafts from the channel chain | `packs/feature.campaign-channels.nodes`, `social-publishing/surface.ts` | A re-entered node makes no second row. Toggle off gives today's document | `campaign-channels-publish-docs.test.ts` | Use a random id |
+| P3b | `/social` screen: week and month calendar, list, D12 composer | `frontend/.../social-publishing/*` | Side-by-side counts match the server. Keyboard rescheduling works | new screen test, replacing no file; put cases beside the feature | Count UTF-16 units |
+| P3c | D14 export and "Mark as posted" | `routes.ts`, `exportPost.ts`, screen | Every network can be exported with nothing connected | `social-publishing-posts.test.ts` | Label a manual post "Published" |
+| P4 | Instagram and LinkedIn strategies | `host/socialWire.ts`, `host/socialAdapter.ts` | `unsupported` until listed as verified | `adr0953-p1-social-adapter.test.ts` | Skip the verified check |
+| P5 | D16 partner, rights, disclosure | `postService.ts`, `exportPost.ts`, composer | An ended licence blocks at submit, approve and fire | `social-publishing-posts.test.ts` | Check only at submit |
+| P6 | Results: store, sync, campaign section | `metrics.ts`, chain, tile | Unreported is null, entered is labelled | `social-publishing-posts.test.ts` | Write 0 for null |
+| P7 | D15 comment tickets and replies | `connections/inboundWebhooks.ts`, `service-desk/{ticketTypes,intake,delivery}.ts` | Redelivery adds nothing. A reply needs approval | `service-desk.test.ts`, `adr0878-service-desk-delivery.test.ts` | Key by random id |
+| P8 | Video upload, then X, TikTok, YouTube | as ADR 0953 P5 and P6 | As ADR 0953 | `adr0953-p1-social-adapter.test.ts` | As ADR 0953 |
+| P9 | Withdrawn. ADR 1302 owns the cross-channel calendar through `registerCampaignCalendar`. `/social` shows social posts only, and D7's `registerCalendarSource` is not built | none | — | — | — |
+
+> **CORRECTION 2026-12-22 (P2a build): P2a is split.** `runPublishCheck` does not exist until
+> ADR 0354 P6. P2a ships submit, approve and stale refusal. The check and its override follow
+> 0354 P6, and P2b must not ship before them: until P2b nothing can publish a post.
+> - Approval binds to a new `approvalHash`: text, media, link, time, connection and AI label.
+>   `contentHash` stays the double-post guard.
+> - A post gains the status `approved`, because `scheduled` would be untrue before P2b.
+> - P2a's guard fails if code uses the publishing adapter without `runPublishCheck`. It cannot
+>   prove the order, so P2b owes that test.
+
+SOC-01 needs P3a and P3b. SOC-02 needs P2a, P2b and P3b. SOC-03 needs P3c and P4.
+
+**Dependency.** P2a and P2b follow the ADR 0354 addition P6, which creates `runPublishCheck`.
+
+**Overlaps.** `ticketTypes.ts` and `delivery.ts` are also changed by
+ADR 1335, which goes first; P7 rebases on it. P5 follows P2 of
+the media rights ADR. The forced AI label on a post belongs to area platform-production
+(PLT-13), which also edits `postService.ts`. The campaign calendar reads `scheduledFor`. The campaign results section
+follows ADR-1294. `actionClasses.ts` is edited by several areas; keep the change to one line.
+
+### Outside steps (not ours)
+
+Meta, LinkedIn, X, TikTok and Google app reviews, plus a test account for each. Until a
+network is listed in `OPENWOP_SOCIAL_VERIFIED_PLATFORMS`, download is the path.
+
+### Alternatives rejected
+
+- **A separate campaign calendar store.** That is the split this text removes.
+- **A new social inbox.** Tickets already have assignment, approval, delivery and erasure.
+- **A creator directory.** Collaborators and intake rights already hold the facts.
+
+### Open questions, with the default taken
+
+1. Who may approve a post? Default: the approval audience used for page publishing.
+2. Default disclosure wording? Default: "Paid partnership". Counsel can change it in the brand kit.
+3. How long are results kept? Default: 13 months, as D8.

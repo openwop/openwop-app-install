@@ -34,7 +34,7 @@ export interface SmsSenderBinding {
 
 const bindings = new DurableCollection<SmsSenderBinding>('crm:sms-sender', (b) => b.key, undefined, (b) => b.tenantId);
 declareCollection('crm:sms-sender', { // ADR 1169 P2
-  owner: 'crm', description: 'Which client a Twilio SMS number sends for: number, org, connection and who bound it', tenantKey: 'indexed', pii: ['boundBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until unbound; dropped when its connection is revoked' },
+  owner: 'crm', description: 'Which client a Twilio SMS number sends for: number, org, connection and who bound it', tenantKey: 'indexed', pii: ['boundBy'], erasure: 'eraser', eraser: 'eraseCrmTaskAssignees', retention: { kind: 'permanent', reason: 'kept until unbound; dropped when its connection is revoked' },
   references: [{ field: 'connectionId', target: 'connections:connection', onDelete: 'cascade' }],
 });
 const keyOf = (tenantId: string, number: string): string => `${tenantId}::${number}`;

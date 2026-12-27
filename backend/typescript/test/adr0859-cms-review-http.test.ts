@@ -78,12 +78,29 @@ async function submitted(c: Client, orgId: string, title: string, sections: unkn
   return { pageId, approvalId: review.body.review!.approvalId };
 }
 
-interface Notice { type: string; title: string; metadata?: { approvalId?: string; pageId?: string } }
+interface Notice { type: string; title: string; actionUrl?: string; metadata?: { approvalId?: string; pageId?: string } }
 const noticesOf = async (c: Client, type: string): Promise<Notice[]> => {
   const r = await c.get<{ notifications: Notice[] }>('/host/openwop-app/notifications');
   expect(r.status).toBe(200);
   return r.body.notifications.filter((x) => x.type === type);
 };
+
+describe('a role that decides reviews and edits nothing', () => {
+  it('reads the review it may decide; a viewer still may not', async () => {
+    await enableToggle('cms-approval-gate', 'on');
+    const t = await team();
+    const role = await t.owner.post<{ roleId?: string; id?: string }>(`/host/openwop-app/orgs/${encodeURIComponent(t.orgId)}/roles`, { name: 'Reviewer', scopes: ['runs:read', 'workspace:read', 'host:comments:write', 'host:content:publish'] });
+    expect(role.status, JSON.stringify(role.body)).toBe(201);
+    const reviewer = client(); const reviewerId = await signup(reviewer, t.tenantId);
+    await addMember(t.owner, t.orgId, reviewerId, [(role.body.roleId ?? role.body.id)!]);
+    const { pageId } = await submitted(t.editor, t.orgId, 'For review');
+    const seen = await reviewer.get<ReviewBody>(u(t.orgId, `/pages/${pageId}/review`));
+    expect([seen.status, seen.body.review?.status]).toEqual([200, 'pending']);
+    expect((await t.viewer.get(u(t.orgId, `/pages/${pageId}/review`))).status).toBe(403);
+    expect((await reviewer.post(u(t.orgId, '/pages'), { title: 'No', sections: [] })).status).toBe(403);
+    expect((await reviewer.post(u(t.orgId, `/pages/${pageId}/approve`))).status).toBe(200);
+  });
+});
 
 describe('D3 — the reviewer is told, the author is told', () => {
   it('a new review notifies managers only — not the submitter, not a viewer — and a resubmit does not re-notify', async () => {
@@ -121,6 +138,21 @@ describe('D3 — the reviewer is told, the author is told', () => {
     expect(decided[0].title).toContain('Changes requested');
     expect(JSON.stringify(decided[0]), 'the reviewer\'s reason left the page read').not.toContain('Tighten the intro');
     expect(await noticesOf(t.admin, 'approval.content-review-decided')).toHaveLength(0);
+  });
+
+  it('approving a draft of a live page sends the author to the live page, not to the deleted draft (ADR 1356)', async () => {
+    await enableToggle('cms-approval-gate', 'off');
+    const t = await team();
+    const live = await t.owner.post<Page>(u(t.orgId, '/pages'), { title: 'Offer', sections: [{ type: 'hero', data: { heading: 'Offer' } }] });
+    expect((await t.owner.post(u(t.orgId, `/pages/${live.body.pageId}/publish`))).status).toBe(200);
+    const opened = await t.editor.post<Page>(u(t.orgId, `/pages/${live.body.pageId}/draft`));
+    expect(opened.status, JSON.stringify(opened.body)).toBe(201);
+    await enableToggle('cms-approval-gate', 'on');
+    const draftPath = `/pages/${encodeURIComponent(opened.body.pageId)}`;
+    expect((await t.editor.post(u(t.orgId, `${draftPath}/submit`))).status).toBe(200);
+    expect((await t.admin.post(u(t.orgId, `${draftPath}/approve`))).status).toBe(200);
+    const [decided] = await noticesOf(t.editor, 'approval.content-review-decided');
+    expect(decided?.actionUrl).toBe(`/cms/p/${encodeURIComponent(t.orgId)}/${encodeURIComponent(live.body.pageId)}`);
   });
 
   it('a decider who also submitted is not told of their own decision; the other submitter is', async () => {

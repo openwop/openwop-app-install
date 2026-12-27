@@ -27,6 +27,7 @@
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { getSetCookies } from './headerCookies.js';
 import { createApp } from '../src/index.js';
@@ -47,13 +48,18 @@ import { recordRevision } from '../src/host/workflowRevisions.js';
 import { recordOwnership, removeOwnership } from '../src/host/workflowOwnership.js';
 import { buildExperimentsSurface } from '../src/features/experiments/surface.js';
 import { startWorkflowRun } from '../src/host/runStarter.js';
+import { buildFeatureSurfaces } from '../src/host/featureSurfaces.js';
 import { bareRunId } from './support/bareRunId.js';
+import { COOKIE_TTL_SECONDS, signSession } from '../src/middleware/cookieSession.js';
+import { createMember, createOrg, createWorkspace } from '../src/host/accessControlService.js';
+import { resolveCanonicalUserForTenant } from '../src/features/users/usersService.js';
 import { toWireRunId } from '../src/host/v2Ids.js';
 import { observeExperiment } from '../src/host/experiments/observe.js';
 import { readExperimentRollup, totalsByArm } from '../src/host/experiments/rollup.js';
 import { evaluateStageCheck } from '../src/host/experiments/stageCheck.js';
 import { checkPromotionAdmission, checkPromotionGates } from '../src/host/experiments/promotion.js';
 import { applyRamp as applyPromotionRamp, claimPromotionRun, finalize as finalizePromotion, PROMOTION_START_GRACE_MS, releasePromotionRun, rollback as rollbackPromotion } from '../src/host/experiments/promote.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 let BASE = '';
 let server: http.Server;
@@ -187,7 +193,7 @@ async function approveGate(runId: string): Promise<void> {
     }
     return (await storage.listOpenInterrupts(bareRunId(runId)))[0];
   }, 'the promotion gate opens');
-  await resolveAndResume(storage, hostSuite, open.interruptId, { action: 'approve' }, { subjectRef: 'u-approver' });
+  await resolveAndResume(storage, hostSuite, open.interruptId, { action: 'approve' }, { decider: actor('u-approver') });
   await __awaitRunResumeChainForTests(bareRunId(runId));
 }
 const decisions = async (tenantId: string, experimentId: string) =>
@@ -377,6 +383,107 @@ describe('ADR 0950 P2 — 4. the route', () => {
     expect(ok.status, JSON.stringify(ok.body)).toBe(202);
     expect(ok.body).toMatchObject({ experimentId: e.experimentId, winner: 'b' });
     expect((await w.owner.call('POST', path(w.orgId, e.experimentId), {})).status).toBe(409);
+  });
+
+  // ADR 1108 — the promotion chain is not itself sold, so an unexempted start is
+  // accepted and then fails at its first `ctx.features.experiments` call. The proof
+  // is therefore the approval gate opening, not the 202.
+  it('the listed operator promotes in a free workspace; a customer and a switched-off toggle are refused', async () => {
+    const OPERATOR = 'user:p2-exempt-operator';
+    const CUSTOMER = 'user:p2-exempt-customer';
+    const env = { OPENWOP_SUPERADMIN_TENANTS: OPERATOR, OPENWOP_BILLING_PLAN_FEATURES: JSON.stringify({ free: ['billing'], pro: ['billing'] }) };
+    const saved = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]] as const));
+    const billing = getToggleDefault('billing')!;
+    const experiments = getToggleDefault('experiments')!;
+    Object.assign(process.env, env);
+    await saveConfig({ ...billing, status: 'on' }, 'test');
+    try {
+      const tenantId = (await createWorkspace({ name: 'Free', ownerSubject: 'oidc:p2-exempt-owner' })).tenantId;
+      const orgId = (await createOrg({ tenantId, createdBy: 'seed', name: 'Client' })).orgId;
+      const e = await experiment(tenantId, orgId);
+      const person = async (home: string): Promise<{ userId: string; cookie: string }> => {
+        const { userId } = await resolveCanonicalUserForTenant({ homeTenant: home, principalId: home, source: 'oidc' });
+        await createMember({ tenantId, orgId: tenantId, subject: userId, displayName: 'M', roles: ['viewer'] });
+        await createMember({ tenantId, orgId, subject: userId, displayName: 'M', roles: ['editor'] });
+        const now = Math.floor(Date.now() / 1000);
+        return { userId, cookie: `__session=${signSession({ sid: randomBytes(12).toString('hex'), tenantId, tier: 'user', userId, personalTenant: home, iat: now, exp: now + COOKIE_TTL_SECONDS })}` };
+      };
+      const promote = async (cookie: string, body: Record<string, unknown> = {}): Promise<{ status: number; body: Body }> => {
+        const res = await fetch(`${BASE}/host/openwop-app/experiments/orgs/${encodeURIComponent(orgId)}/experiments/${encodeURIComponent(e.experimentId)}/promote`, { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+        return { status: res.status, body: await res.json() as Body };
+      };
+      const operator = await person(OPERATOR);
+      const customer = await person(CUSTOMER);
+
+      const refused = await promote(customer.cookie, { planExempt: true, personalTenant: OPERATOR });
+      expect([refused.status, refused.body.error]).toEqual([403, 'forbidden']);
+      await saveConfig({ ...experiments, status: 'off' }, 'test');
+      const off = await promote(operator.cookie);
+      expect([off.status, off.body.error]).toEqual([404, 'not_found']);
+      await saveConfig({ ...experiments, status: 'on' }, 'test');
+
+      const ok = await promote(operator.cookie);
+      expect(ok.status, JSON.stringify(ok.body)).toBe(202);
+      const runId = bareRunId(ok.body.runId!);
+      const run = await storage.getRun(runId);
+      expect(run?.metadata).toMatchObject({ planExempt: true, planExemptPersonalTenant: OPERATOR, orgScopeSubject: operator.userId });
+      expect(run?.metadata).not.toHaveProperty('personalTenant');
+      const gate = await until(async () => {
+        const row = await storage.getRun(runId);
+        if (row && ['completed', 'failed', 'cancelled'].includes(row.status)) throw new Error(`promotion ended before its approval gate: ${JSON.stringify(row.error)}`);
+        return (await storage.listOpenInterrupts(runId))[0];
+      }, 'the promotion gate opens');
+      expect(gate.kind).toBe('approval');
+
+      // The start alone, without an exemption: accepted, then refused inside the run,
+      // and stamped with no `personalTenant` (the run has no actor).
+      const e2 = await experiment(tenantId, orgId);
+      const bare = await startPromotion({ storage, hostSuite }, tenantId, orgId, e2.experimentId, customer.userId, {}, { personalTenant: CUSTOMER });
+      const failed = await until(async () => { const row = await storage.getRun(bare.runId); return row?.status === 'failed' ? row : null; }, 'the unexempted promotion fails');
+      expect(failed.metadata).not.toHaveProperty('planExempt');
+      expect(failed.metadata).not.toHaveProperty('personalTenant');
+      expect(failed.metadata).not.toHaveProperty('planExemptPersonalTenant');
+    } finally {
+      await saveConfig({ ...experiments, status: 'on' }, 'test');
+      await saveConfig({ ...billing, status: 'off' }, 'test');
+      for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
+  });
+
+  it('an operator promotion in their own personal workspace keeps the exemption but is no owner at a tenant gate', async () => {
+    const OPERATOR = 'user:p2-personal-operator';
+    const before = process.env.OPENWOP_SUPERADMIN_TENANTS;
+    const consent = getToggleDefault('consent')!;
+    process.env.OPENWOP_SUPERADMIN_TENANTS = OPERATOR;
+    await saveConfig({ ...consent, status: 'on' }, 'test');
+    try {
+      const { userId } = await resolveCanonicalUserForTenant({ homeTenant: OPERATOR, principalId: OPERATOR, source: 'oidc' });
+      const orgId = (await createOrg({ tenantId: OPERATOR, createdBy: 'seed', name: 'Client' })).orgId;
+      await createMember({ tenantId: OPERATOR, orgId, subject: userId, displayName: 'M', roles: ['editor'] }); // may promote, may not manage members
+      const e = await experiment(OPERATOR, orgId);
+      const { runId } = await startPromotion({ storage, hostSuite }, OPERATOR, orgId, e.experimentId, userId, {}, { planExempt: true, personalTenant: OPERATOR });
+      const meta = ((await storage.getRun(runId))!.metadata ?? {}) as Record<string, unknown>;
+      expect(meta).toMatchObject({ planExempt: true, planExemptPersonalTenant: OPERATOR, orgScopeSubject: userId });
+      expect(meta).not.toHaveProperty('actingUserId');
+
+      // The scope fields the executor reads off the run row, at a gate that needs
+      // `host:members:manage` (`ctx.features.consent.record`).
+      const scope = {
+        tenantId: OPERATOR, orgScopeSubject: userId, planExempt: true,
+        ...(typeof meta.personalTenant === 'string' ? { personalTenant: meta.personalTenant } : {}),
+        ...(typeof meta.planExemptPersonalTenant === 'string' ? { planExemptPersonalTenant: meta.planExemptPersonalTenant } : {}),
+      };
+      const codeOf = (s: Parameters<typeof buildFeatureSurfaces>[0]): Promise<unknown> =>
+        buildFeatureSurfaces(s).consent!.record!({}).then(() => 'passed', (err: { code?: unknown }) => err.code);
+      expect(await codeOf(scope)).toBe('forbidden_scope');
+      // Control: the authority-bearing key is what would have opened that gate.
+      expect(await codeOf({ ...scope, personalTenant: OPERATOR })).not.toBe('forbidden_scope');
+
+      await until(async () => (await storage.listOpenInterrupts(runId))[0], 'the promotion gate opens');
+    } finally {
+      await saveConfig({ ...consent, status: 'off' }, 'test');
+      if (before === undefined) delete process.env.OPENWOP_SUPERADMIN_TENANTS; else process.env.OPENWOP_SUPERADMIN_TENANTS = before;
+    }
   });
 });
 

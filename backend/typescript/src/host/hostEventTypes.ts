@@ -123,6 +123,7 @@ const EMITTED: readonly string[] = [
   // features/cms/cmsService.ts
   'host.cms.page.submitted', 'host.cms.page.published', 'host.cms.page.rejected', 'host.cms.page.archived',
   'host.cms.page.unpublished', 'host.cms.page.restored',
+  'host.cms.release.submitted', 'host.cms.release.published', // ADR 1366
   // features/comments/commentsService.ts — ADR 0881 D8 (never for a restricted target).
   'host.comments.comment.created', 'host.comments.comment.resolved',
   // features/csm/accountsService.ts — ADR 0882 D5 (the playbook trigger).

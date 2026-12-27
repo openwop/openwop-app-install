@@ -17,7 +17,8 @@ import {
   FULFILLMENT_STATUSES, type FulfillmentStatus, liveStripeKeyFor,
 } from './commerceService.js';
 import { OpenwopError } from '../../types.js';
-import { getContact } from '../crm/contactsService.js';
+import { contactViewerForRun } from '../crm/contactVisibility.js';
+import { assertOrderContact } from './orderContact.js';
 import { resolvePrice } from './pricing.js';
 import { createQuote, getQuote, listQuotes, sendQuote, type QuoteLineInput } from './quotes.js';
 import { discoverMerchant, searchMerchantCatalog, buildPurchaseDraft, checkoutPurchase, trackPurchase, listPurchases } from './ucpBuyer/ucpBuyerService.js';
@@ -57,7 +58,7 @@ async function assertBuyerEnabled(scope: BundleScope): Promise<void> {
   }
 }
 
-const INTERNAL = new Set(['tenantId', 'createdBy', 'source']); // `source` holds the shopper's visitor key
+const INTERNAL = new Set(['tenantId', 'createdBy', 'source', 'priceHistory']); // `source` holds the shopper's visitor key; `priceHistory` is evidence for `deriveValueClaims`, not a claim
 function project(o: object): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(o)) if (!INTERNAL.has(k)) out[k] = v;
@@ -70,6 +71,7 @@ function found<T extends object>(row: T | null, what: string, field: string, id:
 
 export function buildCommerceSurface(scope: BundleScope): FeatureSurface {
   const tenantId = scope.tenantId;
+  const viewer = () => contactViewerForRun(scope); // ADR 1256 D2 — whose contacts an order may name
   return {
     // ADR 1110 P2 — the first 200 matches, never the whole catalog (the node takes `q` to narrow).
     listProducts: async (args) => ({ products: (await listProductsPage(tenantId, str(args.orgId), { q: optStr(args.q), limit: 200 })).products.map(project) }),
@@ -88,10 +90,7 @@ export function buildCommerceSurface(scope: BundleScope): FeatureSurface {
       // the MCP place-order projection that runs it) passes a model-supplied id. The HTTP
       // routes make the same check; the service stays trusting for internal callers.
       const cid = optStr(args.contactId);
-      if (cid) {
-        const contact = await getContact(cid);
-        if (!contact || contact.tenantId !== tenantId) throw new OpenwopError('validation_error', 'contactId does not reference a contact in this tenant.', 400, { field: 'contactId' });
-      }
+      if (cid) await assertOrderContact(viewer, tenantId, writeOrg(args.orgId), cid);
       // ADR 0875 D11 — `couponCode` is a declared node input; it was dropped here.
       const order = await createOrder({ tenantId, orgId: writeOrg(args.orgId), createdBy: 'agent', ...(optStr(args.contactId) ? { contactId: str(args.contactId) } : {}), ...(optStr(args.couponCode) ? { couponCode: str(args.couponCode) } : {}), lines, requireApprovalOverThreshold: true });
       return { order: project(order) };
@@ -130,7 +129,7 @@ export function buildCommerceSurface(scope: BundleScope): FeatureSurface {
     // the B3 threshold gate inside the service; accept stays human/route-side. ──
     createQuote: async (args) => {
       const lines: QuoteLineInput[] = Array.isArray(args.lines) ? (args.lines as { productId?: unknown; quantity?: unknown; unitPrice?: unknown }[]).map((l) => ({ productId: String(l?.productId ?? ''), quantity: Number(l?.quantity ?? 0), ...(typeof l?.unitPrice === 'number' ? { unitPrice: l.unitPrice } : {}) })) : [];
-      const quote = await createQuote({ tenantId, orgId: writeOrg(args.orgId), createdBy: 'agent', lines, ...(optStr(args.contactId) ? { contactId: str(args.contactId) } : {}), ...(optStr(args.companyId) ? { companyId: str(args.companyId) } : {}), note: args.note });
+      const quote = await createQuote({ tenantId, orgId: writeOrg(args.orgId), createdBy: 'agent', viewer, lines, ...(optStr(args.contactId) ? { contactId: str(args.contactId) } : {}), ...(optStr(args.companyId) ? { companyId: str(args.companyId) } : {}), note: args.note });
       return { quote: project(quote) };
     },
     getQuote: async (args) => ({ quote: project(found(await getQuote(tenantId, str(args.orgId), str(args.quoteId)), 'Quote', 'quoteId', args.quoteId)) }),

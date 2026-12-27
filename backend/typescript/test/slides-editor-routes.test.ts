@@ -283,6 +283,128 @@ describe('slides editor routes (ADR 0310 Phase B)', () => {
     expect(pdf.body.fileName).toBe('deck.pdf');
   });
 
+  // ADR 1211 D4 — a slide's image URL is text its author typed, so the token in it can name
+  // any file on the host. The export embeds only what the person exporting may open; the rest
+  // is the "Linked image" placeholder. Asserted on the file itself, for both places a slide
+  // holds an image. The switches stay off: a copy is checked whatever they say.
+  describe('export embeds only images the person exporting may open', () => {
+    const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+    /** A picture pdfkit can decode; the one above only passes the byte sniffer. */
+    const PNG_RGB = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGM4YSMCAALoARnLml0SAAAAAElFTkSuQmCC', 'base64');
+    const store = async (tenantId: string, owner: { orgId: string; ownerSubject?: { kind: 'project'; id: string } }): Promise<string> => {
+      const { storeMediaAsset } = await import('../src/host/inMemorySurfaces.js');
+      return (await storeMediaAsset(tenantId, { owner, contentBase64: PNG_RGB.toString('base64'), contentType: 'image/png' })).url;
+    };
+    /** Export a deck of `url` on an image slide and in an image block; how many slides hold bytes, how many the placeholder. */
+    const exportOf = async (c: Client, orgId: string, first: string, second: string, format: 'pptx' | 'pdf'): Promise<{ status: number; body: { assetToken: string } }> => {
+      const made = await c.post<CanvasBody>(`${SL(orgId)}/canvases`, { name: 'Pictures' });
+      expect(made.status, JSON.stringify(made.body)).toBe(201);
+      // Blank create ignores caller state: save the real deck.
+      const saved = await c.patch<CanvasBody>(`${SL(orgId)}/canvases/${made.body.canvasId}`, { expectedVersion: made.body.version, state: { title: 'Pictures', slides: [
+        { id: 's1', name: 'S1', layout: 'image', title: 'One', imageUrl: first },
+        { id: 's2', name: 'S2', layout: 'blocks', blocks: [{ id: 'b1', type: 'image', props: { src: second } }] },
+      ] } });
+      expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+      return c.post<{ assetToken: string }>(`${SL(orgId)}/canvases/${made.body.canvasId}/export`, { format });
+    };
+    const fileOf = async (c: Client, orgId: string, url: string, format: 'pptx' | 'pdf'): Promise<{ bytes: Buffer; ownerSubject: unknown }> => {
+      const res = await exportOf(c, orgId, url, url, format);
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      const { resolveMediaAsset } = await import('../src/host/inMemorySurfaces.js');
+      const row = (await resolveMediaAsset(res.body.assetToken))!;
+      return { bytes: Buffer.from(row.contentBase64, 'base64'), ownerSubject: row.ownerSubject };
+    };
+    const exported = async (c: Client, orgId: string, url: string): Promise<{ embedded: number; linked: number }> => {
+      const zip = await (await import('jszip')).default.loadAsync((await fileOf(c, orgId, url, 'pptx')).bytes);
+      // A refused picture never costs the slide it is on.
+      const files = [1, 2].map((i) => `ppt/slides/slide${i}.xml`);
+      expect(files.filter((f) => !zip.file(f)), 'slides missing from the export').toEqual([]);
+      const xml = await Promise.all(files.map((f) => zip.file(f)!.async('string')));
+      return { embedded: xml.filter((x) => x.includes('<p:pic>')).length, linked: xml.filter((x) => x.includes('Linked image')).length };
+    };
+    const ALL = { embedded: 2, linked: 0 };
+    const NONE = { embedded: 0, linked: 2 };
+
+    it('their own organization and the workspace: yes; another tenant: no', async () => {
+      const mine = await orgOwner();
+      const other = await orgOwner();
+      expect(await exported(mine.c, mine.orgId, await store(mine.tenantId, { orgId: mine.orgId }))).toEqual(ALL);
+      expect(await exported(mine.c, mine.orgId, await store(mine.tenantId, { orgId: mine.tenantId }))).toEqual(ALL);
+      // Owned by the other tenant's ROOT: only the tenant comparison can refuse it.
+      const foreign = await store(other.tenantId, { orgId: other.tenantId });
+      expect(await exported(mine.c, mine.orgId, foreign)).toEqual(NONE);
+      // The PDF asks the same loader. Its image dictionaries are not compressed.
+      const inPdf = async (url: string): Promise<boolean> => (await fileOf(mine.c, mine.orgId, url, 'pdf')).bytes.toString('latin1').includes('/Subtype /Image');
+      expect(await inPdf(await store(mine.tenantId, { orgId: mine.orgId }))).toBe(true);
+      expect(await inPdf(foreign)).toBe(false);
+    });
+
+    it('the logo the app itself published: yes; a tenant with a similar name: no', async () => {
+      const { publishBrandAsset } = await import('../src/host/brandAssets.js');
+      const { c, orgId } = await orgOwner();
+      const logo = await publishBrandAsset('lockup', PNG_RGB.toString('base64'), 'image/png');
+      expect(logo.ok, JSON.stringify(logo)).toBe(true);
+      expect(await exported(c, orgId, logo.ok ? logo.url : '')).toEqual(ALL);
+      for (const tenant of ['host:brand2', 'host:brand:x', 'host', 'HOST:BRAND']) expect(await exported(c, orgId, await store(tenant, { orgId: tenant })), tenant).toEqual(NONE);
+    });
+
+    it('an organization they are not in, and a private project they are not in: no', async () => {
+      const { createProject, addProjectMember, setProjectVisibility } = await import('../src/features/projects/projectsService.js');
+      const { invalidatePrivateProjects } = await import('../src/host/runProjectAccess.js');
+      const { c: owner, orgId, tenantId } = await orgOwner();
+      const second = await owner.post<{ orgId: string }>('/host/openwop-app/orgs', { name: 'Second client' });
+      expect(second.status).toBe(201);
+      const seat = async (name: string): Promise<{ c: Client; userId: string }> => {
+        const c = client();
+        const login = await c.post<{ user: { userId: string } }>('/host/openwop-app/test/login', { email: `sled-${name}-${Date.now()}-${n++}@acme.test`, tenantId });
+        expect(login.status).toBe(201);
+        const add = await owner.post(`/host/openwop-app/test/orgs/${encodeURIComponent(orgId)}/members`, { displayName: name, subject: login.body.user.userId, roles: ['editor'] });
+        expect(add.status, JSON.stringify(add.body)).toBe(201);
+        return { c, userId: login.body.user.userId };
+      };
+      const inside = await seat('inside');
+      const outside = await seat('outside');
+      const project = (await createProject(tenantId, orgId, { name: 'Private launch' }, inside.userId)).id;
+      await addProjectMember(tenantId, project, `user:${inside.userId}`, 'observer');
+      await setProjectVisibility(tenantId, project, 'private');
+      invalidatePrivateProjects(tenantId);
+
+      expect(await exported(outside.c, orgId, await store(tenantId, { orgId: second.body.orgId }))).toEqual(NONE);
+      // A library file whose stored bytes name only the workspace (written before ADR 1211):
+      // the library's own record of its organization still decides.
+      const { createAsset } = await import('../src/features/media/mediaService.js');
+      const old = await store(tenantId, { orgId: tenantId });
+      const token = old.split('/').pop()!;
+      await createAsset({ tenantId, orgId: second.body.orgId, name: 'old.png', contentType: 'image/png', sizeBytes: PNG.length, storageRef: token, serveToken: token, uploadedBy: inside.userId });
+      expect(await exported(outside.c, orgId, old)).toEqual(NONE);
+      // The same for a private project's file whose bytes name no owner at all: refused, and
+      // for a member the export belongs to the project.
+      const { storeMediaAsset } = await import('../src/host/inMemorySurfaces.js');
+      const unowned = await storeMediaAsset(tenantId, { owner: { orgId: null, why: 'system:test-seam' }, contentBase64: PNG_RGB.toString('base64'), contentType: 'image/png' });
+      await createAsset({ tenantId, orgId, name: 'older.png', contentType: 'image/png', sizeBytes: PNG_RGB.length, storageRef: unowned.token, serveToken: unowned.token, uploadedBy: inside.userId, ownerSubject: { kind: 'project', id: project } });
+      expect(await exported(outside.c, orgId, unowned.url)).toEqual(NONE);
+      expect(await exported(inside.c, orgId, unowned.url)).toEqual(ALL);
+      expect((await fileOf(inside.c, orgId, unowned.url, 'pptx')).ownerSubject).toEqual({ kind: 'project', id: project });
+
+      const secret = await store(tenantId, { orgId, ownerSubject: { kind: 'project', id: project } });
+      expect(await exported(outside.c, orgId, secret)).toEqual(NONE);
+      expect(await exported(inside.c, orgId, secret)).toEqual(ALL);
+
+      // The deck is the organization's, the picture is the project's: the file stays in the
+      // project. A deck with no such picture is owned as before.
+      expect((await fileOf(inside.c, orgId, secret, 'pptx')).ownerSubject).toEqual({ kind: 'project', id: project });
+      expect((await fileOf(outside.c, orgId, secret, 'pptx')).ownerSubject).toBeUndefined();
+      // Two private projects in one file: refused, with the reason.
+      const other = (await createProject(tenantId, orgId, { name: 'Second launch' }, inside.userId)).id;
+      await addProjectMember(tenantId, other, `user:${inside.userId}`, 'observer');
+      const secondPicture = await store(tenantId, { orgId, ownerSubject: { kind: 'project', id: other } });
+      expect((await exportOf(inside.c, orgId, secret, secondPicture, 'pptx')).status).toBe(201); // `other` is still open
+      await setProjectVisibility(tenantId, other, 'private');
+      invalidatePrivateProjects(tenantId);
+      expect(await exportOf(inside.c, orgId, secret, secondPicture, 'pptx')).toMatchObject({ status: 422, body: { details: { reason: 'mixed_private_projects' } } });
+    });
+  });
+
   // Grade pass GC-CV: an optional idempotency key dedups a retried create.
   it('POST /canvases dedups a retry carrying the same idempotencyKey', async () => {
     const { c, orgId } = await orgOwner();
@@ -458,16 +580,14 @@ describe('pptx import (ADR 0328 P7)', () => {
   });
 
   it('SL-G8: the import route DUAL-EMITS skipped + skippedCoded (older clients keep their wire)', async () => {
-    const { storeMediaAsset } = await import('../src/host/inMemorySurfaces.js');
     const { renderDeckToPptx } = await import('../src/features/slides/export/slidesExport.js');
     const { c, orgId } = await orgOwner();
     const png = Buffer.alloc(256, 7);
-    const { url } = await storeMediaAsset('t-est', { owner: { orgId: 't-est' }, contentBase64: png.toString('base64'), contentType: 'image/png' });
     const buf = await renderDeckToPptx({
       title: 'Pic deck',
       theme: 'default',
-      slides: [{ layout: 'image', title: 'Has a picture', imageUrl: url }],
-    });
+      slides: [{ layout: 'image', title: 'Has a picture', imageUrl: '/picture.png' }],
+    }, undefined, async () => ({ data: png, contentType: 'image/png' }));
     const res = await c.post<{ skippedCoded: unknown[]; skipped: string[] }>(`${SL(orgId)}/canvases/import`, { fileBase64: Buffer.from(buf).toString('base64'), name: 'Pic' });
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     expect(res.body.skippedCoded).toEqual([{ code: 'rich-content', slide: 1 }]);
@@ -502,7 +622,7 @@ describe('pptx import (ADR 0328 P7)', () => {
       title: 'Heavy',
       slides: Array.from({ length: 45 }, (_, i) => ({ id: `s${i}`, name: `S${i}`, layout: 'image', title: `S${i}`, imageUrl: url })),
     };
-    const err = await exportSlides('t-est', deck, 'pptx', { orgId: 't-est' }).then(() => null, (e: unknown) => e);
+    const err = await exportSlides('t-est', deck, 'pptx', { orgId: 't-est' }, async (_token, entry) => entry).then(() => null, (e: unknown) => e);
     expect(err).toBeTruthy();
     expect((err as { httpStatus?: number }).httpStatus).toBe(413);
     expect(String((err as Error).message)).toContain('estimated');

@@ -14,7 +14,7 @@ import type { Request, Response, NextFunction } from 'express';
 import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { callerSubject, isAnonTenantId, tenantOf } from '../../host/requestSubject.js';
-import { requireTenantScope } from '../featureRoute.js';
+import { requireTenantScope, requireTenantWrite } from '../featureRoute.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { EXPORT_PAGE_MAX, exportableFeatureIds, featureDataExporter, featureDataPagedExporter } from '../../host/featureDataExport.js';
 import { getToggleDefault } from '../../host/featureToggles/registry.js';
@@ -28,7 +28,9 @@ import {
   MalformedBundleError,
 } from './portabilityService.js';
 
-/** Apply (non-dry-run) import installs entities — fail-closed on `packs:publish`. */
+/** Apply (non-dry-run) import installs entities — fail-closed on `packs:publish`, and on
+ *  `workspace:write`, which the agent and roster routes it writes for require: a custom
+ *  role can hold the first without the second. */
 async function assertCanImport(req: Request): Promise<void> {
   const subject = callerSubject(req);
   const tenant = tenantOf(req);
@@ -38,6 +40,7 @@ async function assertCanImport(req: Request): Promise<void> {
       requiredScope: 'packs:publish',
     });
   }
+  await requireTenantWrite(req);
 }
 
 /** ADR 0820 §7 — the lapsed-data export is admin-class (see the route). */

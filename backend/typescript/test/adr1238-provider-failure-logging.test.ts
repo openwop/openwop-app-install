@@ -62,6 +62,15 @@ describe('ADR 1238 D2 — provider failure logging', () => {
     expect(JSON.stringify(lines)).not.toContain(PROMPT);
   });
 
+  it('a retried 503 names its provider and model on both lines (they could not be told from a fallback\'s)', async () => {
+    const req: AiToolCallRequest = { provider: 'google', model: 'gemini-x', systemPrompt: PROMPT, messages: [], tools: [] };
+    const call = vi.fn().mockRejectedValue(new AiProviderError('provider_unavailable', 'Provider 5xx.', { provider: 'google', status: 503 }));
+    await expect(withRateLimitRetry(call, 1)(req)).rejects.toMatchObject({ code: 'provider_unavailable' });
+    expect(call).toHaveBeenCalledTimes(2);
+    expect(lines.find((l) => l.msg === 'provider_unavailable_retrying_once')).toMatchObject({ provider: 'google', model: 'gemini-x' });
+    expect(lines.find((l) => l.msg === 'provider_retry_failed')).toMatchObject({ provider: 'google', model: 'gemini-x' });
+  });
+
   it('a non-retried 401 is logged without the upstream message (it can echo the key)', async () => {
     const req: AiToolCallRequest = { provider: 'google', model: 'gemini-2.5-flash', systemPrompt: 's', messages: [], tools: [] };
     const call = vi.fn().mockRejectedValue(new AiProviderError('byok_required_but_unresolved', 'Provider rejected credential.', { provider: 'google', status: 401, upstreamMessage: `API key not valid: ${API_KEY}` }));
@@ -126,7 +135,8 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); });
 
 const tool: CompiledTool = { def: { name: 'read', description: 'read', inputSchema: { type: 'object' } }, validate: () => ({ ok: true }) };
-const opts = { provider: 'google', model: 'gemini-3.8-flash', credentialRef: 'google:k', systemPrompt: 'sys', messages: [{ role: 'user' as const, content: 'q' }], tools: [tool], agentId: 'agent-1', persona: 'Agent' };
+// ADR 1009 P2b — these fixture tools are the workspace's own (no label of their own), so the untrusted-write hold, which has its own cases (adr1009-approval-trust), does not apply.
+const opts = { toolOrigin: (): 'workspace' => 'workspace', provider: 'google', model: 'gemini-3.8-flash', credentialRef: 'google:k', systemPrompt: 'sys', messages: [{ role: 'user' as const, content: 'q' }], tools: [tool], agentId: 'agent-1', persona: 'Agent' };
 // The model asks for the same tool every round, as it did in the prod run.
 const asksAgain = (n: number): AiToolCallResult => ({ toolCalls: [{ id: `c${n}`, name: 'read', input: { n } }], finishReason: 'tool-call' });
 

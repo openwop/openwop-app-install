@@ -32,11 +32,16 @@ import {
   __resetAgentProfileStore,
   agentProfileEtag,
   getAgentProfile,
+  PROFILE_FIELD_RULES,
+  profileFieldValue,
   putAgentProfileMerged,
+  setAgentKnowledge,
   setAgentMemoryScope,
+  setAgentTwin,
   upsertAgentProfile,
   type AgentProfileInput,
 } from '../src/host/agentProfileService.js';
+import { resolveAgentPolicy } from '../src/host/agentPolicyResolver.js';
 import { entityEtag, parseIfMatch } from '../src/host/entityVersion.js';
 import type { UserAgentRecord } from '../src/types.js';
 
@@ -191,6 +196,60 @@ describe('agent profile PUT (ARWF-11)', () => {
     expect(saved.channels).toEqual({ approval: 'slack' }); // omitted → kept
     expect(saved.hitl).toEqual(['refund', 'delete']); // sent → replaced
     expect(saved.metrics).toBeUndefined(); // cleared → removed
+  });
+
+  // PROFILE_FIELD_RULES is the decision table: a field added to AgentProfile does not
+  // compile without a row, and a `kept` row needs a value here and a rebuild that keeps it.
+  it('every field ruled `kept` survives a write that omits it, through both writers', async () => {
+    const kept = Object.entries(PROFILE_FIELD_RULES).filter(([, r]) => r.omitted === 'kept').map(([path]) => path);
+    for (const [id, write] of [['prof-kept-put', putAgentProfileMerged], ['prof-kept-upsert', upsertAgentProfile]] as const) {
+      await upsertAgentProfile(T, id, {
+        ...BASE_PROFILE,
+        capabilities: ['assistant'], memoryScope: 'per-user', department: { departmentId: 'd', name: 'Ops' }, configParameters: { a: 1 },
+        permissions: { read: ['r'], write: ['w'], never: ['n'] }, hitl: ['h'], escalation: { contacts: ['c'], triggers: ['t'] },
+        channels: { approval: 'slack' }, adminControls: ['ac'], riskCompliance: ['rc'], requiredConnections: ['google'], metrics: ['m'],
+        knowledge: { memoryWritable: true }, autonomy: { specLevel: 'autonomous-within-policy', withinPolicyActions: ['wf.ok'] },
+      });
+      const before = await setAgentTwin(T, id, { userId: 'user:u', linkedBy: 'user:a', linkedAt: '2026-01-01T00:00:00Z' }, BASE_PROFILE);
+      await write(T, id, { roleKey: 'other', autonomy: { specLevel: 'autonomous-within-policy' } });
+      const after = (await getAgentProfile(T, id))!;
+      expect(after.roleKey).toBe('other');
+      for (const path of kept) {
+        expect(profileFieldValue(before, path), `${path} needs a value in this case`).toBeDefined();
+        expect(profileFieldValue(after, path), `${id}: ${path}`).toEqual(profileFieldValue(before, path));
+      }
+    }
+  });
+
+  it('an omitted allowlist still restricts, and an empty one clears it', async () => {
+    const auto = { specLevel: 'autonomous-within-policy' as const };
+    const ask = async () => resolveAgentPolicy({ profile: await getAgentProfile(T, 'prof-allow'), actionClass: 'wf.other' });
+    await upsertAgentProfile(T, 'prof-allow', { roleKey: 'custom', autonomy: { ...auto, withinPolicyActions: ['wf.ok'] } });
+    await putAgentProfileMerged(T, 'prof-allow', { roleKey: 'custom', autonomy: auto });
+    expect(await ask()).toEqual({ verdict: 'review', reason: 'not-within-policy' });
+    await putAgentProfileMerged(T, 'prof-allow', { roleKey: 'custom', autonomy: { ...auto, withinPolicyActions: [] } });
+    expect((await ask()).verdict).toBe('auto');
+  });
+
+  it('a subsystem write that creates the profile keeps one that landed first', async () => {
+    const never = { read: [], write: [], never: ['wf.pay'] };
+    const writers: Record<string, (id: string) => Promise<unknown>> = {
+      memory: (id) => setAgentMemoryScope(T, id, 'per-user', BASE_PROFILE),
+      knowledge: (id) => setAgentKnowledge(T, id, { memoryWritable: true }, BASE_PROFILE),
+      twin: (id) => setAgentTwin(T, id, { userId: 'user:u', linkedBy: 'user:a', linkedAt: '2026-01-01T00:00:00Z' }, BASE_PROFILE),
+    };
+    for (const [name, write] of Object.entries(writers)) {
+      const id = `prof-new-${name}`;
+      const fired = injectBeforeFirstSwap(profileRow(id), async () => {
+        vi.restoreAllMocks();
+        await upsertAgentProfile(T, id, { roleKey: 'editor', permissions: never, capabilities: ['advisor'], autonomy: { specLevel: 'execute-with-approval' } });
+      });
+      await write(id);
+      expect(fired(), name).toBe(true);
+      const p = await getAgentProfile(T, id);
+      expect(p, name).toMatchObject({ roleKey: 'editor', permissions: never, autonomy: { level: 'guided' } });
+      expect(p?.capabilities, name).toContain('advisor');
+    }
   });
 
   it('a stale If-Match is refused with 409', async () => {

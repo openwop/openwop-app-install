@@ -15,12 +15,14 @@ import { listFormTemplateEntries, getFormTemplateEntry } from '../../host/formCo
 import { issueTimingToken } from './submitTiming.js';
 import { resolvePublicForm, submitPublicForm } from './publicSubmit.js';
 import { retrySubmission } from './sinkRetry.js';
+import { publicDisplaysFor } from './publicDisplays.js';
 import {
   listForms, getForm, createForm, updateForm, setFormStatus, deleteForm, endingFor,
   redirectTarget,
   listSubmissions, listSubmissionsPage,
   deleteSubmission, releaseSubmission, submissionStatsOf, HONEYPOT_FIELD, type FormStatus,
 } from './formsService.js';
+import { alertEmailStatus } from './submissionAlert.js';
 
 const FEATURE = { toggleId: 'forms', label: 'Forms' };
 const ORG = '/host/openwop-app/forms/orgs/:orgId';
@@ -93,11 +95,15 @@ export function registerFormsRoutes(deps: RouteDeps): void {
         // ADR 0850 D1 — opt-in per form; anything but `true` is off.
         createTicket: body.createTicket === true,
         alertOnSubmission: body.alertOnSubmission === true, // FRM-11 — opt-in per form
+        ...(body.alertUserIds !== undefined ? { alertUserIds: body.alertUserIds } : {}), // ADR 0330 A1
+        ...(body.alertEmail === true ? { alertEmail: true } : {}),
         strictSpamCheck: body.strictSpamCheck === true, // FRM-06 — opt-in per form
         ...(body.emailOptInField !== undefined ? { emailOptInField: body.emailOptInField } : {}),
         ...(submitMessage ? { submitMessage } : {}),
         ...(body.endings !== undefined ? { endings: body.endings } : {}), // FRM-03
+        ...(body.displays !== undefined ? { displays: body.displays } : {}), // FRM-10
         ...(body.intakeBinding !== undefined ? { intakeBinding: body.intakeBinding } : {}),
+        ...(body.contactMap !== undefined ? { contactMap: body.contactMap } : {}), // ADR 1323 D5
         createdBy: user.userId,
       });
       res.status(201).json(form);
@@ -120,20 +126,35 @@ export function registerFormsRoutes(deps: RouteDeps): void {
     } catch (err) { next(err); }
   });
 
+  // ADR 0330 addition A1 — who among the people a form tells has email notifications
+  // off, so the form page can say their email copy will not be sent. Form editors only.
+  app.get(`${ORG}/forms/:formId/alert-email`, async (req, res, next) => {
+    try {
+      const { orgId, tenantId } = await authz(req, 'workspace:write');
+      const form = await getForm(tenantId, orgId, req.params.formId);
+      if (!form) throw new OpenwopError('not_found', 'Form not found.', 404, { formId: req.params.formId });
+      res.json({ people: await alertEmailStatus(form) });
+    } catch (err) { next(err); }
+  });
+
   app.patch(`${ORG}/forms/:formId`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await authz(req, 'workspace:write');
       const body = (req.body ?? {}) as Record<string, unknown>;
-      const patch: { title?: string; fields?: unknown; createToContact?: boolean; createTicket?: boolean; alertOnSubmission?: boolean; strictSpamCheck?: boolean; emailOptInField?: unknown; submitMessage?: string; endings?: unknown; intakeBinding?: unknown } = {};
+      const patch: { title?: string; fields?: unknown; createToContact?: boolean; createTicket?: boolean; alertOnSubmission?: boolean; alertUserIds?: unknown; alertEmail?: boolean; strictSpamCheck?: boolean; emailOptInField?: unknown; submitMessage?: string; endings?: unknown; displays?: unknown; intakeBinding?: unknown; contactMap?: unknown } = {};
       if (typeof body.title === 'string') patch.title = body.title;
       if (body.fields !== undefined) patch.fields = body.fields;
       if (typeof body.createToContact === 'boolean') patch.createToContact = body.createToContact;
       if (typeof body.createTicket === 'boolean') patch.createTicket = body.createTicket; // ADR 0850 D1
       if (typeof body.alertOnSubmission === 'boolean') patch.alertOnSubmission = body.alertOnSubmission; // FRM-11
+      if (body.alertUserIds !== undefined) patch.alertUserIds = body.alertUserIds; // ADR 0330 A1: list sets, null or [] clears
+      if (typeof body.alertEmail === 'boolean') patch.alertEmail = body.alertEmail;
       if (typeof body.strictSpamCheck === 'boolean') patch.strictSpamCheck = body.strictSpamCheck; // FRM-06
       if (typeof body.submitMessage === 'string') patch.submitMessage = body.submitMessage;
       if (body.endings !== undefined) patch.endings = body.endings; // FRM-03 — array sets, null/[] clears
+      if (body.displays !== undefined) patch.displays = body.displays; // FRM-10 — array sets, null/[] clears
       if (body.intakeBinding !== undefined) patch.intakeBinding = body.intakeBinding; // object sets, null clears (ADR 0246)
+      if (body.contactMap !== undefined) patch.contactMap = body.contactMap; // list sets, null or [] clears (ADR 1323 D5)
       if (body.emailOptInField !== undefined) patch.emailOptInField = body.emailOptInField; // string sets, null/'' clears (ADR 0338)
       const form = await updateForm(tenantId, orgId, req.params.formId, patch);
       if (!form) throw new OpenwopError('not_found', 'Form not found.', 404, { formId: req.params.formId });
@@ -232,6 +253,17 @@ export function registerFormsRoutes(deps: RouteDeps): void {
   // ───────────────────────── public unauthed render + submit ──────────────────
   // `resolvePublicForm` + `submitPublicForm` (publicSubmit.ts) are shared with the
   // form a workspace's custom domain serves (siteForm.ts): one submission path.
+  // FRM-10 (ADR-1324) — the forms that may open over one page. Registered before
+  // `/:formId`, which would otherwise read `displays` as a form id.
+  app.get(`${PUB}/displays`, async (req, res, next) => {
+    try {
+      const orgId = requireString(req.query.org, 'org');
+      const page = requireString(req.query.page, 'page');
+      if (orgId.length > 200 || page.length > 200) throw new OpenwopError('validation_error', '`org` and `page` MUST be at most 200 characters.', 400, {});
+      res.json({ displays: await publicDisplaysFor(orgId, page) });
+    } catch (err) { next(err); }
+  });
+
   app.get(`${PUB}/:formId`, async (req, res, next) => {
     try {
       const form = await resolvePublicForm(req.params.formId);

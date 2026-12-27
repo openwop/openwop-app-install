@@ -4,11 +4,14 @@
  * and a form's captured submissions.
  */
 import { authedHeaders, config, fetchOpts } from '../../client/config.js';
+import type { DisplayRule } from '../site/displayRules.js';
 
 export interface Org { orgId: string; name: string }
-export type FieldType = 'text' | 'email' | 'number' | 'textarea' | 'select' | 'checkbox' | 'tel' | 'date' | 'pageBreak';
+export type FieldType = 'text' | 'email' | 'number' | 'textarea' | 'select' | 'checkbox' | 'tel' | 'date' | 'pageBreak' | 'multiselect' | 'hidden';
 /** ADR 0558 — `pageBreak` is a step MARKER, not a question (mirrors the service). */
-export const FIELD_TYPES: readonly FieldType[] = ['text', 'email', 'number', 'textarea', 'select', 'checkbox', 'tel', 'date', 'pageBreak'];
+export const FIELD_TYPES: readonly FieldType[] = ['text', 'email', 'number', 'textarea', 'select', 'multiselect', 'checkbox', 'tel', 'date', 'hidden', 'pageBreak'];
+/** ADR 1323 D1 — the kinds whose answers are chosen from authored options. */
+export const hasOptions = (t: FieldType): boolean => t === 'select' || t === 'multiselect';
 export const isPageBreak = (f: { type: string }): boolean => f.type === 'pageBreak';
 /** Issue 6237 — mirrors `formsService.FIELD_AUTOCOMPLETE_TOKENS` (no payment or credential tokens). */
 export const FIELD_AUTOCOMPLETE_TOKENS = [
@@ -16,12 +19,16 @@ export const FIELD_AUTOCOMPLETE_TOKENS = [
   'street-address', 'address-level2', 'address-level1', 'postal-code', 'country-name', 'url',
 ] as const;
 export type FieldAutocomplete = typeof FIELD_AUTOCOMPLETE_TOKENS[number];
-export interface FormField { key: string; label: string; type: FieldType; required: boolean; options?: string[]; /** UX_UPGRADE-forms F-G1 — optional per-field help text. */ description?: string; /** F9 — number-only authored constraints. */ min?: number; max?: number; step?: number; /** ADR 0808 — conditional visibility (edge-condition grammar over an earlier field). */ when?: { type: 'equals' | 'notEquals' | 'contains' | 'truthy' | 'falsy'; left: string; right?: unknown }; /** ADR 0951 D2 — a page carrying one is never session-recorded. */ sensitivity?: 'payment' | 'health' | 'credential' | undefined; /** Issue 6237 — HTML autofill token (server-validated closed list). */ autocomplete?: FieldAutocomplete | undefined }
+export interface FormField { key: string; label: string; type: FieldType; required: boolean; options?: string[]; /** ADR 1323 D1 — a select drawn as radio buttons. */ display?: 'radio' | undefined; /** ADR 1323 D1 — a hidden field's source. */ hidden?: { param?: string | undefined; value?: string | undefined } | undefined; /** ADR 1323 D1 — the author's text for a failed check. */ errorMessage?: string | undefined; /** ADR 1323 D2 — consent words under a checkbox; the server sets `version` and `textHash`. */ consent?: { text: string; version?: number | undefined; textHash?: string | undefined } | undefined; /** UX_UPGRADE-forms F-G1 — optional per-field help text. */ description?: string; /** F9 — number-only authored constraints. */ min?: number; max?: number; step?: number; /** ADR 0808 — conditional visibility (edge-condition grammar over an earlier field). */ when?: { type: 'equals' | 'notEquals' | 'contains' | 'truthy' | 'falsy'; left: string; right?: unknown }; /** ADR 0951 D2 — a page carrying one is never session-recorded. */ sensitivity?: 'payment' | 'health' | 'credential' | undefined; /** Issue 6237 — HTML autofill token (server-validated closed list). */ autocomplete?: FieldAutocomplete | undefined }
 export type FormStatus = 'draft' | 'published';
 /** FRM-03 — what a visitor sees after submitting, chosen by an answer; first match wins. */
 /** `redirect`: send the visitor to `linkUrl` by itself. The server allows it only
  *  for a live custom domain of the form's own client, and checks again at submit. */
 export interface FormEnding { when: NonNullable<FormField['when']>; message: string; linkUrl?: string; redirect?: boolean }
+
+/** FRM-10 (ADR-1324) — where this form also opens over a page (mirrors `formDisplays.ts`). */
+export interface FormDisplay extends DisplayRule { enabled: boolean; pages: { all: true } | { pageIds: string[] } }
+export interface DisplayPageRef { pageId: string; title: string }
 
 /** ADR 0246 — routes this form's submissions to a priority-matrix intake list. */
 export interface IntakeBinding { listId: string; titleField: string; requesterField?: string; notesField?: string }
@@ -43,7 +50,18 @@ export interface FormDef {
   submitMessage?: string;
   /** FRM-03 — endings chosen by answer; absent means every visitor gets `submitMessage`. */
   endings?: FormEnding[];
+  /** FRM-10 — absent means it opens over no page. */
+  displays?: FormDisplay[];
   intakeBinding?: IntakeBinding;
+  /** ADR 1323 D5 (FRM-05) — which answer fills what on a NEW contact. Absent: the
+   *  first email question and the questions keyed `name` and `company`. */
+  contactMap?: ContactMapRow[];
+  /** ADR 0330 addition A1 (FRM-11) — members told about a new response (absent: the
+   *  creator), and whether they also get an email. */
+  alertUserIds?: string[];
+  alertEmail?: true;
+  /** Who made the form: the person told about a response when no one is chosen. */
+  createdBy?: string;
   /** ADR 0516 §Provenance — server-stamped at from-template instantiation
    *  (registry-sourced, forgery-refused). Absent on hand-authored forms.
    *  DOCTPL-19: declared here so the detail surface can render the origin. */
@@ -55,7 +73,12 @@ export interface FormDef {
 export interface Submission {
   submissionId: string;
   formId: string;
-  values: Record<string, string | number | boolean>;
+  values: Record<string, string | number | boolean | string[]>;
+  /** ADR 1323 D2 — each consent box the visitor was shown: which words, and the answer. */
+  consents?: Array<{ field: string; text?: string; version: number; given: boolean; at: string }>;
+  /** ADR 1323 D5 — what the map named but the new contact could not take (a deleted
+   *  contact field, or a phone that is not a phone number). Names only. */
+  contactMapDropped?: string[];
   contactId?: string;
   error?: string;
   /** The lead has not reached CRM. `nextAt` is the next automatic attempt; without it
@@ -152,6 +175,13 @@ export async function getForm(orgId: string, formId: string): Promise<FormDef> {
   return asJson<FormDef>(res, 'getForm');
 }
 
+/** ADR 0330 addition A1 — whether each person the SAVED form tells has email
+ *  notifications on (form editors only). */
+export async function getAlertEmailStatus(orgId: string, formId: string): Promise<Array<{ userId: string; emailOn: boolean }>> {
+  const res = await fetch(`${base(orgId)}/${encodeURIComponent(formId)}/alert-email`, fetchOpts({ headers: authedHeaders() }));
+  return (await asJson<{ people: Array<{ userId: string; emailOn: boolean }> }>(res, 'getAlertEmailStatus')).people;
+}
+
 export async function createForm(orgId: string, input: { title: string; fields: FormField[]; createToContact: boolean; submitMessage?: string }): Promise<FormDef> {
   const res = await fetch(base(orgId), fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(input) }));
   return asJson<FormDef>(res, 'createForm');
@@ -188,9 +218,27 @@ export async function createFormFromTemplate(orgId: string, templateId: string, 
   return asJson<FormDef>(res, 'createFormFromTemplate');
 }
 
-export async function updateForm(orgId: string, formId: string, patch: { title?: string; fields?: FormField[]; createToContact?: boolean; createTicket?: boolean; alertOnSubmission?: boolean; strictSpamCheck?: boolean; emailOptInField?: string | null; submitMessage?: string; endings?: FormEnding[] | null; intakeBinding?: IntakeBinding | null }): Promise<FormDef> {
+/** ADR 1323 D5 — `name`, `email`, `phone`, `company`, or `custom:<contact field key>`. */
+export interface ContactMapRow { field: string; to: string }
+/** A contact custom field the map can fill, from the CRM's own fields route (read only
+ *  while CRM is on; the forms feature does not import CRM code). */
+export interface ContactFieldOption { key: string; label: string; type: string }
+export async function listContactFieldOptions(): Promise<ContactFieldOption[]> {
+  const res = await fetch(`${root}/crm/fields`, fetchOpts({ headers: authedHeaders() }));
+  return ((await asJson<{ fields: ContactFieldOption[] }>(res, 'listContactFieldOptions')).fields ?? []).map(({ key, label, type }) => ({ key, label, type }));
+}
+
+export async function updateForm(orgId: string, formId: string, patch: { title?: string; fields?: FormField[]; createToContact?: boolean; createTicket?: boolean; alertOnSubmission?: boolean; strictSpamCheck?: boolean; emailOptInField?: string | null; submitMessage?: string; endings?: FormEnding[] | null; displays?: FormDisplay[] | null; intakeBinding?: IntakeBinding | null; contactMap?: ContactMapRow[] | null; alertUserIds?: string[] | null; alertEmail?: boolean }): Promise<FormDef> {
   const res = await fetch(`${base(orgId)}/${encodeURIComponent(formId)}`, fetchOpts({ method: 'PATCH', headers: jsonHeaders(), body: JSON.stringify(patch) }));
   return asJson<FormDef>(res, 'updateForm');
+}
+
+/** This org's pages, for the display page picker. FE composition over the pages route,
+ *  as with the intake lists below. */
+export async function listDisplayPages(orgId: string): Promise<DisplayPageRef[]> {
+  const res = await fetch(`${root}/cms/orgs/${encodeURIComponent(orgId)}/pages`, fetchOpts({ headers: authedHeaders() }));
+  const { pages } = await asJson<{ pages: DisplayPageRef[] }>(res, 'listDisplayPages');
+  return pages.map((p) => ({ pageId: p.pageId, title: p.title }));
 }
 
 /** The org's priority-matrix intake lists, for the intake-binding picker (ADR
@@ -276,3 +324,20 @@ export const publicFormUrl = (formId: string): string => `${root}/public-forms/$
 /** ADR 0331 §D3 — the hosted SPA fill page (share this); the JSON API URL above
  *  remains the embed contract. */
 export const hostedFormUrl = (formId: string): string => `${window.location.origin}/f/${encodeURIComponent(formId)}`;
+
+/** ADR 1322 D1 (BEH-06) — one field's figures in form analysis. Shares are 0–1 of starts. */
+export interface FormFieldBehavior { key: string; label: string; reachedShare: number; typicalSlot: number | null; returns: number; deletes: number; errors: number; leftShare: number }
+/** Where a form loses people: counts and timing, never content. `shortfall` > 0 means
+ *  too few starts, and `fields` is empty. `submitted` is the browser's count,
+ *  `serverSubmitted` the stored sends; the two are never divided. */
+export interface FormBehavior {
+  formId: string; days: number; device: 'all' | 'mobile' | 'tablet' | 'desktop';
+  views: number; started: number; submitted: number; serverSubmitted: number;
+  shortfall: number; fields: FormFieldBehavior[]; timeEdgesS: number[];
+}
+export async function getFormBehavior(orgId: string, formId: string, q: { days: 7 | 30 | 90; device: FormBehavior['device'] }): Promise<FormBehavior> {
+  const params = new URLSearchParams({ days: String(q.days), device: q.device });
+  const res = await fetch(`${root}/analytics/orgs/${encodeURIComponent(orgId)}/forms/${encodeURIComponent(formId)}/behavior?${params.toString()}`, fetchOpts({ headers: authedHeaders() }));
+  if (!res.ok) throw new Error(`getFormBehavior returned ${res.status}`);
+  return (await res.json()) as FormBehavior;
+}

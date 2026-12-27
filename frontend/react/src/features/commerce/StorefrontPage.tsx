@@ -16,7 +16,8 @@ import { Notice } from '../../ui/Notice.js';
 import { useFormat } from '../../i18n/useFormat.js';
 import { config, fetchOpts } from '../../client/config.js';
 import { VisitorConsentBanner } from '../site/VisitorConsentBanner.js';
-import { noteLanding, visitorSignal } from '../site/visitorSignal.js';
+import { trackPageview, visitorSignal } from '../site/visitorSignal.js';
+import { HEAT_PAGE, usePublicHeat } from '../site/usePublicHeat.js';
 
 interface PublicProduct {
   productId: string; type: string; name: string; description?: string;
@@ -40,6 +41,8 @@ export function StorefrontPage({ orgId }: { orgId: string }): JSX.Element {
   const { t } = useTranslation('commerce');
   const fmt = useFormat();
   const [products, setProducts] = useState<PublicProduct[] | null>(null);
+  // BEH-01 (ADR 1288) — the store's clicks, once its products have loaded.
+  usePublicHeat(orgId, products ? HEAT_PAGE.store : null);
   // ADR 1110 P2 — the store is read a page at a time; `nextCursor` is the next page.
   const [nextCursor, setNextCursor] = useState<string | undefined>(undefined);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -67,7 +70,8 @@ export function StorefrontPage({ orgId }: { orgId: string }): JSX.Element {
 
   // How this visit arrived, so an order can say which campaign it came from. The banner
   // below loads the visitor's decision; nothing is kept or sent before it allows it.
-  useEffect(() => { noteLanding(orgId); }, [orgId]);
+  // ADR 1276 D4 (ANL-03) — one pageview per storefront opened (it notes the landing too).
+  useEffect(() => trackPageview(orgId), [orgId]);
 
   useEffect(() => {
     // grade-code H2: an active flag so the LAST click wins, not the last response.

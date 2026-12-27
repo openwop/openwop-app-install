@@ -18,13 +18,19 @@
  * registered host surface bundle, which only app boot composes.
  */
 
+import { registerPageCheckRunner } from '../src/host/pageCheckPort.js';
+import { runPageChecks } from '../src/features/publishing/pageChecks.js';
 import http from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
+import { saveConfig } from '../src/host/featureToggles/service.js';
+import { getToggleDefault } from '../src/host/featureToggles/registry.js';
+import { createComponent, publishComponent, updateComponent } from '../src/features/cms/componentService.js';
+import { listApprovals } from '../src/host/approvalService.js';
 import { buildHostSurfaceBundle } from '../src/host/inMemorySurfaces.js';
 import { DEFAULT_HERO_HEADINGS, SYSTEM_SITE_ORG, SYSTEM_SITE_SLUG, SYSTEM_SITE_TENANT } from '../src/host/systemSite.js';
 import {
-  createPage, getContentLanguageSettings, getPublishedBySlug, localizePage, setLocalePublishState, updateContentLanguageSettings,
+  createPage, getContentLanguageSettings, getPage, transitionPage, getPublishedBySlug, localizePage, setLocalePublishState, updateContentLanguageSettings,
 } from '../src/features/cms/cmsService.js';
 
 interface NodeSection { sectionId: string; sectionType: string; data: Record<string, unknown>; localizations?: unknown }
@@ -36,11 +42,15 @@ interface NodeResult {
     overlay?: Record<string, unknown>;
     targetLocale?: string;
     updated?: boolean;
+    pages?: { pageId: string; title: string }[]; pageIds?: string[]; found?: number; truncated?: boolean;
+    clear?: boolean; toFix?: number; unknown?: number; version?: number; results?: { id: string; level: string }[];
+    pageId?: string; draftOf?: string; created?: boolean; added?: boolean; sectionId?: string;
+    titleResult?: string; releaseId?: string; state?: string; release?: { name: string; state: string } | null; components?: { ref: string; name: string; data: Record<string, unknown> }[]; descriptionResult?: string;
   };
   error?: { code: string };
 }
 type NodeFn = (ctx: unknown) => Promise<NodeResult>;
-interface CmsPack { getPage: NodeFn; translateSection: NodeFn; updateSectionDraft: NodeFn; submitPage: NodeFn }
+interface CmsPack { getPage: NodeFn; translateSection: NodeFn; updateSectionDraft: NodeFn; submitPage: NodeFn; findPages: NodeFn; openLiveDraft: NodeFn; addSection: NodeFn; setPageSeo: NodeFn; createRelease: NodeFn; addToRelease: NodeFn; getRelease: NodeFn; submitRelease: NodeFn; listComponents: NodeFn; runPageChecks: NodeFn; nodes: Record<string, NodeFn> }
 interface AiCall { messages: Array<{ role: string; content: string }> }
 let pack: CmsPack;
 let server: http.Server;
@@ -215,6 +225,131 @@ describe('feature.cms.nodes', () => {
     }));
     expect(out.status).toBe('success');
     expect(out.outputs.updated).toBe(true);
+  });
+
+  // ADR 1369 D1 — the steps the content chains are built from.
+  const draftPage = (title: string, tags: string[] = []) => createPage({
+    tenantId: SYSTEM_SITE_TENANT, orgId: SYSTEM_SITE_ORG, title, tags,
+    sections: [{ type: 'hero', data: { heading: 'base' } }], createdBy: 'test',
+  });
+  const inRun = (inputs: Record<string, unknown>) => ({ ...ctxFor({ orgId: SYSTEM_SITE_ORG, ...inputs }), runId: 'run-1369', nodeId: 'step' });
+
+  it('find-pages filters by tag and status, and says when more matched', async () => {
+    const a = await draftPage('Find A', ['find-me']);
+    const b = await draftPage('Find B', ['find-me']);
+    const all = await pack.findPages(inRun({ tag: 'find-me', status: 'draft' }));
+    expect(new Set(all.outputs.pageIds)).toEqual(new Set([a.pageId, b.pageId]));
+    expect(all.outputs.truncated).toBe(false);
+    const one = await pack.findPages(inRun({ tag: 'find-me', limit: 1 }));
+    expect(one.outputs).toMatchObject({ found: 2, truncated: true });
+    expect(one.outputs.pages).toHaveLength(1);
+    expect((await pack.findPages(inRun({ tag: 'find-me', notEditedInDays: 1 }))).outputs.found).toBe(0);
+    expect((await pack.findPages(inRun({ tag: 'find-me', status: 'published' }))).outputs.found).toBe(0);
+  });
+
+  it('add-section adds once however often it is delivered, and never touches a live page', async () => {
+    const page = await draftPage('Add');
+    const input = { pageId: page.pageId, type: 'cta', data: { heading: 'More', label: 'Go', url: '/go' } };
+    const first = await pack.addSection(inRun(input));
+    expect(first.status, JSON.stringify(first)).toBe('success');
+    const again = await pack.addSection(inRun(input));
+    expect(again.outputs.sectionId).toBe(first.outputs.sectionId);
+    const stored = await getPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, page.pageId);
+    expect(stored?.sections.map((s) => s.type)).toEqual(['hero', 'cta']);
+    expect((await pack.addSection(inRun({ ...input, key: 'x', afterSectionId: 'sec:none' }))).error?.code).toBe('section_not_found');
+    expect((await pack.addSection(inRun({ ...input, pageId: 'page:none' }))).error?.code).toBe('not_found');
+    await transitionPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, page.pageId, 'publish', 'test');
+    await expect(pack.addSection(inRun({ ...input, key: 'live' }))).rejects.toThrow(/DRAFT/);
+  });
+
+  it('open-live-draft gives one draft per live page, and set-page-seo refuses that draft', async () => {
+    const page = await draftPage('Live');
+    await transitionPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, page.pageId, 'publish', 'test');
+    const opened = await pack.openLiveDraft(inRun({ pageId: page.pageId }));
+    expect(opened.outputs).toMatchObject({ draftOf: page.pageId, created: true });
+    expect((await pack.openLiveDraft(inRun({ pageId: page.pageId }))).outputs).toMatchObject({ pageId: opened.outputs.pageId, created: false });
+    await expect(pack.setPageSeo(inRun({ pageId: opened.outputs.pageId, title: 'T' }))).rejects.toMatchObject({ code: 'conflict' });
+    await expect(pack.setPageSeo(inRun({ pageId: page.pageId, title: 'T' }))).rejects.toMatchObject({ code: 'conflict' });
+  });
+
+  it('set-page-seo keeps what is there unless told to replace it, and says which', async () => {
+    const page = await draftPage('Seo');
+    expect((await pack.setPageSeo(inRun({ pageId: page.pageId, title: 'First' }))).outputs).toEqual({ titleResult: 'set', descriptionResult: 'none' });
+    expect((await pack.setPageSeo(inRun({ pageId: page.pageId, title: 'Second', description: 'About' }))).outputs).toEqual({ titleResult: 'kept', descriptionResult: 'set' });
+    expect((await pack.setPageSeo(inRun({ pageId: page.pageId, title: 'Second', replace: true }))).outputs.titleResult).toBe('set');
+    expect((await pack.setPageSeo(inRun({ pageId: page.pageId }))).error?.code).toBe('validation_error');
+  });
+
+  // ADR 1366 P6. Sabotage: drop `needReleases` from one method; make up a new id each time.
+  it('a run prepares a release and sends it for one review; it can never publish it', async () => {
+    const a = await draftPage('Release A');
+    const b = await draftPage('Release B');
+    await expect(pack.createRelease(inRun({ name: 'Off' }))).rejects.toMatchObject({ code: 'host_capability_disabled' });
+    const toggle = getToggleDefault('cms-site-releases')!;
+    await saveConfig({ ...toggle, status: 'on' }, 'test');
+    try {
+      const made = await pack.createRelease(inRun({ name: 'Autumn' }));
+      const releaseId = made.outputs.releaseId;
+      expect((await pack.createRelease(inRun({ name: 'Autumn' }))).outputs.releaseId).toBe(releaseId);
+      const added = await pack.addToRelease(inRun({ releaseId, pageIds: [a.pageId, b.pageId] }));
+      expect(added.outputs).toMatchObject({ state: 'draft', items: [{ kind: 'new-page' }, { kind: 'new-page' }], problems: [] });
+      expect((await pack.submitRelease(inRun({ releaseId }))).outputs.state).toBe('in_review');
+      expect((await pack.submitRelease(inRun({ releaseId }))).outputs.state, 'delivered twice').toBe('in_review');
+      expect((await pack.getRelease(inRun({ releaseId }))).outputs.release).toMatchObject({ name: 'Autumn', state: 'in_review' });
+      const review = (await listApprovals(SYSTEM_SITE_TENANT, 'pending')).filter((x) => x.releaseId === releaseId);
+      expect(review).toHaveLength(1);
+      expect(review[0]!.submitters ?? [], 'a run is not a person').toEqual([]);
+      expect((await getPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, a.pageId))?.status).toBe('draft');
+      expect(Object.keys(pack.nodes).filter((k) => /publish/.test(k))).toEqual([]);
+    } finally { await saveConfig({ ...toggle, status: 'off' }, 'test'); }
+  });
+
+  // Sabotage: `clear` ignores `unknown`; `clear` ignores `fix`; a failed run reads as no findings; the read keeps its result.
+  it('run-page-checks says what stands in the way, and never calls an unmade check a pass', async () => {
+    const page = await draftPage('Checked');
+    const first = await pack.runPageChecks(inRun({ pageId: page.pageId }));
+    expect(first.status).toBe('success');
+    expect(first.outputs.results!.length).toBeGreaterThan(0);
+    expect((await getPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, page.pageId))?.checks, 'a read keeps nothing on the page').toBeUndefined();
+    await expect(pack.runPageChecks(inRun({ pageId: 'page-gone' }))).rejects.toMatchObject({ code: 'not_found' });
+
+    const answers = async (levels: string[]): Promise<NodeResult> => {
+      registerPageCheckRunner(async () => ({ version: 3, at: 'now', results: levels.map((level, n) => ({ id: `c${n}`, level: level as 'ok', key: 'k' })) }));
+      return pack.runPageChecks(inRun({ pageId: page.pageId }));
+    };
+    try {
+      expect((await answers(['ok', 'warn'])).outputs).toMatchObject({ clear: true, toFix: 0, unknown: 0, version: 3 });
+      expect((await answers(['ok', 'unknown'])).outputs).toMatchObject({ clear: false, unknown: 1 });
+      expect((await answers(['ok', 'fix'])).outputs).toMatchObject({ clear: false, toFix: 1 });
+      registerPageCheckRunner(async () => { throw new Error('down'); });
+      expect(await pack.runPageChecks(inRun({ pageId: page.pageId }))).toMatchObject({ status: 'failed', error: { code: 'page_not_checked' } });
+    } finally { registerPageCheckRunner(runPageChecks); }
+  });
+
+  // ADR 1365. Sabotage: list the design still being edited; list retired ones; drop the toggle check.
+  it('a run finds the published components and places one with its own words', async () => {
+    const title = (label: string) => ({ tree: { id: 'box', part: 'box', children: [{ id: 'title', part: 'heading', field: 'title' }] }, fields: [{ key: 'title', label, kind: 'text' }], variants: [] });
+    const by = { userId: 'u-1', mayDesign: async () => true };
+    const make = (name: string) => createComponent(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, { name, design: title('Title') }, by);
+    const card = await make('Card');
+    await make('Never published');
+    const old = await make('Old');
+    const live = await publishComponent(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, card.componentId, card.revision, by);
+    await updateComponent(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, card.componentId, { design: title('Still being edited') }, live.revision, by);
+    const oldLive = await publishComponent(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, old.componentId, old.revision, by);
+    await updateComponent(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, old.componentId, { retired: true }, oldLive.revision, by);
+    await expect(pack.listComponents(inRun({}))).rejects.toMatchObject({ code: 'host_capability_disabled' });
+    const toggle = getToggleDefault('cms-components')!;
+    await saveConfig({ ...toggle, status: 'on' }, 'test');
+    try {
+      const found = (await pack.listComponents(inRun({}))).outputs.components!;
+      expect(found.map((c) => c.name)).toEqual(['Card']);
+      expect(found[0]).toMatchObject({ ref: card.componentId, version: 1, fields: [{ key: 'title', label: 'Title' }] });
+      const page = await draftPage('Built by a run');
+      const data = { ...found[0]!.data, items: [{ texts: [{ key: 'title', text: 'From the run' }] }] };
+      expect((await pack.addSection(inRun({ pageId: page.pageId, type: 'component', data }))).status).toBe('success');
+      expect((await getPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, page.pageId))?.sections.at(-1)).toMatchObject({ type: 'component', data });
+    } finally { await saveConfig({ ...toggle, status: 'off' }, 'test'); }
   });
 
   it('throws host_capability_missing when ctx.features.cms is absent', async () => {

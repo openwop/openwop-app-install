@@ -35,6 +35,7 @@
  */
 
 import { Client, Pool, type PoolClient, type PoolConfig } from 'pg';
+import { HOSTEXT_INDEX_NAME_RE, hostExtIndexDropDdl, postgresHostExtIndexDdl } from '../hostExtIndexDdl.js';
 import { jsonbStringify, nulSafe } from '../jsonbSafe.js';
 import { createPubSubListener } from './pubsubListener.js';
 import { aggregateHostExtTenantActivity, HOSTEXT_ACTIVITY_ROW_CAP } from '../hostExtActivity.js';
@@ -77,8 +78,8 @@ import type {
 } from '../../messaging/types.js';
 import { egressExtraJson, applyEgressExtra } from '../../messaging/types.js';
 import { ACTIVE_RUN_GROUPS_CAP, ADMISSION_HOLDING_STATUSES, AdmissionRefusedError, IdempotentCommitRejectedError, PAYLOAD_KEY_RE, RUN_FINAL_STATUSES, kvMetaParams, kvExpiryClear, type KvFencedResult, type KvWriteMeta, type Storage } from '../storage.js';
-import { applyMigrationsLocked, parseContractGrant, withAdvisoryLock, APP_MIGRATION_LOCK_ID } from './schema.js';
-import { decodeRecord, foldConflictError, pageOf, planFoldCollisions, typedTableFoldPolicy, planCount, planDelete, planGet, planInsert, planDeleteIds, planPurgeSelect, planQuery, planSwap, planUpsert, type WritePlan } from '../typedTable.js';
+import { applyMigrationsLocked, parseContractGrant, withAdvisoryLock, APP_MIGRATION_LOCK_ID, WEBHOOK_CREATOR_VERSION } from './schema.js';
+import { decodeRecord, foldConflictError, pageOf, planFoldCollisions, typedTableFoldPolicy, typedTableReferenceError, planCount, planDelete, planGet, planInsert, planDeleteIds, planPurgeSelect, planQuery, planSwap, planUpsert, type WritePlan } from '../typedTable.js';
 import { createLogger } from '../../observability/logger.js';
 import { beginTenantTx, beginTenantTxFolded, callSiteBelow, noteAutocommitStatement, probeTenantTxContext, resolveTxScope } from '../tenantTxContext.js';
 import { clearTxClientStamp, tenantRowShadowOn, txSiteOf, watchPgResult } from '../tenantRowShadow.js';
@@ -88,9 +89,9 @@ import { isForwardExecutionEvent, RunLogClosedError, TERMINAL_RUN_EVENT_TYPES } 
 import { nextChatMessageCreatedAt } from '../chatMessageOrder.js';
 import { startPoolPressureProbe } from '../../observability/saturationProbe.js';
 import { createRunChildFkReconciler } from './runChildFks.js';
-import { RUN_CHILD_TABLES, RunChildRunMissingError, isRunChildTable, readRunChildFkMode, runChildKvKeys, runChildKvPatterns, runChildTableOfFk, runChildTenantKvPatterns, tenantRunKvPatterns, type RunChildTable } from '../runChildren.js';
+import { RUN_CHILD_TABLES, RunChildRunMissingError, isRunChildTable, RUN_CHILD_CLEAN_MAX_IDS, readRunChildFkMode, runChildKvKeys, runChildKvPatterns, runChildTableOfFk, runChildTenantKvPatterns, tenantRunKvPatterns, type RunChildTable } from '../runChildren.js';
 import { auditTenantOf, TENANT_BULK_EXEMPT_TABLES, RUN_CHILD_TENANT_TABLES, PARENT_TENANT_TABLES, PARENT_TENANT_SOURCE, isTenantBulkTable } from '../auditTenant.js';
-import { analyticsOutboxEnabled, noteAnalyticsOutboxInsertFailed, runAnalyticsOutboxFault, runEventOutboxRow, admitRunEventOutboxRow, validateAnalyticsOutboxRow, AnalyticsOutboxBudget, ANALYTICS_OUTBOX_LIMITS, ANALYTICS_DEAD_LETTER_FLOOR, type AnalyticsOutboxRow, type StoredAnalyticsOutboxRow, type AppendEventOptions } from '../analyticsOutbox.js';
+import { analyticsOutboxEnabled, noteAnalyticsOutboxInsertFailed, runAnalyticsOutboxFault, runEventOutboxRow, runOutboxSubjectRef, admitRunEventOutboxRow, validateAnalyticsOutboxRow, AnalyticsOutboxBudget, ANALYTICS_OUTBOX_LIMITS, ANALYTICS_DEAD_LETTER_FLOOR, type AnalyticsOutboxRow, type StoredAnalyticsOutboxRow, type AppendEventOptions } from '../analyticsOutbox.js';
 
 const log = createLogger('storage.postgres');
 
@@ -127,6 +128,17 @@ function prunableRunWhere(terminal: string, cutoff: string, held: string): strin
     AND NOT (r.tenant_id = ANY(${held}::text[]))
     AND COALESCE(r.metadata->>'pinned', '') <> 'true'
     AND r.run_id NOT IN (SELECT f.parent_run_id FROM runs f WHERE f.parent_run_id IS NOT NULL AND NOT (f.status = ANY(${terminal}::text[])))`;
+}
+
+/**
+ * ADR 1221 D4 — the ONE selection the class sweep's page and its count share
+ * (mirrors `sqliteKvExpiredWhere`). A held tenant's rows are excluded here, in
+ * the database. A row with no `tenant_id` is kept IN the selection: `NOT (NULL =
+ * ANY(...))` is NULL, which would drop it, and D4 has the caller resolve it.
+ */
+export function pgKvExpiredWhere(ns: string, before: string, held: string, untenanted: 'include' | 'only' = 'include'): string {
+  return `ns = ${ns} AND expires_at IS NOT NULL AND expires_at < ${before}
+    AND (tenant_id IS NULL OR NOT (tenant_id = ANY(${held}::text[])))${untenanted === 'only' ? ' AND tenant_id IS NULL' : ''}`;
 }
 
 function jsonbParam(value: unknown): string | null {
@@ -274,6 +286,8 @@ function rowToWebhook(r: Row): WebhookSubscriptionRecord {
     tags: (r.tags as string[] | null) ?? undefined,
     secret: r.secret as string,
     createdAt: (r.created_at as Date).toISOString(),
+    // NULL, or no such column yet, MEANS the registrant is unknown.
+    ...(typeof r.created_by === 'string' ? { createdBy: r.created_by } : {}),
     // NULL (pre-migration or a v1 registration) MEANS major 1.
     ...(Number(r.protocol_major) === 2 ? { protocolMajor: 2 as const } : {}),
     // ADR 0747 — NULL means a non-opted (`["v1"]`) subscription; see the field doc.
@@ -398,24 +412,58 @@ function analyticsOutboxTuples(rows: readonly AnalyticsOutboxRow[]): { tuples: s
  * rolls back to it, is counted and logged, and the event still commits. An
  * analytics backlog never fails or stalls a run event.
  */
+/** OUT-3 — how many of `runIds` (one per would-be row) belong to a run the
+ *  outbox insert would write for. Runs only at the cap, inside its own
+ *  savepoint, so a failure here never aborts the append; on failure every row
+ *  is counted, as before. */
+async function countWritableRunEventRows(client: PoolClient, runIds: readonly string[]): Promise<number> {
+  await client.query('SAVEPOINT analytics_outbox_count');
+  try {
+    const { rows } = await client.query<{ n: string }>(
+      `SELECT COUNT(*)::text AS n
+       FROM (VALUES ${runIds.map((_, i) => `($${i + 1}::text)`).join(',')}) AS v (run_id)
+       JOIN runs r ON r.run_id = v.run_id
+       WHERE r.fork_mode IS NULL OR r.fork_mode <> 'replay'`,
+      [...runIds],
+    );
+    await client.query('RELEASE SAVEPOINT analytics_outbox_count');
+    return Number(rows[0]?.n ?? 0);
+  } catch (err) {
+    await client.query('ROLLBACK TO SAVEPOINT analytics_outbox_count');
+    log.warn('analytics_outbox_drop_count_failed', { rows: runIds.length, error: err instanceof Error ? err.message : String(err) });
+    return runIds.length;
+  }
+}
+
 async function writeRunEventOutbox(client: PoolClient, events: readonly EventRecord[], budget: AnalyticsOutboxBudget, opts?: AppendEventOptions): Promise<void> {
   if (opts?.analytics === 'skip') return;
   const tuples: string[] = [];
   const params: unknown[] = [];
+  const runIds: string[] = [];
   for (const e of events) {
     const o = runEventOutboxRow(e);
     if (!o) continue;
     if (!admitRunEventOutboxRow(o)) continue; // ANA-A — a bad row is skipped, not the batch
+    runIds.push(e.runId);
     const p = params.length;
     tuples.push(`($${p + 1},$${p + 2},$${p + 3},$${p + 4},$${p + 5}::timestamptz,$${p + 6},$${p + 7}::jsonb,$${p + 8})`);
     params.push(randomUUID(), e.runId, o.subjectRef, o.eventType, o.occurredAt, o.source, JSON.stringify(o.properties), o.dedupeKey);
   }
-  if (tuples.length === 0 || !budget.admit(tuples.length)) return;
+  if (tuples.length === 0) return;
+  // OUT-3 — at the cap, count as dropped only the rows the insert below would
+  // have written: a replay fork's or a missing run's events were never rows.
+  if (budget.isFull()) {
+    budget.dropFull(await countWritableRunEventRows(client, runIds));
+    return;
+  }
+  if (!budget.admit(tuples.length)) return;
   await client.query('SAVEPOINT analytics_outbox');
   try {
     const res = await client.query(
       `INSERT INTO analytics_event_outbox (id, tenant_id, subject_ref, event_type, occurred_at, source, properties, dedupe_key)
-       SELECT v.id, r.tenant_id, v.subject_ref, v.event_type, v.occurred_at, v.source, v.properties, v.dedupe_key
+       SELECT v.id, r.tenant_id, v.subject_ref, v.event_type, v.occurred_at, v.source,
+              -- ADR 1226 D5: the run's workflow, read from the same row as its tenant.
+              v.properties || jsonb_build_object('workflowId', r.workflow_id), v.dedupe_key
        FROM (VALUES ${tuples.join(',')}) AS v (id, run_id, subject_ref, event_type, occurred_at, source, properties, dedupe_key)
        JOIN runs r ON r.run_id = v.run_id
        WHERE r.fork_mode IS NULL OR r.fork_mode <> 'replay'
@@ -445,7 +493,7 @@ function refreshOutboxBudget(pool: Pool, budget: AnalyticsOutboxBudget): Promise
 
 /** ADR 1203 — one typed-table write statement in a tenant-stamped transaction;
  *  the RETURNING row, or null when the statement wrote nothing. */
-async function typedTableWrite(pool: Pool, site: string, tenantId: string, w: WritePlan): Promise<Record<string, unknown> | null> {
+async function typedTableWrite(pool: Pool, site: string, tenantId: string, w: WritePlan, table: string): Promise<Record<string, unknown> | null> {
   const client = await pool.connect();
   try {
     await beginTenantTx(client, site, { tenantId });
@@ -454,7 +502,8 @@ async function typedTableWrite(pool: Pool, site: string, tenantId: string, w: Wr
     return rows[0] ?? null;
   } catch (err) {
     await client.query('ROLLBACK').catch(() => { /* connection already broken */ });
-    throw err;
+    // ADR 1222 D6 — a deferred key fails at COMMIT; either way it is the typed error.
+    throw typedTableReferenceError(err, table) ?? err;
   } finally {
     client.release();
   }
@@ -619,10 +668,14 @@ async function restampRunChildrenPg(
  *
  * Each is addressed through its PARENT key, never its unindexed `tenant_id`, and
  * runs AFTER the parents moved, so a row written mid-fold with the old tenant
- * (read from the parent before the move) is caught. Chat messages and relay
- * egress are reached through the destination's sessions and relay devices (an
- * indexed `tenant_id` on the parent, then the child's leading parent-key index);
- * the escape ledger through the runs this fold moved, by run_id, in chunks.
+ * (read from the parent before the move) is caught. Each is reached through the
+ * parents THIS fold moved (TK-W3-1): chat messages by the moved session ids,
+ * relay egress by the moved relay ids, the escape ledger by the moved run ids,
+ * each in chunks on the child's leading parent-key index. It used to reach chat
+ * and relay through every destination session and device, so a fold into a
+ * long-lived account read all of that account's messages. A NULL row under a
+ * parent the destination already had is the `parent-tenant-columns`
+ * conversion's to fill, not the fold's.
  * `IS NULL OR <>` (pg-mem has no `IS DISTINCT FROM`) also fills a row the
  * `parent-tenant-columns` conversion has not reached yet.
  */
@@ -630,19 +683,25 @@ async function restampParentTenantTablesPg(
   client: PoolClient,
   toTenant: string,
   runIds: readonly string[],
+  sessionIds: readonly string[],
+  relayIds: readonly string[],
 ): Promise<Record<string, number>> {
-  const chat = await client.query(
-    `UPDATE chat_messages SET tenant_id = $1
-      WHERE session_id IN (SELECT session_id FROM chat_sessions WHERE tenant_id = $1)
-        AND (tenant_id IS NULL OR tenant_id <> $1)`,
-    [toTenant],
-  );
-  const relay = await client.query(
-    `UPDATE relay_outbound SET tenant_id = $1
-      WHERE relay_id IN (SELECT relay_id FROM relay_devices WHERE tenant_id = $1)
-        AND (tenant_id IS NULL OR tenant_id <> $1)`,
-    [toTenant],
-  );
+  let chat = 0;
+  for (let i = 0; i < sessionIds.length; i += RUN_CHILD_RESTAMP_CHUNK) {
+    const r = await client.query(
+      `UPDATE chat_messages SET tenant_id = $1 WHERE session_id = ANY($2::text[]) AND (tenant_id IS NULL OR tenant_id <> $1)`,
+      [toTenant, sessionIds.slice(i, i + RUN_CHILD_RESTAMP_CHUNK)],
+    );
+    chat += r.rowCount ?? 0;
+  }
+  let relay = 0;
+  for (let i = 0; i < relayIds.length; i += RUN_CHILD_RESTAMP_CHUNK) {
+    const r = await client.query(
+      `UPDATE relay_outbound SET tenant_id = $1 WHERE relay_id = ANY($2::text[]) AND (tenant_id IS NULL OR tenant_id <> $1)`,
+      [toTenant, relayIds.slice(i, i + RUN_CHILD_RESTAMP_CHUNK)],
+    );
+    relay += r.rowCount ?? 0;
+  }
   let escapes = 0;
   for (let i = 0; i < runIds.length; i += RUN_CHILD_RESTAMP_CHUNK) {
     const r = await client.query(
@@ -651,7 +710,7 @@ async function restampParentTenantTablesPg(
     );
     escapes += r.rowCount ?? 0;
   }
-  return { chat_messages: chat.rowCount ?? 0, relay_outbound: relay.rowCount ?? 0, effect_escape_ledger: escapes };
+  return { chat_messages: chat, relay_outbound: relay, effect_escape_ledger: escapes };
 }
 
 /**
@@ -878,6 +937,9 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
   const rlsCatalog = await readEnforcedCatalog({ query: (sql, params) => boundQuery(sql, params) });
   const enforcedAtBoot = rlsCatalog.tables;
   if (enforcedAtBoot.length > 0) addRlsBoundTables(enforcedAtBoot, enforcedAtBoot);
+  // False when this boot stopped below the step that adds `webhooks.created_by` (a
+  // contract before it was not granted): registration then works without the creator.
+  let webhookCreatorColumn = false;
   const migrationClient = await pool.connect();
   // FORCE applies the policy to the owner too (ADR 1185 D4), so a migration that
   // reads or backfills an enforced table would see no rows and report success.
@@ -907,6 +969,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       onUnavailable: (reason) => log.warn('pg_migration_lock_unavailable', { reason, note: 'this database has no advisory locks; migrating unlocked' }),
       contractGrant: contractGrant.grant,
     });
+    webhookCreatorColumn = result.to >= WEBHOOK_CREATOR_VERSION;
     log.info('pg_schema_migration_done', { from: result.from, to: result.to, applied: result.applied.length, ms: Date.now() - migrationStarted });
     if (result.deferred) {
       log.info('pg_schema_contract_deferred', { version: result.deferred.version, expands: result.deferred.expands, at: result.to, grant: String(contractGrant.grant), note: 'contract not granted to this revision; booting below it. The next deploy grants it once its expand has been live and healthy for the contract window.' });
@@ -1293,6 +1356,21 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       return rows.map(rowToRun);
     },
 
+    async listRunsCompletedBetween({ fromIso, toIso, limit, before }) {
+      // ADR 1226 P5a — `idx_runs_completed` (completed_at, run_id), walked backwards.
+      const { rows } = await pool.query<Row>(
+        `SELECT * FROM runs
+         WHERE completed_at >= $1::timestamptz AND completed_at < $2::timestamptz
+           AND ($4::timestamptz IS NULL
+                OR completed_at < $4::timestamptz
+                OR (completed_at = $4::timestamptz AND run_id < $5))
+         ORDER BY completed_at DESC, run_id DESC
+         LIMIT $3`,
+        [fromIso, toIso, limit, before?.completedAt ?? null, before?.runId ?? null],
+      );
+      return rows.map(rowToRun);
+    },
+
     async listRunSummaries({ tenantId, owner, scanCap, limit }) {
       // #4531 — inner LIMIT on the tenant index FIRST, the owner predicate outside it.
       const { rows } = await pool.query<{
@@ -1647,6 +1725,30 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       };
     },
 
+    async listAnalyticsOutboxForSubject(tenantId, subjectRefs, limit) {
+      if (subjectRefs.length === 0) return [];
+      const n = Math.max(1, Math.min(Math.floor(limit), ANALYTICS_OUTBOX_LIMITS.maxBatch));
+      // ADR 1186 ANA-7a — `idx_analytics_outbox_tenant` serves the tenant; the
+      // subject filter is residual (an erasure, not a hot path).
+      const { rows } = await pool.query<Record<string, unknown>>(
+        `SELECT id, tenant_id, subject_ref, event_type, occurred_at, source, properties, dedupe_key, created_at
+         FROM analytics_event_outbox
+         WHERE tenant_id = $1 AND subject_ref = ANY($2::text[])
+         ORDER BY created_at, id
+         LIMIT $3`,
+        [tenantId, [...subjectRefs], n],
+      );
+      return rows.map(rowToStoredOutbox);
+    },
+
+    async deleteAnalyticsOutboxForSubject(tenantId, subjectRefs) {
+      if (subjectRefs.length === 0) return { deleted: 0 };
+      // ADR 1186 ANA-7a — the subject eraser: this tenant's rows about this
+      // subject, exported, pending or dead-lettered.
+      const res = await pool.query(`DELETE FROM analytics_event_outbox WHERE tenant_id = $1 AND subject_ref = ANY($2::text[])`, [tenantId, [...subjectRefs]]);
+      return { deleted: res.rowCount ?? 0 };
+    },
+
     async deleteAnalyticsOutboxForTenant(tenantId) {
       // PQ-5 — every row of the tenant, exported, pending or dead-lettered.
       const res = await pool.query(`DELETE FROM analytics_event_outbox WHERE tenant_id = $1`, [tenantId]);
@@ -1762,7 +1864,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       const { rows } = await pool.query<Row>(
         `SELECT * FROM interrupts
          WHERE run_id = $1 AND node_id = $2 AND resolved_at IS NULL
-         ORDER BY created_at DESC LIMIT 1`,
+         ORDER BY created_at DESC, interrupt_id DESC LIMIT 1`,
         [runId, nodeId],
       );
       return rows[0] ? rowToInterrupt(rows[0]) : null;
@@ -1838,8 +1940,12 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
     },
 
     async insertWebhook(record) {
+      const withCreator = record.createdBy !== undefined && webhookCreatorColumn;
       await pool.query(
-        `INSERT INTO webhooks (subscription_id, tenant_id, url, events, tags, secret, created_at, protocol_major, signature_algorithms)
+        withCreator
+          ? `INSERT INTO webhooks (subscription_id, tenant_id, url, events, tags, secret, created_at, protocol_major, signature_algorithms, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`
+          : `INSERT INTO webhooks (subscription_id, tenant_id, url, events, tags, secret, created_at, protocol_major, signature_algorithms)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
         [
           record.subscriptionId, record.tenantId, record.url,
@@ -1862,6 +1968,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
           record.protocolMajor ?? null,
           // JSONB — serialized by hand for the same reason as `events` above.
           record.signatureAlgorithms ? JSON.stringify(record.signatureAlgorithms) : null,
+          ...(withCreator ? [record.createdBy] : []),
         ],
       );
     },
@@ -1876,6 +1983,30 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
           WHERE subscription_id = $1`,
         [subscriptionId, rotation.secret, rotation.previousSecretExpiresAt, rotation.rotatedAt],
       );
+      return (res.rowCount ?? 0) > 0;
+    },
+
+    async listTenantsWithUnknownWebhookCreators() {
+      if (!webhookCreatorColumn) return [];
+      const { rows } = await pool.query<Row>(
+        `SELECT DISTINCT COALESCE(tenant_id, 'default') AS tenant_id FROM webhooks WHERE created_by IS NULL`,
+      );
+      return rows.map((r) => String(r.tenant_id)).sort();
+    },
+
+    async setWebhookCreator(tenantId, subscriptionId, expected, next) {
+      if (!webhookCreatorColumn) return false;
+      const res = expected === null
+        ? await pool.query(
+          `UPDATE webhooks SET created_by = $3
+            WHERE subscription_id = $1 AND COALESCE(tenant_id, 'default') = $2 AND created_by IS NULL`,
+          [subscriptionId, tenantId, next],
+        )
+        : await pool.query(
+          `UPDATE webhooks SET created_by = $3
+            WHERE subscription_id = $1 AND COALESCE(tenant_id, 'default') = $2 AND created_by = $4`,
+          [subscriptionId, tenantId, next, expected],
+        );
       return (res.rowCount ?? 0) > 0;
     },
 
@@ -2244,6 +2375,35 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       return (rowCount ?? 0) > 0;
     },
 
+    // ADR 1219 D3 — media bytes for installs with no object store.
+    async mediaBytesPut(input) {
+      await pool.query(
+        `INSERT INTO media_bytes (tenant_id, token, content, size_bytes, created_at) VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (tenant_id, token) DO UPDATE SET content = EXCLUDED.content, size_bytes = EXCLUDED.size_bytes, created_at = EXCLUDED.created_at`,
+        [input.tenantId, input.token, input.content, input.content.length, input.createdAt],
+      );
+    },
+
+    async mediaBytesGet(tenantId, token) {
+      const { rows } = await pool.query(`SELECT content FROM media_bytes WHERE tenant_id = $1 AND token = $2`, [tenantId, token]);
+      return rows[0] ? Buffer.from(rows[0].content as Buffer) : null;
+    },
+
+    async mediaBytesGetRange(tenantId, token, start, length) {
+      if (!Number.isInteger(start) || start < 0 || !Number.isInteger(length) || length < 0) throw new RangeError('mediaBytesGetRange: start and length must be non-negative integers');
+      // `substring` on bytea is 1-based; with STORAGE EXTERNAL it reads only the chunks it needs.
+      const { rows } = await pool.query(
+        `SELECT substring(content from $3::int + 1 for $4::int) AS part FROM media_bytes WHERE tenant_id = $1 AND token = $2`,
+        [tenantId, token, start, length],
+      );
+      return rows[0] ? Buffer.from(rows[0].part as Buffer) : null;
+    },
+
+    async mediaBytesDelete(tenantId, token) {
+      const { rowCount } = await pool.query(`DELETE FROM media_bytes WHERE tenant_id = $1 AND token = $2`, [tenantId, token]);
+      return (rowCount ?? 0) > 0;
+    },
+
     async claimIdempotentResponse(input) {
       // ADR 1194 I1 — ONE transaction under a transaction-scoped advisory lock on
       // (tenant, key), partition 4 of the advisory-lock space (1: event sequence,
@@ -2470,12 +2630,18 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
           `SELECT count(*) AS n FROM ${table} c WHERE c.tenant_id IS NULL AND EXISTS (SELECT 1 FROM runs r WHERE r.run_id = c.run_id)`,
         );
         out[table] = Number(r.rows[0]?.n ?? 0);
+        // TK-W3-2 — NULL rows whose run is gone: no conversion can fill them.
+        const u = await pool.query<{ n: string }>(
+          `SELECT count(*) AS n FROM ${table} c WHERE c.tenant_id IS NULL AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.run_id = c.run_id)`,
+        );
+        out[`${table}.unfillable`] = Number(u.rows[0]?.n ?? 0);
       }
       // ADR 1185 ISO-9 — rows whose parent can still name the tenant.
       for (const table of PARENT_TENANT_TABLES) {
         if (table === 'run_budget') {
           const nulls = await pool.query<{ bucket: string }>(`SELECT bucket FROM run_budget WHERE tenant_id IS NULL`);
           out[table] = nulls.rows.filter((r) => runBudgetBucketTenant(r.bucket) !== null).length;
+          out[`${table}.unfillable`] = nulls.rows.length - out[table]!;
           continue;
         }
         const parent = PARENT_TENANT_SOURCE[table];
@@ -2483,6 +2649,11 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
           `SELECT count(*) AS n FROM ${table} c WHERE c.tenant_id IS NULL AND EXISTS (SELECT 1 FROM ${parent.table} p WHERE p.${parent.key} = c.${parent.key} AND p.tenant_id IS NOT NULL AND p.tenant_id <> '')`,
         );
         out[table] = Number(r.rows[0]?.n ?? 0);
+        // TK-W3-2 — NULL rows whose parent is gone or names no tenant.
+        const u = await pool.query<{ n: string }>(
+          `SELECT count(*) AS n FROM ${table} c WHERE c.tenant_id IS NULL AND NOT EXISTS (SELECT 1 FROM ${parent.table} p WHERE p.${parent.key} = c.${parent.key} AND p.tenant_id IS NOT NULL AND p.tenant_id <> '')`,
+        );
+        out[`${table}.unfillable`] = Number(u.rows[0]?.n ?? 0);
       }
       return out;
     },
@@ -2811,14 +2982,25 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       );
     },
 
-    async claimRunExecution(runId, owner, nowMs, leaseExpiresAt) {
+    async claimRunExecution(runId, owner, nowMs, leaseExpiresAt, seen) {
       // ADR 0740 — the EXECUTION CLAIM. Predicate kept IDENTICAL to the sqlite
       // arm; see `Storage.claimRunExecution` for why each disjunct exists. A
       // single UPDATE takes the row lock, so two contenders serialise and the
       // second re-evaluates the predicate against the first one's write.
+      const values: unknown[] = [runId, owner, nowMs, leaseExpiresAt];
+      let unchanged = '';
+      if (seen) {
+        values.push(seen.status);
+        unchanged = `AND status = $${values.length}`;
+        if (seen.schedulerSnapshot === undefined) unchanged += ' AND scheduler_snapshot IS NULL';
+        else {
+          values.push(seen.schedulerSnapshot);
+          unchanged += ` AND scheduler_snapshot = $${values.length}`;
+        }
+      }
       const res = await pool.query(
-        `UPDATE runs SET dispatch_owner = $2, dispatch_lease_expires_at = $4
-          WHERE run_id = $1
+        `UPDATE runs SET dispatch_owner = $2, dispatch_lease_expires_at = $4${seen ? ", status = 'running'" : ''}
+          WHERE run_id = $1 ${unchanged}
             AND status NOT IN ('completed', 'failed', 'cancelled')
             AND (
               dispatch_owner IS NULL
@@ -2826,7 +3008,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
               OR dispatch_lease_expires_at < $3
               OR status IN ('paused', 'waiting-approval', 'waiting-input', 'waiting-external')
             )`,
-        [runId, owner, nowMs, leaseExpiresAt],
+        values,
       );
       if ((res.rowCount ?? 0) > 0) return 'claimed';
       const row = await pool.query<{ status: string }>(`SELECT status FROM runs WHERE run_id = $1`, [runId]);
@@ -3062,6 +3244,35 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       }
     },
 
+    async cleanRunChildOrphans(table, runIds, opts) {
+      if (!isRunChildTable(table)) throw new Error(`cleanRunChildOrphans: not a run-child table: ${String(table).slice(0, 60)}`);
+      if (runIds.length === 0) return { rows: 0, held: 0 };
+      if (runIds.length > RUN_CHILD_CLEAN_MAX_IDS) throw new Error(`cleanRunChildOrphans: at most ${RUN_CHILD_CLEAN_MAX_IDS} run ids`);
+      const holds = opts.heldTenants.length > 0;
+      // The row may go: no hold exists, or its tenant is known and not held.
+      // Every run-child table carries tenant_id on both backends (ADR 1165,
+      // the effect-ledger migration, and the three created with it).
+      const may = !holds ? 'TRUE' : `(${table}.tenant_id IS NOT NULL AND ${table}.tenant_id <> ALL($2::text[]))`;
+      const gone = `${table}.run_id = ANY($1::text[]) AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.run_id = ${table}.run_id)`;
+      const params: unknown[] = holds ? [runIds, opts.heldTenants] : [runIds];
+      const client = await pool.connect();
+      try {
+        await beginTenantTx(client, 'cleanRunChildOrphans', { hostJob: 'orphan-cleanup' });
+        const { rows } = await client.query<{ rows: string; held: string }>(
+          `SELECT count(*) FILTER (WHERE ${may}) AS rows, count(*) FILTER (WHERE NOT (${may})) AS held FROM ${table} WHERE ${gone}`, params);
+        let n = Number(rows[0]?.rows ?? 0);
+        const held = Number(rows[0]?.held ?? 0);
+        if (!opts.dryRun && n > 0) n = (await client.query(`DELETE FROM ${table} WHERE ${gone} AND ${may}`, params)).rowCount ?? 0;
+        await client.query('COMMIT');
+        return { rows: n, held };
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+
     async pruneWebhookDeliveries(cutoffMs) {
       const r = await pool.query(
         `DELETE FROM webhook_deliveries WHERE status IN ('delivered','dead') AND updated_at < $1`,
@@ -3152,7 +3363,8 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
           const r = await client.query(`DELETE FROM "${t.replace(/"/g, '""')}" WHERE tenant_id = $1`, [tenantId]);
           named[t] = r.rowCount ?? 0;
         }
-        // GEN-1c: run_budget has no tenant_id column (introspection skips it), so
+        // GEN-1c: introspection skips run_budget (a PARENT_TENANT_TABLES member: its
+        // tenant_id is unindexed and NULL on rows older than ADR 1185 ISO-9), so
         // delete the tenant's buckets by the encoded-tenant predicate. Counts into otherRows.
         const budgetRows = await client.query<{ bucket: string }>(`SELECT bucket FROM run_budget`);
         for (const { bucket } of budgetRows.rows) {
@@ -3208,6 +3420,10 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
           let analyticsOutboxReopened = 0;
           // ADR 1165 STO-1 — the runs this fold moves, for the run-child re-stamp below.
           let movedRunIds: string[] = [];
+          // TK-W3-1 — the sessions and relay devices this fold moves, for the
+          // parent-tenant re-stamp below.
+          let movedSessionIds: string[] = [];
+          let movedRelayIds: string[] = [];
           for (const t of tables) {
             // ADR 1175 — resolve unique-key collisions first, or the UPDATE below
             // throws and rolls back the whole fold. Counters are summed into the
@@ -3267,6 +3483,17 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
               );
               analyticsOutboxReopened = reopened.rowCount ?? 0;
             }
+            if (t === 'chat_sessions' || t === 'relay_devices') {
+              const col = t === 'chat_sessions' ? 'session_id' : 'relay_id';
+              const r = await client.query<Record<string, string>>(
+                `UPDATE ${t} SET tenant_id = $1 WHERE tenant_id = $2 RETURNING ${col}`,
+                [toTenant, fromTenant],
+              );
+              const ids = r.rows.map((row) => String(row[col]));
+              if (t === 'chat_sessions') movedSessionIds = ids; else movedRelayIds = ids;
+              counts[t] = r.rowCount ?? 0;
+              continue;
+            }
             // `t` comes from information_schema (trusted catalog), quoted defensively.
             const r = await client.query(
               `UPDATE "${t.replace(/"/g, '""')}" SET tenant_id = $1 WHERE tenant_id = $2`,
@@ -3274,7 +3501,8 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
             );
             counts[t] = r.rowCount ?? 0;
           }
-          // GEN-1c: run_budget has no tenant_id column (introspection skips it) — move
+          // GEN-1c: introspection skips run_budget (PARENT_TENANT_TABLES; its tenant_id
+          // is NULL on rows older than ADR 1185 ISO-9) — move
           // the tenant's buckets by rewriting the encoded-tenant segment; keep the
           // TARGET on a same-window collision (its own budget wins). Counts into `counts`.
           // Bounded to buckets that contain `from` (tenantFoldNeedles): the rewrite below
@@ -3368,7 +3596,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
           Object.assign(counts, await restampRunChildrenPg(client, toTenant, movedRunIds));
           // ADR 1185 ISO-9 — the same for the parent-tenant tables, from their
           // parents (which have all moved by now).
-          Object.assign(counts, await restampParentTenantTablesPg(client, toTenant, movedRunIds));
+          Object.assign(counts, await restampParentTenantTablesPg(client, toTenant, movedRunIds, movedSessionIds, movedRelayIds));
           await client.query('COMMIT');
           if (Object.keys(foldCollisions).length > 0) log.info('tenant_fold_collisions', { foldCollisions });
           return {
@@ -4480,13 +4708,15 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       });
     },
     async upsertMessagingConnector(record) {
-      await pool.query(
+      const r = await pool.query(
         `INSERT INTO messaging_connectors (connector_id, tenant_id, channel, display_name, enabled, created_at, updated_at)
          VALUES ($1,$2,$3,$4,$5,$6,$7)
          ON CONFLICT (connector_id) DO UPDATE SET
-           channel=EXCLUDED.channel, display_name=EXCLUDED.display_name, enabled=EXCLUDED.enabled, updated_at=EXCLUDED.updated_at`,
+           channel=EXCLUDED.channel, display_name=EXCLUDED.display_name, enabled=EXCLUDED.enabled, updated_at=EXCLUDED.updated_at
+         WHERE messaging_connectors.tenant_id = EXCLUDED.tenant_id`,
         [record.connectorId, record.tenantId, record.channel, record.displayName, record.enabled, record.createdAt, record.updatedAt],
       );
+      return (r.rowCount ?? 0) > 0;
     },
     async getMessagingConnector(connectorId) {
       const { rows } = await pool.query<Row>(`SELECT * FROM messaging_connectors WHERE connector_id = $1`, [connectorId]);
@@ -4499,14 +4729,16 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       return rows.map(rowToConnectorPg);
     },
     async upsertMessagingSession(record) {
-      await pool.query(
+      const r = await pool.query(
         `INSERT INTO messaging_sessions (session_key, tenant_id, channel, conversation_id, peer_id, peer_display, last_inbound_at, message_count, last_run_id)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
          ON CONFLICT (session_key) DO UPDATE SET
            peer_id=EXCLUDED.peer_id, peer_display=EXCLUDED.peer_display,
-           last_inbound_at=EXCLUDED.last_inbound_at, message_count=EXCLUDED.message_count, last_run_id=EXCLUDED.last_run_id`,
+           last_inbound_at=EXCLUDED.last_inbound_at, message_count=EXCLUDED.message_count, last_run_id=EXCLUDED.last_run_id
+         WHERE messaging_sessions.tenant_id = EXCLUDED.tenant_id`,
         [record.sessionKey, record.tenantId, record.channel, record.conversationId, record.peerId, record.peerDisplay ?? null, record.lastInboundAt, record.messageCount, record.lastRunId ?? null],
       );
+      return (r.rowCount ?? 0) > 0;
     },
     async getMessagingSession(sessionKey) {
       const { rows } = await pool.query<Row>(`SELECT * FROM messaging_sessions WHERE session_key = $1`, [sessionKey]);
@@ -4524,29 +4756,33 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
     },
 
     async upsertMessagingPolicy(record) {
-      await pool.query(
+      const r = await pool.query(
         `INSERT INTO messaging_policies (connector_id, tenant_id, dm_policy, group_policy, require_mention, updated_at)
          VALUES ($1,$2,$3,$4,$5,$6)
          ON CONFLICT (connector_id) DO UPDATE SET
-           tenant_id=EXCLUDED.tenant_id, dm_policy=EXCLUDED.dm_policy, group_policy=EXCLUDED.group_policy,
-           require_mention=EXCLUDED.require_mention, updated_at=EXCLUDED.updated_at`,
+           dm_policy=EXCLUDED.dm_policy, group_policy=EXCLUDED.group_policy,
+           require_mention=EXCLUDED.require_mention, updated_at=EXCLUDED.updated_at
+         WHERE messaging_policies.tenant_id = EXCLUDED.tenant_id`,
         [record.connectorId, record.tenantId, record.dmPolicy, record.groupPolicy, record.requireMention, record.updatedAt],
       );
+      return (r.rowCount ?? 0) > 0;
     },
     async getMessagingPolicy(connectorId) {
       const { rows } = await pool.query<Row>(`SELECT * FROM messaging_policies WHERE connector_id = $1`, [connectorId]);
       return rows[0] ? rowToPolicyPg(rows[0]) : null;
     },
     async upsertMessagingRoutingRule(record) {
-      await pool.query(
+      const r = await pool.query(
         `INSERT INTO messaging_routing_rules (rule_id, tenant_id, channel, pattern, workflow_id, agent_id, priority, created_at)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
          ON CONFLICT (rule_id) DO UPDATE SET
-           tenant_id=EXCLUDED.tenant_id, channel=EXCLUDED.channel, pattern=EXCLUDED.pattern,
-           workflow_id=EXCLUDED.workflow_id, agent_id=EXCLUDED.agent_id, priority=EXCLUDED.priority`,
+           channel=EXCLUDED.channel, pattern=EXCLUDED.pattern,
+           workflow_id=EXCLUDED.workflow_id, agent_id=EXCLUDED.agent_id, priority=EXCLUDED.priority
+         WHERE messaging_routing_rules.tenant_id = EXCLUDED.tenant_id`,
         [record.ruleId, record.tenantId, record.channel ?? null, record.pattern,
          record.workflowId ?? null, record.agentId ?? null, record.priority, record.createdAt],
       );
+      return (r.rowCount ?? 0) > 0;
     },
     async listMessagingRoutingRules(tenantId) {
       const { rows } = tenantId === undefined
@@ -4559,14 +4795,16 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       return (r.rowCount ?? 0) > 0;
     },
     async upsertMessagingIdentity(record) {
-      await pool.query(
+      const r = await pool.query(
         `INSERT INTO messaging_identities (identity_id, tenant_id, display_name, peers, created_at, updated_at)
          VALUES ($1,$2,$3,$4,$5,$6)
          ON CONFLICT (identity_id) DO UPDATE SET
-           tenant_id=EXCLUDED.tenant_id, display_name=EXCLUDED.display_name,
-           peers=EXCLUDED.peers, updated_at=EXCLUDED.updated_at`,
+           display_name=EXCLUDED.display_name,
+           peers=EXCLUDED.peers, updated_at=EXCLUDED.updated_at
+         WHERE messaging_identities.tenant_id = EXCLUDED.tenant_id`,
         [record.identityId, record.tenantId, record.displayName ?? null, JSON.stringify(record.peers), record.createdAt, record.updatedAt],
       );
+      return (r.rowCount ?? 0) > 0;
     },
     async getMessagingIdentity(identityId) {
       const { rows } = await pool.query<Row>(`SELECT * FROM messaging_identities WHERE identity_id = $1`, [identityId]);
@@ -4896,6 +5134,130 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       );
       return rows[0]?.n ?? 0;
     },
+    async kvExpiredPage(q) {
+      const params: unknown[] = [q.ns, q.beforeIso, [...q.excludeTenants], q.limit];
+      let after = '';
+      if (q.after) {
+        params.push(q.after.expiresAt, q.after.key);
+        after = 'AND (expires_at > $5 OR (expires_at = $5 AND k > $6))';
+      }
+      const { rows } = await pool.query<{ k: string; tenant_id: string | null; updated_at: string; expires_at: string; version: string }>(
+        `SELECT k, tenant_id, updated_at, expires_at, version FROM host_ext_kv
+          WHERE ${pgKvExpiredWhere('$1', '$2', '$3', q.untenanted)} ${after}
+          ORDER BY expires_at, k LIMIT $4`,
+        params,
+      );
+      return rows.map((r) => ({ key: r.k, tenantId: r.tenant_id, updatedAt: r.updated_at, expiresAt: r.expires_at, version: Number(r.version) }));
+    },
+    // ADR 1220 D3 — declared indexes. Plain pool statements: CONCURRENTLY
+    // cannot run inside a transaction. The catalog read is by the table's own
+    // oid, so another schema's host_ext_kv is never listed.
+    async listHostExtIndexes() {
+      const { rows } = await pool.query<{ name: string; valid: boolean }>(
+        `SELECT c.relname AS name, i.indisvalid AS valid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+          WHERE i.indrelid = 'host_ext_kv'::regclass AND c.relname LIKE 'hek\\_i\\_%'`,
+      );
+      return rows.filter((r) => HOSTEXT_INDEX_NAME_RE.test(r.name)).map((r) => ({ name: r.name, valid: r.valid === true }));
+    },
+    async buildHostExtIndex(spec) {
+      await pool.query(postgresHostExtIndexDdl(spec));
+    },
+    async dropHostExtIndex(name) {
+      await pool.query(hostExtIndexDropDdl('postgres', name));
+    },
+    async kvCountExpired(q) {
+      const { rows } = await pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM host_ext_kv WHERE ${pgKvExpiredWhere('$1', '$2', '$3', q.untenanted)}`,
+        [q.ns, q.beforeIso, [...q.excludeTenants]],
+      );
+      return rows[0]?.n ?? 0;
+    },
+    // ADR 1220 P4: IN-lists and OR-ed row groups, not `= ANY($n)` / multi-array
+    // `unnest` (pg-mem matches nothing for ANY; see listNotificationRetentionCandidates).
+    // `NOT (expires_at IS NOT NULL)`, not `expires_at IS NULL`: pg-mem answers a bare
+    // `IS NULL` from the partial index `host_ext_kv_expires_at (… WHERE expires_at IS
+    // NOT NULL)` and finds no row, in SELECT and UPDATE alike. Postgres's planner folds
+    // the NOT back to `IS NULL`, so the (ns, expires_at) index still serves it.
+    async kvListExpiryUnstamped(q) {
+      // ADR 1220 D4 / P4 — key order on the primary key, so the walk over every
+      // page reads the table once. A value is returned only for the namespaces
+      // that compute their own expiry, and only up to maxBytes (KVJ-1).
+      if (q.namespaces.length === 0) return [];
+      const params: unknown[] = [];
+      const ph = (v: unknown): string => { params.push(v); return `$${params.length}`; };
+      const inList = q.namespaces.map((n) => ph(n)).join(', ');
+      const withValue = q.withValue ?? [];
+      const valueNs = withValue.length > 0 ? `ns IN (${withValue.map((n) => ph(n)).join(', ')})` : 'FALSE';
+      const max = q.maxBytes === undefined ? null : Math.max(0, Math.floor(q.maxBytes));
+      const fits = max === null ? 'TRUE' : `octet_length(v) <= ${ph(max)}`;
+      const over = max === null ? 'FALSE' : `octet_length(v) > ${ph(max)}`;
+      const after = ph(q.after ?? '');
+      const limit = ph(Math.max(0, Math.floor(q.limit)));
+      const { rows } = await pool.query<{ k: string; ns: string; version: string; updated_at: string; v: string | null; oversize: boolean | null }>(
+        `SELECT k, ns, version, updated_at,
+                CASE WHEN ${valueNs} AND ${fits} THEN v END AS v,
+                CASE WHEN ${valueNs} AND ${over} THEN TRUE ELSE FALSE END AS oversize
+           FROM host_ext_kv
+          WHERE ns IN (${inList}) AND NOT (expires_at IS NOT NULL) AND k > ${after}
+          ORDER BY k LIMIT ${limit}`,
+        params,
+      );
+      return rows.map((r) => ({
+        key: r.k, ns: r.ns, version: Number(r.version), updatedAt: r.updated_at,
+        ...(r.v !== null ? { value: r.v } : {}), ...(r.oversize ? { oversize: true as const } : {}),
+      }));
+    },
+    async kvStampExpiryBatch(stamps) {
+      // ADR 1220 D4 / P4 — a stamp is not a write: v, version and updated_at
+      // are untouched. Only a NULL expires_at on an unchanged row is filled, so
+      // a writer that raced the page has already stamped its own and wins.
+      if (stamps.length === 0) return 0;
+      const params: unknown[] = [];
+      const ph = (v: unknown): string => { params.push(v); return `$${params.length}`; };
+      const arms = stamps.map((x) => {
+        const k = ph(x.key);
+        return {
+          when: `WHEN k = ${k} THEN ${ph(x.expiresAt)}`,
+          match: `(k = ${k} AND version = ${ph(x.expect.version)} AND updated_at = ${ph(x.expect.updatedAt)})`,
+        };
+      });
+      const res = await pool.query(
+        `UPDATE host_ext_kv SET expires_at = CASE ${arms.map((r) => r.when).join(' ')} END
+          WHERE NOT (expires_at IS NOT NULL) AND (${arms.map((r) => r.match).join(' OR ')})`,
+        params,
+      );
+      return res.rowCount ?? 0;
+    },
+    async kvClearExpiryBatch(q) {
+      // ADR 1220 D4 / P4b — not a write: only expires_at changes. Two
+      // statements (no LIMIT inside UPDATE); a row stamped again between them
+      // is cleared too, and the stamp conversion stamps it from updated_at.
+      const { rows } = await pool.query<{ k: string }>(
+        `SELECT k FROM host_ext_kv WHERE ns = $1 AND expires_at IS NOT NULL ORDER BY k LIMIT $2`,
+        [q.ns, q.limit],
+      );
+      if (rows.length === 0) return 0;
+      const res = await pool.query(
+        `UPDATE host_ext_kv SET expires_at = NULL WHERE ns = $1 AND k IN (${rows.map((_, i) => `$${i + 2}`).join(', ')})`,
+        [q.ns, ...rows.map((r) => r.k)],
+      );
+      return res.rowCount ?? 0;
+    },
+    async kvCountExpiryUnstamped(namespaces) {
+      if (namespaces.length === 0) return 0;
+      const { rows } = await pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM host_ext_kv WHERE ns IN (${namespaces.map((_, i) => `$${i + 1}`).join(', ')}) AND NOT (expires_at IS NOT NULL)`,
+        [...namespaces],
+      );
+      return rows[0]?.n ?? 0;
+    },
+    async kvTenantCounts(ns) {
+      const { rows } = await pool.query<{ tenant_id: string | null; n: number }>(
+        `SELECT tenant_id, count(*)::int AS n FROM host_ext_kv WHERE ns = $1 GROUP BY tenant_id`,
+        [ns],
+      );
+      return rows.map((r) => ({ tenantId: r.tenant_id, n: Number(r.n) }));
+    },
     async kvCount(keyPrefix) {
       const escaped = keyPrefix.replace(/[\\%_]/g, '\\$&');
       const { rows } = await pool.query<{ n: number }>(
@@ -5027,7 +5389,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
     },
     async tableInsert(def, row) {
       const w = planInsert('postgres', def, row, new Date().toISOString());
-      const raw = await typedTableWrite(pool, 'tableInsert', row.tenantId, w);
+      const raw = await typedTableWrite(pool, 'tableInsert', row.tenantId, w, def.name);
       return raw ? decodeRecord('postgres', def, raw) : null;
     },
     async tablePut(def, row, opts) {
@@ -5035,7 +5397,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       const w = opts?.expectedVersion === undefined
         ? planUpsert('postgres', def, row, now)
         : planSwap('postgres', def, row, opts.expectedVersion, now);
-      const raw = await typedTableWrite(pool, 'tablePut', row.tenantId, w);
+      const raw = await typedTableWrite(pool, 'tablePut', row.tenantId, w, def.name);
       return raw ? decodeRecord('postgres', def, raw) : null;
     },
     async tableDelete(def, tenantId, id, opts) {
@@ -5048,7 +5410,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
         return (r.rowCount ?? 0) > 0;
       } catch (err) {
         await client.query('ROLLBACK').catch(() => { /* connection already broken */ });
-        throw err;
+        throw typedTableReferenceError(err, def.name) ?? err;
       } finally {
         client.release();
       }
@@ -5078,7 +5440,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
         return deleted;
       } catch (err) {
         await client.query('ROLLBACK').catch(() => { /* connection already broken */ });
-        throw err;
+        throw typedTableReferenceError(err, def.name) ?? err;
       } finally {
         client.release();
       }
@@ -5509,9 +5871,9 @@ async function deleteRunChildrenPg(
   client: PoolClient,
   runs: ReadonlyArray<{ runId: string; tenantId: string | null }>,
   opts: { tenantWide?: string } = {},
-): Promise<Record<RunChildTable | 'kv', number>> {
+): Promise<Record<RunChildTable | 'kv' | 'analytics', number>> {
   const runIds = runs.map((r) => r.runId);
-  const counts = { kv: 0 } as Record<RunChildTable | 'kv', number>;
+  const counts = { kv: 0, analytics: 0 } as Record<RunChildTable | 'kv' | 'analytics', number>;
   const one = runIds.length === 1;
   for (const table of RUN_CHILD_TABLES) {
     counts[table] = runIds.length === 0 ? 0
@@ -5530,7 +5892,30 @@ async function deleteRunChildrenPg(
   if (opts.tenantWide) {
     for (const p of tenantRunKvPatterns(opts.tenantWide)) counts.kv += (await client.query(`DELETE FROM host_ext_kv WHERE k LIKE $1`, [p])).rowCount ?? 0;
   }
+  // OUT-2 — a deleted run's PENDING analytics rows go with it, so they never
+  // export after the run is gone. Exported rows are already in the object store;
+  // a tenant teardown (`tenantWide`) deletes the tenant's whole outbox itself.
+  if (!opts.tenantWide) counts.analytics = await deleteRunPendingAnalyticsPg(client, runs);
   return counts;
+}
+
+/** OUT-2 — delete the pending outbox rows of `runs`, one statement per tenant
+ *  (the `(tenant_id, occurred_at)` index narrows each to its tenant). */
+async function deleteRunPendingAnalyticsPg(client: PoolClient, runs: ReadonlyArray<{ runId: string; tenantId: string | null }>): Promise<number> {
+  const byTenant = new Map<string | null, string[]>();
+  for (const { runId, tenantId } of runs) {
+    const refs = byTenant.get(tenantId) ?? [];
+    refs.push(runOutboxSubjectRef(runId));
+    byTenant.set(tenantId, refs);
+  }
+  let n = 0;
+  for (const [tenantId, refs] of byTenant) {
+    const res = tenantId === null
+      ? await client.query(`DELETE FROM analytics_event_outbox WHERE tenant_id IS NULL AND exported_at IS NULL AND subject_ref = ANY($1::text[])`, [refs])
+      : await client.query(`DELETE FROM analytics_event_outbox WHERE tenant_id = $1 AND exported_at IS NULL AND subject_ref = ANY($2::text[])`, [tenantId, refs]);
+    n += res.rowCount ?? 0;
+  }
+  return n;
 }
 
 /** ADR 1222 D3 — a 23503 raised by a run-child foreign key, as the typed error. */

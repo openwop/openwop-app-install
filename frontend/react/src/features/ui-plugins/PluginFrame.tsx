@@ -34,7 +34,7 @@
  *
  * @see docs/adr/0300-frontend-plugin-loader-rfc-0117-0119.md
  */
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { callHostRpc, frameUrl, type ServedPlugin } from './pluginClient.js';
 import { PLUGIN_SANDBOX } from './pluginSandbox.js';
 import { UI_PLUGIN_PROTOCOL, themeMessages, useAppColorScheme } from './pluginTheme.js';
@@ -203,7 +203,10 @@ export function PluginFrame({ plugin, artifactId, title, loadingLabel, errorLabe
     const win = iframeRef.current?.contentWindow;
     for (const m of themeMessages(scheme)) win?.postMessage(m, '*');
   }, [scheme]);
-  useEffect(() => {
+  // Layout effect: the listener is attached in the same commit that inserts the
+  // frame. A passive effect runs later, and on a busy machine the frame's one
+  // `load` could fire before it, so the plugin never got the mode.
+  useLayoutEffect(() => {
     const frame = iframeRef.current;
     if (!frame) return;
     const onLoad = (): void => { for (const m of themeMessages(schemeRef.current)) frame.contentWindow?.postMessage(m, '*'); };

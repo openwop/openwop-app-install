@@ -18,11 +18,12 @@ import { randomUUID } from 'node:crypto';
 import type {
   BundleScope, VectorSurface, SearchSurface, NoSqlSurface,
 } from '../inMemorySurfaces.js';
-import { requireDurableStorage, scanPrefix } from './durableStore.js';
+import { countPrefix, requireDurableStorage, scanPrefix } from './durableStore.js';
 import { readEmbedderId, selectComparable } from '../vector/embedderIdentity.js';
 import { readDocumentIds, rowsInDocuments } from '../vector/documentScope.js';
 import { cosine, tokenize, assertSafeFilter, matchesFilter, project, applySort } from './queryHelpers.js';
 import { createLogger } from '../../observability/logger.js';
+import { checkVectorUpsert, recordVectorDelete, recordVectorScan } from './vectorScanLimit.js';
 
 const log = createLogger('host.durable.data');
 const enc = encodeURIComponent;
@@ -85,6 +86,13 @@ export function createDurableVector(scope: BundleScope): VectorSurface {
   return {
     async upsert({ namespace, items, embedderId }) {
       const arr = items as VectorEntry[];
+      // ADR 1225 D4 — a full-scan backend: under `enforce`, refuse growth past the limit.
+      const ns = String(namespace ?? 'default');
+      await checkVectorUpsert(
+        scope.tenantId, ns, arr.map((it) => String(it.id)),
+        async () => countPrefix(prefix(namespace)),
+        async (id) => (await storage().kvGet(`${prefix(namespace)}${enc(id)}`)) !== null,
+      );
       // ADR 1184 — the CALL's embedder stamps every row; a per-item value is never trusted.
       const eid = readEmbedderId(embedderId);
       for (const it of arr) {
@@ -97,6 +105,7 @@ export function createDurableVector(scope: BundleScope): VectorSurface {
       const q = vector as number[];
       const eid = readEmbedderId(embedderId);
       const entries = await listParsed<VectorEntry>(prefix(namespace), 'vector.query');
+      recordVectorScan(scope.tenantId, String(namespace ?? 'default'), entries.length); // ADR 1225 D4
       // A stored row with a non-string embedderId is treated as unstamped (legacy).
       const rows = entries.map(({ value: e }) => (typeof e.embedderId === 'string' ? e : { ...e, embedderId: undefined }));
       const { eligible, reembedNeeded } = selectComparable(rows, eid);
@@ -109,6 +118,7 @@ export function createDurableVector(scope: BundleScope): VectorSurface {
     async delete({ namespace, ids }) {
       let n = 0;
       for (const id of ids as string[]) if (await storage().kvDelete(`${prefix(namespace)}${enc(id)}`)) n++;
+      recordVectorDelete(scope.tenantId, String(namespace ?? 'default'), n);
       return { deleted: n };
     },
   };

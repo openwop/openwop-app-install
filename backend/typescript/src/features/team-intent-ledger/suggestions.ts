@@ -56,7 +56,7 @@ declarePiiFields('team-ledger:suggestions', ['text', 'title', 'reason', 'decided
 
 const rows = new DurableCollection<DecisionSuggestion>('team-ledger:suggestions', (s) => s.suggestionId, undefined, (s) => s.tenantId);
 declareCollection('team-ledger:suggestions', { // ADR 1169 P2
-  owner: 'team-intent-ledger', description: 'A decision suggestion for a project: title, text, source, who or what suggested it, the author of the source message, status, who decided and why', tenantKey: 'indexed', pii: ['title', 'text', 'reason', 'decidedBy', 'sourceAuthorUserId', 'suggestedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the project is deleted; erasure blanks the person\'s text and decider identity' }, references: [{ field: 'projectId', target: 'projects:project', onDelete: 'cascade' }],
+  owner: 'team-intent-ledger', description: 'A decision suggestion for a project: title, text, source, who or what suggested it, the author of the source message, status, who decided and why', tenantKey: 'indexed', pii: ['title', 'text', 'reason', 'decidedBy', 'sourceAuthorUserId', 'suggestedBy'], erasure: 'eraser', eraser: 'eraseSuggestionSubject', retention: { kind: 'permanent', reason: 'kept until the project is deleted; erasure blanks the person\'s text and decider identity' }, references: [{ field: 'projectId', target: 'projects:project', onDelete: 'cascade' }],
 });
 
 const nowIso = (): string => new Date().toISOString();

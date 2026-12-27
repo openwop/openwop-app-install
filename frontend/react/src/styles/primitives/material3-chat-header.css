@@ -1,0 +1,194 @@
+/* ── Material 3 chat header, compact window (ADR 1284) ─────────────────────
+ * On a phone (< 600px) the shared chat's header is a small top app bar that
+ * leads with the agent and the conversation's subject (chat/CompactChatBar.tsx):
+ * the title block, then New chat and ⋮ More as standard icon buttons. The model
+ * zone, the cost and the feature actions live in ⋮ (chat/ChatHeader.tsx,
+ * chat/tabDeck/TabSession.tsx). Wider windows never render these classes, so
+ * the desktop and tablet header is untouched.
+ *
+ * Scope and weight follow material3.css: every selector starts with
+ * `:where(body:has(.app-shell, .app-gate))`. Tokens only. */
+
+:where(body:has(.app-shell, .app-gate)) .chat-compact-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-block-size: var(--app-top-bar-height);
+  padding-block: var(--space-1);
+  padding-inline: var(--space-1);
+  border-bottom: 1px solid var(--app-outline-variant);
+  background: var(--app-surface-low);
+  flex-wrap: nowrap;
+}
+/* In the single-session shell the bar is also `.chathdr`, which wraps and
+ * spaces its two zones apart; the compact bar is one row. */
+:where(body:has(.app-shell, .app-gate)) .chat-compact-bar.chathdr {
+  justify-content: flex-start;
+  padding-inline: var(--space-1);
+}
+:where(body:has(.app-shell, .app-gate)) .chat-compact-bar__title {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  padding-inline: var(--space-2);
+}
+/* M3 title-large for the agent; body-medium on-surface-variant for the subject. */
+:where(body:has(.app-shell, .app-gate)) .chat-compact-bar__agent {
+  margin: 0;
+  font-family: var(--app-sans);
+  font-size: var(--app-text-title);
+  font-weight: var(--app-weight-title);
+  line-height: var(--app-line-title);
+  color: var(--ink);
+}
+:where(body:has(.app-shell, .app-gate)) .chat-compact-bar__subject {
+  margin: 0;
+  font-size: var(--app-text-sm);
+  line-height: var(--app-line-body);
+  color: var(--ink-3);
+}
+:where(body:has(.app-shell, .app-gate)) .chat-compact-bar__actions {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+}
+
+/* The "Model and cost" dialog: the provider card, the switcher, the cost. */
+:where(body:has(.app-shell, .app-gate)) .chat-compact-model {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+:where(body:has(.app-shell, .app-gate)) .chat-compact-model__title {
+  margin: 0;
+  font-size: var(--app-text-title);
+  font-weight: var(--app-weight-title);
+  line-height: var(--app-line-title);
+}
+:where(body:has(.app-shell, .app-gate)) .chat-compact-model__switcher {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+:where(body:has(.app-shell, .app-gate)) .chat-compact-model__cost {
+  margin: 0;
+  font-size: var(--app-text-sm);
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── ADR 1284 P2 — the deck's tab switcher on a phone ──────────────────────
+ * The multi-tab deck hides its strip on compact; the title block becomes the
+ * menu button that lists the open tabs (chat/tabDeck/compactTabSwitcher.tsx).
+ * The heading keeps the M3 title-large type; the button inside it is a text
+ * control with the standard state layers and a trailing dropdown chevron. */
+:where(body:has(.app-shell, .app-gate)) .chat-compact-bar__title--switch {
+  margin: 0;
+  padding-inline: 0;
+  font: inherit;
+}
+:where(body:has(.app-shell, .app-gate)) .chat-compact-bar__title--switch > .tb-menu {
+  position: relative;
+  min-inline-size: 0;
+}
+:where(body:has(.app-shell, .app-gate)) .chat-compact-bar__switch {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  max-inline-size: 100%;
+  min-block-size: var(--app-nav-item-height);
+  padding-block: var(--space-1);
+  padding-inline: var(--space-2);
+  border: 0;
+  border-radius: var(--app-shape-md);
+  background: transparent;
+  color: var(--ink);
+  text-align: start;
+  cursor: pointer;
+  transition: background var(--app-dur-short) var(--app-ease);
+}
+:where(body:has(.app-shell, .app-gate)) .chat-compact-bar__switch:hover { background: var(--app-state-hover); }
+:where(body:has(.app-shell, .app-gate)) .chat-compact-bar__switch:active,
+:where(body:has(.app-shell, .app-gate)) .chat-compact-bar__switch[aria-expanded="true"] { background: var(--app-state-pressed); }
+:where(body:has(.app-shell, .app-gate)) .chat-compact-bar__switch:focus-visible { background: var(--app-state-focus); }
+:where(body:has(.app-shell, .app-gate)) .chat-compact-bar__switch-text {
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+}
+:where(body:has(.app-shell, .app-gate)) .chat-compact-bar__switch-chevron {
+  flex: 0 0 auto;
+  color: var(--ink-3);
+}
+:where(body:has(.app-shell, .app-gate)) .chat-compact-bar__switch .chat-compact-bar__agent,
+:where(body:has(.app-shell, .app-gate)) .chat-compact-bar__switch .chat-compact-bar__subject {
+  display: block;
+}
+/* The tab list opens under the title, as wide as the phone allows. */
+:where(body:has(.app-shell, .app-gate)) .chat-compact-bar__title--switch .tb-menu-list {
+  min-inline-size: min(20rem, calc(100vw - 2 * var(--space-3)));
+  max-block-size: 70vh;
+  overflow-y: auto;
+}
+:where(body:has(.app-shell, .app-gate)) .chat-compact-bar__title--switch .tb-menu-item[aria-checked="true"] {
+  background: var(--app-container);
+  color: var(--app-on-container);
+}
+
+/* One row in the switcher: status dot, the tab's title over its subject, a pin. */
+:where(body:has(.app-shell, .app-gate)) .chat-tab-switch__item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-inline-size: 0;
+  min-block-size: var(--app-list-item-height);
+}
+:where(body:has(.app-shell, .app-gate)) .chat-tab-switch__text {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-inline-size: 0;
+}
+:where(body:has(.app-shell, .app-gate)) .chat-tab-switch__title {
+  font-size: var(--app-text-sm);
+  font-weight: var(--app-weight-label);
+  line-height: var(--app-line-body);
+}
+:where(body:has(.app-shell, .app-gate)) .chat-tab-switch__subject {
+  font-size: var(--app-text-sm);
+  line-height: var(--app-line-body);
+  color: var(--ink-3);
+}
+:where(body:has(.app-shell, .app-gate)) .chat-tab-switch__pinned {
+  display: inline-flex;
+  flex: 0 0 auto;
+  color: var(--ink-3);
+}
+
+/* The rail toggle that leads the bar in the deck, with the pending-reviews badge. */
+:where(body:has(.app-shell, .app-gate)) .chat-compact-bar__rail {
+  position: relative;
+  flex: 0 0 auto;
+}
+:where(body:has(.app-shell, .app-gate)) .chat-compact-bar__rail.is-active {
+  background: var(--app-container);
+  color: var(--app-on-container);
+}
+:where(body:has(.app-shell, .app-gate)) .chat-compact-bar__badge {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 1rem;
+  block-size: 1rem;
+  padding-inline: var(--space-1);
+  border-radius: var(--app-shape-full);
+  background: var(--clay);
+  color: var(--paper);
+  font-size: var(--text-eyebrow);
+  font-weight: var(--app-weight-label);
+}

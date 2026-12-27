@@ -157,6 +157,8 @@ export const messages = {
   googleCustomerIdHelp: "The 10-digit account the conversions upload to, for example 123-456-7890.",
   conversionActionsMapLabel: "Conversion actions",
   conversionActionsMapHelp: "One per line: event name = customers/<id>/conversionActions/<id>. Events without a line are not sent to Google.",
+  leadConversionLabelLabel: "Lead conversion label",
+  leadConversionLabelHelp: "Optional. The part after the slash in Google's send_to value (AW-123456789/AbC-D_efG12). With it, a form's thank-you page reports the lead to Google under the same id as the server upload, so it counts once. Needs an AW- tag id.",
   conversionActionsBadLines: "These lines are not \"event = customers/<id>/conversionActions/<id>\": {{lines}}",
   googleActionsMapped_one: "{{count}} conversion action mapped",
   googleActionsMapped_other: "{{count}} conversion actions mapped",

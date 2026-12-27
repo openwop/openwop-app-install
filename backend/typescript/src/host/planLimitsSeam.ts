@@ -9,7 +9,9 @@
  *   - `workflowRuns`     → `host/runStarter.ts` (`host/planRunLimit.ts`), monthly per tenant;
  *   - `aiCreditsMonthly` → `providers/managedProvider.ts` (`host/managedCredits.ts`);
  *   - feature-declared keys (`BackendFeature.hostContributions.enforcedPlanLimitKeys`)
- *     (KickTodo's enrollment cap; it reads billing directly because it is itself a feature).
+ *     (KickTodo's enrollment cap; it reads billing directly because it is itself a feature;
+ *     `clients` in campaign-ops and `activeCampaigns` in campaign-orchestration go
+ *     through `assertPlanRoom`, ADR-1346).
  *
  * `ENFORCED_PLAN_LIMIT_KEYS` is the list of keys that HAVE an enforcement site.
  * The public pricing page and the entitlements route filter limits through
@@ -23,6 +25,7 @@
  * become a free-everything backdoor.
  */
 
+import { OpenwopError } from '../types.js';
 import { featureEnforcedPlanLimitKeys } from './featureContributions.js';
 
 /** The plan-limit keys that have an enforcement site somewhere in the host. */
@@ -96,6 +99,25 @@ export function billingExemptTenants(): string[] {
  *  `OPENWOP_COMMERCE_PLATFORM_TENANTS` list (`commerce-connect/storefrontSettlement.ts`). */
 export function isBillingExemptTenant(tenantId: string): boolean {
   return billingExemptTenants().includes(tenantId);
+}
+
+/** Where a person sees and changes the plan. */
+const PLAN_PATH = '/billing';
+
+/**
+ * ADR-1346 D1 — is there room under a plan's limit for ONE more? The owner of the rows
+ * calls this before it writes a new one or brings one back, and says what counts. No number set for the
+ * plan means no limit and no count is read. Checked, not locked: several creates at the
+ * same moment can go a few over, which is accepted. Rows in use are never touched.
+ */
+export async function assertPlanRoom(tenantId: string, key: string, words: string, count: () => Promise<number>): Promise<void> {
+  if (isBillingExemptTenant(tenantId)) return;
+  const limit = await resolvePlanLimit(tenantId, key);
+  if (limit === null) return;
+  const used = await count();
+  if (used < limit) return;
+  throw new OpenwopError('forbidden', `Your plan's limit for ${words} is ${limit}, and this workspace has ${used}. Archive one or change your plan to make room.`, 403,
+    { reason: 'plan_limit_reached', limitKey: key, limit, count: used, planPath: PLAN_PATH });
 }
 
 /** Only the limit keys that have an enforcement site (ADR 0821 D6 display rule). */

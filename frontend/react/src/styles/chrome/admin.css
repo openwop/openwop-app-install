@@ -113,8 +113,9 @@
 .admin-nav-link:hover .admin-nav-icon { color: var(--ink-2); }
 .admin-nav-link.is-active .admin-nav-icon { color: var(--clay-text); }
 .admin-nav-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* Collapsed icon strip — desktop only; the ≤860px layout stacks instead. */
-@media (min-width: 861px) {
+/* Collapsed icon strip — 840px and up; under that the layout stacks instead
+ * (ADR 1350 D1: the app rail already takes the column at medium widths). */
+@media (min-width: 840px) {
   .admin-shell.is-collapsed { grid-template-columns: 44px minmax(0, 1fr); gap: var(--space-3); padding-inline-start: var(--space-3); }
   .admin-shell.is-collapsed .admin-rail-head { justify-content: center; padding-inline-start: 0; padding-inline-end: 0; }
   .admin-shell.is-collapsed .admin-nav-label { display: none; }
@@ -126,12 +127,12 @@
   .admin-nav-link { min-height: var(--hit-target); }
   .admin-rail-toggle { min-width: var(--hit-target); }
 }
-/* DSA-026 (ADR 0510 Phase 7): ≤860px the rail is a COMPACT DISCLOSURE, not a
+/* DSA-026 (ADR 0510 Phase 7): under 840px (ADR 1350) the rail is a COMPACT DISCLOSURE, not a
  * wrapping link cloud — one labeled row naming the current destination; the
  * sections expand vertically on demand and close on navigation. Desktop never
  * sees the toggle. */
 .admin-rail-mobile-toggle { display: none; }
-@media (max-width: 860px) {
+@media (max-width: 839px) {
   .admin-shell { grid-template-columns: minmax(0, 1fr); padding: var(--space-3); }
   .admin-rail { position: static; border-bottom: 1px solid var(--rule); padding-bottom: var(--space-2); }
   .admin-rail-mobile-toggle {

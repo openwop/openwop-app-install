@@ -47,7 +47,7 @@ const pending = new DurableCollection<PendingRegistrantPush>(
   (r) => r.tenantId,
 );
 declareCollection('webinars:pending-push', { // ADR 1169 P2
-  owner: 'webinars', description: 'A webinar registrant the forms sink could not push to the provider, queued for an operator to drain: email, name, event and drain attempts', tenantKey: 'indexed', pii: ['email', 'name', 'key'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; deleted when drained, and a tenant confidential-pii retention policy, when set, purges rows older than it' }, references: [{ field: 'eventId', target: 'webinars:event', onDelete: 'cascade' }],
+  owner: 'webinars', description: 'A webinar registrant the forms sink could not push to the provider, queued for an operator to drain: email, name, event and drain attempts', tenantKey: 'indexed', pii: ['email', 'name', 'key'], erasure: 'eraser', eraser: 'eraseSubjectPendingPushes', retention: { kind: 'permanent', reason: 'no fixed window in code; deleted when drained, and a tenant confidential-pii retention policy, when set, purges rows older than it' }, references: [{ field: 'eventId', target: 'webinars:event', onDelete: 'cascade' }],
 });
 
 const keyOf = (tenantId: string, eventId: string, email: string): string => `${tenantId}:${eventId}:${email.toLowerCase()}`;

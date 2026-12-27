@@ -173,7 +173,7 @@ export async function listThread(orgId: string, resourceType: ResourceType, reso
   return (await readThread(orgId, resourceType, resourceId)).comments;
 }
 
-export async function postComment(orgId: string, input: { resourceType: ResourceType; resourceId: string; body: string; parentId?: string; mentions?: string[] }): Promise<CommentWrite> {
+export async function postComment(orgId: string, input: { resourceType: ResourceType; resourceId: string; body: string; parentId?: string; mentions?: string[]; anchor?: CommentAnchor }): Promise<CommentWrite> {
   const res = await fetch(base(orgId), fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(input) }));
   return asJson<CommentWrite>(res, 'postComment');
 }

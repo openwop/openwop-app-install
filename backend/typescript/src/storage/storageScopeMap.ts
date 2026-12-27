@@ -33,7 +33,8 @@
  */
 import type { Storage } from './storage.js';
 
-type MethodArgs<K extends keyof Storage> = Storage[K] extends (...args: infer A) => unknown ? A : never;
+// NonNullable: an optional method (`mediaBytesPut?`) is `fn | undefined`, which would infer `never`.
+type MethodArgs<K extends keyof Storage> = NonNullable<Storage[K]> extends (...args: infer A) => unknown ? A : never;
 type TenantPick = (args: readonly unknown[]) => string | undefined;
 
 export type StorageScopeDecl =
@@ -74,6 +75,7 @@ export const STORAGE_METHOD_SCOPE: Readonly<Partial<Record<keyof Storage, Storag
   updateRun: { scope: AMBIENT, tables: ['runs'], why: 'By run id, as getRun.' },
   mergeRunMetadata: { scope: AMBIENT, tables: ['runs'], why: 'By run id, as getRun.' },
   listRuns: { scope: tenantArg('listRuns', (filter) => filter.tenantId), tables: ['runs'], why: 'With a tenantId it filters to that tenant. With none its SQL has no tenant filter and lists every tenant\'s runs: that is for host callers, and the run-list route refuses a tenant-less caller that is not one (#6611, hostRunListTenantFilter). Bound, a tenant-less call reads as its ambient scope.' },
+  listRunsCompletedBetween: { scope: host('analytics-reconcile'), tables: ['runs'], why: 'ADR 1226 D6: the daily run-cost reconcile samples yesterday\'s terminal runs of every tenant, then checks each against its own events. It reads run rows only; the job writes no row but the idempotent run.cost re-offer.' },
   listRunSummaries: { scope: tenantArg('listRunSummaries', (filter) => filter.tenantId), tables: ['runs'], why: 'Filtered by tenant.' },
   countActiveRunsByNode: { scope: tenantArg('countActiveRunsByNode', (filter) => filter.tenantId), tables: ['runs'], why: 'ADR 1254 — one workflow\'s non-terminal runs of ONE tenant, counted per node; the SQL filters on tenant_id.' },
   listRunsByParent: { scope: AMBIENT, tables: ['runs'], why: 'By parent run id; children share the parent\'s tenant.' },
@@ -91,6 +93,11 @@ export const STORAGE_METHOD_SCOPE: Readonly<Partial<Record<keyof Storage, Storag
   listWorkspaceFiles: { scope: tenantArg('listWorkspaceFiles', (tenantId) => tenantId), tables: ['workspace_files'], why: 'Named tenant.' },
   putWorkspaceFile: { scope: tenantArg('putWorkspaceFile', (input) => input.tenantId), tables: ['workspace_files'], why: 'Named tenant.' },
   deleteWorkspaceFile: { scope: tenantArg('deleteWorkspaceFile', (tenantId) => tenantId), tables: ['workspace_files'], why: 'Named tenant.' },
+  // ADR 1219 D3 — media bytes, keyed by (tenant, token).
+  mediaBytesPut: { scope: tenantArg('mediaBytesPut', (input) => input.tenantId), tables: ['media_bytes'], why: 'Named tenant (the input row).' },
+  mediaBytesGet: { scope: tenantArg('mediaBytesGet', (tenantId) => tenantId), tables: ['media_bytes'], why: 'Named tenant.' },
+  mediaBytesGetRange: { scope: tenantArg('mediaBytesGetRange', (tenantId) => tenantId), tables: ['media_bytes'], why: 'Named tenant.' },
+  mediaBytesDelete: { scope: tenantArg('mediaBytesDelete', (tenantId) => tenantId), tables: ['media_bytes'], why: 'Named tenant.' },
   claimIdempotentResponse: { scope: tenantArg('claimIdempotentResponse', (input) => input.tenantId), tables: ['idempotent_response'], why: 'The idempotency ledger is keyed by tenant.' },
   completeIdempotentResponse: { scope: tenantArg('completeIdempotentResponse', (input) => input.tenantId), tables: ['idempotent_response'], why: 'As claimIdempotentResponse.' },
   releaseIdempotentResponse: { scope: tenantArg('releaseIdempotentResponse', (input) => input.tenantId), tables: ['idempotent_response'], why: 'As claimIdempotentResponse.' },
@@ -102,7 +109,7 @@ export const STORAGE_METHOD_SCOPE: Readonly<Partial<Record<keyof Storage, Storag
   putInvocation: { scope: AMBIENT, tables: ['invocation_log', 'runs'], why: 'By run id; the tenant is copied from the run row.' },
   claimInvocation: { scope: AMBIENT, tables: ['invocation_claim', 'runs'], why: 'By run id; the tenant is copied from the run row.' },
   appendEffectEscape: { scope: AMBIENT, tables: ['effect_escape_ledger', 'runs'], why: 'By run id; the tenant is copied from the run row.' },
-  deleteRun: { scope: AMBIENT, tables: ['agent_run_activity', 'annotations', 'dispatch_outbox', 'effect_escape_ledger', 'events', 'host_ext_kv', 'interrupts', 'invocation_claim', 'invocation_log', 'notifications', 'runs'], why: 'By run id; the route checks ownership first, the sweeper is a host job.' },
+  deleteRun: { scope: AMBIENT, tables: ['agent_run_activity', 'analytics_event_outbox', 'annotations', 'dispatch_outbox', 'effect_escape_ledger', 'events', 'host_ext_kv', 'interrupts', 'invocation_claim', 'invocation_log', 'notifications', 'runs'], why: 'By run id; the route checks ownership first, the sweeper is a host job.' },
   setRunDispatchLease: { scope: AMBIENT, tables: ['runs'], why: 'By run id; the dispatcher (a host job) or the run\'s own executor.' },
   claimRunExecution: { scope: AMBIENT, tables: ['runs'], why: 'By run id, as setRunDispatchLease.' },
   renewRunDispatchLeaseIfOwner: { scope: AMBIENT, tables: ['runs'], why: 'By run id, as setRunDispatchLease.' },
@@ -114,7 +121,8 @@ export const STORAGE_METHOD_SCOPE: Readonly<Partial<Record<keyof Storage, Storag
   dispatchOutboxStats: { scope: host('dispatch-outbox-stats'), tables: ['dispatch_outbox'], why: 'Host-wide queue depth (readiness, Data Health).' },
   listDispatchOutbox: { scope: host('dispatch-outbox-admin'), tables: ['dispatch_outbox'], why: 'The operator\'s dead-letter list, every tenant.' },
   redriveDispatchOutbox: { scope: host('dispatch-outbox-admin'), tables: ['dispatch_outbox'], why: 'The operator\'s redrive of one dead row, any tenant.' },
-  pruneTerminalRuns: { scope: host('retention-prune'), tables: ['agent_run_activity', 'annotations', 'dispatch_outbox', 'effect_escape_ledger', 'events', 'host_ext_kv', 'interrupts', 'invocation_claim', 'invocation_log', 'notifications', 'runs'], why: 'Retention prune across tenants (ADR 1189 names the same job). ADR 1222 D1: it deletes the run-child tables through the one list, each by a literal statement (`RUN_CHILD_DELETE_SQL`), so the scan sees fixed tables again; before that a `DELETE FROM ${child}` loop made it dynamic.' },
+  pruneTerminalRuns: { scope: host('retention-prune'), tables: ['agent_run_activity', 'analytics_event_outbox', 'annotations', 'dispatch_outbox', 'effect_escape_ledger', 'events', 'host_ext_kv', 'interrupts', 'invocation_claim', 'invocation_log', 'notifications', 'runs'], why: 'Retention prune across tenants (ADR 1189 names the same job). ADR 1222 D1: it deletes the run-child tables through the one list, each by a literal statement (`RUN_CHILD_DELETE_SQL`), so the scan sees fixed tables again; before that a `DELETE FROM ${child}` loop made it dynamic.' },
+  cleanRunChildOrphans: { scope: host('orphan-cleanup'), tables: 'every-tenant-table', why: 'ADR 1222 D5 (P7c): counts or deletes, across tenants, the rows of one run-child table whose run no longer exists, for run ids the operator-confirmed cleanup walked; a held tenant\'s rows are kept. The table is a checked RUN_CHILD_TABLES constant.' },
   walkRunChildRuns: { scope: host('run-child-integrity-gauge'), tables: 'every-tenant-table', why: 'ADR 1222 D2: the nightly run-child orphan gauge walks each child table\'s distinct run ids across tenants (ids only). The table name is a checked RUN_CHILD_TABLES constant.' },
   countPrunableEngineRows: { scope: host('retention-prune'), tables: ['runs', 'webhook_deliveries'], why: 'Counts prunable rows across tenants.' },
   deleteAllTenantData: { scope: host('tenant-teardown', tenantOf('deleteAllTenantData', (tenantId) => tenantId)), tables: 'every-tenant-table', why: 'Tenant teardown; a host job that carries its tenant (ADR 1189).' },
@@ -131,8 +139,20 @@ export const STORAGE_METHOD_SCOPE: Readonly<Partial<Record<keyof Storage, Storag
   listChatMessagesByAuthor: { scope: tenantArg('listChatMessagesByAuthor', (tenantId) => tenantId), tables: ['chat_messages', 'chat_sessions'], why: 'Named tenant.' },
   deleteOrphanAgentRunActivity: { scope: host('agent-activity-orphan-sweep'), tables: ['agent_run_activity', 'runs'], why: 'Deletes activity rows whose run is gone, every tenant.' },
   listNotificationRetentionCandidates: { scope: host('notification-retention'), tables: ['notifications'], why: 'ADR 0566 retention sweep: reads every tenant\'s inbox rows past the age window or over the per-recipient cap, skipping the held tenants it names. Only `pruneNotificationRetention` and its dry-run twin call it, on the retention tick.' },
+  listTenantsWithUnknownWebhookCreators: { scope: host('webhook-registrant'), tables: ['webhooks'], why: 'ADR 0755: the one-time admin notice asks which tenants own a webhook nobody is recorded for. Tenant ids only.' },
+  setWebhookCreator: { scope: host('webhook-registrant', tenantOf('setWebhookCreator', (tenantId) => tenantId)), tables: ['webhooks'], why: 'ADR 0755: replaces one webhook\'s recorded registrant (an admin confirms it, or the person is erased). The SQL matches the tenant it is given, and the callers pass the workspace the request or the erasure runs in. Host-scoped because `webhooks` is outside rollout group 1 (see the 153 ceiling note in the scope-map test).' },
   deleteNotificationsForRetention: { scope: host('notification-retention'), tables: ['notifications'], why: 'ADR 0566 retention sweep: deletes the ids the candidate read returned, re-checking the age or status guard at delete time. Its one call site is `pruneNotificationRetention` (destructive-lane census).' },
   listAgentRunActivity: { scope: tenantArg('listAgentRunActivity', (filter) => filter.tenantId), tables: ['agent_run_activity', 'runs'], why: 'Filtered by tenant.' },
+  kvExpiredPage: { scope: host('retention-class-sweep'), tables: ['host_ext_kv'], why: 'ADR 1221 D1: the class sweep pages one collection\'s expired rows across every tenant, excluding the held tenants it names in the SQL. Keys and metadata only, no values.' },
+  kvCountExpired: { scope: host('retention-class-sweep'), tables: ['host_ext_kv'], why: 'ADR 1221 D4: counts what kvExpiredPage would select, from the same fragment, for the class report.' },
+  listHostExtIndexes: { scope: host('hostext-index-reconciler'), tables: [], why: 'ADR 1220 D3: reads the catalog for the declared-index names on host_ext_kv. Index names and validity only, no rows.' },
+  buildHostExtIndex: { scope: host('hostext-index-reconciler'), tables: [], why: 'ADR 1220 D3: DDL. Builds one declared partial index (CONCURRENTLY on Postgres) from a spec whose names and paths are pattern-checked. Reads and writes no row.' },
+  dropHostExtIndex: { scope: host('hostext-index-reconciler'), tables: [], why: 'ADR 1220 D3: DDL. Drops one hek_i_ index (an invalid build, or one undeclared for a release); refuses any other name.' },
+  kvListExpiryUnstamped: { scope: host('kv-expiry-stamp'), tables: ['host_ext_kv'], why: 'ADR 1220 D4 / P4: the expiry-stamp conversion pages rows with no expires_at in the declared non-permanent namespaces, every tenant. Values only for namespaces that compute their own expiry.' },
+  kvStampExpiryBatch: { scope: host('kv-expiry-stamp'), tables: ['host_ext_kv'], why: 'ADR 1220 D4 / P4: fills expires_at on rows the page returned, only while it is NULL and the row is unchanged. Never v, version or updated_at.' },
+  kvTenantCounts: { scope: host('tenant-index-agreement'), tables: ['host_ext_kv'], why: 'ADR 1220 D5 / P10: the daily agreement gauge counts one collection\'s rows per tenant_id, every tenant, to compare with the index markers. Counts only, no keys or values.' },
+  kvCountExpiryUnstamped: { scope: host('kv-expiry-stamp'), tables: ['host_ext_kv'], why: 'ADR 1220 D4 / P4: counts what is left for the conversion.' },
+  kvClearExpiryBatch: { scope: host('kv-expiry-stamp'), tables: ['host_ext_kv'], why: 'ADR 1220 D4 / P4b: the restamp job clears expires_at in one namespace whose window changed, every tenant, so the stamp conversion stamps it again. Never v, version or updated_at.' },
 });
 
 /** The host reasons above, for the ratchet and Data Health. */
@@ -154,6 +174,8 @@ export const RLS_UNCLASSIFIED_METHODS: Readonly<Record<string, readonly string[]
   markAnalyticsOutboxExported: ['analytics_event_outbox'],
   analyticsOutboxBacklog: ['analytics_event_outbox'],
   deleteAnalyticsOutboxForTenant: ['analytics_event_outbox'],
+  listAnalyticsOutboxForSubject: ['analytics_event_outbox'],
+  deleteAnalyticsOutboxForSubject: ['analytics_event_outbox'],
   hasPendingAnalyticsOutbox: ['analytics_event_outbox'],
   analyticsOutboxTenantsPresent: ['analytics_event_outbox'],
   analyticsOutboxHasTenant: ['analytics_event_outbox'],
@@ -335,7 +357,29 @@ export const RLS_UNCLASSIFIED_METHODS: Readonly<Record<string, readonly string[]
 // deleteNotificationsForRetention and listNotificationRetentionCandidates (ADR
 // 0566) are new and host-scoped, on `notifications` (rollout group 3), and
 // neither live file runs them yet.
-export const RLS_REPLAY_UNCOVERED_METHODS: readonly string[] = Object.freeze(['deleteNotificationsForRetention', 'listNotificationRetentionCandidates']);
+//
+// kvCountExpired and kvExpiredPage (ADR 1221 P2a) are the same case: new,
+// host-scoped (`retention-class-sweep`), on `host_ext_kv`, which is outside
+// rollout group 1, and neither live file runs them yet. setWebhookCreator and
+// listTenantsWithUnknownWebhookCreators (ADR 0755) are the same, on `webhooks`.
+//
+// kvCountExpiryUnstamped, kvListExpiryUnstamped and kvStampExpiryBatch (ADR
+// 1220 P4), and kvClearExpiryBatch (P4b), are the same case: new, host-scoped
+// (`kv-expiry-stamp`), on `host_ext_kv`, and neither live file runs them yet.
+//
+// kvTenantCounts (ADR 1220 P10) is the same case: new, host-scoped
+// (`tenant-index-agreement`), on `host_ext_kv`; its only caller is a daily
+// gauge, and neither live file runs it yet.
+//
+// listRunsCompletedBetween (ADR 1226 P5a) is new and host-scoped
+// (`analytics-reconcile`), on `runs`; its only caller is a daily job, which no
+// replayed route reaches, and neither live file runs it yet.
+//
+// buildHostExtIndex, dropHostExtIndex and listHostExtIndexes (ADR 1220 P7a) are
+// new, host-scoped (`hostext-index-reconciler`), DDL and catalog reads on
+// `host_ext_kv`; their one caller is the reconciler after listen, and neither
+// live file runs them yet.
+export const RLS_REPLAY_UNCOVERED_METHODS: readonly string[] = Object.freeze(['buildHostExtIndex', 'deleteNotificationsForRetention', 'dropHostExtIndex', 'kvClearExpiryBatch', 'kvCountExpired', 'kvCountExpiryUnstamped', 'kvExpiredPage', 'kvListExpiryUnstamped', 'kvStampExpiryBatch', 'kvTenantCounts', 'listHostExtIndexes', 'listNotificationRetentionCandidates', 'listRunsCompletedBetween', 'listTenantsWithUnknownWebhookCreators', 'mediaBytesDelete', 'mediaBytesGet', 'mediaBytesGetRange', 'mediaBytesPut', 'setWebhookCreator']);
 
 /**
  * ADR 1235 B1's overturn — ambient methods with NO caller in `src/` outside the

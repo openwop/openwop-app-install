@@ -109,6 +109,7 @@ export const SCHEMA_READ_EXEMPT_TOOLS: readonly string[] = [
   'openwop:slides.catalog',
   'openwop:app-builder.catalog',
   'openwop:app-builder.get-design',
+  'openwop:cms.list-section-fields', // ADR 1368 — the fields `propose-page-changes` will take
   'openwop:documents.list-templates',
   'openwop:entities.describe-type', // ADR 0386 — runtime type schemas must reach the model byte-exact
   // PMX-15 (ADR 0590) — list-lists returns the criteria SCHEMA (the exact ids

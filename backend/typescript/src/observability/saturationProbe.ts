@@ -22,6 +22,7 @@
  */
 import { performance } from 'node:perf_hooks';
 import { createLogger } from './logger.js';
+import { countAlertLogEvent } from './alertSignalWindow.js';
 
 const log = createLogger('observability.saturation');
 
@@ -132,7 +133,7 @@ export function startPoolPressureProbe(pool: PoolGauges | ProbedPool, poolMax: n
   const sampler = setInterval(() => window.sample(pool), t.sampleMs ?? 250);
   const reporter = setInterval(() => {
     const line = window.flush();
-    if (line) log.warn('pg_pool_pressure', line);
+    if (line) { countAlertLogEvent('pg_pool_pressure'); log.warn('pg_pool_pressure', line); }
   }, t.reportMs ?? 30_000);
   sampler.unref();
   reporter.unref();

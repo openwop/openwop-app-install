@@ -108,11 +108,11 @@ declareCollection('crm:territory-type', { // ADR 1169 P2
 });
 const models = new DurableCollection<TerritoryModel>('crm:territory-model', (m) => m.modelId, validateTerritoryModel, (m) => m.tenantId);
 declareCollection('crm:territory-model', { // ADR 1169 P2
-  owner: 'territories', description: 'A territory model: name, lifecycle state and its author', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until an archived model is purged; an erasure redacts the author' },
+  owner: 'territories', description: 'A territory model: name, lifecycle state and its author', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseSubjectTerritories', retention: { kind: 'permanent', reason: 'kept until an archived model is purged; an erasure redacts the author' },
 });
 const territories = new DurableCollection<Territory>('crm:territory', (t) => t.territoryId, validateTerritory, (t) => t.tenantId);
 declareCollection('crm:territory', { // ADR 1169 P2
-  owner: 'territories', description: 'A territory in a model: name, type, parent, region, manager and members', tenantKey: 'indexed', pii: ['managerSubjectId', 'memberSubjectIds'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept with its model; deleted when an archived model is purged' },
+  owner: 'territories', description: 'A territory in a model: name, type, parent, region, manager and members', tenantKey: 'indexed', pii: ['managerSubjectId', 'memberSubjectIds'], erasure: 'eraser', eraser: 'eraseSubjectTerritories', retention: { kind: 'permanent', reason: 'kept with its model; deleted when an archived model is purged' },
   references: [{ field: 'modelId', target: 'crm:territory-model', onDelete: 'cascade' }],
 });
 const activePointers = new DurableCollection<ActivePointer>('crm:territory-active', (p) => p.pointerId, validatePointer, (p) => p.tenantId);

@@ -145,6 +145,7 @@ The app has two planes, and only one defaults to non-durable:
 |---|---|---|
 | `OPENWOP_DEPLOY_POSTURE` | `auth` | Require sign-in for managed-tier turns. |
 | `OPENWOP_STORAGE_DSN` | `postgres://…` | Durable control plane (runs, events, secrets). |
+| `OPENWOP_PAGE_IMAGE_TTL_S` | `3600` | Optional. Seconds a browser may keep an image shown on a published page (at most 3600, the default). It is also the longest a withdrawn image can still show on a device that already loaded it. `60` is the shortest useful value. |
 | `OPENWOP_BYOK_KMS_KEY` | `projects/…/cryptoKeys/…` | **Mandatory in `auth`.** Signed-in tenant secrets get KMS-envelope encryption. The backend now **refuses to boot** in the `auth` posture without it — it will not silently fall back to the ephemeral/plaintext secret store. |
 | `OPENWOP_AUTHORIZATION_ENFORCEMENT` | `true` | **Required in `auth` (ADR 0981).** RFC 0049 membership enforcement on the protocol surface: shared-workspace members hold only their role's scopes. The backend **refuses to boot** in `auth` without it. Before turning it on, read `GET /host/openwop-app/operations/profile-census` (superadmin) under real traffic: it lists who enforcement would deny. Personal workspaces are unaffected. To accept the risk instead, set `OPENWOP_ALLOW_UNENFORCED_AUTHORIZATION=true`, which is also how the census gathers data before you enforce. `scripts/preflight-deploy.sh` (Gate 5c) reads the live service env and refuses the deploy **before the build** when either decision is missing, naming the variable. |
 | `OPENWOP_SUPERADMIN_REQUIRE_MFA` | `true` | **Required in `auth` whenever `OPENWOP_SUPERADMIN_TENANTS` is set (ADR 0981).** Enable TOTP on the identity project, have every listed superadmin enroll (Settings → Security) and sign in again with the factor, then set it. Break-glass stays exempt. The backend **refuses to boot** without it unless `OPENWOP_ALLOW_SUPERADMIN_WITHOUT_MFA=true` accepts the risk. |
@@ -790,7 +791,12 @@ gcloud run deploy openwop-app-backend \
 > **Easiest path (ADR 0530):** `scripts/deploy.sh` does all of this in the right
 > order — preflight → backend → frontend → verify — and computes the commit stamp
 > so it cannot be forgotten. Copy `scripts/deploy.env.example` to
-> `scripts/deploy.env` (gitignored) and fill in your topology first. The raw
+> `scripts/deploy.env` (gitignored) and fill in your topology first. Before you
+> edit it, back it up OUTSIDE the checkout, for example
+> `mkdir -p -m 700 ~/.config/openwop/deploy-env-backups && cp -p scripts/deploy.env
+> ~/.config/openwop/deploy-env-backups/deploy.env.$(date -u +%Y%m%dT%H%M%SZ)` — never
+> as `scripts/deploy.env.bak-*` (any `scripts/deploy.env.*` copy is gitignored, so
+> it is invisible to `git status` and easy to leave behind). The raw
 > recipe below stays supported; if you use it, run `scripts/preflight-deploy.sh`
 > BEFORE the build and `scripts/verify-deploy.sh` after.
 >
@@ -899,7 +905,9 @@ curl -s https://app.openwop.dev/api/readiness   # {"status":"ready",...} — 503
 ### Verifying live agent dispatch (real model completion)
 
 `POST /host/openwop-app/agents/{agentId}/dispatch` with `{"live": true}` runs a
-manifest agent's turn through the real provider pipeline. By default it routes
+manifest agent's turn through the real provider pipeline. The caller must be
+signed in and hold `runs:create` in the workspace; an API key that
+declares scopes needs that one and `workspace:write`. By default it routes
 to the **managed tier** (no per-tenant BYOK needed), so a real completion
 requires the managed key to be configured:
 
@@ -1741,7 +1749,7 @@ serves the SPA (`app.openwop.dev`), NOT the default `*.firebaseapp.com`.
 It is also what lets the app CSP's `frame-src` stay at `'self'` plus two Google
 hosts: ADR 1021 removed the `https://*.firebaseapp.com` wildcard, so a deploy
 whose auth domain IS the default must list that exact origin in `frame-src`
-(`npm run build` fails otherwise, via `scripts/check-auth-frame-src.mjs`).
+(`npm run build` fails otherwise, via `frontend/react/scripts/check-auth-frame-src.mjs`).
 `frame-src` also admits `https://www.youtube-nocookie.com` (the CMS YouTube films,
 ADR 1243 D1). A deploy that sets `OPENWOP_CMS_EMBED_ORIGINS` (the CMS `embed` section,
 ADR 1243 D3) must add the same origins to `frame-src`, and keep the two in step.
@@ -1986,7 +1994,7 @@ Full steps (also in README § "Microsoft sign-in"):
    > your auth domain is the default `<project>.firebaseapp.com`, add that EXACT
    > origin to `frame-src`, never a wildcard; a custom auth domain on this
    > Hosting site is covered by `'self'`. `npm run build` enforces both
-   > (`scripts/check-auth-frame-src.mjs`).
+   > (`frontend/react/scripts/check-auth-frame-src.mjs`).
 2. [Entra admin center](https://entra.microsoft.com) → *App registrations →
    New registration*: pick the supported account types ("any organizational
    directory + personal Microsoft accounts" for the broadest sign-in) and add
@@ -2068,14 +2076,14 @@ fake is `OPENWOP_CANARY_FAKE_METRICS=<file.json>`):
 |---|---|---|
 | 5xx rate | `run.googleapis.com/request_count`, `response_code_class="5xx"` | rate > max(2 × baseline, 1%) — below 20 requests, 5 or more 5xx |
 | error logs | `logging.googleapis.com/log_entry_count`, severity ERROR+ | per minute > max(2 × baseline, 1/min) |
-| p95 latency | `run.googleapis.com/request_latencies` | > 1.5 × baseline **and** > 500 ms (needs ≥ 20 requests) |
+| p95 latency | `run.googleapis.com/request_latencies` | > 1.5 × baseline **and** > 500 ms (judged from 5 min after the shift, on ≥ 100 requests that are not live streams; on 20–99, only a p95 > 2000 ms breaches and a slower-than-limit one prints a WARN note) |
 
 Knobs (all optional, in `deploy.env` or the environment): `OPENWOP_CANARY_MIN`
 (window, default 15), `OPENWOP_CANARY_POLL_S` (interim reads, 60),
 `OPENWOP_CANARY_LAG_S` (metric ingestion wait after the window, 180),
 `OPENWOP_CANARY_5XX_RATIO` / `_5XX_FLOOR` / `_5XX_ABS` / `_MIN_REQUESTS`,
 `OPENWOP_CANARY_ERRLOG_RATIO` / `_ERRLOG_FLOOR_PER_MIN`, `OPENWOP_CANARY_P95_RATIO`
-/ `_P95_FLOOR_MS`. Interim reads stop early on a breach with enough traffic; the
+/ `_P95_FLOOR_MS` / `_P95_MIN_REQUESTS` / `_P95_MIN_MINUTES` / `_P95_SEVERE_MS`. Interim reads stop early on a breach with enough traffic; the
 final read decides. **Unreadable metrics are not healthy**: they are a breach
 rather than a guess.
 
@@ -2472,7 +2480,7 @@ change: two backends must never write one certificate map.
   (`PER_PROJECT_RECORD`), not load-balancer authorization. That way a
   certificate can go active before the customer moves traffic, and it works
   behind a customer CDN. (This replaces the retired
-  `scripts/domain-cert-commands.sh`, which used load-balancer authorization.)
+  domain-cert-commands.sh script, which used load-balancer authorization.)
 - `gcp-certificate-manager` (ADR 0906 P1) — the app creates each domain's DNS
   authorization, certificate and map entry itself once the TXT verifies, and
   shows the customer the CNAME to add. It needs `OPENWOP_CUSTOM_DOMAIN_CERT_MAP`

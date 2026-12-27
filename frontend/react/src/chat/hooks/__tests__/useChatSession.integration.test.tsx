@@ -127,6 +127,17 @@ const appendSignal = (o: Parameters<typeof appendChatMessage>[2]): AbortSignal |
 const CONFIG: BYOKActiveConfig = { provider: 'demo', model: 'demo-model', credentialRef: 'managed:demo' };
 
 let seq = 0;
+/** One stored event of a conversation run. */
+const logged = (sequence: number, type: string, payload: Record<string, unknown>): RunEventDoc => ({
+  eventId: `e-${sequence}`, runId: 'conv-run-1', nodeId: 'gate', type, payload, sequence, timestamp: '2026-01-01T00:00:00Z', schemaVersion: 3,
+}) as RunEventDoc;
+/** Answer `pollEvents` from `log`, at most 100 events a read whatever was asked: short
+ *  logs then still take several reads. */
+const serveLog = (log: readonly RunEventDoc[]): void => {
+  vi.mocked(pollEvents).mockImplementation(async (runId, after = 0) => ({
+    runId, events: log.filter((e) => e.sequence > after).slice(0, 100), lastSequence: log[log.length - 1]?.sequence ?? -1, status: 'waiting-input', isTerminal: false,
+  }));
+};
 /** ADR 1149 — chat client calls carry an optional trailing work-retirement check;
  *  assert the leading arguments exactly, then pin that trailing slot's shape on every
  *  matching call: absent, a bare check function, or (appendChatMessage, ADR 0327)
@@ -336,7 +347,7 @@ describe('useChatSession conversation send lifecycle (integration)', () => {
     vi.mocked(pollEvents).mockResolvedValue({
       events: [{
         eventId: 'e-poll-6', runId: 'conv-run-1', type: 'openwop-app.ai.message-error',
-        payload: { conversationId: 'c', turnIndex: 1, code: 'internal_error', message: 'Agent tool turn failed: Provider 5xx. (google/gemini-3.8-flash)' },
+        payload: { conversationId: 'c', turnIndex: 1, code: 'internal_error', message: 'Agent tool turn failed: Provider 5xx. (google/gemini-3.8-flash)', modelsCalled: ['google/gemini-3.8-flash'] },
         timestamp: '2026-01-01T00:00:00Z', sequence: 6, schemaVersion: 3,
       }],
       runId: 'conv-run-1', lastSequence: 6, status: 'waiting-input', isTerminal: false,
@@ -352,6 +363,7 @@ describe('useChatSession conversation send lifecycle (integration)', () => {
     const err = result.current.session.messages.find((m) => m.meta?.error);
     expect(err?.meta?.error?.code).toBe('internal_error');
     expect(err?.meta?.error?.message).toContain('Provider 5xx');
+    expect(err?.meta?.error?.modelsCalled).toEqual(['google/gemini-3.8-flash']);
     expect(result.current.isSending).toBe(false);
   });
 
@@ -382,10 +394,48 @@ describe('useChatSession conversation send lifecycle (integration)', () => {
         await vi.advanceTimersByTimeAsync(180_000);
         await sending;
       });
-      expect(vi.mocked(pollEvents)).toHaveBeenCalledWith('conv-run-1', 0);
+      expect(vi.mocked(pollEvents)).toHaveBeenCalledWith('conv-run-1', 0, 1000);
       const err = result.current.session.messages.find((m) => m.meta?.error);
       expect(err?.meta?.error).toMatchObject({ code: 'internal_error', reason: 'turn_deadline_exceeded' });
       expect(result.current.isSending).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('ADR 1238: at the settle timeout a failure past the first page of the turn\'s events is still found', async () => {
+    vi.useFakeTimers();
+    try {
+      sendConversationTurnMock.mockResolvedValueOnce({ turns: [], lastSeq: 0 });
+      serveLog([
+        ...Array.from({ length: 119 }, (_, i) => logged(i + 1, 'output.chunk', { chunk: 'x' })),
+        logged(120, 'openwop-app.ai.message-error', { turnIndex: 1, code: 'internal_error', message: 'the late failure', reason: 'turn_deadline_exceeded' }),
+      ]);
+      const { result } = renderHook(() => useChatSession());
+      await act(async () => {
+        const sending = result.current.send('hi', CONFIG);
+        await vi.advanceTimersByTimeAsync(181_000);
+        await sending;
+      });
+      expect(result.current.session.messages.find((m) => m.meta?.error)?.meta?.error?.message).toBe('the late failure');
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('ADR 1238: at the settle timeout a failure already read is shown even when a later page fails', async () => {
+    vi.useFakeTimers();
+    try {
+      sendConversationTurnMock.mockResolvedValueOnce({ turns: [], lastSeq: 0 });
+      vi.mocked(pollEvents)
+        .mockResolvedValueOnce({
+          runId: 'conv-run-1', events: [logged(5, 'openwop-app.ai.message-error', { turnIndex: 1, code: 'internal_error', message: 'the read failure' })], lastSequence: 200, status: 'waiting-input', isTerminal: false,
+        })
+        .mockRejectedValue(new Error('network'));
+      const { result } = renderHook(() => useChatSession());
+      await act(async () => {
+        const sending = result.current.send('hi', CONFIG);
+        await vi.advanceTimersByTimeAsync(181_000);
+        await sending;
+      });
+      expect(pollEvents).toHaveBeenCalledTimes(2);
+      expect(result.current.session.messages.find((m) => m.meta?.error)?.meta?.error?.message).toBe('the read failure');
     } finally { vi.useRealTimers(); }
   });
 
@@ -666,6 +716,117 @@ describe('useChatSession conversation send lifecycle (integration)', () => {
     expect(result.current.session.messages.every((m) => !m.id.includes(':'))).toBe(true);
   });
 
+  it('a reopened chat with more than 100 events does not take an older failure as the answer to the next message', async () => {
+    // The events route returns a limited number per read. With only the first page read, the
+    // cursor stopped at 100 and the stream's replay of event 130 settled the new turn.
+    const { fetchTurns } = await vi.importActual<Transport>('../../conversationTransport.js');
+    fetchTurnsMock.mockImplementation(fetchTurns);
+    const said = (turnIndex: number, role: 'user' | 'agent', content: string) => ({ turn: { messageId: `x:${turnIndex}:${role}`, role, turnIndex, from: role === 'user' ? 'user' : 'assistant', content, ts: 0 } });
+    const oldFailure = logged(130, 'openwop-app.ai.message-error', { turnIndex: 3, code: 'internal_error', message: 'an older failure' });
+    const log = [
+      logged(1, 'conversation.exchanged', said(1, 'user', 'earlier')),
+      logged(2, 'conversation.exchanged', said(2, 'agent', 'earlier reply')),
+      ...Array.from({ length: 127 }, (_, i) => logged(i + 3, 'output.chunk', { chunk: 'x' })),
+      oldFailure,
+      ...Array.from({ length: 20 }, (_, i) => logged(i + 131, 'output.chunk', { chunk: 'x' })),
+    ];
+    serveLog(log);
+    const { result } = renderHook(() => useChatSession());
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({
+      messages: [{ sessionId: 'sess-long', meta: null, messageId: 'm1', role: 'user', content: JSON.stringify({ role: 'user', content: 'earlier', createdAt: '2026-01-01T00:00:00Z' }), createdAt: '2026-01-01T00:00:00Z' }],
+      nextCursor: null,
+      conversationRunId: 'conv-run-long',
+    });
+    await act(async () => { await result.current.loadSessionFromBackend('sess-long'); });
+
+    sendConversationTurnMock.mockResolvedValueOnce({ turns: [], lastSeq: 150 });
+    await act(async () => {
+      const sending = result.current.send('more', CONFIG);
+      await vi.waitFor(() => expect(captured?.runId).toBe('conv-run-long'));
+      await captured!.onEvent(oldFailure); // the stream replays the run from its start
+      log.push(logged(151, 'conversation.exchanged', said(5, 'user', 'more')), logged(152, 'conversation.exchanged', said(6, 'agent', 'the new reply')));
+      await captured!.onEvent(log[log.length - 1]!);
+      await sending;
+    });
+    expect(result.current.session.messages.filter((m) => m.meta?.error)).toEqual([]);
+    expect(result.current.session.messages.some((m) => m.role === 'assistant' && m.content === 'the new reply')).toBe(true);
+  });
+
+  /** A chat opened again from the rail: its thread is on screen, its run not read yet. */
+  const reopened = async () => {
+    const view = renderHook(() => useChatSession());
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({
+      messages: [{ sessionId: 'sess-again', meta: null, messageId: 'm1', role: 'user', content: JSON.stringify({ role: 'user', content: 'earlier', createdAt: '2026-01-01T00:00:00Z' }), createdAt: '2026-01-01T00:00:00Z' }],
+      nextCursor: null,
+      conversationRunId: 'conv-run-again',
+    });
+    await act(async () => { await view.result.current.loadSessionFromBackend('sess-again'); });
+    return view.result;
+  };
+
+  it('a reopened chat whose first read fails part way sends nothing, says so, and reads again on the next try', async () => {
+    const { fetchTurns } = await vi.importActual<Transport>('../../conversationTransport.js');
+    fetchTurnsMock.mockImplementation(fetchTurns);
+    serveLog(Array.from({ length: 350 }, (_, i) => logged(i + 1, 'output.chunk', { chunk: 'x' })));
+    const serve = vi.mocked(pollEvents).getMockImplementation()!;
+    let broken = true;
+    vi.mocked(pollEvents).mockImplementation(async (runId, after = 0) => {
+      if (broken && after === 200) throw new Error('page 3 failed');
+      return serve(runId, after);
+    });
+    const result = await reopened();
+
+    await act(async () => { await result.current.send('more', CONFIG); });
+    expect(sendConversationTurnMock).not.toHaveBeenCalled();
+    expect(captured, 'no stream opened').toBeNull();
+    expect(result.current.session.messages.filter((m) => m.meta?.error).map((m) => m.meta?.error?.message)).toContain('page 3 failed');
+    expect(result.current.session.messages.some((m) => m.role === 'user' && m.content === 'more')).toBe(true);
+    expect(result.current.isSending).toBe(false);
+
+    broken = false;
+    vi.mocked(pollEvents).mockClear();
+    await act(async () => { await result.current.send('more', CONFIG); });
+    expect(vi.mocked(pollEvents).mock.calls.map(([, after]) => after)).toEqual([0, 100, 200, 300]);
+    expect(sendConversationTurnMock).toHaveBeenCalledTimes(1);
+    expect(sendConversationTurnMock.mock.calls[0]?.[0]).toBe('conv-run-again');
+    expect(sendConversationTurnMock.mock.calls[0]?.[3], 'the cursor is at the end of the log').toBe(350);
+    expect(openConversationSessionMock).not.toHaveBeenCalled();
+  });
+
+  it('Stop during the first read of a reopened chat ends the turn at once and sends nothing', async () => {
+    const result = await reopened();
+    fetchTurnsMock.mockImplementationOnce(() => new Promise(() => {})); // a read that never ends
+    await act(async () => {
+      const sending = result.current.send('more', CONFIG);
+      await vi.waitFor(() => expect(fetchTurnsMock).toHaveBeenCalledTimes(1));
+      await result.current.cancel();
+      await sending;
+    });
+    expect(fetchTurnsMock.mock.calls[0]?.[2]?.isCurrent(), 'the read stops at its next page').toBe(false);
+    expect(sendConversationTurnMock).not.toHaveBeenCalled();
+    expect(result.current.session.messages.find((m) => m.role === 'assistant')?.meta?.error?.code).toBe('cancelled');
+    expect(result.current.isSending).toBe(false);
+
+    await act(async () => { await result.current.send('more', CONFIG); });
+    expect(fetchTurnsMock, 'the next send reads again').toHaveBeenCalledTimes(2);
+    expect(sendConversationTurnMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('Stop while a new chat is still opening sends nothing', async () => {
+    let opened!: (v: { runId: string; nodeId: string }) => void;
+    openConversationSessionMock.mockReturnValueOnce(new Promise((res) => { opened = res; }));
+    const { result } = renderHook(() => useChatSession());
+    await act(async () => {
+      const sending = result.current.send('hi', CONFIG);
+      await vi.waitFor(() => expect(openConversationSessionMock).toHaveBeenCalledTimes(1));
+      await result.current.cancel();
+      opened({ runId: 'conv-run-1', nodeId: 'gate' });
+      await sending;
+    });
+    expect(sendConversationTurnMock).not.toHaveBeenCalled();
+    expect(result.current.session.messages.find((m) => m.role === 'assistant')?.meta?.error?.code).toBe('cancelled');
+  });
+
   it('regenerate ("Try again") re-sends the prior prompt as a fresh APPENDED exchange (not a slice/replace)', async () => {
     sendConversationTurnMock
       .mockResolvedValueOnce({ turns: [
@@ -789,6 +950,25 @@ describe('useChatSession conversation send lifecycle (integration)', () => {
     const reply = result.current.session.messages.find((m) => m.role === 'assistant');
     expect(reply?.content).toBe('windowed reply');
     expect(reply?.meta?.contextOmittedTurns).toBe(6);
+  });
+
+  it('a model-served event stamps the provider-reported model on the reply', async () => {
+    sendConversationTurnMock.mockResolvedValueOnce({ turns: [], lastSeq: 0 });
+    fetchTurnsMock.mockResolvedValueOnce({
+      turns: [{ messageId: 'c:2:agent', role: 'agent', turnIndex: 2, from: 'assistant', content: 'served reply', ts: 0 }],
+      lastSeq: 2,
+    });
+    const { result } = renderHook(() => useChatSession());
+    await act(async () => {
+      const p = result.current.send('hi', CONFIG);
+      for (let i = 0; i < 30 && !captured; i += 1) await Promise.resolve();
+      await captured!.onEvent(evt('openwop-app.conversation.model-served', { conversationId: 'c', provider: 'google', model: 'a', servedModel: 'b' }));
+      await captured!.onEvent(evt('conversation.exchanged', { turn: { role: 'agent' } }));
+      await p;
+    });
+    const reply = result.current.session.messages.find((m) => m.role === 'assistant');
+    expect(reply?.content).toBe('served reply');
+    expect(reply?.meta?.servedModel).toEqual({ requested: 'a', reported: 'b' });
   });
 
   it('async exchange whose chunks ALREADY advanced the seq is not mis-read as a dropped sync turn (board-cadence regression)', async () => {
@@ -1398,7 +1578,7 @@ describe('private failed-attempt optional save lifecycle', () => {
   function failNextAsyncTurn() {
     sendConversationTurnMock.mockImplementationOnce(async () => {
       if (!captured) throw new Error('real transport did not subscribe');
-      await captured.onEvent({ eventId: 'failure-1', runId: 'conv-run-1', nodeId: 'gate', type: 'openwop-app.ai.message-error', sequence: 1, timestamp: '2026-11-09T00:00:00.000Z', schemaVersion: 3, payload: { conversationId: 'conv-run-1:gate:0', turnIndex: 1, code: 'internal_error', message: 'safe classified failure' } });
+      await captured.onEvent({ eventId: 'failure-1', runId: 'conv-run-1', nodeId: 'gate', type: 'openwop-app.ai.message-error', sequence: 1, timestamp: '2026-11-09T00:00:00.000Z', schemaVersion: 3, payload: { conversationId: 'conv-run-1:gate:0', turnIndex: 1, code: 'internal_error', message: 'safe classified failure', modelsCalled: ['google/a', 'google/b'] } });
       return { turns: [], lastSeq: 0 };
     });
   }
@@ -1410,6 +1590,8 @@ describe('private failed-attempt optional save lifecycle', () => {
     const stored = first.result.current.session.messages.find(m => m.id === savedId);
     expect(stored?.content).toBe('Private synthetic failed text');
     expect(stored?.meta?.failedAttempt?.eventId).toBe('failure-1');
+    // The saved row's card is rebuilt from fixed copy; the models stay named while it is on screen.
+    expect(stored?.meta?.error?.modelsCalled).toEqual(['google/a', 'google/b']);
     expect(first.result.current.session.messages).toHaveLength(1);
     expect(first.result.current.isSending).toBe(false);
     const sid = first.result.current.session.id;

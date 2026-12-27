@@ -28,7 +28,7 @@ const CAS_ATTEMPTS = 5;
 // a BOUNDED scan of one tenant's slice instead of a full cross-tenant `list()`.
 const store = new DurableCollection<WorkflowSuggestion>('ambient-work-graph:suggestions', (s) => s.suggestionId, undefined, (s) => s.tenantId);
 declareCollection('ambient-work-graph:suggestions', { // ADR 1169 P2
-  owner: 'ambient-work-graph', description: 'One person\'s mined workflow suggestion: the repeated tool sequence, match count, sample run ids, a sample goal text and the decision', tenantKey: 'indexed', pii: ['ownerPrincipal', 'sampleGoal', 'exampleRunIds'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'refreshed by each sweep and kept until the owner\'s erasure or forget; no age-out' },
+  owner: 'ambient-work-graph', description: 'One person\'s mined workflow suggestion: the repeated tool sequence, match count, sample run ids, a sample goal text and the decision', tenantKey: 'indexed', pii: ['ownerPrincipal', 'sampleGoal', 'exampleRunIds'], erasure: 'eraser', eraser: 'eraseAmbientWorkGraphSubject', retention: { kind: 'permanent', reason: 'refreshed by each sweep and kept until the owner\'s erasure or forget; no age-out' },
   references: [{ field: 'exampleRunIds', target: 'run', onDelete: 'keep' }],
 });
 

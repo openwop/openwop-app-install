@@ -7,6 +7,22 @@ a bundled Postgres and an nginx edge that serves the SPA and streams `/api`.
 Good for: laptops, a single VPS, homelabs, air-gapped/on-prem, evaluation, and
 as the reference any cloud pack is measured against.
 
+## First: the preflight
+
+Before anything is deployed, name what the configuration is missing:
+
+```bash
+node scripts/pack-preflight.mjs --pack compose --tier small-team --env-file deploy/compose/.env
+```
+
+It reads files and environment only (no cloud call, nothing sent) and never
+prints a value. Exit 1 lists the required settings still missing; "Check by
+hand" lists what only the platform can show (backups, bucket versioning, the
+vector extension). The tiers and the settings are in
+`deploy/pack-requirements.json` (ADR 1217 D1). After the deploy, run
+`node scripts/doctor.mjs` against the running install: the preflight checks the
+configuration, the doctor checks what the install observes.
+
 ## Quick start
 
 ```bash
@@ -104,6 +120,45 @@ exits 1 when the newest dump is over 25 hours old (ADR 1218 D4). Run it from
 cron and mail yourself on a non-zero exit; the one-line wrapper is in
 [`../RESTORE.md`](../RESTORE.md#watch-the-backup-age-every-day-adr-1218-d4).
 
+
+## The small-team override (new installs)
+
+For a new install that will hold a small team's real work, add
+`docker-compose.small-team.yml` to the base and backup files (ADR 1217 D2):
+
+```bash
+# In .env: OPENWOP_BLOB_S3_ACCESS_KEY_ID and OPENWOP_BLOB_S3_SECRET_ACCESS_KEY
+# (openssl rand -hex 24 for each; hex keeps them safe inside a URL).
+docker compose -f docker-compose.yml -f docker-compose.backup.yml \
+               -f docker-compose.small-team.yml up -d --build
+```
+
+It changes three things:
+- **Database:** `pgvector/pgvector:pg16`, the same major version, so vector search runs in Postgres.
+- **Files:** MinIO always runs, on a dated tag, and uploaded files go there instead of into the database. A one-shot `minio-init` creates the bucket.
+- **Tier:** it declares `small-team`.
+
+It never declares `production`; for that, see "Backup and restore" above. It
+needs Docker Compose 2.24 or newer, which supports `!reset`.
+
+The backup sidecar dumps the database, not MinIO. Copy the `miniodata` volume
+off the host as well, or point `OPENWOP_BLOB_S3_*` at an object store with
+versioning (see [`../RESTORE.md`](../RESTORE.md)).
+
+### Moving an existing install to the small-team override
+
+Do not start the override on an existing data directory. The base file's
+`postgres:16-alpine` wrote it, and the Debian-based pgvector image sorts text
+differently (musl against glibc), which can corrupt text indexes. Move by dump
+and restore instead:
+
+1. Take a dump with the backup sidecar, or run `pg_dump --format=custom` once, and copy it off the volume.
+2. `docker compose down`, then move the old `pgdata` volume aside. Do not delete it until step 4 passes.
+3. Start the stack with the override, so it creates a fresh database on the new image.
+4. Restore the dump into it with `pg_restore --no-owner --dbname=…`, as in [`../RESTORE.md`](../RESTORE.md). Check Data Health afterwards.
+
+Files that were stored in the database stay there. New uploads go to MinIO.
+
 ## Alerts
 
 Alerts: unobservable on this pack until a two-severity alert drill is recorded in `docs/qualification/alert-drills/`.
@@ -141,3 +196,12 @@ docker compose -f docker-compose.yml -f docker-compose.alerts.yml run --rm alert
 down, nothing is posted. Add an uptime check on your public URL from somewhere
 else. What each alert means, and what to do, is in
 [`docs/runbooks/data-alerts.md`](../../docs/runbooks/data-alerts.md).
+
+### Keep old file versions as long as your backups
+
+Turn on object versioning for the bucket, and delete noncurrent versions after
+as many days as you keep database backups: 7 on `small-team`, 30 on
+`production`. A database restored from its oldest backup then still finds the
+files its rows point at. On an S3-compatible store that is a bucket versioning
+setting plus a lifecycle rule with a noncurrent-version expiration. The app
+cannot see this setting, so Data Health does not report it (ADR 1218 D3).

@@ -1,7 +1,7 @@
 /**
  * ADR 1250 D3 — the `documentIds` restriction of a vector query on the two in-process
  * backends (pgvector's statement is pinned in `pgvector-vector.test.ts` and runs for real in
- * `pgvector-live.test.ts`).
+ * `pgvector-postgres-live.test.ts`).
  *
  * Red when a backend ranks and cuts to `topK` first and restricts afterwards (the far
  * document's page comes back empty), reads an empty list as "no restriction", lets a row with

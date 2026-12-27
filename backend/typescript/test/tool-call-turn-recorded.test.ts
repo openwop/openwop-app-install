@@ -25,7 +25,9 @@ const TOOLS = [tool('catalog.label-run'), tool('kb.search')];
 const executeTool = async (c: { name: string }) => ({ content: `run started: run-7 (${c.name})` });
 
 function opts(extra: Partial<ChatToolLoopOpts> = {}): ChatToolLoopOpts {
+  // ADR 1009 P2b — these fixture tools are the workspace's own (no label of their own), so the untrusted-write hold, which has its own cases (adr1009-approval-trust), does not apply.
   return {
+    toolOrigin: (): 'workspace' => 'workspace',
     provider: 'p', model: 'm', credentialRef: 'byok:k', systemPrompt: 's',
     messages: [{ role: 'user', content: 'Approved — go ahead.' }],
     tools: TOOLS, agentId: 'a', persona: 'P', maxRounds: 3, ...extra,

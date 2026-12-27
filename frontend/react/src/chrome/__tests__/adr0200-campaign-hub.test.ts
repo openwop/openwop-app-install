@@ -3,6 +3,7 @@ import { isValidElement } from 'react';
 import { Navigate } from 'react-router-dom';
 import { FEATURES } from '../features.js';
 import { visibleHubRoutes, tabIdOf } from '../hubProjection.js';
+import { resolveNav } from '../navConfig/resolveNav.js';
 
 /**
  * ADR 0200 Phase 2 — Campaign Studio console. Asserts the manifest wiring that
@@ -36,7 +37,36 @@ describe('ADR 0200 — Campaign Studio console', () => {
     const hub = byPath('/campaign-studio');
     expect(hub?.tier).toBe('workspace');
     expect(hub?.nav?.featureId).toBe('campaigns');
+    expect(hub?.nav?.requiresHubMember).toBe('campaigns');
     expect(hub?.hubTab).toBeUndefined();
+  });
+
+  // ADR 1154 D9 (correction 2026-12-22): `campaigns` is the menu layout only.
+  const marketing = (on: string[], locked: string[] = []): string[] =>
+    resolveNav({ features: FEATURES, access: (id) => !id || on.includes(id), locked: (id) => !!id && locked.includes(id) })
+      .workspace.flatMap((g) => g.items.map((i) => i.to))
+      .filter((to) => to === '/campaign-studio' || CAMPAIGN_PATHS.includes(to));
+
+  it('no campaign page on: no Campaign Studio entry onto an empty home', () => {
+    expect(marketing(['campaigns'])).toEqual([]);
+  });
+
+  it('`campaigns` on with some campaign pages on: one Campaign Studio entry; off: each page its own entry', () => {
+    expect(marketing(['campaigns', 'campaign-ops', 'campaign-brief'])).toEqual(['/campaign-studio']);
+    expect(marketing(['campaign-ops', 'campaign-brief']).sort()).toEqual(['/campaign-brief', '/campaign-ops']);
+  });
+
+  // The plan without Marketing: `campaigns` and the Marketing pages are locked
+  // (they show, with a lock that upsells), but Operations and Playbooks are in no
+  // bundle. A locked Campaign Studio entry must not hide them.
+  it('a plan without Marketing: Operations and Playbooks keep their own entries beside the locked Campaign Studio', () => {
+    const on = ['campaigns', 'campaign-ops', 'campaign-playbooks', 'campaign-brief'];
+    const out = marketing(on, ['campaigns', 'campaign-brief']);
+    expect(out).toContain('/campaign-ops');
+    expect(out).toContain('/campaign-playbooks');
+    expect(out).toContain('/campaign-studio');
+    // Entitled: they collapse into the one entry again.
+    expect(marketing(on)).toEqual(['/campaign-studio']);
   });
 
   it('collapses the six standalone Marketing nav entries once `campaigns` is enabled', () => {

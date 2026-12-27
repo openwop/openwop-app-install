@@ -96,7 +96,7 @@ beforeAll(async () => {
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
   registerFeatureAgentTool({
-    contentTrust: 'trusted', effect: 'read',
+    contentTrust: 'trusted', contentOrigin: 'workspace', effect: 'read',
     def: { name: PROBE, description: 'ADR 1001 P2 probe', inputSchema: { type: 'object' } },
     run: async () => { probeRuns.push(PROBE); return { content: 'probe ran' }; },
   });

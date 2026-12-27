@@ -574,6 +574,20 @@ setup
 rc=$(OPENWOP_TRAIN_WINDOW_START=2 FAKE_ALWAYS_RED=1 run_train 1 2 4 5)
 [ "$rc" = 1 ] && [ "$(ngates)" = 2 ] && grep -q 'later batches not gated, left open: #4 5' "$TMP/out" && ok "a stop leaves later batches ungated and open" || bad "rc $rc, $(ngates) gates: $(tail -3 "$TMP/out")"
 setup
+# ADR 1253 P4: a train of several batches logs one prediction AND one bisect answer
+# per batch, under its own key. Before, it logged predictions and no answer at all,
+# so no drain train (always batched) could be scored.
+cat > "$TMP/repo/scripts/train-blame.mjs" <<'FAKEB'
+import fs from 'node:fs';
+fs.appendFileSync(`${process.env.FAKE_DIR}/blame`, process.argv.slice(2).join(' ') + '\n');
+FAKEB
+( cd "$TMP/repo" && G add scripts/train-blame.mjs && G commit -qm 'fake blame' && G push -q origin main ) >/dev/null 2>&1
+rc=$(OPENWOP_TRAIN_WINDOW_START=2 FAKE_NO_PACKET=1 run_train 1 3 4 5)
+pk="$(sed -n 's/^predict .* --train \([^ ]*\) .*/\1/p' "$TMP/fake/blame" 2>/dev/null | sort -u | tr '\n' ' ')"
+case "$pk" in *-b1\ ) ok "a batched train predicts under the batch's own key ($pk)";; *) bad "prediction keys: '$pk' ($(cat "$TMP/fake/blame" 2>/dev/null))";; esac
+grep -q '^actual --train .*-b1 --culprits 3$' "$TMP/fake/blame" && ok "...and logs that batch's bisect answer (#3) under the same key" || bad "no per-batch actual: $(cat "$TMP/fake/blame" 2>/dev/null)"
+[ "$(grep -c '^actual ' "$TMP/fake/blame")" = 1 ] && ok "...once: the green batch 2 asked nothing and settles nothing" || bad "actual rows: $(grep '^actual ' "$TMP/fake/blame")"
+setup
 rc=$(OPENWOP_TRAIN_ADAPTIVE=off OPENWOP_TRAIN_WINDOW_START=2 run_train 1 2 4 5)
 [ "$rc" = 0 ] && [ "$(ngates)" = 1 ] && [ ! -e "$TMP/repo/.git/train-window.json" ] && ok "OPENWOP_TRAIN_ADAPTIVE=off: one train, one gate, no window state" || bad "off: rc $rc, $(ngates) gates"
 

@@ -9,7 +9,7 @@
  * field defs / segments / suppressions. The segment chat tools' `tenantGate`
  * was a second copy of the toggle check with no scope check at all.
  *
- * TABLE-DRIVEN over the 16 mutators + the segment tools, three principals in
+ * TABLE-DRIVEN over the 17 mutators + the segment tools, three principals in
  * ONE real `ws:` workspace built through the production path (sign in, create
  * workspace, switch, invite by email, accept — the `crm-shared-workspace-
  * tenant-source.test.ts` shape, so `personalTenant` is genuinely distinct from
@@ -72,6 +72,9 @@ interface Body {
   defId?: string;
   segmentId?: string;
   events?: Array<{ mergeEventId: string; sourceId: string }>;
+  formId?: string;
+  submissions?: Array<{ contactId?: string }>;
+  suggestions?: Array<{ submissionId: string }>;
 }
 interface Res<T = Body> { status: number; body: T }
 
@@ -144,7 +147,7 @@ beforeAll(async () => {
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
   storage = app.locals.storage as Storage;
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
-  for (const id of ['users', 'orgs', 'crm']) {
+  for (const id of ['users', 'orgs', 'crm', 'forms']) {
     const d = getToggleDefault(id);
     if (d) await saveConfig({ ...d, status: 'on' }, 'test');
   }
@@ -184,7 +187,7 @@ interface Row {
   editor: number;
 }
 
-describe('ADR 0627 D3 — the 16 tenant-lane mutators require workspace:write', () => {
+describe('ADR 0627 D3 — the 17 tenant-lane mutators require workspace:write', () => {
   let owner: Client, viewer: Client, editor: Client;
   let ws: string;
   let viewerId = '', editorId = '';
@@ -269,6 +272,27 @@ describe('ADR 0627 D3 — the 16 tenant-lane mutators require workspace:write', 
       call: (c, s) => c.post(`${CRM}/contacts/${s.id}/triage`, {}), // ADR 0837 CRM2CD-1 — the workflow is the operator's choice
       editor: 202,
     },
+    {
+      // ADR 1323 P3 — a known contact fills in a mapped form again with a new phone.
+      name: 'POST /contacts/:contactId/form-suggestions',
+      setup: async () => {
+        const forms = `/host/openwop-app/forms/orgs/${encodeURIComponent(ws)}/forms`;
+        const field = (key: string, type: string) => ({ key, label: key, type, required: key !== 'phone' });
+        const form = await owner.post(forms, { title: 'Contact us', createToContact: true, fields: [field('name', 'text'), field('email', 'email'), field('phone', 'tel')], contactMap: ['name', 'email', 'phone'].map((f) => ({ field: f, to: f })) });
+        expect(form.status, JSON.stringify(form.body)).toBe(201);
+        expect((await owner.patch(`${forms}/${form.body.formId}/status`, { status: 'published' })).status).toBe(200);
+        const submit = async (phone: string) => { const r = await client().post(`/host/openwop-app/public-forms/${form.body.formId}/submit`, { values: { name: 'Ada', email: 'rbac-suggestion@x.com', phone } }); expect(r.status, JSON.stringify(r.body)).toBe(201); };
+        await submit('+15551230001');
+        const id = (await owner.get(`${forms}/${form.body.formId}/submissions`)).body.submissions?.[0]?.contactId;
+        expect(id, 'the first response must create the contact').toBeTruthy();
+        await submit('+15551230002');
+        const sub = (await owner.get(`${CRM}/contacts/${id}/form-suggestions`)).body.suggestions?.[0]?.submissionId;
+        expect(sub, 'the second response must be a suggestion').toBeTruthy();
+        return { id: id!, sub: sub! };
+      },
+      call: (c, s) => c.post(`${CRM}/contacts/${s.id}/form-suggestions`, { submissionId: s.sub, dismiss: true }),
+      editor: 200,
+    },
     { name: 'POST /fields', call: (c) => c.post(`${CRM}/fields`, { key: `k${n++}`, label: 'K', type: 'string' }), editor: 201 },
     {
       name: 'DELETE /fields/:defId',
@@ -291,8 +315,8 @@ describe('ADR 0627 D3 — the 16 tenant-lane mutators require workspace:write', 
     },
   ];
 
-  it('the table covers all 16 ADR 0627 D3 mutators — and EVERY mutator `crm/routes.ts` registers (scan), so a new ungated route is red', () => {
-    expect(rows).toHaveLength(16);
+  it('the table covers all 17 tenant-lane mutators — and EVERY mutator `crm/routes.ts` registers (scan), so a new ungated route is red', () => {
+    expect(rows).toHaveLength(17);
     const src = readFileSync(fileURLToPath(new URL('../src/features/crm/routes.ts', import.meta.url)), 'utf8');
     const registered = [...src.matchAll(/app\.(post|patch|put|delete)\(\s*'(?:\/v1)?\/host\/openwop-app\/crm(\/[^']*)'/g)]
       .map((m) => `${m[1]!.toUpperCase()} ${m[2]}`)

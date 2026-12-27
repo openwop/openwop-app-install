@@ -27,7 +27,8 @@ import { OpenwopError } from '../../types.js';
 import { cleanString, optionalCleanString } from '../../host/boundedStrings.js';
 import { recordCommerceAction } from './telemetry.js';
 import { resolvePrice, resolveSellable } from './pricing.js';
-import { getContact } from '../crm/contactsService.js';
+import type { ContactViewer } from '../crm/contactVisibility.js';
+import { assertQuoteLinks } from './orderContact.js';
 import { getProduct, createOrder, assertQuoteSendGate, quantizeMoney, MAX_LINE_QUANTITY, type Order } from './commerceService.js';
 import type { OrderSettlementStamp } from '../commerce-connect/storefrontSettlement.js';
 
@@ -150,6 +151,8 @@ function totals(lines: QuoteLine[], currency: string): { subtotal: number; total
 
 export async function createQuote(input: {
   tenantId: string; orgId: string; createdBy: string;
+  /** Whose contacts the quote may name. Asked only when `contactId` is set. */
+  viewer: () => Promise<ContactViewer>;
   lines: QuoteLineInput[];
   contactId?: string; companyId?: string; dealId?: string;
   note?: unknown; expiresInDays?: number;
@@ -158,10 +161,7 @@ export async function createQuote(input: {
   if (existing.length >= MAX.perOrg) throw new OpenwopError('validation_error', `This org has the maximum ${MAX.perOrg} quotes.`, 409, { max: MAX.perOrg });
   // ADR 0875 D9 — the contact check lives in the SERVICE, so the chat tool and the
   // workflow surface ask what the HTTP route asks (the tool used to skip it).
-  if (input.contactId) {
-    const c = await getContact(input.contactId);
-    if (!c || c.tenantId !== input.tenantId) throw new OpenwopError('validation_error', 'contactId does not reference a contact in this tenant.', 400, { field: 'contactId' });
-  }
+  await assertQuoteLinks(input.viewer, input.tenantId, input.orgId, input);
   const buyer = { ...(input.contactId ? { contactId: input.contactId } : {}), ...(input.companyId ? { companyId: input.companyId } : {}) };
   const { lines, currency } = await priceLines(input.tenantId, input.orgId, input.lines ?? [], buyer);
   const { subtotal, total } = totals(lines, currency);

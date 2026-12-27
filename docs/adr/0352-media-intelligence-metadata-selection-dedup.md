@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| **Status** | implemented (Phases 1–6, 2026-07-12 — FE facet editor deferred, see corrections) |
+| **Status** | implemented (Phases 1–6, 2026-07-12 — FE facet editor deferred, see corrections) · **Addition 2026-12-22: accepted, phases open** (media library completion) |
 | **Date** | 2026-07-12 |
 | **Feature** | extends **`media`** (ADR 0007) — toggle id stable, no new toggle |
 | **Closes** | `CSG-MED-1..6` ([gap register](../CAMPAIGN-STUDIO-GAP-FINDINGS.md)) |
@@ -161,3 +161,106 @@ Not built: filter by details (dimensions, date, product, alt text state); usage
 tracking for email and live ads; saved filters shared with a team or across
 browsers.
 
+---
+
+### Addition: finish the library (MED-01 to MED-05, CRV-03) — 2026-12-22
+
+Status: Accepted (2026-12-22, user direction: build all planned work). Requirements: MED-01 (R1), MED-02,
+MED-03, MED-04, MED-05 (R2), CRV-03 (R2, similarity).
+
+#### What main has, and what is left
+
+Read on `origin/main` `f3d6e28813`.
+
+| Req | Already there | Left |
+|---|---|---|
+| MED-01 | Tags and product, SKU, angle, background, industry, use case edited in `AssetDetailsDialog.tsx` | Personas, linked product and shot role in that dialog; video in the picker (`MEDIA_UPLOAD_ACCEPT`, `MediaUploadQueue.tsx:27`); SVG logos |
+| MED-02 | 20-file queue; exact duplicates reused | No screen calls `autotagAsset` (`mediaClient.ts:228`); near-duplicates are not found |
+| MED-03 | `selectAssets` (`mediaService.ts:1747`) with five fallback levels | The brief page sends only a product; level 4 returns any recent picture with no label; campaign briefs have no suggestions |
+| MED-04 | `deriveRenditions` (`:607`) for three ratios | Nothing shows or uses a crop; the subject box is thrown away |
+| MED-05 | Collections, tag and kind filters, saved filters, used-by for four kinds | Filter by details; used-by for ads, social posts and email |
+
+#### D7 — Details complete; video in; SVG never stored
+
+The dialog gains personas (from campaign-brief's persona list, hidden when that feature is off), linked
+product (`marketing.productId`) and shot role. The picker accepts `video/mp4` and `video/webm`, which
+`ALLOWED_UPLOAD_MIME` already allows. The media route checks video magic bytes by moving the intake's
+signature test (`features/campaign-ops/collaboration/intake.ts`) into `host/allowedUploadMime.ts`; intake
+imports it back.
+
+An SVG is **converted in the browser to a PNG** (2048 px long edge, transparent) and only the PNG is
+uploaded. The dialog says so. `image/svg+xml` stays out of `ALLOWED_UPLOAD_MIME`, because an SVG served from
+this origin is stored script. The browser draws it through `<img>`, where script and external loads do not run.
+
+#### D8 — Focus is stored; crops are made when used
+
+- `MediaAsset.focus?: MediaCropBox` stores the subject box that autotag already finds. A person moves it.
+- `cropFor(focus, size, ratio)` replaces the fixed three. It is pure, and `deriveRenditions` becomes a caller.
+  Ratios come from `channelSpecs.json` (4:5, 1.91:1, 2:3 and the rest), never from a second list. Stored
+  `renditions` stay valid as hand-set overrides.
+- `POST …/assets/:assetId/crop {ratio | channelSpecId}` creates a PNG through
+  `host/creativeFidelity/raster.ts`'s resvg path as a **new library asset**: `lineage.derivedFrom`,
+  `crop: {ratio, box}`, inherited `generatedBy` and rights. The same source, box and ratio returns the same
+  asset (found by content hash). Because the result is an ordinary asset, pages, ads and social posts use it
+  with no change to how they reference media.
+- `grounding` is not inherited. A crop can cut a product in half, so an AI product crop needs its own
+  accuracy check before publishing.
+- resvg reads PNG, JPEG and GIF (`isRasterisable`). WebP answers 422 `crop_format_unsupported`.
+
+#### D9 — Near-duplicates and visual similarity from one stored hash
+
+`MediaAsset.pHash?: string` (64 bits, hex) comes from `pHash` over `rasteriseFull`
+(`creativeFidelity/stageA.ts:70`, `raster.ts:38`), computed when an asset is created and is rasterisable. A
+failure leaves it absent and never fails an upload. An operator backfill step fills older rows.
+
+- **Near-duplicate:** distance ≤ 6 bits. The upload queue says "Looks like <name>" with Keep both or Use the
+  existing one. It is never merged automatically.
+- **Similar pictures:** `GET …/assets/:assetId/similar?limit=` orders the org's readable assets by distance,
+  up to 20 bits. The mood board's picker gets "More like this" (CRV-03). It compares composition, not
+  meaning, and the screen says "similar layout and tone". Embedding search stays out.
+- The variant diversity check uses the same hash (see the ADR 0946 addition).
+
+#### D10 — Suggestions say why, and say when they do not match
+
+`selectAssets` returns `matchQuality: 'full' | 'partial' | 'none'`. Level 4 is `none`, and every screen
+labels it "Nothing matches this brief. These are recent pictures". A `none` result is never written to a
+mood board automatically. The creative brief sends industry, persona and use case from its campaign brief.
+The campaign brief gets a "Suggested pictures" block calling the same `POST …/assets/select`; picking one
+calls `attachCampaignAssets`. An asset whose rights would be refused is listed last with its reason
+(ADR 1312).
+
+#### D11 — Find by details; know where it is live
+
+- `AssetFilter` (`mediaService.ts:1264`) gains `product`, `angle`, `industry`, `personaId`, `useCase`,
+  `orientation`, `origin: 'ai' | 'uploaded'`, `missingAlt` and `rightsStatus`. The filter runs on the
+  server over the existing tenant-indexed read, after the ADR 1211 readable filter.
+- `MediaUsageRefKind` gains `ad`, `social-post` and `email`. The ads adapter stamps `ad` after a dispatch
+  (the ledger gains `mediaAssetId`; see ADR 1311). Social stamps on save. Email is
+  stamped by LIF-01's image block. Each owner clears its rows on delete. A dispatched ad's row is kept and
+  labelled "sent to Meta on <date>", because the ad outlives the campaign row.
+- Saved filters stay in the browser (the 2026-12-19 decision stands).
+
+#### Matrix changes
+
+Package, toggle (none), RBAC and RFC verdict are unchanged: **host extension, no RFC**. Surface:
+`ctx.features.media.select` returns `matchQuality`; new `crop`. Pack: `feature.media.nodes` minor bump. No
+new store, agent or envelope. `focus`, `pHash` and `crop` are not personal data; they are deleted with the
+asset. `select` stays pure, so replay is unaffected.
+
+#### Phases (one PR each)
+
+| P | Scope | Acceptance | Tests to extend | Sabotage |
+|---|---|---|---|---|
+| 7 | D7 | An MP4 uploads from the page; a file named `.mp4` with HTML inside is refused; an SVG arrives as PNG; personas and linked product round-trip | `media-route.test.ts`, FE `assetDetailsDialog`, `mediaUploadQueue` | Skip the magic check: the disguised file is accepted |
+| 8 | D8 with the crop panel and focus handle (keyboard movable) | Six ratios keep the focus point inside; asking twice gives one asset; an AI product crop is refused by the gate until checked | `media-intelligence.test.ts`, `adr0945-p3-publish-gate.test.ts` | Copy `grounding` onto the crop: the refusal case reddens |
+| 9 | D9 and the autotag review screen (accept per field, never automatic) | A re-saved JPEG of one photo is flagged; two different photos are not; an unreadable project asset never appears as similar | `media-intelligence.test.ts` | Remove the readable filter: the project case reddens |
+| 10 | D10, D11 | A no-match brief shows the label and leaves the board unchanged; each filter returns only matching rows; an ad appears in used-by | `media-intelligence.test.ts`, `creative-briefs-route.test.ts`, FE `mediaLibraryFailedRead` | Return `full` for level 4: the label case reddens |
+
+Phase 7 is R1 and goes first. Phase 10's `ad` usage kind needs P1 of ADR 1311.
+
+#### Overlaps and defaults
+
+- Open PR #7271 edits `mediaFilters.ts` (storage registry). Phase 10 lands after it.
+- Default distances (6 and 20 bits) are constants with fixture tests. Change them with evidence, not per org.
+- Alternatives refused: storing SVG with a sanitiser (a new security surface for one file type); a crop
+  parameter on the serve URL (needs signing, a cache and a second render path on an auth-exempt route).

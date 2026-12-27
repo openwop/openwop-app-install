@@ -54,7 +54,7 @@ interface DayCount { key: string; tenantId: string; day: string; count: number }
 
 const queue = new DurableCollection<Pending>('team-ledger:suggester-queue', (p) => p.key, undefined, (p) => p.tenantId);
 declareCollection('team-ledger:suggester-queue', { // ADR 1169 P2
-  owner: 'team-intent-ledger', description: 'A team chat message queued for the decision classifier: its text, conversation, message ref and author', tenantKey: 'indexed', pii: ['text', 'authorUserId'], erasure: 'eraser', retention: { kind: 'operational', days: 7 },
+  owner: 'team-intent-ledger', description: 'A team chat message queued for the decision classifier: its text, conversation, message ref and author', tenantKey: 'indexed', pii: ['text', 'authorUserId'], erasure: 'eraser', eraser: 'eraseSuggesterQueueSubject', retention: { kind: 'operational', days: 7 },
 });
 /**
  * CHAN-F19 (ADR 0464 §9) — the queue holds a person's chat text until the classifier reads it.

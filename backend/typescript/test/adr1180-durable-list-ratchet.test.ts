@@ -77,8 +77,9 @@ const COLLECTION_LIST_SITES: Record<string, number> = {
   'features/claude-code/pairingService.ts': 3,
   'features/claude-code/tasks.ts': 2,
   'features/claude-code/terminalStore.ts': 1,
-  'features/cms/cmsService.ts': 15,
+  'features/cms/cmsService.ts': 12,
   'features/cms/pageExperimentsService.ts': 3,
+  'features/cms/redirectStore.ts': 1,
   'features/commerce-connect/adminOps.ts': 3,
   'features/commerce-connect/listings.ts': 1,
   'features/commerce-connect/stores.ts': 12,
@@ -177,7 +178,7 @@ const COLLECTION_LIST_SITES: Record<string, number> = {
 };
 
 /** The headline number: the sum of the table above. Moves with it, in the same commit. */
-const COLLECTION_LIST_CEILING = 331;
+const COLLECTION_LIST_CEILING = 329;
 
 /** src-relative file → [zero-arg `.list()` calls the scanner did NOT resolve, what they are]. */
 const UNRESOLVED_LIST_SITES: Record<string, [number, string]> = {

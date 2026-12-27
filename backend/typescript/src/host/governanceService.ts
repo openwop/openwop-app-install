@@ -88,6 +88,11 @@ export interface GovernancePolicy {
      *  in. Absent ⇒ USD (the field's only meaning before this). A budget in another
      *  account currency is never compared against it (no FX): it asks for approval. */
     approvalThresholdCurrency?: string;
+    /** ADR 0942 D13 (Campaign Studio GOV-01) — when true, deciding a `campaign-spend`
+     *  approval also needs `host:ads:spend` (a "spender"), on top of every existing
+     *  check. Absent ⇒ off, so today's approvers keep working. Turning it on is
+     *  refused while nobody in the workspace holds the scope. */
+    requireSpender?: true;
   };
   /** Ecommerce gap plan §5B B3 — commerce order/refund-value governance. When
    *  `orderApprovalThresholdMinor` is set, an AGENT-PATH order create (workflow

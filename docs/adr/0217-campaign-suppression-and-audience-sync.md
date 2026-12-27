@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| **Status** | implemented (2026-07-03) |
+| **Status** | implemented (2026-07-03) · **Addition 2026-12-22: accepted, phases open** (persistent audiences with removal) |
 | **Date** | 2026-07-03 |
 | **Feature(s)** | `crm` (`suppressionService` + routes), `email` (send-path subtraction), `campaign-connectors` (`audienceService`, surface, route, node), `host/adsAdapter.ts` (`syncAudience` + gate) |
 | **Plan** | `docs/research/campaign-gap-analysis.md` §5C **C3** (E2: no suppression lists, no audience sync). The segments half of C3 landed with the CRM branch (**ADR 0211** — saved segments + email `segmentId` audiences); this ADR ships the remainder. |
@@ -30,3 +30,121 @@ The gap analysis graded audiences **D**: segments now exist (ADR 0211), but noth
 ## Verification
 
 `campaign-audience-suppression.test.ts`: suppression CRUD + honesty rules; send-path skip; build exclusion accounting; adapter gate default (approval → approve → proceeds-to-connection-check) + `disabled`.
+
+---
+
+## Addition 2026-12-22 — one lasting audience, with removal (Campaign Studio ADS-12, R3)
+
+Accepted (user direction: build all planned work).
+
+**Read on `f3d6e28813`:** `syncAudience` (`host/adsAdapter.ts`) syncs an audience to an ad
+platform. The source PRD asks that suppression also reach connected platforms. P1 brings that, before any screen makes
+syncing easier.
+
+### D1 — An audience is a record
+
+`campaign-connectors:audience`, keyed `tenant::org::audienceId`:
+
+```ts
+interface SyncedAudience {
+  audienceId: string; tenantId: string; orgId: string; segmentId: string; name: string;
+  platform: 'meta' | 'google'; adAccountId: string; platformAudienceId?: string;
+  members: string[];                 // hashes the platform holds, as far as we know
+  pending?: { op: 'add' | 'remove'; hashes: string[]; attempt: number };
+  approvalId?: string; status: 'draft' | 'awaiting_approval' | 'active' | 'paused' | 'deleting';
+  lastSyncAt?: string; lastResult?: { added: number; removed: number; error?: string };
+  createdBy: string; version: number;
+}
+```
+
+**Why a new collection.** Removal needs to know who was sent. No store records that: the upload builder
+is stateless, the audit row holds counts, and `connector-settings` is one row per platform. It stays in
+the same package. Members are chunked by 10,000 per row (`…::part-n`), at most 500,000.
+
+The hashes are personal data. They are declared as PII like the relay's `emailHash`, never returned by a route, never logged, and deleted with the audience.
+
+### D2 — Each sync is a difference
+
+The builder's result is compared with `members`. The adapter gains
+`updateAudience({ platformAudienceId, add, remove })` and `deleteAudience`. Meta: the audience's
+`users` edge, `POST` to add and `DELETE` to remove. Google: an offline user data job with `create` and
+`remove` operations. Hashes only.
+
+- **Removals go first and are never gated.** They need no approval, ignore a disabled policy and an
+  open circuit, and retry until the platform confirms.
+- **Adding stays gated** by `ads.audience`, approval by default. The approval names the segment, the
+  platform, the account and the rules, and covers later refreshes of the **same** audience. It is
+  needed again if the segment's filter, the account or the platform changes, or if a refresh would add
+  more than 20% or 1,000 people, whichever is larger.
+- `pending` is written before the call and cleared after, so a crash repeats a safe operation.
+- **An unreadable consent or suppression store removes nobody and adds nobody.** That contact is held,
+  counted as `unreadable`, and a client alert fires after two runs.
+- An audience that falls under the platform's minimum is shown as too small, not deleted.
+
+### D3 — Consent
+
+An upload needs a recorded yes to `advertising` for the person, **and** the existing `marketing` check
+and suppression checks. `advertising` is strict and only the visitor can grant it (ADR 1289 D1), so the
+contact is matched to a consent subject the way the ADR 0956 addition D11 does, through the client's consented lead
+row. This makes audiences smaller than today, by design. The screen shows how many were left out and
+why. Google also receives its two consent signals as granted, because only such people are sent.
+
+> **Correction to Decision 3 above:** the `marketing` umbrella alone no longer permits an upload.
+> Agreeing to marketing email is not agreeing to be matched on an ad platform.
+
+### D4 — Leaving
+
+| Event | Effect |
+|---|---|
+| Withdrawal of `advertising` or `marketing` (`registerConsentWithdrawalHook`) | Removal queued at once |
+| Unsubscribe or suppression, for that client or everywhere | Removal queued at once |
+| Contact deleted or merged away (`onCrmRecordDeleted`) | Removal queued at once |
+| Contact leaves the segment | Removed at the next refresh |
+| Erasure request | Removed from the platform. The eraser reports a failure until the platform confirms, so the request is retried and never shown as complete too early |
+| Client off-boarded, or audience deleted | `deleteAudience`, then our rows |
+| Connection revoked first | Our rows go; the person is told to delete the audience on the platform, by name |
+
+A queued removal is an entry on the audience row. It is sent at once where the event has an acting
+person, and otherwise by the hourly pass of the refresh chain (D5), which runs as the person who
+approved the audience.
+
+### D5 — Screen and schedule
+
+An "Audiences" section on `/campaign-performance`: name, segment, platform, size, left out by reason,
+last sync, and Sync now, Pause and Delete. Creating one picks a segment and an account (the picker of
+ADR 1310 D1) and shows the counts **before** the approval is requested.
+The chain runs hourly: every pass sends queued removals, and one pass a day also adds. It is a new chain `campaign-sync.audience-refresh`, with the existing node, registered as in
+the ADR 0952 addition D13 when the first audience is approved. Paused stops adding, never removing.
+
+Routes: `GET|POST /campaign-connectors/orgs/:orgId/audiences`, `GET|PATCH|DELETE …/:audienceId`,
+`POST …/:audienceId/sync`, `workspace:write`, another client's id is 404. The old `POST /audience-sync`
+and the node call the same service and keep one audience per segment, account and name.
+
+Earlier audiences cannot be cleaned by us with certainty: we have only their ids, in the audit log. The
+section lists them once with "Delete on the platform", which needs a click.
+
+### Matrix and RFC verdict
+
+One collection and one chain, in the existing package and pack, under `campaign-connectors`. No new
+toggle or agent tool: agents can read counts through the existing surface, never members. Replay: keys
+hold the audience id and a hash of the change, no run id. Host-extension only: **no RFC.** The export
+tells a person which audiences they are in.
+
+### Phases
+
+| Phase | Files | Accept when | Tests to extend; sabotage |
+|---|---|---|---|
+| P1 Record, difference, removal (D1, D2, D4) | `audienceService.ts`, connectors `erasure.ts`, `adsAdapter.ts`, surface and node | A withdrawal removes that hash from the one platform audience with approvals off; an unreadable store changes nothing | `campaign-audience-suppression`; gate removals like adds → red |
+| P2 Advertising consent (D3) | `audienceService.ts`, `adTags.ts` | Marketing-only consent is left out and counted | `campaign-audience-suppression`; accept `marketing` alone → red |
+| P3 Screen and refresh (D5) | connectors `routes.ts`, `campaign-sync` pack, `CampaignConnectorsPage.tsx` | Counts show before approval; a large jump asks again | `campaign-connectors`, `workflow-chain-campaign-sync-execution`, `adr1185-iso10-cross-tenant-routes`; drop the growth rule → red |
+
+P2 needs PR #7270. `OPENWOP_ADS_VERIFIED_AUDIENCES` gates live calls until `ads-sandbox-verify.mjs`
+passes for add and remove. **Removal of people already uploaded is not held by that gate.**
+
+**Not ours:** legal approval of customer matching, Google's Customer Match eligibility, Meta's custom
+audience terms. TikTok and LinkedIn audiences stay `unsupported`.
+
+### Open questions, with the default taken
+
+1. Look-alike audiences? **No.** They use the uploaded people for a further purpose.
+2. Refresh more often than daily? **No.** Removals are already hourly.

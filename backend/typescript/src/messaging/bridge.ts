@@ -126,6 +126,8 @@ export function createSelfHttpBridge(cfg: SelfHttpBridgeConfig): MessagingBridge
           // Send both shapes so either a `text` workflow (uppercase/echo) or a
           // `messages` chat workflow can consume the inbound turn.
           inputs: { text: envelope.text, messages },
+          // RFC 0020 §D / ADR 1009 — a chat message starts this run from outside the workspace.
+          metadata: { trustBoundary: 'untrusted' },
         }),
       });
       if (!createRes.ok) {

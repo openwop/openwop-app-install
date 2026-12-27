@@ -22,7 +22,7 @@ import type { Express } from 'express';
 import { createLogger } from '../observability/logger.js';
 import { issueUserSession } from '../middleware/auth.js';
 import { upsertFromPrincipal, sessionEpochOf } from '../features/users/usersService.js';
-import { ensurePersonalWorkspace, getWorkspace } from '../host/accessControlService.js';
+import { ensureWorkspaceRootWithOwner, getWorkspace } from '../host/accessControlService.js';
 import { deploymentMarker } from '../host/oidcTrustGuard.js';
 import { memberCreateHandler, memberPatchHandler } from './accessControl.js';
 
@@ -107,7 +107,7 @@ export function registerAuthTestSeamRoutes(app: Express): void {
       //    auto-seeding an owner row here silently promoted every "viewer" to
       //    owner and inverted the 403 assertions.
       if (!body.tenantId || !(await getWorkspace(tenantId))) {
-        await ensurePersonalWorkspace({
+        await ensureWorkspaceRootWithOwner({
           tenantId,
           ownerSubject: user.userId,
           name: body.tenantId ? `Test workspace ${tenantId}` : 'Personal workspace',

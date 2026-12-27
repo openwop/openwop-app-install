@@ -11,6 +11,8 @@ import { CheckboxField, SelectField, TextField } from '../ui/Field.js';
 import { Notice } from '../ui/index.js';
 import { getAiDefault, setAiDefault, clearAiDefault, type HeadlessAiDefault } from './lib/byokClient.js';
 import { byokErrorMessage, useByokWriteAccess } from './lib/byokWriteAccess.js';
+import { getDefaultModel } from './lib/providers.js';
+import { RetiredModelNotice } from './RetiredModelNotice.js';
 
 const PROVIDERS: ReadonlyArray<HeadlessAiDefault['provider']> = ['google', 'anthropic', 'openai'];
 
@@ -47,6 +49,7 @@ export function AiDefaultCard({ refs }: { refs: readonly string[] }): JSX.Elemen
   const canSave = canManage && !loadFailed && !retrying && hasRefs && model.trim().length > 0 && credentialRef.length > 0 && !busy;
   // Audio transcription only works on Google (Gemini); images work on any of the three.
   const audioWarn = provider !== 'google';
+  const suggestedModel = getDefaultModel(provider)?.id ?? '';
 
   async function save(): Promise<void> {
     setBusy(true); setNotice(null);
@@ -91,7 +94,8 @@ export function AiDefaultCard({ refs }: { refs: readonly string[] }): JSX.Elemen
             {PROVIDERS.map((p) => <option key={p} value={p}>{t(`provider_${p}`)}</option>)}
           </SelectField>
           {audioWarn ? <Notice variant="warning">{t('aiDefaultAudioWarn')}</Notice> : null}
-          <TextField label={t('aiDefaultModel')} disabled={!canManage} help={t('aiDefaultModelHelp')} value={model} onChange={(e) => setModel(e.target.value)} placeholder="gemini-3.1-flash-lite" />
+          <TextField label={t('aiDefaultModel')} disabled={!canManage} help={t('aiDefaultModelHelp', { model: suggestedModel })} value={model} onChange={(e) => setModel(e.target.value)} placeholder={suggestedModel} />
+          <RetiredModelNotice provider={provider} model={model.trim()} pickLabel={t('retiredModelFill')} {...(canManage ? { onPick: setModel } : {})} />
           <SelectField label={t('aiDefaultKey')} disabled={!canManage} help={t('aiDefaultKeyHelp')} value={credentialRef} onChange={(e) => setCredentialRef(e.target.value)}>
             <option value="">{t('aiDefaultKeyPlaceholder')}</option>
             {refs.map((r) => <option key={r} value={r}>{r}</option>)}

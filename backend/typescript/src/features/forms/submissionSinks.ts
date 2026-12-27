@@ -21,8 +21,23 @@
  */
 
 import { createLogger } from '../../observability/logger.js';
-import type { FormDef, Submission } from './formsService.js';
+import type { FormDef, Submission, SubmissionValue } from './formsService.js';
 import type { VisitorConsentContext } from '../../host/consentSeam.js';
+
+/** ADR 1323 D1 — the answers a person typed or chose, without the `hidden` ones. A hidden
+ *  value comes from the link, which anyone can write, so it is never an identity: every
+ *  reader that derives a contact's name, email or company reads through this. */
+export function answersWithoutHidden(form: Pick<FormDef, 'fields'>, values: Record<string, SubmissionValue>): Record<string, SubmissionValue> {
+  const hidden = new Set(form.fields.filter((f) => f.type === 'hidden').map((f) => f.key));
+  if (hidden.size === 0) return values;
+  return Object.fromEntries(Object.entries(values).filter(([k]) => !hidden.has(k)));
+}
+
+/** ADR 1323 D1 — one answer as text for a person to read: a multiple-choice answer joined
+ *  with commas, anything else as it is. */
+export function answerText(v: SubmissionValue): string {
+  return Array.isArray(v) ? v.join(', ') : String(v);
+}
 
 const log = createLogger('forms.submissionSinks');
 
@@ -35,6 +50,9 @@ export interface SubmissionSinkResult {
   contactCreated?: true;
   /** A recorded (non-fatal) failure marker, e.g. `contact_create_failed`. */
   error?: string;
+  /** ADR 1323 D5 — contact custom fields the form's map named that the new contact
+   *  could not take. Recorded on the submission, never on the contact. */
+  contactMapDropped?: string[];
   /** Takes back what this run created. Called only when the submission was deleted
    *  or erased while the sink ran (ADR 0330 correction 2026-12-15). */
   undo?: () => Promise<void>;
@@ -98,11 +116,19 @@ export function sleepSinkRetryUntil(at: number): void { wakeAt = at; }
 /** ADR 0860 D3 — TRANSIENT request context handed to the sinks of a live submit.
  *  Never persisted (it never enters `meta`). Absent on a quarantine release or a
  *  seeded submission, which have no visitor request. */
+/** ADR 1289 D9 — an ad platform's click id, shape-checked (`adClickOf`). */
+export interface AdClick { gclid?: string; gbraid?: string; wbraid?: string; fbclid?: string; fbclidAt?: number }
+
 export interface SubmissionCapture {
   /** The visitor's resolved consent context, or `null` when the request carried a
    *  token the server refused — which every sink must treat as NOT consented
    *  (never as "no context", which falls back to the legacy decision). */
   visitorConsent?: VisitorConsentContext | null;
+  /** ADR 1289 D9 — the ad click this visitor arrived with, which the site runtime
+   *  sends only after an advertising yes. Transient: handed to the sinks and never
+   *  stored on the submission. Present only with a verified consent token; a sink
+   *  that uses it still checks the advertising choice itself. */
+  adClick?: AdClick;
   /** OUT — set by `recordSubmission` when THIS request stored a new, clean submission.
    *  Unset for a held one and for a repeat of the same `clientKey`, so the caller can
    *  do something once per submission. */
@@ -195,6 +221,7 @@ export async function runSubmissionSinks(form: FormDef, submission: Submission, 
         changed = true;
       }
       if (res?.error && !submission.error) { submission.error = res.error; changed = true; }
+      if (res?.contactMapDropped?.length && !submission.contactMapDropped) { submission.contactMapDropped = res.contactMapDropped; changed = true; }
     } catch (err) {
       log.warn('submission sink failed', { sink: sink.id, formId: form.formId, error: err instanceof Error ? err.message : String(err) });
       if (sink.retry) {

@@ -47,10 +47,18 @@
  *   OPENWOP_VECTOR_PG_HNSW_BACKOFF_HOURS (default 24) — a timed-out build's backoff
  *   OPENWOP_VECTOR_PG_HNSW_MAINTENANCE_WORK_MEM (default 256MB) — the build session's maintenance_work_mem
  *
+ *   OPENWOP_VECTOR_PG_ON_MISSING_EXTENSION (fail|keyword, default fail) — ADR 1225 D5, below
+ *
  * The extension is created on first use (`CREATE EXTENSION IF NOT EXISTS
  * vector`); on Cloud SQL the app's database user may create it. `main()` calls
  * `verifyPgVectorBackend()` before listening, so a host that cannot reach or
  * prepare pgvector fails its startup probe and never takes traffic.
+ *
+ * ADR 1225 D5 (VEC-10): boot reads `pg_extension` first. An absent extension this login
+ * cannot create is `missing`. Under `fail` the boot check throws a message naming both
+ * fixes; under `keyword` boot continues without the vector table: the lexical tables are
+ * still created, dense upserts and queries throw `vector_backend_unavailable`, and
+ * `vectorDenseAvailable()` tells the KB to serve keyword results.
  */
 
 import type { BundleScope, VectorSurface } from '../inMemorySurfaces.js';
@@ -73,9 +81,14 @@ export type SqlRunner = (sql: string, params: unknown[]) => Promise<{ rows: Arra
 export type AnnSqlRunner = (sql: string, params: unknown[], opts?: { tenantId?: string }) => Promise<{ rows: Array<Record<string, unknown>> }>;
 
 // ── pure SQL builders (unit-tested) ─────────────────────────────────
+// H-NEW-3 (grade fix) — lower-cased: every identifier here is unquoted, so
+// Postgres folds `MyVectors` to `myvectors` anyway. The catalog reads compare
+// names as text (`left(c.relname, …) = $2`, the backoff row's `index_name`), so a
+// mixed-case OPENWOP_VECTOR_PG_TABLE never matched its own indexes, and the
+// HNSW index was never seen as ready.
 const ident = (table: string) => {
   if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(table)) throw new Error(`unsafe table identifier: ${table}`);
-  return table;
+  return table.toLowerCase();
 };
 /** pgvector literal form: `[1,2,3]`. */
 export function toVectorLiteral(vec: number[]): string {
@@ -808,6 +821,77 @@ export function namespaceStatsSql(table: string): string {
 /** HNSW needs pgvector >= 0.5 and filtered ANN (`hnsw.iterative_scan`) >= 0.8. */
 export const EXTENSION_VERSION_SQL = `SELECT extversion FROM pg_extension WHERE extname = 'vector'`;
 
+// ─── ADR 1225 D5 (VEC-10) — a missing extension is its own outcome ─────────────
+
+/** What boot does when the `vector` extension is absent and this login cannot create it. */
+export type MissingExtensionPolicy = 'fail' | 'keyword';
+
+/** `OPENWOP_VECTOR_PG_ON_MISSING_EXTENSION`, default `fail`. An unknown value is refused,
+ *  so a typo never silently picks the fallback. */
+export function missingExtensionPolicyFromEnv(): MissingExtensionPolicy {
+  const raw = process.env.OPENWOP_VECTOR_PG_ON_MISSING_EXTENSION;
+  if (raw === undefined || raw === '' || raw === 'fail') return 'fail';
+  if (raw === 'keyword') return 'keyword';
+  throw new Error(`OPENWOP_VECTOR_PG_ON_MISSING_EXTENSION must be "fail" or "keyword", not "${raw}".`);
+}
+
+export type VectorExtensionState =
+  | { state: 'present'; extversion: string }
+  | { state: 'created' }
+  | { state: 'missing'; sqlstate: string | null };
+
+/**
+ * Read `pg_extension` first; only an ABSENT extension is created. When that `CREATE`
+ * fails the outcome is `missing` (SQLSTATE kept). A failure of the read itself
+ * (unreachable DSN, refused login) is NOT `missing`: it throws, and stays fatal.
+ */
+export async function ensureVectorExtension(run: SqlRunner): Promise<VectorExtensionState> {
+  const before = (await run(EXTENSION_VERSION_SQL, [])).rows[0]?.['extversion'];
+  if (typeof before === 'string' && before !== '') return { state: 'present', extversion: before };
+  try {
+    await run(CREATE_EXTENSION_SQL, []);
+    return { state: 'created' };
+  } catch (err) {
+    return { state: 'missing', sqlstate: pgCode(err) ?? null };
+  }
+}
+
+/** The `fail` policy's boot error: names the extension, both fixes and the `keyword` option. */
+export class VectorExtensionMissingError extends Error {
+  readonly code = 'vector_extension_missing';
+  constructor(readonly sqlstate: string | null) {
+    super(
+      `pgvector: the "vector" extension is not installed in this database, and this login could not run ` +
+      `CREATE EXTENSION vector (SQLSTATE ${sqlstate ?? 'unknown'}). Fix it by either: (1) running ` +
+      `"CREATE EXTENSION vector;" once as a database superuser, or (2) using a Postgres image that ships ` +
+      `pgvector (for example pgvector/pgvector:pg16). Or set OPENWOP_VECTOR_PG_ON_MISSING_EXTENSION=keyword ` +
+      `to start with keyword search only; dense search returns after the extension exists and the server restarts.`,
+    );
+    this.name = 'VectorExtensionMissingError';
+  }
+}
+
+/** The typed error a dense call gets under the `keyword` fallback. Never a memory fallback:
+ *  that would be the durability lie `surfaceBackends.ts` forbids. */
+export function vectorBackendUnavailable(): Error {
+  return Object.assign(
+    new Error('pgvector: dense search is unavailable on this server: the vector extension is missing (OPENWOP_VECTOR_PG_ON_MISSING_EXTENSION=keyword).'),
+    { code: 'vector_backend_unavailable' },
+  );
+}
+
+/** False only when the selected pgvector backend booted under the `keyword` fallback.
+ *  Read once per boot (settled by the boot check); restarting after the extension is
+ *  installed restores dense search. Callers that can serve keyword results read it. */
+let denseAvailable = true;
+export function vectorDenseAvailable(): boolean {
+  return denseAvailable;
+}
+/** Test seam: the KB's keyword-fallback behaviour without a Postgres that lacks the extension. */
+export function __setVectorDenseAvailableForTest(v: boolean): void {
+  denseAvailable = v;
+}
+
 export interface PgVectorStats {
   namespaces: number;
   maxNamespaceRows: number;
@@ -856,6 +940,9 @@ export interface PgVectorDeps {
   annReady?: (embedderId: string) => boolean;
   /** The namespace sizes earlier queries saw (shared across scopes by the adapter). */
   annSizes?: AnnNamespaceSizes;
+  /** ADR 1225 D5 — resolves false when the backend booted without the extension under
+   *  the `keyword` fallback. Unset: always available. */
+  denseReady?: () => Promise<boolean>;
 }
 
 /**
@@ -914,6 +1001,7 @@ export function createPgVectorVector(scope: BundleScope, deps: PgVectorDeps): Ve
   };
   return {
     async upsert({ namespace, items, embedderId }) {
+      if (deps.denseReady && !(await deps.denseReady())) throw vectorBackendUnavailable();
       const arr = items as VectorEntry[];
       const ns = String(namespace ?? 'default');
       // ADR 1184 — the CALL's embedder stamps every row (NULL = a legacy caller).
@@ -925,6 +1013,7 @@ export function createPgVectorVector(scope: BundleScope, deps: PgVectorDeps): Ve
       return { upserted: arr.length };
     },
     async query({ namespace, vector, topK, embedderId, documentIds }) {
+      if (deps.denseReady && !(await deps.denseReady())) throw vectorBackendUnavailable();
       const q = vector as number[];
       checkDim(q);
       const eid = readEmbedderId(embedderId) ?? null;
@@ -979,6 +1068,8 @@ export function createPgVectorVector(scope: BundleScope, deps: PgVectorDeps): Ve
       };
     },
     async delete({ namespace, ids }) {
+      // No extension means no vector table, so there is nothing to delete.
+      if (deps.denseReady && !(await deps.denseReady())) return { deleted: 0 };
       const arr = ids as string[];
       const { rows } = await deps.run(
         `${deleteSql(table)} RETURNING id`, [tenant, String(namespace ?? 'default'), arr],
@@ -997,7 +1088,18 @@ export function createPgVectorVector(scope: BundleScope, deps: PgVectorDeps): Ve
  *  extension + table and runs one round trip. Null otherwise. */
 let bootCheck: (() => Promise<void>) | null = null;
 /** Set while pgvector is SELECTED: the ADR 0871 gauge's read. Null otherwise. */
-let statsProbe: ((minNamespaceRows: number) => Promise<PgVectorStats>) | null = null;
+let statsProbe: ((minNamespaceRows: number) => Promise<PgVectorStats | null>) | null = null;
+
+/** Set while pgvector is SELECTED: the ADR 1225 D5 index read. Null otherwise. */
+let indexProbe: (() => Promise<PgVectorIndexState>) | null = null;
+
+/** ADR 1225 D5 — what Data Health reads about the selected pgvector backend's
+ *  search path: whether dense search is up, and how many VALID HNSW indexes the
+ *  table has (a catalog read, never a scan). Null when pgvector is not selected. */
+export interface PgVectorIndexState { denseAvailable: boolean; validHnswIndexes: number }
+export async function readPgVectorIndexState(): Promise<PgVectorIndexState | null> {
+  return indexProbe ? indexProbe() : null;
+}
 
 /** ADR 0871 — the selected pgvector backend's size, or null when it is not selected. */
 export async function readPgVectorStats(minNamespaceRows: number): Promise<PgVectorStats | null> {
@@ -1063,6 +1165,8 @@ export function registerPgVectorAdapter(): void {
   const annSizes = new AnnNamespaceSizes();
   bootCheck = null;
   statsProbe = null;
+  indexProbe = null;
+  denseAvailable = true;
   setLexicalIndex(null);
   const dimRaw = process.env.OPENWOP_VECTOR_PG_DIM;
   const dsn = process.env.OPENWOP_VECTOR_PG_DSN;
@@ -1164,7 +1268,17 @@ export function registerPgVectorAdapter(): void {
         // reaches retained lexical rows even if the old dimension was unset.
         // Do not try to create vector(NaN) or install an unused extension.
         if (resolveBackendId('vector') === 'pgvector' || dimRaw !== undefined) {
-          await pool.query(CREATE_EXTENSION_SQL);
+          // ADR 1225 D5 — read pg_extension first; an absent extension that cannot be
+          // created is `missing`, and the operator's policy decides. Every other failure
+          // (unreachable DSN, wrong width, a blocked column upgrade) stays fatal below.
+          const ext = await ensureVectorExtension(run);
+          if (ext.state === 'missing') {
+            if (missingExtensionPolicyFromEnv() !== 'keyword') throw new VectorExtensionMissingError(ext.sqlstate);
+            denseAvailable = false;
+            log.warn('pgvector_extension_missing_keyword_fallback', { sqlstate: ext.sqlstate });
+          }
+        }
+        if (denseAvailable && (resolveBackendId('vector') === 'pgvector' || dimRaw !== undefined)) {
           await pool.query(createTableSql(table, Number(dimRaw)));
           await verifyPgVectorDimension(run, table, Number(dimRaw));
           // ADR 1184 — a table created before `embedder_id`: catalog check first, then a
@@ -1205,9 +1319,13 @@ export function registerPgVectorAdapter(): void {
     return runnerPromise;
   };
 
+  /** ADR 1225 D5 — settles the boot DDL, then reports whether dense search exists. */
+  const denseReady = async (): Promise<boolean> => { await getRunner(); return denseAvailable; };
+
   registerSurfaceAdapter('vector', 'pgvector', (scope: BundleScope) =>
     createPgVectorVector(scope, {
       dim: Number(dimRaw),
+      denseReady,
       table,
       ...(hnsw.mode === 'off' ? {} : { annMinRows: hnsw.minRows }),
       run: async (sql, params) => (await getRunner())(sql, params),
@@ -1234,6 +1352,8 @@ export function registerPgVectorAdapter(): void {
       },
       annSizes,
     }),
+    // ADR 1225 D4 — exact below the HNSW trigger, ANN above (ADR 1184 D7); never a host-side scan.
+    { queryCost: 'indexed', sharedAcrossInstances: true },
   );
 
   // KB-2 — teardown reachability. Registered beside the adapter so the two can never
@@ -1258,6 +1378,7 @@ export function registerPgVectorAdapter(): void {
   // residue by construction.
   if (resolveBackendId('vector') === 'pgvector' || dsn) {
     registerVectorTenantPurger('pgvector', async (tenantId) => {
+      if (!(await denseReady())) return 0; // no extension, so no vector table
       const { rows } = await (await getRunner())(`${purgeTenantSql(table)} RETURNING id`, [tenantId]);
       return rows.length;
     });
@@ -1265,6 +1386,7 @@ export function registerPgVectorAdapter(): void {
     // reason: a host that switched backends still holds this agent's residue in the old
     // one, and reaching it needs the DSN either way.
     registerVectorNamespacePurger('pgvector', async (tenantId, namespace) => {
+      if (!(await denseReady())) return 0;
       const { rows } = await (await getRunner())(`${purgeNamespaceSql(table)} RETURNING id`, [tenantId, namespace]);
       return rows.length;
     });
@@ -1281,6 +1403,7 @@ export function registerPgVectorAdapter(): void {
   }
 
   if (resolveBackendId('vector') === 'pgvector') {
+    missingExtensionPolicyFromEnv(); // ADR 1225 D5 — a typo fails at boot, not at the first miss
     const missing = [
       !dsn && 'OPENWOP_VECTOR_PG_DSN',
       !dimRaw && 'OPENWOP_VECTOR_PG_DIM',
@@ -1297,7 +1420,17 @@ export function registerPgVectorAdapter(): void {
       const run = await getRunner();
       await run('SELECT 1', []);
     };
-    statsProbe = async (minNamespaceRows) =>
-      readPgVectorStatsWith(await getRunner(), table, Number(dimRaw), minNamespaceRows);
+    statsProbe = async (minNamespaceRows) => {
+      const run = await getRunner();
+      // ADR 1225 D5 — no vector table to measure under the keyword fallback.
+      return denseAvailable ? readPgVectorStatsWith(run, table, Number(dimRaw), minNamespaceRows) : null;
+    };
+    indexProbe = async () => {
+      // Under the keyword fallback there is no vector table to read.
+      if (!denseAvailable) return { denseAvailable: false, validHnswIndexes: 0 };
+      const run = await getRunner();
+      const { rows } = await run(HNSW_VALID_INDEXES_SQL, [ident(table), `${ident(table)}_hnsw_`]);
+      return { denseAvailable: true, validHnswIndexes: rows.length };
+    };
   }
 }

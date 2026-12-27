@@ -43,7 +43,7 @@ import {
   __clearRegistryCacheForTests,
 } from '../src/host/workflowsRegistry.js';
 import { lifecycleOf } from '../src/host/workflowLifecycle.js';
-import { getOwned, listOwned, purgeTenantOwnedWorkflowDefs, removeOwnership } from '../src/host/workflowOwnership.js';
+import { getOwned, listOwned, purgeTenantOwnedWorkflowDefs, recordOwnership, removeOwnership } from '../src/host/workflowOwnership.js';
 import { openStorage } from '../src/storage/index.js';
 import { initHostExtPersistence, __resetHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { setDurableStorage } from '../src/host/durable/durableStore.js';
@@ -398,6 +398,17 @@ describe('W4b — `persist` draws on the SAME transient budget as `propose`', ()
     await persistAuthoredWorkflow({ workflowId: 'authored.cap-1', nodes: [noop('a')] }, { tenantId: t });
     await persistAuthoredWorkflow({ workflowId: 'authored.cap-2', nodes: [noop('a')] }, { tenantId: t });
     await expect(persistAuthoredWorkflow({ workflowId: 'authored.cap-3', nodes: [noop('a')] }, { tenantId: t }))
+      .rejects.toMatchObject({ code: 'conflict', details: { reason: 'transient_workflow_cap' } });
+  });
+
+  it('a host-driver workflow does not use up the budget', async () => {
+    const tenantId = 'ws-wfa-cap-drivers';
+    process.env.OPENWOP_AGENT_TRANSIENT_WORKFLOWS_MAX = '1';
+    for (const id of ['knowledge-sync.run:cap-1', 'kb.reindex:ws-wfa-cap-drivers:o:c']) {
+      await recordOwnership(tenantId, id, { nodeCount: 1, transient: true });
+    }
+    await persistAuthoredWorkflow({ workflowId: 'authored.cap-driver-1', nodes: [noop('a')] }, { tenantId });
+    await expect(persistAuthoredWorkflow({ workflowId: 'authored.cap-driver-2', nodes: [noop('a')] }, { tenantId }), 'control: the draft itself counts')
       .rejects.toMatchObject({ code: 'conflict', details: { reason: 'transient_workflow_cap' } });
   });
 

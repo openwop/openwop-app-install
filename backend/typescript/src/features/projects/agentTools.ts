@@ -39,7 +39,7 @@ async function readable(projectId: unknown, scope: { tenantId: string; actingUse
 
 export function registerProjectsAgentTools(): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: PROJECTS_LIST_TOOL_ID,
@@ -84,7 +84,7 @@ export function registerProjectsAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: PROJECTS_GET_TOOL_ID,
@@ -115,7 +115,7 @@ export function registerProjectsAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'outside',
     effect: 'read',
     def: {
       name: PROJECTS_KNOWLEDGE_SEARCH_TOOL_ID,
@@ -148,7 +148,7 @@ export function registerProjectsAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: PROJECTS_PORTFOLIO_TOOL_ID,
@@ -183,7 +183,7 @@ export function registerProjectsAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: PROJECTS_MEMORY_PROPOSE_TOOL_ID,

@@ -291,7 +291,7 @@ function deliverDownstream(b: Storage, record: NotificationRecord, opts: { push?
   // the token lane in notify.ts — this sibling skips them). Same
   // isolation contract as Teams: never breaks the insert.
   try {
-    deliverEmailForNotificationRecord(record);
+    void deliverEmailForNotificationRecord(record);
   } catch (err) {
     log.warn('email approval delivery failed', {
       notificationId: record.notificationId,

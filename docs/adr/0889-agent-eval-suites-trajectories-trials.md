@@ -86,6 +86,14 @@ The ad-hoc live branch of `POST /agents/:agentId/dispatch` (`routes/agents.ts:31
 
 That body moves into `host/liveDispatchLane.ts` (`buildLiveDispatchDeps`). The dispatch route and the eval runner both call it, and the route's behaviour is unchanged (its existing tests pin it).
 
+> **UPDATED 2026-12-23:** the route's live branch now asks for a signed-in caller with
+> `runs:create` before it builds the lane, read through `callerHoldsTenantScope`, the agent
+> area's rule (ADR 0775 D1); a key in a personal workspace acts for its owner (ADR 0795
+> D1). A key that declares scopes needs `runs:create` beside the `workspace:write` that
+> `keyVendorGate` asks of every write here (ADR 0795 D2). The lane also hands the acting person to the AI adapter, so managed usage is counted
+> per person (ADR 0721); an eval run counts on the person who started it. The deterministic branch is unchanged.
+> Witness: `adr0834-lane-execution-witness.test.ts`.
+
 The eval runner then **wraps** two seams:
 
 | Seam | Wrapper |

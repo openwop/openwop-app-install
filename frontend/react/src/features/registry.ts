@@ -274,6 +274,9 @@ export interface LockedUpsellView {
   purchasable: boolean;
   /** The prompt, plus anything that rides it (e.g. the "Export your data" button). */
   render: (p: { featureId: string; onUpsellClick: (target: 'bundle' | 'compare') => void }) => ReactNode;
+  /** The same answer as one short action for a locked part of a page: a store link
+   *  for someone who may buy, "ask a workspace admin" for someone who may not. */
+  renderAction: (p: { onUpsellClick: () => void }) => ReactNode;
 }
 
 /** Core-shrink S8 — where a locked nav item links, and what its lock says (ADR 0419 R3). */

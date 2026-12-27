@@ -11,6 +11,14 @@
  * closes and returns focus to the launcher; opening moves focus into the
  * panel. Mod+J toggles it while the pocket is mounted.
  *
+ * ADR 1267 CHAT-7 (owner decision 2026-12-22, `lib/chatPaneLayout.ts`): under
+ * 840px it opens full screen, from 840px as a side pane beside the page. The
+ * switch is CSS on the same element, so focus inside the chat stays put when
+ * the window crosses 840. Full screen covers the page, so the page's <main> is
+ * made `inert` while it is open (Tab cannot land under the cover, and a window
+ * shrinking under 840 with focus on the page moves focus into the chat); the
+ * navigation bar stays reachable, which is why the dialog stays non-modal.
+ *
  * Import rule (CLAUDE.md): a feature that chat/ does not import back may
  * static-import this; the builder (and anything chat/ imports) must lazy-import.
  */
@@ -21,6 +29,7 @@ import { Button } from '../ui/Button.js';
 import { ModalPortal } from '../ui/ModalPortal.js';
 import { XIcon } from '../ui/icons/index.js';
 import { EmbeddedChatPanel } from './EmbeddedChatPanel.js';
+import { useChatFullScreen } from './lib/chatPaneLayout.js';
 
 interface Props {
   agentId: string;
@@ -66,12 +75,28 @@ export function ChatPocket({ agentId, title, initial, contextLabel, renderEmptyS
   }, [open, show, hide]);
 
   // Move focus into the panel on open — to the composer when it is there.
-  useEffect(() => {
-    if (!open) return;
+  const focusIn = useCallback((): void => {
     const panel = panelRef.current;
     const target = panel?.querySelector<HTMLElement>('textarea, [role="combobox"]') ?? panel;
     target?.focus({ preventScroll: true });
-  }, [open]);
+  }, []);
+  useEffect(() => {
+    if (open) focusIn();
+  }, [open, focusIn]);
+
+  // CHAT-7 — full screen under 840px covers the page: make the page inert while
+  // it is open, and pull focus in if the window shrank with focus on the page.
+  // Focus already inside the chat is left alone.
+  const fullScreen = useChatFullScreen();
+  useEffect(() => {
+    if (!open || !fullScreen) return undefined;
+    const page = document.getElementById('main-content');
+    const panel = panelRef.current;
+    if (panel && !panel.contains(document.activeElement)) focusIn();
+    if (!page || page.hasAttribute('inert')) return undefined;
+    page.setAttribute('inert', '');
+    return () => page.removeAttribute('inert');
+  }, [open, fullScreen, focusIn]);
 
   // Esc closes — unless a picker inside handled it first (they stopPropagation /
   // preventDefault). A native listener on the dialog: the dialog container is
@@ -99,6 +124,7 @@ export function ChatPocket({ agentId, title, initial, contextLabel, renderEmptyS
           tabIndex={-1}
           hidden={!open}
           className="chat-pocket"
+          data-layout={fullScreen ? 'full-screen' : 'pane'}
         >
           <header className="chat-pocket__head">
             <span className="chat-pocket__avatar" aria-hidden="true">{(initial ?? title.charAt(0)).toUpperCase()}</span>

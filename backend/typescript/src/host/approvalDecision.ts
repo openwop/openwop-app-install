@@ -28,7 +28,8 @@ import { getJob } from './schedulingService.js';
 import { resolveTenantWorkflow } from './resolveLaunchDefinition.js';
 import { resolveEffectiveAccess } from './accessControlService.js';
 import { isEligibleApprover, consumeVoteIdentity, policyApproverRefs } from './approverResolution.js';
-import { appendDecision, tallyDecisions, evaluateQuorumTally, readRejectionPolicy, listGateDecisions, dropDecision, type ReviewDecision } from './reviewDecisionLedger.js';
+import { recordPersonDecision, votePersonOf, tallyDecisions, evaluateQuorumTally, readRejectionPolicy, listGateDecisions, dropDecision, type ReviewDecision } from './reviewDecisionLedger.js';
+import { voteOwner, type DeciderIdentity } from './approvalIdentity.js';
 import { emitReviewUpdatedSignal } from '../notifications/notify.js';
 import { resumeRunsAwaitingApproval } from './autonomyPolicy/waiters.js';
 import { createLogger } from '../observability/logger.js';
@@ -55,6 +56,7 @@ import {
   getComposedWorkflowApprovalHandler,
   type HostApprovalKind, type PendingApproval, reopenApproval } from './approvalService.js';
 import { featureApprovalKind } from './approvalKindRegistry.js';
+import { assertDeciderScope } from './approvalDecideScope.js';
 
 const log = createLogger('host.approvalDecision');
 
@@ -65,8 +67,11 @@ export interface ApprovalDecisionDeps {
 
 export interface ApprovalDecisionCtx {
   tenantId: string;
-  /** The deciding user/principal id (for audit + handler attribution). */
-  decidedBy?: string;
+  /** ADR 1355 — who is deciding, built from the authenticated request
+   *  (`deciderIdentityOf`). REQUIRED, so a caller that forgets it does not compile;
+   *  `undefined` says out loud that nobody is identified. Its `ref` is the id
+   *  recorded and audited. */
+  decider: DeciderIdentity | undefined;
   /** Optional reviewer note captured at decision time. */
   note?: string;
   /** ADR 0198 — when the decider votes as a DELEGATE covering several
@@ -76,7 +81,7 @@ export interface ApprovalDecisionCtx {
   /** ADR 0385 (chat-first-port F3) — whether the deciding caller is a host
    *  SUPERADMIN, computed at the HTTP boundary (where the principal/req is known)
    *  and threaded through for host-global kinds whose authority cannot be derived
-   *  from `(tenantId, decidedBy)` alone (commerce-listing-publish). Ignored by
+   *  from `(tenantId, decider)` alone (commerce-listing-publish). Ignored by
    *  every tenant-scoped kind. */
   decidedBySuperadmin?: boolean;
   /** CC-GATE-3 (#7180 review) — the decider's ADR 1108 plan exemption, built at the
@@ -84,15 +89,11 @@ export interface ApprovalDecisionCtx {
    *  kind whose gate is an access read (the cms approval gate) reads the same answer
    *  the decider's own publish did. Re-checked downstream (`operatorPlanExempt`). */
   decidedByPlanExemption?: PlanExemptScope;
-  /** ADR 0878 D6 — every spelling of the decider (`callerSubjectSpellings`), so an
-   *  org-scoped decision matches the member row however it is keyed. Absent ⇒
-   *  `[decidedBy]`. */
-  decidedBySpellings?: string[];
   /** The sole-admin self-approval ADR (D1) — set by the decide routes from the request's
    *  auth Subject only (`isHumanSignInSubject(requestSubjectV2(req))`). */
   decidedByHumanSession?: boolean;
   /** UX_UPGRADE-assistant R2 — the two REQUEST-level facts a kind's eligibility
-   *  check cannot derive from `(tenantId, decidedBy)`, threaded from the HTTP
+   *  check cannot derive from `(tenantId, decider)`, threaded from the HTTP
    *  boundary the same way `decidedBySuperadmin` is:
    *
    *  - `decidedByWildcardOperator` — `principal.tenants:['*']`, and ONLY that.
@@ -234,7 +235,7 @@ async function evaluateQuorum(
   if (required === 0) return { decision: 'finalize' }; // not a quorum approval — unchanged
 
   // Identity is the authenticated caller — never anonymous for a quorum vote.
-  const reviewerRef = ctx.decidedBy;
+  const reviewerRef = ctx.decider?.ref;
   if (!reviewerRef) throw new OpenwopError('forbidden', 'A quorum approval requires an authenticated approver.', 403, { approvalId: approval.approvalId });
 
   // ADR 0924 P2a (H1/H2) — on a QUORUM row, a per-party row admits only the
@@ -307,7 +308,10 @@ async function recordAndTally(
   required: number,
 ): Promise<QuorumStep> {
   const perParty = approval.policy?.perParty;
-  await appendDecision({
+  // ADR 1355 D4 — the vote counts for a PERSON: the decider, or the principal they
+  // act for. An earlier vote of theirs under another id is replaced.
+  const who = await voteOwner(ctx.decider, identity.countAs);
+  await recordPersonDecision({
     gateId: approval.approvalId,
     reviewerRef: identity.countAs,
     ...(identity.actedBy ? { actedBy: identity.actedBy } : {}),
@@ -317,7 +321,7 @@ async function recordAndTally(
     ...(perParty ? { party: lane.party } : {}),
     ...(ctx.note ? { reason: ctx.note } : {}),
     decidedAt: new Date().toISOString(),
-  });
+  }, who);
   // Single source of truth for the threshold + rejection math (ADR 0070), shared
   // with the runtime-interrupt path. Finalize only when THIS vote's outcome is the
   // one the tally now resolves to (a claim never starts the run on a reject-won
@@ -336,8 +340,10 @@ async function recordAndTally(
   // audited; if the quorum is then no longer met the row stays pending.
   const staleVotes = hooksOf(approval)?.staleVotes;
   if (outcome === 'approved' && verdict === 'accept' && staleVotes) {
-    const earlier = (await listGateDecisions(approval.approvalId))
-      .filter((d) => d.outcome !== 'rejected' && (d.keyRef ?? d.reviewerRef) !== identity.countAs);
+    const earlier: ReviewDecision[] = [];
+    for (const d of await listGateDecisions(approval.approvalId)) {
+      if (d.outcome !== 'rejected' && (await votePersonOf(d)) !== who.person) earlier.push(d);
+    }
     const stale = await staleVotes(approval, earlier);
     for (const s of stale) {
       await dropDecision(s.vote);
@@ -379,7 +385,7 @@ async function loadPending(tenantId: string, approvalId: string): Promise<Pendin
 /** ADR 0878 D6 — the decider as an org-scoped action check needs them. */
 function deciderOf(ctx: ApprovalDecisionCtx): { spellings: string[]; isOperator?: boolean; isPersonalOwner?: boolean } {
   return {
-    spellings: ctx.decidedBySpellings ?? (ctx.decidedBy ? [ctx.decidedBy] : []),
+    spellings: [...(ctx.decider?.grantIds ?? [])],
     ...(ctx.decidedByWildcardOperator ? { isOperator: true } : {}),
     ...(ctx.decidedByPersonalOwner ? { isPersonalOwner: true } : {}),
   };
@@ -389,7 +395,7 @@ function auditDecision(deps: ApprovalDecisionDeps, ctx: ApprovalDecisionCtx, act
   void deps.storage
     .appendAudit({
       timestamp: new Date().toISOString(),
-      principalId: ctx.decidedBy ?? 'unknown',
+      principalId: ctx.decider?.ref ?? 'unknown',
       action,
       resource,
       outcome: 'success',
@@ -433,7 +439,7 @@ export type FeatureApprovalHandler = (
   tenantId: string,
   approvalId: string,
   outcome: 'approved' | 'rejected',
-  opts: { decidedByUserId?: string; note?: string; isSuperadmin?: boolean; expectedDefinitionHash?: string; expectedChangeSetHash?: string; expectedContentHash?: string; clientVoter?: { approverId: string; sentBy: string }; exemption?: PlanExemptScope },
+  opts: { decider: DeciderIdentity | undefined; decidedByUserId?: string; note?: string; isSuperadmin?: boolean; expectedDefinitionHash?: string; expectedChangeSetHash?: string; expectedContentHash?: string; clientVoter?: { approverId: string; sentBy: string }; exemption?: PlanExemptScope },
 ) => Promise<{ approval: PendingApproval; changed: boolean } | null>;
 
 /** One feature kind's decision recipe — everything the shared dispatcher needs to
@@ -477,7 +483,9 @@ const KIND_DISPATCH = {
   'content-publish': {
     getHandler: getContentApprovalHandler,
     notComposedLabel: 'CMS',
-    audit: (a, o) => ({ action: o === 'approved' ? 'cms.page.published' : 'cms.page.rejected', resource: `cms-page:${a.pageId}`, payload: { ...baseAuditPayload(a), orgId: a.orgId } }),
+    audit: (a, o) => (a.contentSubject === 'release' // ADR 1366 — one review of a whole release
+      ? { action: o === 'approved' ? 'cms.release.review-approved' : 'cms.release.review-rejected', resource: `cms-release:${a.releaseId}`, payload: { ...baseAuditPayload(a), orgId: a.orgId, contentHash: a.contentHash } }
+      : { action: o === 'approved' ? 'cms.page.published' : 'cms.page.rejected', resource: `cms-page:${a.pageId}`, payload: { ...baseAuditPayload(a), orgId: a.orgId } }),
     result: (a) => ({ pageId: a.pageId }),
     // MyndHyve B2 — the handler lets a superadmin decide on the reserved system
     // site only (ADR 0027 authority); every real org still needs the org scope.
@@ -685,7 +693,8 @@ async function dispatchFeatureDecision(
   const handler = dispatch.getHandler();
   if (!handler) throw new OpenwopError('conflict', `${dispatch.notComposedLabel} feature is not composed on this host.`, 409, {});
   const decided = await handler(approval.tenantId, approval.approvalId, outcome, {
-    ...(ctx.decidedBy ? { decidedByUserId: ctx.decidedBy } : {}),
+    decider: ctx.decider,
+    ...(ctx.decider ? { decidedByUserId: ctx.decider.ref } : {}),
     ...(ctx.note !== undefined ? { note: ctx.note } : {}),
     ...(dispatch.handlerOpts ? dispatch.handlerOpts(ctx) : {}),
   });
@@ -728,7 +737,8 @@ async function resumeAwaitingRunsSafely(tenantId: string, approvalId: string, ou
  * PendingApproval, whatever lane it arrived on. The member decide routes reach it
  * through `claimApproval` / `rejectApproval` (always the `agency` lane); the
  * campaign-ops client portal calls it with the `client` lane. Every vote runs, in
- * order: the kind owner's eligibility (members only), the kind's per-vote check
+ * order: the kind owner's eligibility and the role the kind needs
+ * (`approvalDecideScope.ts`, both members only), the kind's per-vote check
  * (review C2 — on EVERY vote, including one that does not complete a quorum),
  * then the shared ledger and threshold; only the vote that completes the gate
  * dispatches the kind's finalize, exactly once, behind its CAS.
@@ -751,13 +761,16 @@ export async function castApprovalVote(
     // vote records or handler dispatches (403, never a silent resolve). (KTFULL-B2
     // on the reject lane too: an ineligible second identity must not be able to
     // BLOCK a publication either.)
-    await assertApprovalEligibility(ctx.tenantId, ctx.decidedBy, approval, {
+    await assertApprovalEligibility(ctx.tenantId, ctx.decider, approval, {
       isOperator: ctx.decidedByWildcardOperator === true,
       isPersonalOwner: ctx.decidedByPersonalOwner === true,
-      ...(ctx.decidedBySpellings ? { spellings: ctx.decidedBySpellings } : {}),
+      ...(ctx.actedFor !== undefined ? { actedFor: ctx.actedFor } : {}),
       ...(ctx.decidedByHumanSession ? { humanSession: true } : {}),
       outcome,
     });
+    // ADR 0068 correction (2026-12-23) — then the role the kind needs, always on.
+    // Second, so a kind's own reason (separation of duties) is the one people read.
+    await assertDeciderScope(ctx, approval);
   }
   if (hooks?.voteCheck) await hooks.voteCheck(approval, ctx, outcome, lane);
 
@@ -786,7 +799,8 @@ async function finalizeClaim(
   ctx: DispatchCtx,
   approval: PendingApproval,
 ): Promise<ApprovalDecisionResult> {
-  const { tenantId, decidedBy, note } = ctx;
+  const { tenantId, note } = ctx;
+  const decidedBy = ctx.decider?.ref;
 
   // APPR-1 — every feature kind (content-publish, contact-merge, the strategy /
   // PM / environments / commerce-listing / field-sales gates) resolves through
@@ -940,7 +954,7 @@ async function finalizeClaim(
     // D3 role: it narrows, never grants). Without a person a bare-card reply into
     // the filer's conversation has nobody to check, and the run-lane write gate
     // refuses it.
-    ...(decidedBy ? { orgScopeSubject: decidedBy } : {}),
+    ...(decidedBy ? { orgScopeSubject: decidedBy, orgScopeSubjectStartedRun: true as const } : {}), // ADR 1211 D5.1
     metadata: {
       approval: {
         rosterId: entry.rosterId,
@@ -1028,7 +1042,8 @@ async function finalizeReject(
   ctx: DispatchCtx,
   approval: PendingApproval,
 ): Promise<ApprovalDecisionResult> {
-  const { tenantId, decidedBy, note } = ctx;
+  const { tenantId, note } = ctx;
+  const decidedBy = ctx.decider?.ref;
 
   // APPR-1 — every feature kind resolves through the ONE dispatch table: the
   // reject IS that kind's decline (page unpublish, merge decline, strategy /

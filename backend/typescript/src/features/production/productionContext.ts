@@ -29,6 +29,7 @@ const CHANNEL_CATEGORY_MAP: Record<string, ProductionCategory[]> = {
   email_sequence: ['writing', 'design', 'strategy'],
   creative_briefs: ['design', 'video', 'photography', 'audio'],
   social_posts: ['writing', 'social-media', 'design', 'photography'],
+  sms: ['writing', 'strategy'],
 };
 
 /** Keyword hints mapping a free-text skill/interest name → a category. First match wins. */

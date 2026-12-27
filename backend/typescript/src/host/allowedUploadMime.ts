@@ -58,8 +58,12 @@ export function allowedUploadMimeList(): string {
  * here: raster images and PDF, plus the zip header of DOCX and XLSX. A declared `image/png` carrying HTML is a
  * polyglot the library used to store and serve under the image's type; the
  * serve route's `nosniff` stops a browser re-reading it, and this stops the
- * library holding it at all. Text, JSON, audio and video have no single
- * signature and are inert when reflected.
+ * library holding it at all. Text, JSON and audio have no single signature and
+ * are inert when reflected.
+ *
+ * ADR 0352 D7 (Campaign Studio MED-01) — MP4 and WebM moved here from the
+ * campaign intake (ADR 0958), so the media library, chat uploads and intake
+ * refuse the same disguised file: an `.mp4` holding HTML.
  */
 export const MIME_SIGNATURES: Readonly<Record<string, (b: Buffer) => boolean>> = {
   'image/png': (b) => b.length > 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47,
@@ -73,6 +77,10 @@ export const MIME_SIGNATURES: Readonly<Record<string, (b: Buffer) => boolean>> =
   // ADR 1195 P2 — DOCX and XLSX are zip archives (local file header `PK\x03\x04`).
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document': isZip,
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': isZip,
+  // ISO base media: a box size, then `ftyp` at offset 4.
+  'video/mp4': (b) => b.length > 12 && b.subarray(4, 8).toString('latin1') === 'ftyp',
+  // Matroska/WebM: the EBML magic.
+  'video/webm': (b) => b.length > 4 && b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3,
 };
 
 function isZip(b: Buffer): boolean {
@@ -98,8 +106,9 @@ export function sniffImageType(bytes: Buffer): string | null {
  * refuse. A declared image is relabelled to what its bytes are (a `.png` that is
  * really a JPEG is common, from file extensions and from AI providers), and
  * refused only when the bytes are no allowlisted image at all — HTML labelled
- * `image/png` is the case that matters. A declared PDF must carry its header.
- * Other allowlisted types pass through: they are inert when served.
+ * `image/png` is the case that matters. A declared PDF, DOCX, XLSX, MP4 or WebM
+ * must carry its header. Other allowlisted types pass through: they are inert
+ * when served.
  */
 export function storableContentType(declared: string, bytes: Buffer): string | null {
   if (!isAllowedUploadMime(declared)) return null;

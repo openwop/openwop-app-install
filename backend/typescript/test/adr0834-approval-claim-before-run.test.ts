@@ -59,7 +59,7 @@ beforeAll(async () => {
   storage = app.locals.storage as Storage;
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
   registerFeatureAgentTool({
-    contentTrust: 'trusted', effect: 'write', def: { name: PROBE, description: 'claim probe', inputSchema: { type: 'object' } },
+    contentTrust: 'trusted', contentOrigin: 'workspace', effect: 'write', def: { name: PROBE, description: 'claim probe', inputSchema: { type: 'object' } },
     run: async (input: Record<string, unknown>) => { ran.push(input); await duringRun(); return { content: 'moved' }; },
   });
   getAgentRegistry().register(AGENT);

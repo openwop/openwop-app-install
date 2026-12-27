@@ -30,6 +30,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { planReference } from '../src/host/orphanScan.js';
+import { registerReferenceTargetResolver, __unregisterReferenceTargetResolver } from '../src/host/referenceTargetResolvers.js';
 import { _resetChainRegistryForTest, loadWorkflowChainPacks } from '../src/host/workflowChainPackLoader.js';
 import { registerChainBackedWorkflow, _resetChainBackedWorkflowsForTest } from '../src/host/chainBackedWorkflows.js';
 import { resolveTxScope } from '../src/storage/tenantTxContext.js';
@@ -226,6 +227,38 @@ describe('ADR 1188 — compareDelete', () => {
     await s.close();
   });
 
+  it('(5b) ADR 1222 D7: a discriminated, composite field is matched by its type and id, not ambiguous', async () => {
+    const disc: CatalogEntryLike[] = [
+      { namespace: 't:parent', declaration: decl('field') },
+      { namespace: 't:other-target', declaration: decl('field') },
+      {
+        namespace: 't:thread',
+        declaration: decl('field', [
+          { field: 'resourceId', target: 't:parent', onDelete: 'cascade', when: { field: 'resourceType', in: ['parent_msg'] }, idBefore: '#' },
+          { field: 'resourceId', target: 't:other-target', onDelete: 'cascade', when: { field: 'resourceType', in: ['other'] } },
+        ]),
+      },
+    ];
+    expect(buildReverseIndex(disc).get('t:parent')?.[0]?.polymorphic).toBe(false);
+    const s = await trusted(disc);
+    await put(s, 't:parent', 'q1', { tenantId: T, id: 'q1' });
+    await put(s, 't:thread', 'th1', { tenantId: T, resourceType: 'parent_msg', resourceId: 'q1#m1' });
+    await put(s, 't:thread', 'th2', { tenantId: T, resourceType: 'parent_msg', resourceId: 'q1' });
+    // Not this reference's: the same id under the other type, and a longer id sharing the prefix.
+    await put(s, 't:thread', 'th3', { tenantId: T, resourceType: 'other', resourceId: 'q1' });
+    await put(s, 't:thread', 'th4', { tenantId: T, resourceType: 'parent_msg', resourceId: 'q10#m1' });
+    await s.kvDelete('hostext:t:parent:q1');
+    const r = await compareDelete(s, 't:parent', T, 'q1', { entries: disc });
+    expect(refOf(r, 't:thread', 'resourceId')).toMatchObject({ status: 'missed', remaining: 2 });
+    expect(r.totals).toMatchObject({ diffs: 1, ambiguous: 0 });
+    await s.kvDelete('hostext:t:thread:th1');
+    await s.kvDelete('hostext:t:thread:th2');
+    const clean = await compareDelete(s, 't:parent', T, 'q1', { entries: disc });
+    expect(refOf(clean, 't:thread', 'resourceId').status).toBe('clean');
+    expect(clean.complete).toBe(true);
+    await s.close();
+  });
+
   it('(6) only the deleted row\'s tenant counts; a tenant-prefixed source is read in its slice', async () => {
     const s = await trusted(entries);
     await seed(s, 'p6');
@@ -249,6 +282,27 @@ describe('ADR 1188 — compareDelete', () => {
     expect(r.references).toEqual([]);
     expect(r.totals.diffs).toBe(0);
     await s.close();
+  });
+
+  it('(7b) ADR 1222 D8: a resolver-backed target is checked in the delete\'s tenant, not in its empty legacy namespace', async () => {
+    let alive = true;
+    registerReferenceTargetResolver('t:kern', { resolve: async (rid, tenant) => (alive && rid === 'k7' && tenant === T ? { exists: true, tenantId: T } : { exists: false }) });
+    try {
+      const kern: CatalogEntryLike[] = [
+        { namespace: 't:kern', declaration: decl('field') },
+        { namespace: 't:kchild', declaration: decl('field', [{ field: 'kernId', target: 't:kern', onDelete: 'cascade' }]) },
+      ];
+      const s = await trusted(kern);
+      await put(s, 't:kchild', 'kc1', { tenantId: T, kernId: 'k7' });
+      expect((await compareDelete(s, 't:kern', T, 'k7', { entries: kern })).target).toBe('live');
+      alive = false;
+      const r = await compareDelete(s, 't:kern', T, 'k7', { entries: kern });
+      expect(r.target).toBe('gone');
+      expect(refOf(r, 't:kchild', 'kernId')).toMatchObject({ status: 'missed', remaining: 1 });
+      await s.close();
+    } finally {
+      __unregisterReferenceTargetResolver('t:kern');
+    }
   });
 
   it('(8) the row bound and the per-delete read budget are honoured', async () => {

@@ -243,7 +243,7 @@ const connectorSettings = new DurableCollection<ConnectorSettings>(
   'campaign-connectors:connector-settings', (r) => r.key, undefined, (r) => r.tenantId,
 );
 declareCollection('campaign-connectors:connector-settings', { // ADR 1169 P2
-  owner: 'campaign-connectors', description: 'The ad platform sync settings of one org and platform: sync scope, ad account ids, conversion action types and the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per tenant, org and platform, overwritten in place and never deleted' },
+  owner: 'campaign-connectors', description: 'The ad platform sync settings of one org and platform: sync scope, ad account ids, conversion action types and the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', eraser: 'eraseCampaignConversions', retention: { kind: 'permanent', reason: 'one row per tenant, org and platform, overwritten in place and never deleted' },
 });
 // Census wave F — `updatedBy` is the saving member's id.
 declarePiiFields('campaign-connectors:connector-settings', ['updatedBy'], { maskGloballyByFieldName: false });
@@ -321,20 +321,31 @@ export async function saveConnectorSettings(
  *  edits. */
 async function assertAccountsNotOtherOrgs(tenantId: string, orgId: string, platform: LiveSyncPlatform, added: readonly string[]): Promise<void> {
   if (added.length === 0) return;
-  const norm = (a: string): string => a.replace(/^act_/, '').replace(/[^0-9]/g, '');
-  const wanted = new Set(added.map(norm));
-  const takenBySettings = (await connectorSettings.listByPrefix(`${tenantId}::`))
-    .some((r) => r.tenantId === tenantId && r.orgId !== orgId && r.platform === platform && r.adAccountIds.some((a) => wanted.has(norm(a))));
-  // Ledger rows on these accounts that are not this org's: a stamped row names
-  // its org; a legacy (pre-ADR 0941) row is resolved through its brief's
-  // campaign (CP71CD-12). An unresolvable legacy row proves no other owner.
-  let takenByLedger = false;
+  const holders = await orgsHoldingAdAccounts(tenantId, platform, added);
+  if ([...holders].some((h) => h !== orgId)) throw new OpenwopError('conflict', 'That ad account belongs to another client organization in this workspace.', 409, { field: 'adAccountIds' });
+}
+
+/** Every org of the tenant that holds one of these ad accounts: it names the account
+ *  in its sync settings, or it launched on it. The one rule: the settings save above
+ *  asks it, and so do the ads adapter's publish and audience doors (registered in
+ *  `feature.ts`). A read that fails throws, so no caller reads "nobody" from an error. */
+export async function orgsHoldingAdAccounts(tenantId: string, platform: DispatchPlatform, accountIds: readonly string[]): Promise<Set<string>> {
+  // Digits only, and a leading zero does not make another account.
+  const norm = (a: string): string => a.replace(/^act_/, '').replace(/[^0-9]/g, '').replace(/^0+/, '');
+  const wanted = new Set(accountIds.map(norm));
+  const holders = new Set<string>();
+  for (const r of await connectorSettings.listByPrefix(`${tenantId}::`)) {
+    if (r.tenantId === tenantId && r.platform === platform && r.adAccountIds.some((a) => wanted.has(norm(a)))) holders.add(r.orgId);
+  }
+  // Ledger rows on these accounts: a stamped row names its org; a legacy (pre-ADR
+  // 0941) row is resolved through its brief's campaign (CP71CD-12). A legacy row
+  // whose brief has no campaign proves no owner.
   for (const r of await listTenantDispatchRecords(tenantId)) {
     if (r.platform !== platform || r.adAccountId === undefined || !wanted.has(norm(r.adAccountId))) continue;
-    const owner = r.orgId ?? (r.briefId ? (await getCampaignByBrief(tenantId, r.briefId).catch(() => null))?.orgId : undefined);
-    if (owner !== undefined && owner !== orgId) { takenByLedger = true; break; }
+    const owner = r.orgId ?? (r.briefId ? (await getCampaignByBrief(tenantId, r.briefId))?.orgId : undefined);
+    if (owner !== undefined) holders.add(owner);
   }
-  if (takenBySettings || takenByLedger) throw new OpenwopError('conflict', 'That ad account belongs to another client organization in this workspace.', 409, { field: 'adAccountIds' });
+  return holders;
 }
 
 /** ISO day `n` days before `fromIso` (UTC arithmetic on a calendar date). */

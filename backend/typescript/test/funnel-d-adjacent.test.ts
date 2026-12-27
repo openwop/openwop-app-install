@@ -10,7 +10,8 @@
  *  D3 lead scoring: explainable compute-on-read from identity-linked funnel
  *     events + paid orders, with visible fixed weights.
  *
- * TST-DEB-1 — red when: the public pixel list ignores a missing `vk`, the relay
+ * TST-DEB-1 — red when: the public pixel list or the relay ignores a missing
+ * consent token (ADR 1289 D3/D7), the relay
  * stops deduping by eventId or stores the raw email, a retry re-fires an
  * already-delivered platform, a junk `ref` is stamped, the commission basis or
  * rate maths changes by a cent, or a lead-score part/weight moves (each
@@ -32,6 +33,8 @@ import { linkSession } from '../src/features/analytics/identityLinkService.js';
 import { collectEvent } from '../src/features/cdp/collectService.js';
 import { computeLeadScore } from '../src/features/crm/leadScoreService.js';
 import { createContact } from '../src/features/crm/contactsService.js';
+import { mergeConsentCategories } from '../src/features/consent/consentService.js';
+import { mintPublicSubjectToken } from '../src/features/consent/publicSubjectToken.js';
 
 let BASE: string; let server: http.Server; let n = 0;
 
@@ -90,20 +93,36 @@ describe('D1 — pixels + conversions relay', () => {
     await upsertPixel(tenantId, orgId, { platform: 'meta', pixelId: 'px-123' });
     const v = client();
 
-    // consent toggle off ⇒ isAllowed permissive — a vk-carrying visitor is "consented"
-    const consented = await v.get<Pixels>(`/host/openwop-app/public/${encodeURIComponent(orgId)}/pixels?vk=vis-1`);
+    // ADR 1289 D3 — pixels need a consent token whose subject said yes to the
+    // strict `advertising` category (no toggle-off escape). A visitor key is not one.
+    const { token, subjectKey } = mintPublicSubjectToken(tenantId);
+    await mergeConsentCategories({ tenantId, subjectKey, categories: { advertising: true }, source: `public:${orgId}` });
+    const consented = await v.get<Pixels>(`/host/openwop-app/public/${encodeURIComponent(orgId)}/pixels?ct=${encodeURIComponent(token)}`);
     expect(consented.body.pixels).toEqual([{ platform: 'meta', pixelId: 'px-123' }]);
-    // no vk ⇒ empty (and indistinguishable from none-configured)
-    const anon = await v.get<Pixels>(`/host/openwop-app/public/${encodeURIComponent(orgId)}/pixels`);
-    expect(anon.body.pixels).toEqual([]);
+    // a visitor key alone, or nothing ⇒ empty (and indistinguishable from none-configured)
+    for (const q of ['?vk=vis-1', '']) {
+      const anon = await v.get<Pixels>(`/host/openwop-app/public/${encodeURIComponent(orgId)}/pixels${q}`);
+      expect(anon.body.pixels).toEqual([]);
+    }
+
+    // ADR 1289 D7 — the relay takes the same consent token; a visitor key alone,
+    // or a token whose subject never said yes to advertising, records nothing.
+    const other = mintPublicSubjectToken(tenantId);
+    await mergeConsentCategories({ tenantId, subjectKey: other.subjectKey, categories: { marketing: true }, source: `public:${orgId}` });
+    for (const body of [{ vk: 'vis-1' }, { ct: other.token }, {}]) {
+      const refused = await v.post<Relay & { reason?: string }>(`/host/openwop-app/public/${encodeURIComponent(orgId)}/conversions`, { ...body, eventId: 'evt-0', eventName: 'purchase' });
+      expect(refused.status).toBe(202);
+      expect(refused.body).toEqual({ recorded: false, reason: 'consent' });
+    }
+    expect(await listConversions(tenantId, orgId)).toEqual([]);
 
     // relay: hashed identifier, dedup by eventId, honest 202
     const first = await v.post<Relay>(`/host/openwop-app/public/${encodeURIComponent(orgId)}/conversions`, {
-      vk: 'vis-1', eventId: 'evt-1', eventName: 'purchase', email: '  Buyer@X.Test ', value: 120, currency: 'usd',
+      ct: token, eventId: 'evt-1', eventName: 'purchase', email: '  Buyer@X.Test ', value: 120, currency: 'usd',
     });
     expect(first.status).toBe(202);
     expect(first.body.recorded).toBe(true);
-    const dup = await v.post<Relay>(`/host/openwop-app/public/${encodeURIComponent(orgId)}/conversions`, { vk: 'vis-1', eventId: 'evt-1', eventName: 'purchase' });
+    const dup = await v.post<Relay>(`/host/openwop-app/public/${encodeURIComponent(orgId)}/conversions`, { ct: token, eventId: 'evt-1', eventName: 'purchase' });
     expect(dup.status).toBe(202);
     expect(dup.body.deduped).toBe(true);
 
@@ -113,6 +132,8 @@ describe('D1 — pixels + conversions relay', () => {
     expect(rows[0].emailHash).toBe('7a35f90e264bf3164414cce1b7ecee2c345f3d7911fa6c14a71f4f9e2575a116');
     expect(JSON.stringify(rows[0])).not.toContain('x.test'); // the raw address never persists
     expect(rows[0].status).toBe('queued');
+    // …keyed by the consent subject, which is what erasure and the send-time check look up.
+    expect(rows[0].visitor).toBe(subjectKey);
 
     // no transport wired ⇒ stays queued (honest); an injected transport delivers
     expect(await dispatchQueuedConversions(tenantId, orgId, null)).toBe(0);
@@ -126,7 +147,7 @@ describe('D1 — pixels + conversions relay', () => {
     // platform, queue an event, fail tiktok once, then retry — meta must be
     // delivered exactly once across the two attempts.
     await upsertPixel(tenantId, orgId, { platform: 'tiktok', pixelId: 'tk-9' });
-    await v.post(`/host/openwop-app/public/${encodeURIComponent(orgId)}/conversions`, { vk: 'vis-1', eventId: 'evt-2', eventName: 'lead' });
+    await v.post(`/host/openwop-app/public/${encodeURIComponent(orgId)}/conversions`, { ct: token, eventId: 'evt-2', eventName: 'lead' });
     const attempts: string[] = [];
     const flaky = async (platform: PixelPlatform, e: ConversionEvent): Promise<void> => {
       attempts.push(`${platform}:${e.eventId}`);

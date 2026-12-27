@@ -213,3 +213,67 @@ describe('the stamp survives the copy paths and never outlives its overlay', () 
     expect(restored.body.sections[0].aiDrafted).toEqual({ es: '2026-08-20T00:00:00.000Z' });
   });
 });
+
+describe('ADR 1368 D4/D5: an agent\'s edit is marked, and one run\'s work can be undone alone', () => {
+  interface Changes { at: string; changes: Array<{ sectionId: string; locale?: string; field: string; before?: unknown; editedSince: boolean }> }
+  async function edited(): Promise<{ owner: Client; orgId: string; tenantId: string; pageId: string; sectionId: string; runId: string }> {
+    const { owner, orgId, tenantId } = await ownerOrg();
+    const created = await owner.post(u(orgId, '/pages'), { title: 'Undo', sections: [{ type: 'hero', data: { heading: 'Mine', subheading: 'Also mine' } }] });
+    const pageId = created.body.pageId;
+    const sectionId = created.body.sections[0].sectionId;
+    const runId = `run-${n++}`;
+    const surface = buildCmsSurface({ tenantId, runId });
+    expect(wasUpdated(await surface.updateSectionDraft({ orgId, pageId, sectionId, data: { heading: 'Agent one' } }))).toBe(true);
+    expect(wasUpdated(await surface.updateSectionDraft({ orgId, pageId, sectionId, data: { heading: 'Agent two', subheading: 'Agent sub' } }))).toBe(true);
+    return { owner, orgId, tenantId, pageId, sectionId, runId };
+  }
+
+  it('marks base text once per run, and a person\'s edit takes the mark off that field only', async () => {
+    const { owner, orgId, pageId, runId } = await edited();
+    const page = (await owner.get(u(orgId, `/pages/${pageId}`))).body;
+    expect(page.sections[0].agentEdits).toEqual([expect.objectContaining({ source: 'run', runId, paths: ['heading', 'subheading'] })]);
+    const [s0] = page.sections;
+    const saved = await owner.patch(u(orgId, `/pages/${pageId}`), { expectedVersion: page.version, sections: [{ ...s0, data: { ...s0.data, heading: 'Mine again' } }] });
+    expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+    expect(saved.body.sections[0].agentEdits?.map((e) => e.paths)).toEqual([['subheading']]);
+  });
+
+  it('ignores a mark that a client sends', async () => {
+    const { owner, orgId } = await ownerOrg();
+    const forged = [{ at: '2020-01-01T00:00:00.000Z', source: 'run', runId: 'forged', paths: ['heading'] }];
+    const created = await owner.post(u(orgId, '/pages'), { title: 'F', sections: [{ type: 'hero', data: { heading: 'H' }, agentEdits: forged }] });
+    expect(created.body.sections[0].agentEdits).toBeUndefined();
+    const saved = await owner.patch(u(orgId, `/pages/${created.body.pageId}`), { sections: [{ ...created.body.sections[0], agentEdits: forged }] });
+    expect(saved.status).toBe(200);
+    expect(saved.body.sections[0].agentEdits).toBeUndefined();
+  });
+
+  it('says what one run changed, and flags what somebody edited since', async () => {
+    const { owner, orgId, pageId, sectionId, runId } = await edited();
+    const url = u(orgId, `/pages/${pageId}/agent-runs/${runId}/changes`);
+    expect((await owner.get<Changes>(url)).body.changes).toEqual([
+      { sectionId, field: 'heading', before: 'Mine', editedSince: false },
+      { sectionId, field: 'subheading', before: 'Also mine', editedSince: false },
+    ]);
+    const page = (await owner.get(u(orgId, `/pages/${pageId}`))).body;
+    await owner.patch(u(orgId, `/pages/${pageId}`), { expectedVersion: page.version, sections: [{ ...page.sections[0], data: { ...page.sections[0].data, heading: 'Edited since', subheading: 'Also mine' } }] });
+    // The subheading already reads as it did before the run, so there is nothing to undo there.
+    expect((await owner.get<Changes>(url)).body.changes).toEqual([{ sectionId, field: 'heading', before: 'Mine', editedSince: true }]);
+    // One kept page for the run, however often it wrote.
+    const versions = (await owner.get<{ versions: Array<{ origin?: string }> }>(u(orgId, `/pages/${pageId}/versions?summary=1`))).body.versions;
+    expect(versions.filter((v) => v.origin === 'agent')).toHaveLength(1);
+    expect((await owner.get(u(orgId, `/pages/${pageId}/agent-runs/other/changes`))).status).toBe(404);
+    const stranger = await ownerOrg();
+    expect((await stranger.owner.get(url)).status).not.toBe(200);
+  });
+
+  it('a public read carries no mark', async () => {
+    const { owner, orgId, pageId } = await edited();
+    const page = (await owner.get(u(orgId, `/pages/${pageId}`))).body;
+    expect((await owner.post(u(orgId, `/pages/${pageId}/publish`))).status).toBe(200);
+    const pub = await owner.get<unknown>(`/host/openwop-app/public/${encodeURIComponent(orgId)}/pages/${encodeURIComponent(page.slug)}`);
+    expect(pub.status).toBe(200);
+    expect(JSON.stringify(pub.body)).toContain('Agent two');
+    expect(JSON.stringify(pub.body)).not.toContain('agentEdits');
+  });
+});

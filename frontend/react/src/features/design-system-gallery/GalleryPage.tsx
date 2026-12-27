@@ -18,6 +18,7 @@ import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { PageHeader } from '../../ui/PageHeader.js';
 import { Notice } from '../../ui/Notice.js';
+import { RefusalNotice } from '../../ui/Refusal.js';
 import { StateCard } from '../../ui/StateCard.js';
 import { Skeleton, SkeletonRows } from '../../ui/Skeleton.js';
 import { Field, TextField } from '../../ui/Field.js';
@@ -293,6 +294,8 @@ export function GalleryPage(): JSX.Element {
         <Notice variant="success">{t('noticeSuccess')}</Notice>
         <Notice variant="warning">{t('noticeWarning')}</Notice>
         <Notice variant="error">{t('noticeError')}</Notice>
+        {/* A plan limit (ADR-1346), worded in the reader's language with the plan link. */}
+        <RefusalNotice refusal={{ limitKey: 'clients', limit: 3, count: 3 }} />
       </Section>
 
       <Section id="states" title={t('states')}>

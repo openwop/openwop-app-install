@@ -9,6 +9,11 @@
  *  2. Validate the account ref before any request.
  *  3. Dedup on the egress ledger under `social:<idempotencyKey>`. A recorded post
  *     returns its recorded id; a concurrent twin loses the reservation CAS.
+ *     Then, for a post with an image, the ONE creative publish gate (ADR 0945 D5,
+ *     `assertCreativePublishable`), before any approval, reservation or request. It
+ *     runs after the lookup because a post that is already out is not un-published by
+ *     a later verdict (the ads adapter's rule). A refusal is `failed` with the gate's
+ *     code. AI-made media is labelled in the caption whatever the author ticked.
  *  4. The ADR 0942 `social.post` chokepoint for campaign-bound runs (the SMS
  *     precedent): `blocked` refuses, `approve` needs a covering grant in the run.
  *  5. Post through the broker with the connection PINNED to the post's client org
@@ -33,6 +38,7 @@ import { egressLedgerKey, priorSend, recordSend, releaseSend, reserveSend } from
 import { blockedCode, contentHashOf, enforceCampaignAction, noticeAfterEffect } from './autonomyPolicy/enforce.js';
 import { findCoveringGrant } from './autonomyPolicy/grants.js';
 import { signedAssetUrl } from './assetSigning.js';
+import { assertCreativePublishable } from './creativePublishGate.js';
 import { stripSourceMarkers } from './contentRules/sourceMarkers.js';
 import {
   FACEBOOK_PHOTO_MAX_BYTES, FACEBOOK_PHOTO_TYPES, FACEBOOK_PHOTO_URL_SECONDS, SOCIAL_STRATEGY_BUILT, facebookFeedRequest,
@@ -75,7 +81,7 @@ function publicOrigin(): string | null {
   }
 }
 
-type ImageCheck = { ok: true; image?: SocialImage } | { ok: false; result: PublishPostResult };
+type ImageCheck = { ok: true; image?: SocialImage; /** The gate says this media needs the AI caption label. */ aiLabel?: boolean } | { ok: false; result: PublishPostResult };
 
 async function checkMedia(deps: SocialAdapterDeps, args: PublishPostArgs): Promise<ImageCheck> {
   const media = args.media ?? [];
@@ -88,7 +94,13 @@ async function checkMedia(deps: SocialAdapterDeps, args: PublishPostArgs): Promi
   if (!image) return { ok: false, result: { outcome: 'failed', error: 'media_not_found' } };
   if (!FACEBOOK_PHOTO_TYPES.has(image.contentType.toLowerCase())) return { ok: false, result: { outcome: 'failed', error: 'media_type_not_supported' } };
   if (image.sizeBytes > FACEBOOK_PHOTO_MAX_BYTES) return { ok: false, result: { outcome: 'failed', error: 'media_too_large' } };
-  return { ok: true, image };
+  // ADR 0945 D5 — last, so it judges the asset that would be posted. `assetId` is absent
+  // when the gate no longer finds a library asset (deleted since the lookup above): it
+  // then judged nothing, so nothing is posted.
+  const gate = await assertCreativePublishable({ tenantId: deps.tenantId, mediaRef: media[0].mediaAssetId, destination: `social:${args.platform}` });
+  if (!gate.ok) return { ok: false, result: { outcome: 'failed', error: gate.code } };
+  if (gate.assetId !== media[0].mediaAssetId) return { ok: false, result: { outcome: 'failed', error: 'media_not_found' } };
+  return { ok: true, image, aiLabel: gate.disclosure.mechanism === 'caption' };
 }
 
 export interface PublishPostArgs {
@@ -125,22 +137,24 @@ export function makeSocialAdapter(deps: SocialAdapterDeps): SocialAdapter {
       if (!validPageId(args.accountRef)) return { outcome: 'failed', error: 'invalid_account_ref' };
       if (!args.connectionId) return { outcome: 'no_connection' };
       if (!args.idempotencyKey) return { outcome: 'failed', error: 'missing_idempotency_key' };
+      const key = egressLedgerKey(deps.tenantId, 'social', args.idempotencyKey);
+      const prior = await priorSend(key);
+      if (prior?.providerRef) return { outcome: 'published', platformPostId: prior.providerRef, url: `https://www.facebook.com/${prior.providerRef}`, disclosure: prior.disclosure ?? withCaptionLabel(args.text, args.aiDisclosure).mechanism, deduped: true };
+      if (prior) return { outcome: 'failed', error: 'publish_in_progress' };
+
       const media = await checkMedia(deps, args);
       if (!media.ok) return media.result;
       const imageAssetId = media.image ? (args.media as NonNullable<PublishPostArgs['media']>)[0].mediaAssetId : null;
       const provider = SOCIAL_PROVIDER[args.platform] as string;
-      const { message, mechanism } = withCaptionLabel(stripSourceMarkers(args.text), args.aiDisclosure);
-
-      const key = egressLedgerKey(deps.tenantId, 'social', args.idempotencyKey);
-      const prior = await priorSend(key);
-      if (prior?.providerRef) return { outcome: 'published', platformPostId: prior.providerRef, url: `https://www.facebook.com/${prior.providerRef}`, disclosure: mechanism, deduped: true };
-      if (prior) return { outcome: 'failed', error: 'publish_in_progress' };
+      // A person can add the AI label, never remove it (ADR 0953 D9).
+      const aiDisclosure: AiDisclosure = { ...args.aiDisclosure, aiGenerated: args.aiDisclosure.aiGenerated || media.aiLabel === true };
+      const { message, mechanism } = withCaptionLabel(stripSourceMarkers(args.text), aiDisclosure);
 
       // ADR 0942 D5 — the `social.post` chokepoint; the content key is the exact posted
       // text + link, and the image's asset id when there is one (P1b), so a grant for a
       // text post never covers the same text with a picture. It is the text as the reviewer
       // approved it, source markers included.
-      const approved = withCaptionLabel(args.text, args.aiDisclosure).message;
+      const approved = withCaptionLabel(args.text, aiDisclosure).message;
       const contentHash = contentHashOf(JSON.stringify({ accountRef: args.accountRef, message: approved, link: args.link ?? null, ...(imageAssetId ? { image: imageAssetId } : {}) }));
       const autonomy = await enforceCampaignAction(deps, { actionClass: 'social.post', facts: {}, contentHash });
       if (autonomy.kind === 'blocked') return { outcome: 'failed', error: blockedCode(autonomy) };
@@ -152,7 +166,7 @@ export function makeSocialAdapter(deps: SocialAdapterDeps): SocialAdapter {
       if ((await reserveSend({ key, tenantId: deps.tenantId, channel: 'social', provider, providerRef: '', createdAt: new Date().toISOString() })) === 'duplicate') {
         const winner = await priorSend(key);
         return winner?.providerRef
-          ? { outcome: 'published', platformPostId: winner.providerRef, url: `https://www.facebook.com/${winner.providerRef}`, disclosure: mechanism, deduped: true }
+          ? { outcome: 'published', platformPostId: winner.providerRef, url: `https://www.facebook.com/${winner.providerRef}`, disclosure: winner.disclosure ?? mechanism, deduped: true }
           : { outcome: 'failed', error: 'publish_in_progress' };
       }
 
@@ -164,7 +178,7 @@ export function makeSocialAdapter(deps: SocialAdapterDeps): SocialAdapter {
         throw err;
       }
       if (result.outcome === 'published') {
-        await recordSend({ key, tenantId: deps.tenantId, channel: 'social', provider, providerRef: result.platformPostId, createdAt: new Date().toISOString() });
+        await recordSend({ key, tenantId: deps.tenantId, channel: 'social', provider, providerRef: result.platformPostId, disclosure: mechanism, createdAt: new Date().toISOString() });
         await noticeAfterEffect(deps.tenantId, autonomy, 'social.post', `Posted to Facebook Page ${args.accountRef}.`);
       } else if (!(result.outcome === 'failed' && result.error === 'outcome_unknown')) {
         await releaseSend(key);

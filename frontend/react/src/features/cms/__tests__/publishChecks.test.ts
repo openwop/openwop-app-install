@@ -16,8 +16,14 @@
  * `#<n>` split, either `sharedUnread` branch and the a11y ok line each red a case.
  */
 import { describe, it, expect } from 'vitest';
-import { publishChecks } from '../publishChecks.js';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { publishChecks, type PublishCheck } from '../publishChecks.js';
+import i18n from '../../../i18n/index.js';
+import { starterSection } from '../sectionStarters.js';
+import { isUnfinished } from '../sectionNeeds.js';
 import type { Page } from '../cmsClient.js';
+import type { FormSectionState } from '../useFormSectionStates.js';
 
 const page = (over: Partial<Page> = {}): Page => ({
   pageId: 'p1', title: 'Launch post', slug: 'launch', status: 'draft', version: 1, updatedAt: '2026-10-05T00:00:00Z',
@@ -36,6 +42,22 @@ describe('publishChecks', () => {
     expect(byId(checks, 'todo:sec:b')).toMatchObject({ level: 'block', sectionId: 'sec:b', fixOn: 'section' });
     expect(byId(checks, 'todo:sec:a')).toBeUndefined();
     expect(byId(checks, 'todo')).toBeUndefined();
+  });
+
+  // Sabotage: a starter without its marker, or one the server would refuse, reds this.
+  it('a section added from the picker starts complete in shape, and cannot go live unedited', () => {
+    for (const locale of ['en', 'es', 'fr', 'pt-BR']) {
+      const t = i18n.getFixedT(locale, 'cms') as Parameters<typeof starterSection>[1];
+      for (const type of ['hero', 'richText', 'cta', 'columns', 'faq', 'quotes'] as const) {
+        const made = starterSection(type, t);
+        expect(isUnfinished(made), `${locale} ${type}`).toBe(false);
+        expect(byId(publishChecks(page({ sections: [made] }), null, opts), `todo:${made.sectionId}`), `${locale} ${type}`).toMatchObject({ level: 'block' });
+        const words = JSON.stringify(made.data).match(/"(?:heading|subheading|text|label|ctaLabel|title|q|a|quote|name|role)":"[^"]*"/g) ?? [];
+        for (const w of words) expect(w, `${locale} ${type}`).toContain('"[TODO: ');
+        expect(words.length, `${locale} ${type}`).toBeGreaterThanOrEqual(2);
+      }
+      expect((starterSection('columns', t).data as { columns: unknown[] }).columns).toHaveLength(3);
+    }
   });
 
   it('no to-dos is a passed check, not silence', () => {
@@ -215,5 +237,31 @@ describe('publishChecks', () => {
     const p = page({ sections: [{ sectionId: 'sec:s', type: 'cta', data: {}, ref: { sharedSectionId: 'sh1' } }] });
     expect(links(p)).toEqual([]);
     expect(links(p, { resolvedSections: [{ sectionId: 'sec:s', type: 'cta', data: { label: 'Go', url: '/p/beta' } }] }).map((c) => c.id)).toEqual(['link:sec:s:beta']);
+  });
+});
+
+// ── ADR-1316 P1 — the server runs the same checks (`publishing/pageChecks.ts`) for a
+// page submitted by an agent or through the API. Both sides answer ONE case table.
+interface SharedCase {
+  name: string; page: Pick<Page, 'title' | 'slug' | 'sections'>; resolvedSections: Page['sections']; seo: { metaDescription?: string };
+  baseLocale: string; locales: string[]; formStates: Record<string, FormSectionState>; sitePages: Pick<Page, 'slug' | 'status' | 'title'>[]; measured: boolean;
+  expected: Record<string, unknown>[];
+}
+const SHARED = (JSON.parse(readFileSync(join(process.cwd(), '../../backend/typescript/test/fixtures/page-check-cases.json'), 'utf8')) as { cases: SharedCase[] }).cases;
+/** The server's words for a level: `block` is `fix`, and "could not be checked" is `unknown`. */
+const serverLevel = (c: PublishCheck): string => (c.level === 'block' ? 'fix' : c.key === 'checkFormUnchecked' ? 'unknown' : c.level);
+
+describe('the server and the editor give the same answers', () => {
+  it.each(SHARED.map((c) => [c.name, c] as const))('%s', (_name, c) => {
+    const checks = publishChecks({ ...page(), ...c.page }, { noindex: false, ...c.seo }, { ...c, formStates: new Map(Object.entries(c.formStates)) });
+    expect(checks.map((x) => ({ ...x, level: serverLevel(x) }))).toEqual(c.expected);
+  });
+
+  it('every check the editor makes has a case in the shared table', () => {
+    const src = readFileSync(join(process.cwd(), 'src/features/cms/publishChecks.ts'), 'utf8');
+    const keys = new Set([...src.matchAll(/'(check[A-Z]\w+)'/g)].map((m) => m[1]!));
+    // Only the browser can hold a page whose shared sections it has not read: the server's read either lands or throws.
+    expect(keys.delete('checkA11yIncomplete')).toBe(true);
+    expect([...keys].sort()).toEqual([...new Set(SHARED.flatMap((c) => c.expected.map((r) => String(r.key))))].sort());
   });
 });

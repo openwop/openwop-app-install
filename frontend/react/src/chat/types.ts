@@ -400,6 +400,12 @@ export interface ChatMessage {
       action?: 'retry' | 'regenerate' | 'reconfigure' | 'abort' | 'wait' | 'sign_in';
       userMessage?: string;
       retryAfterMs?: number;
+      /** The machine-readable envelope reason (ADR 0482), as on the turn error
+       *  above; `classifyChatError` reads it (e.g. `managed_unavailable`). */
+      reason?: string;
+      /** The models this turn really called (`provider/model`), in order. More than one
+       *  means it fell back. Absent when none was called, or on the managed tier. */
+      modelsCalled?: readonly string[];
     };
     /** Citations from a web-search-enabled turn. */
     citations?: readonly Citation[];
@@ -438,6 +444,9 @@ export interface ChatMessage {
      *  `openwop-app.conversation.context-budgeted` count). Stamped at merge time
      *  like `degradedBlocks`. */
     contextOmittedTurns?: number;
+    /** The model the PROVIDER said served this reply, beside the one asked for (the
+     *  `openwop-app.conversation.model-served` event). Stamped at merge time. */
+    servedModel?: { requested: string; reported: string };
     /** ADR 0665 D4 — this agent turn carried NO output. Set from the backend's
      *  typed non-contribution turn content, so it survives a reopen the same way
      *  the two markers above do. The bubble renders a muted "did not respond"

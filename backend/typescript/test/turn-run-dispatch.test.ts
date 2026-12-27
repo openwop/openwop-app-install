@@ -193,7 +193,7 @@ describe('scope wiring — onRunDispatched reaches the tool (ADR 0324 composer)'
     const collector = createTurnRunDispatchCollector();
     let seen: unknown;
     registerFeatureAgentTool({
-      contentTrust: 'trusted',
+      contentTrust: 'trusted', contentOrigin: 'workspace',
       effect: 'read', // test probe (ADR 0784)
       def: { name: 'openwop:test.run-dispatch-probe', description: 'probe', inputSchema: { type: 'object' } },
       run: async (_input, scope: { onRunDispatched?: TurnRunDispatchSink }) => {
@@ -214,7 +214,7 @@ describe('scope wiring — onRunDispatched reaches the tool (ADR 0324 composer)'
   it('omits the sink when the transport supplies none (voice/agent-runner keep the direct append)', async () => {
     let seenScope: object | undefined;
     registerFeatureAgentTool({
-      contentTrust: 'trusted',
+      contentTrust: 'trusted', contentOrigin: 'workspace',
       effect: 'read', // test probe (ADR 0784)
       def: { name: 'openwop:test.run-dispatch-probe-2', description: 'probe', inputSchema: { type: 'object' } },
       run: async (_input, scope: { onRunDispatched?: TurnRunDispatchSink }) => {

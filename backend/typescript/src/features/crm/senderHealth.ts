@@ -49,7 +49,7 @@ declareCollection('crm:sender-health-day', { // ADR 1169 P2
 });
 const seen = new DurableCollection<Seen>('crm:sender-health-seen', (s) => s.key, undefined, (s) => s.tenantId);
 declareCollection('crm:sender-health-seen', { // ADR 1169 P2
-  owner: 'crm', description: 'A dedup row so a redelivered bounce or complaint counts once, keyed by a hash of the address', tenantKey: 'indexed', pii: ['key'], erasure: 'eraser', retention: { kind: 'operational', days: 2 },
+  owner: 'crm', description: 'A dedup row so a redelivered bounce or complaint counts once, keyed by a hash of the address', tenantKey: 'indexed', pii: ['key'], erasure: 'eraser', eraser: 'eraseCrmSubject', retention: { kind: 'operational', days: 2 },
 });
 /**
  * CHAN-F19 (ADR 0464 §9) — the dedup row exists only to count a redelivered bounce once on
@@ -63,7 +63,7 @@ export const SEEN_TTL_DAYS = 2;
 registerKvAgeOut({ id: 'crm:sender-health-seen', prefix: 'hostext:crm:sender-health-seen:', ttlDays: SEEN_TTL_DAYS, timestampField: 'at', acceptIndexed: true });
 const states = new DurableCollection<SenderState>('crm:sender-state', (s) => s.key, undefined, (s) => s.tenantId);
 declareCollection('crm:sender-state', { // ADR 1169 P2
-  owner: 'crm', description: 'The send breaker state of one sender org: paused, why, the rates that tripped it and who resumed it', tenantKey: 'indexed', pii: ['resumedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per sender org; kept until changed' },
+  owner: 'crm', description: 'The send breaker state of one sender org: paused, why, the rates that tripped it and who resumed it', tenantKey: 'indexed', pii: ['resumedBy'], erasure: 'eraser', eraser: 'eraseCrmTaskAssignees', retention: { kind: 'permanent', reason: 'one row per sender org; kept until changed' },
 });
 /** Census wave E (ADR 0464 §9) — the member who resumed a paused sender is erased:
  *  `resumedBy` becomes the erased marker; the pause state is kept. */

@@ -243,6 +243,48 @@ export interface LeadScore {
   weights: { view: number; completion: number; paidOrder: number };
 }
 
+/** ADR 1275 (CRM-03) — one campaign touch of a contact: a marketing visit (UTMs, an
+ *  ad click, an email click) of a session linked to the contact. */
+export interface ContactTouch {
+  at: string; orgId: string; channel: string;
+  campaignId: string | null; campaignName: string | null;
+  utmCampaign?: string; source?: string; medium?: string; content?: string;
+  adRef?: string; clickIdKind?: string; path?: string;
+}
+/** `unavailable`: this build cannot read touches (never "no touches"). */
+export type ContactTouches =
+  | { status: 'ok'; first: ContactTouch | null; last: ContactTouch | null; touches: ContactTouch[]; total: number; linkedSessions: number }
+  | { status: 'unavailable' };
+
+/** Fetched ON DEMAND for one contact (like the lead score), never across the list. */
+export async function getContactTouches(contactId: string): Promise<ContactTouches> {
+  const res = await fetch(`${base}/contacts/${encodeURIComponent(contactId)}/touches`, fetchOpts({ headers: authedHeaders() }));
+  return asJson<ContactTouches>(res, 'getContactTouches');
+}
+
+/** ADR 1323 D5 (FRM-05) — details a contact's own form submissions carry that its record
+ *  does not hold. `to` is `name`, `email`, `phone`, `company` or `custom:<key>`. */
+export interface FormSuggestionValue { to: string; label: string; value: string | number | boolean; current?: string | number | boolean }
+export interface FormSuggestion { submissionId: string; formId: string; formTitle: string; submittedAt: string; contactVersion: string; values: FormSuggestionValue[] }
+
+/** Read ON DEMAND for one contact, never across the list. */
+export async function getFormSuggestions(contactId: string): Promise<FormSuggestion[]> {
+  const res = await fetch(`${base}/contacts/${encodeURIComponent(contactId)}/form-suggestions`, fetchOpts({ headers: authedHeaders() }));
+  return (await asJson<{ suggestions: FormSuggestion[] }>(res, 'getFormSuggestions')).suggestions;
+}
+
+/** Accept some (`values`) or all of one submission's new details. `contactVersion`
+ *  is the suggestion's own: a 409 means the contact changed since the list was read. */
+export async function acceptFormSuggestion(contactId: string, submissionId: string, contactVersion: string, values?: string[]): Promise<Contact> {
+  const res = await fetch(`${base}/contacts/${encodeURIComponent(contactId)}/form-suggestions`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ submissionId, contactVersion, ...(values ? { values } : {}) }) }));
+  return (await asJson<{ contact: Contact }>(res, 'acceptFormSuggestion')).contact;
+}
+
+export async function dismissFormSuggestion(contactId: string, submissionId: string): Promise<void> {
+  const res = await fetch(`${base}/contacts/${encodeURIComponent(contactId)}/form-suggestions`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ submissionId, dismiss: true }) }));
+  await asJson<{ dismissed: true }>(res, 'dismissFormSuggestion');
+}
+
 export async function getContactLeadScore(contactId: string): Promise<LeadScore> {
   const res = await fetch(`${base}/contacts/${encodeURIComponent(contactId)}/score`, fetchOpts({ headers: authedHeaders() }));
   return asJson<LeadScore>(res, 'getContactLeadScore');

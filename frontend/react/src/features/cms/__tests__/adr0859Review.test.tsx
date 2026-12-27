@@ -24,7 +24,7 @@ vi.mock('../PublicPreviewFrame.js', () => ({
   PublicPreviewFrame: ({ children }: { children: ReactNode }) => <div data-testid="public-preview">{children}</div>,
 }));
 vi.mock('../../../featureToggles/FeatureAccessContext.js', () => ({
-  useFeatureAccess: () => makeFeatureAccess({ enabled: true, loading: false }),
+  useFeatureAccess: (id: string) => makeFeatureAccess({ enabled: id !== 'comments' }),
 }));
 const ui = vi.hoisted(() => ({
   page: {
@@ -50,6 +50,7 @@ vi.mock('../cmsClient.js', async (orig) => {
     CmsApiError: real.CmsApiError,
     listOrgs: vi.fn(async () => [{ orgId: 'o1', name: 'Org One' }]),
     listPages: vi.fn(async () => [ui.page]),
+    getDesignPolicy: async () => ({ designersOnly: false, lockStructure: false, mayDesign: true, mayManage: true }),
     getLanguageSettings: vi.fn(async () => ({ baseLocale: 'en', supportedLocales: [], autoTranslateOnPublish: false })),
     putLanguageSettings: vi.fn(), getPageReview: vi.fn(async () => ui.review), getPage: vi.fn(async () => ui.page),
     createPage: vi.fn(), deletePage: vi.fn(), savePage: vi.fn(), transition: vi.fn(), translateSection: vi.fn(),
@@ -63,7 +64,7 @@ vi.mock('../cmsClient.js', async (orig) => {
 vi.mock('../../../client/accessClient.js', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
   listMembers: vi.fn(async () => []),
-  getEffectiveAccess: vi.fn(async () => ({ roles: ['admin'], scopes: ['workspace:read', 'workspace:write', 'host:members:manage'], basis: 'member' })),
+  getEffectiveAccess: vi.fn(async () => ({ roles: ['admin'], scopes: ['workspace:read', 'workspace:write', 'host:members:manage', 'host:content:publish'], basis: 'member' })),
 }));
 vi.mock('../../media/mediaClient.js', () => ({ listAssets: vi.fn(async () => []), uploadAsset: vi.fn(), absoluteServeUrl: (u: string) => u }));
 vi.mock('../../sharing/sharingClient.js', () => ({ createLink: vi.fn(), listLinks: vi.fn(async () => []), revokeLink: vi.fn(), sharedPageUrl: (t: string) => `/shared/${t}` }));

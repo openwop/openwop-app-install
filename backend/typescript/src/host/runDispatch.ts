@@ -22,7 +22,7 @@ import { executeRun, emitTerminalFailure } from '../executor/executor.js';
 import { getEventLog } from '../executor/eventLog.js';
 import { createLogger } from '../observability/logger.js';
 import { ATTRIBUTION_KEYS } from './agentRunActivityIndex.js';
-import { CALLER_AI_DEFAULT_KEYS, CALLER_LINKAGE_KEYS } from './runLinkage.js';
+import { CALLER_AI_DEFAULT_KEYS, CALLER_LINKAGE_KEYS, PARENT_STEP_KEY } from './runLinkage.js';
 import { RUN_START_GRANT_METADATA_KEY } from './runStartGrant.js';
 import { PROMOTION_READ_PREFIX } from './experiments/promotionReadKey.js';
 import { unwindOnDispatchTerminal } from './compensationRuntime.js';
@@ -104,10 +104,15 @@ const log = createLogger('run-dispatch');
 // `planExempt` (ADR 1108) GRANTS: it carries the listed operator's plan
 // exemption into the req-less lanes. Stamped from `isListedSuperadmin(req)` at
 // the creating request (`planExemptStampOf`), or not at all.
-// `planExemptPersonalTenant` (ADR 1108 D7) is a sub-workflow child's record of its
+// `planExemptPersonalTenant` (ADR 1108 D7) is an actorless run's record of its
 // operator's personal tenant, read ONLY by the exemption's re-check; the dispatcher
-// writes it from the parent row. Reserved so no caller can pick that person.
-const RESERVED_RUN_METADATA_KEYS = ['definitionRevision', 'definitionResolvedFrom', 'launchResolved', 'costUsd', 'costTokens', 'costByNode', 'costStampV', 'costInheritedUsd', 'costByModel', 'debug', 'eval', 'redriveOf', 'onlineEvalScored', 'compaction', 'personalTenant', 'owner', 'traceContext', 'nodePinMismatches', 'teamLedger', 'orgScopeSubject', 'intentLedger', 'intentLedgerApprovals', 'campaignGoal', 'campaignAutonomy', 'campaignForkPosture', 'openwop-app.experiments', 'openwop-app.agentBindings', 'clientContext', 'openwop-app.playbook', 'openwop-app.clientReportPeriod', 'openwop-app.agentClarification', 'planExempt', 'planExemptPersonalTenant'] as const;
+// writes it from the parent row, and `startWorkflowRun` for an actorless start (an
+// experiment promotion). Reserved so no caller can pick that person.
+// `orgScopeSubjectStartedRun` (ADR 1211 D5.1) says that person started the run in
+// person, which lets it open the project files they can open. Host-stamped only.
+// `openwop-app.parentStep` (ADR 1011) says which step of the parent run started a
+// sub-workflow child. The dispatcher writes it after this strip.
+const RESERVED_RUN_METADATA_KEYS = ['definitionRevision', 'definitionResolvedFrom', 'launchResolved', 'costUsd', 'costTokens', 'costByNode', 'costStampV', 'costInheritedUsd', 'costByModel', 'debug', 'eval', 'redriveOf', 'onlineEvalScored', 'compaction', 'personalTenant', 'owner', 'traceContext', 'nodePinMismatches', 'teamLedger', 'orgScopeSubject', 'orgScopeSubjectStartedRun', 'intentLedger', 'intentLedgerApprovals', 'campaignGoal', 'campaignAutonomy', 'campaignForkPosture', 'openwop-app.experiments', 'openwop-app.agentBindings', 'clientContext', 'openwop-app.playbook', 'openwop-app.clientReportPeriod', 'openwop-app.agentClarification', 'planExempt', 'planExemptPersonalTenant', 'openwop-app.keyIssuer', PARENT_STEP_KEY] as const;
 /**
  * The run-attribution blocks (`heartbeat`/`schedule`/`kanban`/`approval`) are
  * host-written: the scheduler, the kanban trigger, the heartbeat and approval
@@ -154,11 +159,17 @@ export const APPROVER_SCOPE_KEYS = ['approverOrgId'] as const;
  */
 export const ANON_ACTOR_KEYS = ['anonPrincipal', 'principalKind'] as const;
 
+/** The board-card block. `deliverReservedWorkItem` writes it through `startWorkflowRun`, and
+ *  it says a person started the run from a card (ADR 1256 D2), so a caller never supplies it.
+ *  Not one of `ATTRIBUTION_KEYS`, which also drive the agent-activity index. */
+const CARD_START_KEY = 'kanbanWorkItem';
+
 // ADR 0902 D2 — and the task-deck parent linkage (`runLinkage.ts`).
 export function stripCallerAttribution(metadata: Record<string, unknown>): Record<string, unknown> {
   const out = { ...metadata };
   for (const k of ATTRIBUTION_KEYS) delete out[k];
   for (const k of CAMPAIGN_ATTRIBUTION_KEYS) delete out[k];
+  delete out[CARD_START_KEY];
   for (const k of APPROVER_SCOPE_KEYS) delete out[k];
   for (const k of ANON_ACTOR_KEYS) delete out[k];
   for (const k of CALLER_LINKAGE_KEYS) delete out[k];

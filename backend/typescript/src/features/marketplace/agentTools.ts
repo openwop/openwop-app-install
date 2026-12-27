@@ -78,7 +78,7 @@ async function marketplaceEnabled(scope: BundleScope): Promise<boolean> {
 
 export function registerMarketplaceAgentTools(): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'outside',
     effect: 'read',
     def: {
       name: MARKETPLACE_SEARCH_TOOL_ID,

@@ -28,10 +28,10 @@ import { firstUnresolvedRef, playbookResolution, subChainRefsOf } from './playbo
 
 const drafts = new DurableCollection<PlaybookDraft>('campaign-playbooks:draft', (d) => d.key, undefined, (d) => d.tenantId);
 declareCollection('campaign-playbooks:version', { // ADR 1169 P2
-  owner: 'campaign-playbooks', description: 'One published playbook version: body, content hash, superseded version and the publishing user', tenantKey: 'indexed', pii: ['publishedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no delete path in code; published versions are immutable' },
+  owner: 'campaign-playbooks', description: 'One published playbook version: body, content hash, superseded version and the publishing user', tenantKey: 'indexed', pii: ['publishedBy'], erasure: 'eraser', eraser: 'eraseCampaignPlaybooksSubject', retention: { kind: 'permanent', reason: 'no delete path in code; published versions are immutable' },
 });
 declareCollection('campaign-playbooks:draft', { // ADR 1169 P2
-  owner: 'campaign-playbooks', description: 'The working draft of an agency playbook: body, slots, content items, changelog and the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no delete path in code' },
+  owner: 'campaign-playbooks', description: 'The working draft of an agency playbook: body, slots, content items, changelog and the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', eraser: 'eraseCampaignPlaybooksSubject', retention: { kind: 'permanent', reason: 'no delete path in code' },
 });
 const versions = new DurableCollection<PlaybookVersion>('campaign-playbooks:version', (v) => v.key, undefined, (v) => v.tenantId);
 

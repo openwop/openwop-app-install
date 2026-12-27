@@ -30,6 +30,8 @@ import {
   getRegisteredApprovalRedactorKinds,
 } from '../src/host/approvalService.js';
 import { registerCompensationApprovalEligibility } from '../src/host/compensationRuntime.js';
+import { mintDeciderIdentity } from '../src/host/approvalIdentity.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 const T = 'tenant-sod';
 
@@ -57,13 +59,19 @@ describe('RFC 0151 §E — separation of duties on a compensation approval', () 
   it('REFUSES the human whose run committed the effect', async () => {
     const approval = await gated('user:alice');
     await expect(
-      assertApprovalEligibility(T, 'user:alice', approval),
+      assertApprovalEligibility(T, actor('user:alice'), approval),
     ).rejects.toMatchObject({ code: 'forbidden_scope', httpStatus: 403, message: expect.stringMatching(/separation of duties/i) });
+  });
+
+  it('ADR 1355: REFUSES that human under another of their ids', async () => {
+    const approval = await gated('oidc:alice');
+    const alice = mintDeciderIdentity({ ref: 'user:alice', grantIds: ['user:alice'], alsoKnownAs: ['oidc:alice'] });
+    await expect(assertApprovalEligibility(T, alice, approval)).rejects.toMatchObject({ httpStatus: 403, message: expect.stringMatching(/separation of duties/i) });
   });
 
   it('allows a different human', async () => {
     const approval = await gated('user:alice');
-    await expect(assertApprovalEligibility(T, 'user:bob', approval)).resolves.toBeUndefined();
+    await expect(assertApprovalEligibility(T, actor('user:bob'), approval)).resolves.toBeUndefined();
   });
 
   it('REFUSES an unidentified approver — an inverse effect is a real effect', async () => {
@@ -80,7 +88,7 @@ describe('RFC 0151 §E — separation of duties on a compensation approval', () 
     // direction and one the assistant-action gate hit for real.
     const approval = await gated('user:alice');
     await expect(
-      assertApprovalEligibility(T, 'user:alice', approval, { isOperator: true }),
+      assertApprovalEligibility(T, actor('user:alice'), approval, { isOperator: true }),
     ).resolves.toBeUndefined();
   });
 
@@ -90,7 +98,7 @@ describe('RFC 0151 §E — separation of duties on a compensation approval', () 
     // control left.
     const approval = await gated('user:alice');
     await expect(
-      assertApprovalEligibility(T, 'user:alice', approval, { isPersonalOwner: true }),
+      assertApprovalEligibility(T, actor('user:alice'), approval, { isPersonalOwner: true }),
     ).rejects.toMatchObject({ code: 'forbidden_scope', httpStatus: 403, message: expect.stringMatching(/separation of duties/i) });
   });
 });

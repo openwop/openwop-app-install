@@ -11,13 +11,18 @@
  * `*italic*` / `` `code` `` / `[label](url)` with an http(s)/mailto /
  * internal-path guard.
  */
+import { FieldMarksContext, MarkedWords, placeIn, useFieldMarks, type FieldMark } from './fieldMarks.js';
 import { PageTitleContext, SectionTitle } from './SectionTitle.js';
+import { anyDeviceOrder, deviceOrderAttrs } from './sectionDevices.js';
 import { SectionAnchor, useSectionAnchor } from './sectionAnchor.js';
 import { pageTitleSectionIndex } from './pageTitleRule.js';
+import { componentItems, partAttrs, PREVIEW_PICTURE, type ComponentPart } from './componentDesign.js';
 import { DesignSection, HeroQueue, isDesignSection, RichTextCard } from './DesignSections.js';
 import { CtaLink, isFragment, isInternal, isSafeHref } from './CtaLink.js';
+import { sectionAnchorId } from '../../lib/sectionAnchorId.js';
 import type { CSSProperties, ReactNode, RefObject } from 'react';
-import { Fragment, Suspense, lazy, useEffect, useId, useRef, useState } from 'react';
+import { Fragment, Suspense, lazy, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { dynamicValuesFrom, fillDynamicDeep, type DynamicValues } from './dynamicText.js';
 import { formatNumber } from '../../i18n/format.js';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
@@ -148,19 +153,20 @@ function RichText({ text, className = 'cms-richtext', sources = false }: { text:
 /** Mono eyebrow + serif heading + an optional one-line orienting lede — the
  *  recurring section header. The lede gives a first-time reader one sentence of
  *  context under the heading (ADR 0027 Features page). */
-function SectionHead({ eyebrow, heading, lede }: { eyebrow?: string | undefined; heading?: string | undefined; lede?: string | undefined }): JSX.Element | null {
+function SectionHead({ eyebrow, heading, lede, ledeField = 'lede' }: { eyebrow?: string | undefined; heading?: string | undefined; lede?: string | undefined; ledeField?: string }): JSX.Element | null {
+  const f = useFieldMarks();
   if (!eyebrow && !heading && !lede) return null;
   return (
     <header className="fp-head">
-      {eyebrow ? <p className="fp-eyebrow">{eyebrow}</p> : null}
+      {eyebrow ? <p className="fp-eyebrow" {...f('eyebrow')}>{eyebrow}</p> : null}
       {/* R2-D10 (UX_UPGRADE-docs) — a STABLE anchor id from the heading text,
           so fragment links resolve on cold load (they used to exist only after
           the docs TOC mutated the DOM) and the prerendered HTML carries the
           same ids for bots. Two sections sharing one heading collide: in the
           prerender first-wins (documented there); in the docs SPA `deriveToc`
           rewrites the LATER duplicate (R2R-1), keeping the first id stable. */}
-      {heading ? <SectionTitle id={headingSlug(stripHeadingEmphasis(heading))} className="fp-head__title"><HeadingText text={heading} /></SectionTitle> : null}
-      {lede ? <p className="fp-head__lede">{inlineMarkdown(lede, 'lede')}</p> : null}
+      {heading ? <SectionTitle id={headingSlug(stripHeadingEmphasis(heading))} className="fp-head__title" mark={f('heading')}><HeadingText text={heading} /></SectionTitle> : null}
+      {lede ? <p className="fp-head__lede" {...f(ledeField)}>{inlineMarkdown(lede, 'lede')}</p> : null}
     </header>
   );
 }
@@ -172,20 +178,41 @@ function SectionHead({ eyebrow, heading, lede }: { eyebrow?: string | undefined;
 function FeatureHead({ d, eyebrow, heading }: { d: Record<string, unknown>; eyebrow?: string | undefined; heading?: string | undefined }): JSX.Element {
   const st = d.stat && typeof d.stat === 'object' ? (d.stat as { value?: unknown; label?: unknown }) : {};
   const lede = str(d.lede);
+  const f = useFieldMarks();
   return (
     <header className="fp-head fp-head--feature">
       <div className="fp-head__copy">
-        {eyebrow ? <p className="fp-eyebrow">{eyebrow}</p> : null}
-        {heading ? <SectionTitle id={headingSlug(stripHeadingEmphasis(heading))} className="fp-head__title"><HeadingText text={heading} /></SectionTitle> : null}
+        {eyebrow ? <p className="fp-eyebrow" {...f('eyebrow')}>{eyebrow}</p> : null}
+        {heading ? <SectionTitle id={headingSlug(stripHeadingEmphasis(heading))} className="fp-head__title" mark={f('heading')}><HeadingText text={heading} /></SectionTitle> : null}
         <p className="fp-head__stat">
           <span className="fp-head__stat-n"><StatValue title={String(st.value)} /></span>
-          <span className="fp-head__stat-label">{str(st.label)}</span>
+          <span className="fp-head__stat-label" {...f('stat/label')}>{str(st.label)}</span>
         </p>
-        {lede ? <p className="fp-head__lede">{inlineMarkdown(lede, 'lede')}</p> : null}
+        {lede ? <p className="fp-head__lede" {...f('lede')}>{inlineMarkdown(lede, 'lede')}</p> : null}
       </div>
-      <ColumnShot token={str(d.imageToken)} alt={str(d.alt)} frameUrl={str(d.frameUrl)} className="fp-head__shot" />
+      <ColumnShot token={str(d.imageToken)} alt={str(d.alt)} frameUrl={str(d.frameUrl)} className="fp-head__shot" mark={f('imageToken')} />
     </header>
   );
+}
+
+/** One part of a component (ADR 1365), and the parts it holds. */
+function Part({ part: p, at }: { part: ComponentPart; at: string }): JSX.Element | null {
+  const f = useFieldMarks();
+  const attrs = { ...partAttrs(p), ...(p.path ? f(at + p.path) : {}) };
+  const words = p.text ?? '';
+  switch (p.part) {
+    case 'heading': return <h3 {...attrs}>{inlineMarkdown(words, 'h')}</h3>;
+    case 'text': return p.rich ? <div {...attrs}><RichText text={words} /></div> : <p {...attrs}>{inlineMarkdown(words, 't')}</p>;
+    case 'list': return <ul {...attrs}>{(p.lines ?? []).map((l, i) => <li key={i}>{inlineMarkdown(l, `l${i}`)}</li>)}</ul>;
+    // In the component editor there is no picture yet: a plain shape shows its place.
+    case 'image': return p.imageToken === PREVIEW_PICTURE ? <span {...attrs} data-cp-empty="" /> : <img {...attrs} src={assetUrl(p.imageToken ?? '')} alt={p.alt ?? ''} loading="lazy" decoding="async" />;
+    case 'button': {
+      const href = p.href ?? '';
+      if (isInternal(href)) return <Link {...attrs} to={href}>{words}</Link>;
+      return isSafeHref(href) || isFragment(href) ? <a {...attrs} href={href} {...(isFragment(href) ? {} : { rel: 'noopener noreferrer' })}>{words}</a> : <>{words}</>;
+    }
+    case 'stack': case 'grid': case 'box': return <div {...attrs}>{(p.children ?? []).map((c, i) => <Part key={i} part={c} at={at} />)}</div>;
+  }
 }
 
 /** The openwop node motif — square / circle / diamond, cycled per index.
@@ -552,6 +579,7 @@ function FilteredTiles({ cols, head, note, cls, stg }: {
 }): JSX.Element {
   const anchor = useSectionAnchor();
   const { t } = useTranslation('cms');
+  const f = useFieldMarks();
   const [pick, setPick] = useState<string | null>(null);
   const badges = [...new Set(cols.map((c) => str(c.badge)).filter(Boolean))];
   const shown = cols.filter((c) => pick === null || str(c.badge) === pick).length;
@@ -572,10 +600,10 @@ function FilteredTiles({ cols, head, note, cls, stg }: {
         <ul className={`fp-cols__grid${stg}`}>
           {cols.map((c, i) => (
             <li key={i} className={`fp-col fp-col--${tileStatus(c)}${c.future ? ' fp-col--future' : ''}`} hidden={pick !== null && str(c.badge) !== pick}>
-              {str(c.eyebrow) ? <p className="fp-col__eyebrow">{str(c.eyebrow)}</p> : null}
-              {str(c.title) ? <h3 className="fp-col__title">{str(c.title)}</h3> : null}
-              {str(c.badge) ? <span className={`fp-col__badge fp-col__badge--${tileStatus(c)}`}>{str(c.badge)}</span> : null}
-              {str(c.text) ? <p className="fp-col__text">{inlineMarkdown(str(c.text), `tile-${i}`)}</p> : null}
+              {str(c.eyebrow) ? <p className="fp-col__eyebrow" {...f(`columns/${i}/eyebrow`)}>{str(c.eyebrow)}</p> : null}
+              {str(c.title) ? <h3 className="fp-col__title" {...f(`columns/${i}/title`)}>{str(c.title)}</h3> : null}
+              {str(c.badge) ? <span className={`fp-col__badge fp-col__badge--${tileStatus(c)}`} {...f(`columns/${i}/badge`)}>{str(c.badge)}</span> : null}
+              {str(c.text) ? <p className="fp-col__text" {...f(`columns/${i}/text`)}>{inlineMarkdown(str(c.text), `tile-${i}`)}</p> : null}
             </li>
           ))}
         </ul>
@@ -612,9 +640,10 @@ function VideoSection({ d, eyebrow, heading, sx = '' }: { d: Record<string, unkn
   // one film; `side: 'start'` puts the film first. A second film keeps the stacked layout.
   // D7 — the body, button and footnote show in every layout, as the prerender emits them.
   const ctaLabel = str(d.ctaLabel); const ctaUrl = str(d.ctaUrl);
-  const body = str(d.text) ? <div className="fp-video-split__body"><RichText text={str(d.text)} className="fp-prose__p" /></div> : null;
-  const cta = ctaLabel && ctaUrl ? <p className="fp-video-split__cta"><CtaLink label={ctaLabel} url={ctaUrl} primary /></p> : null;
-  const note = str(d.note) ? <p className="fp-films__note">{inlineMarkdown(str(d.note), 'films-note')}</p> : null;
+  const f = useFieldMarks();
+  const body = str(d.text) ? <div className="fp-video-split__body" {...f('text')}><RichText text={str(d.text)} className="fp-prose__p" /></div> : null;
+  const cta = ctaLabel && ctaUrl ? <p className="fp-video-split__cta"><CtaLink label={ctaLabel} url={ctaUrl} primary mark={f('ctaLabel')} /></p> : null;
+  const note = str(d.note) ? <p className="fp-films__note" {...f('note')}>{inlineMarkdown(str(d.note), 'films-note')}</p> : null;
   if (d.layout === 'split' && !second) {
     return (
       <section className={`cms-public-section fp-section fp-video-split${sx}`}>
@@ -1033,6 +1062,7 @@ function resolveHeroVisual(d: Record<string, unknown>): HeroVisual {
 }
 
 function HeroArtwork({ d, visual }: { d: Record<string, unknown>; visual: HeroVisual }): JSX.Element | null {
+  const f = useFieldMarks();
   if (visual === 'none') return null;
   if (visual === 'journey') return <HeroJourney />;
   if (visual === 'image') {
@@ -1045,7 +1075,7 @@ function HeroArtwork({ d, visual }: { d: Record<string, unknown>; visual: HeroVi
       .map((c) => ({ text: str((c as { text?: unknown }).text), at: str((c as { at?: unknown }).at) }))
       .filter((c) => c.text && ['tl', 'tr', 'bl', 'br'].includes(c.at))
       .slice(0, 4);
-    const img = <img className="fp-hero__image" src={assetUrl(token)} alt={str(d.alt)} />;
+    const img = <img className="fp-hero__image" {...f('imageToken')} src={assetUrl(token)} alt={str(d.alt)} />;
     if (chips.length === 0) return img;
     return (
       <div className="fp-hero__annotated">
@@ -1150,9 +1180,9 @@ function TryToggles({ spec }: { spec: { title: string; items: { label: string; o
 
 /** ADR 1037 — an item's picture: lazy, with its alt text, and inside the ADR
  *  1032 browser frame when the item names an address. Nothing without a token. */
-function ColumnShot({ token, alt, frameUrl, className }: { token: string; alt: string; frameUrl: string; className: string }): JSX.Element | null {
+function ColumnShot({ token, alt, frameUrl, className, mark }: { token: string; alt: string; frameUrl: string; className: string; mark?: FieldMark }): JSX.Element | null {
   if (!token) return null;
-  const img = <img className="fp-shot__img" src={assetUrl(token)} alt={alt} loading="lazy" decoding="async" width={1600} height={1000} />;
+  const img = <img className="fp-shot__img" {...mark} src={assetUrl(token)} alt={alt} loading="lazy" decoding="async" width={1600} height={1000} />;
   if (!frameUrl) return <div className={className}>{img}</div>;
   return (
     <div className={`${className} fp-browser`}>
@@ -1241,6 +1271,7 @@ interface FeatureItem {
  * a state means (shown as a legend and read with each pill), never a fixed word.
  */
 function FeatureCards({ cols, legend, stg }: { cols: FeatureItem[]; legend: Record<string, unknown>; stg: string }): JSX.Element {
+  const f = useFieldMarks();
   const word = (state: string): string => (state === 'now' ? str(legend.now) : state === 'soon' ? str(legend.soon) : '');
   return (
     <>
@@ -1255,10 +1286,10 @@ function FeatureCards({ cols, legend, stg }: { cols: FeatureItem[]; legend: Reco
           const tags = (Array.isArray(c.tags) ? c.tags : []).filter((tg) => str(tg?.label));
           return (
             <li key={i} className="fp-feature">
-              {str(c.eyebrow) ? <p className="fp-feature__eyebrow">{str(c.eyebrow)}</p> : null}
-              {str(c.title) ? <h3 className="fp-feature__title"><HeadingText text={str(c.title)} /></h3> : null}
-              <ColumnShot token={str(c.imageToken)} alt={str(c.alt)} frameUrl={str(c.frameUrl)} className="fp-feature__media" />
-              {str(c.text) ? <p className="fp-feature__text">{inlineMarkdown(str(c.text), `feat-${i}`)}</p> : null}
+              {str(c.eyebrow) ? <p className="fp-feature__eyebrow" {...f(`columns/${i}/eyebrow`)}>{str(c.eyebrow)}</p> : null}
+              {str(c.title) ? <h3 className="fp-feature__title" {...f(`columns/${i}/title`)}><HeadingText text={str(c.title)} /></h3> : null}
+              <ColumnShot token={str(c.imageToken)} alt={str(c.alt)} frameUrl={str(c.frameUrl)} className="fp-feature__media" mark={f(`columns/${i}/imageToken`)} />
+              {str(c.text) ? <p className="fp-feature__text" {...f(`columns/${i}/text`)}>{inlineMarkdown(str(c.text), `feat-${i}`)}</p> : null}
               {str(c.callout?.text) ? (
                 <p className="fp-feature__callout">
                   {str(c.callout?.label) ? <span className="fp-feature__callout-label">{str(c.callout?.label)}</span> : null}
@@ -1332,12 +1363,17 @@ function HeroVideo({ src, poster }: { src: string; poster?: string | undefined }
 }
 
 function PublicSection({ section }: { section: Section }): JSX.Element {
-  return <SectionAnchor sectionId={section.sectionId} root={usePublicSectionRoot(section)} />;
+  // PAG-04 — never on `fields`: a key called "responsive" there is the author's own.
+  return <SectionAnchor sectionId={section.sectionId} root={usePublicSectionRoot(section)} {...(section.type === 'fields' ? {} : { responsive: section.data.responsive })} />;
 }
 
 /** The section's root element; `PublicSection` puts the section's stored id on it. */
 function usePublicSectionRoot(section: Section): JSX.Element {
   const { t } = useTranslation('cms');
+  // ADR 1364 D1 — the editor's canvas marks each element with the field it shows.
+  // Everywhere else `f` adds nothing.
+  const f = useFieldMarks();
+  const marking = useContext(FieldMarksContext);
   const d = section.data;
   const eyebrow = str(d.eyebrow) || undefined;
   const heading = str(d.heading) || undefined;
@@ -1357,18 +1393,18 @@ function usePublicSectionRoot(section: Section): JSX.Element {
       const visual = resolveHeroVisual(d);
       const copy = (
         <>
-          {eyebrow ? <p className="fp-eyebrow fp-eyebrow--accent">{eyebrow}</p> : null}
-          <h1 className="fp-hero__title"><HeadingText text={str(d.heading)} struck={d.emphasis === 'strike'} /></h1>
-          {str(d.subheading) ? <p className="fp-hero__lede">{inlineMarkdown(str(d.subheading), 'hl')}</p> : null}
+          {eyebrow ? <p className="fp-eyebrow fp-eyebrow--accent" {...f('eyebrow')}>{eyebrow}</p> : null}
+          <h1 className="fp-hero__title" {...f('heading')}><HeadingText text={str(d.heading)} struck={d.emphasis === 'strike'} /></h1>
+          {str(d.subheading) ? <p className="fp-hero__lede" {...f('subheading')}>{inlineMarkdown(str(d.subheading), 'hl')}</p> : null}
           {/* ADR 1066 D2 — a second, quieter paragraph under the lede. */}
-          {str(d.body) ? <p className="fp-hero__body">{inlineMarkdown(str(d.body), 'hb')}</p> : null}
+          {str(d.body) ? <p className="fp-hero__body" {...f('body')}>{inlineMarkdown(str(d.body), 'hb')}</p> : null}
           {str(d.ctaLabel) || str(d.ctaLabel2) ? (
             <div className="fp-hero__cta">
-              <CtaLink label={str(d.ctaLabel)} url={str(d.ctaUrl)} primary />
-              <CtaLink label={str(d.ctaLabel2)} url={str(d.ctaUrl2)} icon={d.ctaIcon2 === 'play' ? <PlayIcon size={18} /> : undefined} />
+              <CtaLink label={str(d.ctaLabel)} url={str(d.ctaUrl)} primary mark={f('ctaLabel')} />
+              <CtaLink label={str(d.ctaLabel2)} url={str(d.ctaUrl2)} mark={f('ctaLabel2')} icon={d.ctaIcon2 === 'play' ? <PlayIcon size={18} /> : undefined} />
             </div>
           ) : null}
-          {str(d.note) && visual !== 'form' ? <p className="fp-hero__note">{str(d.note)}</p> : null}
+          {str(d.note) && visual !== 'form' ? <p className="fp-hero__note" {...f('note')}>{str(d.note)}</p> : null}
         </>
       );
       // The run ledger is the hero's subject, not its backdrop: it sits IN the
@@ -1379,9 +1415,9 @@ function usePublicSectionRoot(section: Section): JSX.Element {
       if (visual === 'form') return (
         <section className={`cms-public-section fp-hero fp-hero--form${mx}`}>
           <div className="fp-shell fp-hero__grid">
-            <div className="fp-hero__copy">{copy}<div className="fp-hero__contact">{str(d.imageToken) ? <img className="fp-hero__portrait" src={assetUrl(str(d.imageToken))} alt={str(d.alt)} /> : null}{str(d.note) ? <p className="fp-hero__note">{str(d.note)}</p> : null}</div></div>
+            <div className="fp-hero__copy">{copy}<div className="fp-hero__contact">{str(d.imageToken) ? <img className="fp-hero__portrait" {...f('imageToken')} src={assetUrl(str(d.imageToken))} alt={str(d.alt)} /> : null}{str(d.note) ? <p className="fp-hero__note" {...f('note')}>{str(d.note)}</p> : null}</div></div>
             {str(d.formId) ? <div className="fp-hero__form">
-              {str(d.formHeading) ? <h2 id={headingSlug(str(d.formHeading))} className="fp-h2">{str(d.formHeading)}</h2> : null}
+              {str(d.formHeading) ? <h2 id={headingSlug(str(d.formHeading))} className="fp-h2" {...f('formHeading')}>{str(d.formHeading)}</h2> : null}
               <Suspense fallback={<div role="status"><Skeleton /></div>}><LazyPublicFormRenderer formId={str(d.formId)} hideTitle={Boolean(str(d.formHeading))} /></Suspense>
             </div> : null}
           </div>
@@ -1401,7 +1437,7 @@ function usePublicSectionRoot(section: Section): JSX.Element {
               <div className="fp-hero__copy">{copy}</div>
               {token ? (
                 <div className="fp-hero__queue-stage">
-                  <img className="fp-hero__photo" src={assetUrl(token)} alt={str(d.alt)} />
+                  <img className="fp-hero__photo" {...f('imageToken')} src={assetUrl(token)} alt={str(d.alt)} />
                   {queue}
                 </div>
               ) : queue}
@@ -1426,7 +1462,7 @@ function usePublicSectionRoot(section: Section): JSX.Element {
             <div className="fp-hero__cover-media">
               {visual === 'video'
                 ? <HeroVideo src={str(d.videoSrc)} poster={isInternal(str(d.posterSrc)) ? str(d.posterSrc) : undefined} />
-                : <img className="fp-hero__photo" src={assetUrl(str(d.imageToken))} alt={str(d.alt)} />}
+                : <img className="fp-hero__photo" {...f('imageToken')} src={assetUrl(str(d.imageToken))} alt={str(d.alt)} />}
             </div>
             <div className="fp-shell fp-hero__inner fp-hero__cover-copy">{copy}</div>
           </section>
@@ -1441,7 +1477,7 @@ function usePublicSectionRoot(section: Section): JSX.Element {
         );
       }
       if (visual === 'image' && str(d.imageToken) && (d.placement === 'band' || d.placement === 'card' || d.placement === 'panel')) {
-        const photo = <img className="fp-hero__photo" src={assetUrl(str(d.imageToken))} alt={str(d.alt)} />;
+        const photo = <img className="fp-hero__photo" {...f('imageToken')} src={assetUrl(str(d.imageToken))} alt={str(d.alt)} />;
         if (d.placement === 'band') {
           return (
             <section className={`cms-public-section fp-hero fp-hero--band${mx}`}>
@@ -1541,12 +1577,13 @@ function usePublicSectionRoot(section: Section): JSX.Element {
       const lede = str(d.lede);
       const editorial = Boolean(lede || labels.length);
       const body = <>
-        {lede ? <p className="fp-prose__p">{inlineMarkdown(lede, 'intro')}</p> : null}
-        <RichText text={str(d.text)} className="fp-prose__p" sources={d.sources === true} />
-        {labels.length ? <ul role="list" className="fp-sources">{labels.map((label, index) => <li key={index}>{label}</li>)}</ul> : null}
+        {lede ? <p className="fp-prose__p" {...f('lede')}>{inlineMarkdown(lede, 'intro')}</p> : null}
+        {marking ? <div {...f('text')}><RichText text={str(d.text)} className="fp-prose__p" sources={d.sources === true} /></div>
+          : <RichText text={str(d.text)} className="fp-prose__p" sources={d.sources === true} />}
+        {labels.length ? <ul role="list" className="fp-sources">{labels.map((label, index) => <li key={index} {...f(`${Array.isArray(d.sourceLabels) ? 'sourceLabels' : 'sources'}/${index}`)}>{label}</li>)}</ul> : null}
       </>;
       const visualCopy = <>
-        {editorial && str(d.quote) ? <blockquote className="fp-prose__quote"><p>{str(d.quote)}</p></blockquote> : null}
+        {editorial && str(d.quote) ? <blockquote className="fp-prose__quote"><p {...f('quote')}>{str(d.quote)}</p></blockquote> : null}
         {body}
       </>;
       // ADR 0920 D5 — with a `chat` picture the copy and the picture sit side by side.
@@ -1589,8 +1626,8 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                 <div className="fp-prose__body">{visualCopy}</div>
               </div>
               <figure className="fp-prose__figure">
-                <ColumnShot token={str(d.imageToken)} alt={str(d.alt)} frameUrl={str(d.frameUrl)} className="fp-prose__shot" />
-                {str(d.caption) ? <figcaption className="fp-figure__cap fp-prose__cap">{str(d.caption)}</figcaption> : null}
+                <ColumnShot token={str(d.imageToken)} alt={str(d.alt)} frameUrl={str(d.frameUrl)} className="fp-prose__shot" mark={f('imageToken')} />
+                {str(d.caption) ? <figcaption className="fp-figure__cap fp-prose__cap" {...f('caption')}>{str(d.caption)}</figcaption> : null}
               </figure>
             </div>
           </section>
@@ -1600,7 +1637,7 @@ function usePublicSectionRoot(section: Section): JSX.Element {
       if (editorial) {
         return <section className={`cms-public-section fp-section fp-prose fp-editorial${sx}${mx}`}>
           <div className="fp-shell fp-editorial__grid">
-            <div className="fp-editorial__head"><SectionHead eyebrow={eyebrow} heading={heading} />{str(d.quote) ? <blockquote className="fp-editorial__quote">{str(d.quote)}</blockquote> : null}</div>
+            <div className="fp-editorial__head"><SectionHead eyebrow={eyebrow} heading={heading} />{str(d.quote) ? <blockquote className="fp-editorial__quote" {...f('quote')}>{str(d.quote)}</blockquote> : null}</div>
             <div className="fp-prose__body">{body}</div>
           </div>
         </section>;
@@ -1612,7 +1649,7 @@ function usePublicSectionRoot(section: Section): JSX.Element {
             {str(d.quote) ? (
               <div className="fp-prose__lead">
                 <SectionHead eyebrow={eyebrow} heading={heading} />
-                <blockquote className="fp-prose__quote"><p>{str(d.quote)}</p></blockquote>
+                <blockquote className="fp-prose__quote"><p {...f('quote')}>{str(d.quote)}</p></blockquote>
               </div>
             ) : <SectionHead eyebrow={eyebrow} heading={heading} />}
             <div className="fp-prose__body">{body}</div>
@@ -1625,7 +1662,7 @@ function usePublicSectionRoot(section: Section): JSX.Element {
       // ADR 1032 — an optional head over the figure, and a browser frame (a
       // window bar with a plain-text address label) around a screenshot. ADR
       // 1050 D5 — and the same tone band as the other sections (`sx`).
-      const img = str(d.token) ? <img className="fp-figure__img" src={assetUrl(str(d.token))} alt={str(d.alt)} /> : null;
+      const img = str(d.token) ? <img className="fp-figure__img" {...f('token')} src={assetUrl(str(d.token))} alt={str(d.alt)} /> : null;
       const browser = d.frame === 'browser';
       return (
         <section className={`cms-public-section fp-section fp-figure${browser ? ' fp-figure--browser' : ''}${sx}${mx}`}>
@@ -1640,7 +1677,7 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                 {img}
               </div>
             ) : img}
-            {str(d.caption) ? <p className="fp-figure__cap">{str(d.caption)}</p> : null}
+            {str(d.caption) ? <p className="fp-figure__cap" {...f('caption')}>{str(d.caption)}</p> : null}
           </div>
         </section>
       );
@@ -1658,16 +1695,16 @@ function usePublicSectionRoot(section: Section): JSX.Element {
         // its `note`) at the end on wide screens; `start` keeps the button under
         // left-aligned copy. A `note` ("No card needed") sits under the button.
         <section className={`cms-public-section fp-section fp-cta${d.align === 'start' ? ' fp-cta--start' : d.align === 'split' ? ' fp-cta--split' : ''}${ctaPhoto || ctaFilm ? ' fp-cta--photo' : ''}${ctaFilm ? ' fp-cta--film' : ''}${ctaQueue ? ' fp-cta--queue' : ''}${sx}${mx}`}>
-          {ctaFilm ? <CtaVideo src={ctaFilm.src} poster={ctaFilm.poster} /> : ctaPhoto ? <img className="fp-cta__photo" src={assetUrl(ctaPhoto)} alt={str(d.alt)} loading="lazy" decoding="async" /> : null}
+          {ctaFilm ? <CtaVideo src={ctaFilm.src} poster={ctaFilm.poster} /> : ctaPhoto ? <img className="fp-cta__photo" {...f('imageToken')} src={assetUrl(ctaPhoto)} alt={str(d.alt)} loading="lazy" decoding="async" /> : null}
           <div className="fp-shell fp-cta__inner">
             <div className="fp-cta__copy">
-              {eyebrow ? <p className="fp-eyebrow fp-eyebrow--accent">{eyebrow}</p> : null}
-              {heading ? <SectionTitle id={headingSlug(stripHeadingEmphasis(heading))} className="fp-cta__title"><HeadingText text={heading} /></SectionTitle> : null}
-              {str(d.subheading) ? <p className="fp-cta__lede">{str(d.subheading)}</p> : null}
+              {eyebrow ? <p className="fp-eyebrow fp-eyebrow--accent" {...f('eyebrow')}>{eyebrow}</p> : null}
+              {heading ? <SectionTitle id={headingSlug(stripHeadingEmphasis(heading))} className="fp-cta__title" mark={f('heading')}><HeadingText text={heading} /></SectionTitle> : null}
+              {str(d.subheading) ? <p className="fp-cta__lede" {...f('subheading')}>{str(d.subheading)}</p> : null}
             </div>
             <div className="fp-cta__actions">
-              <CtaLink label={str(d.label)} url={str(d.url)} primary />
-              {str(d.note) ? <p className="fp-cta__note">{inlineMarkdown(str(d.note), 'cta-note')}</p> : null}
+              <CtaLink label={str(d.label)} url={str(d.url)} primary mark={f('label')} />
+              {str(d.note) ? <p className="fp-cta__note" {...f('note')}>{inlineMarkdown(str(d.note), 'cta-note')}</p> : null}
             </div>
             {ctaQueue ? <HeroQueue queue={d.queue} /> : null}
           </div>
@@ -1702,15 +1739,15 @@ function usePublicSectionRoot(section: Section): JSX.Element {
       // footnote renders as a link instead of `[label](/url)` source.
       // ADR 1069 D2 — `noteStyle: 'callout'` boxes the footnote with a mark.
       const noteText = !str(d.note) ? null : d.noteStyle === 'callout' ? (
-        <p className="fp-cols__note fp-cols__note--callout">
+        <p className="fp-cols__note fp-cols__note--callout" {...f('note')}>
           <span className="fp-cols__note-mark" aria-hidden="true">!</span>
           <span>{inlineMarkdown(str(d.note), 'cols-note')}</span>
         </p>
-      ) : <p className="fp-cols__note">{inlineMarkdown(str(d.note), 'cols-note')}</p>;
+      ) : <p className="fp-cols__note" {...f('note')}>{inlineMarkdown(str(d.note), 'cols-note')}</p>;
       // ADR 1243 D10 — the section's one button, centred under the grid and above the
       // footnote. It rides `note`, which every layout already places under its grid.
       const colCta = str(d.ctaLabel) && str(d.ctaUrl)
-        ? <div className="fp-cols__cta"><CtaLink label={str(d.ctaLabel)} url={str(d.ctaUrl)} primary /></div>
+        ? <div className="fp-cols__cta"><CtaLink label={str(d.ctaLabel)} url={str(d.ctaUrl)} primary mark={f('ctaLabel')} /></div>
         : null;
       const note = colCta || noteText ? <>{colCta}{noteText}</> : null;
 
@@ -1734,15 +1771,15 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                   return (
                     <li key={i} className={`fp-col${c.future ? ' fp-col--future' : ''}`}>
                       {layout === 'panels' ? <PanelArt kind={str(c.art)} /> : null}
-                      {str(c.eyebrow) ? <p className="fp-col__eyebrow">{str(c.eyebrow)}</p> : null}
+                      {str(c.eyebrow) ? <p className="fp-col__eyebrow" {...f(`columns/${i}/eyebrow`)}>{str(c.eyebrow)}</p> : null}
                       {layout === 'progress' && p !== null ? <ProgressBar value={p} /> : null}
                       {str(c.title) || str(c.badge) ? (
-                        <h3 className="fp-col__title">
+                        <h3 className="fp-col__title" {...(str(c.title) ? f(`columns/${i}/title`) : {})}>
                           {str(c.title)}
-                          {str(c.badge) ? <span className="fp-col__badge">{str(c.badge)}</span> : null}
+                          {str(c.badge) ? <span className="fp-col__badge" {...f(`columns/${i}/badge`)}>{str(c.badge)}</span> : null}
                         </h3>
                       ) : null}
-                      {str(c.text) ? <p className="fp-col__text">{inlineMarkdown(str(c.text), `col-${i}`)}</p> : null}
+                      {str(c.text) ? <p className="fp-col__text" {...f(`columns/${i}/text`)}>{inlineMarkdown(str(c.text), `col-${i}`)}</p> : null}
                       <ActionLink c={c as Record<string, unknown>} />
                     </li>
                   );
@@ -1779,21 +1816,21 @@ function usePublicSectionRoot(section: Section): JSX.Element {
               <div className={`fp-cols__grid${stg}`}>
                 {cols.map((c, i) => (
                   <div key={i} className={`fp-col${c.highlight ? ' fp-col--highlight' : ''}${plans && c.highlight ? ' fp-tone--inverse' : ''}${c.future ? ' fp-col--future' : c.partial ? ' fp-col--partial' : ''}`}>
-                    {str(c.eyebrow) ? <p className="fp-col__eyebrow">{str(c.eyebrow)}</p> : null}
-                    {str(c.title) ? <h3 className="fp-col__title">{str(c.title)}{str(c.unit) ? <>{' '}<small className="fp-col__unit">{str(c.unit)}</small></> : null}</h3> : null}
+                    {str(c.eyebrow) ? <p className="fp-col__eyebrow" {...f(`columns/${i}/eyebrow`)}>{str(c.eyebrow)}</p> : null}
+                    {str(c.title) ? <h3 className="fp-col__title" {...f(`columns/${i}/title`)}>{str(c.title)}{str(c.unit) ? <>{' '}<small className="fp-col__unit" {...f(`columns/${i}/unit`)}>{str(c.unit)}</small></> : null}</h3> : null}
                     {/* ADR 1069 D3 — the status pill ("Open now", "Coming") under the
                         name: a status reads as its own line, not part of a price. */}
-                    {str(c.badge) ? <p className="fp-col__status"><span className="fp-col__badge">{str(c.badge)}</span></p> : null}
-                    {str(c.text) ? <p className="fp-col__text">{inlineMarkdown(str(c.text), `list-${i}`)}</p> : null}
+                    {str(c.badge) ? <p className="fp-col__status"><span className="fp-col__badge" {...f(`columns/${i}/badge`)}>{str(c.badge)}</span></p> : null}
+                    {str(c.text) ? <p className="fp-col__text" {...f(`columns/${i}/text`)}>{inlineMarkdown(str(c.text), `list-${i}`)}</p> : null}
                     <ul role="list" className="fp-col__items">
                       {(Array.isArray(c.items) ? c.items : []).filter((it) => str(it?.label)).map((it, j) => (
                         <li key={j} className="fp-col__item">
-                          <span>{str(it.label)}</span>
-                          {str(it.meta) ? <span className="fp-col__meta">{str(it.meta)}</span> : null}
+                          <span {...f(`columns/${i}/items/${placeIn(c.items, it)}/label`)}>{str(it.label)}</span>
+                          {str(it.meta) ? <span className="fp-col__meta" {...f(`columns/${i}/items/${placeIn(c.items, it)}/meta`)}>{str(it.meta)}</span> : null}
                         </li>
                       ))}
                     </ul>
-                    {str(c.ctaLabel) ? <p className="fp-col__cta"><CtaLink label={str(c.ctaLabel)} url={str(c.ctaUrl)} primary={c.highlight === true} /></p> : null}
+                    {str(c.ctaLabel) ? <p className="fp-col__cta"><CtaLink label={str(c.ctaLabel)} url={str(c.ctaUrl)} primary={c.highlight === true} mark={f(`columns/${i}/ctaLabel`)} /></p> : null}
                   </div>
                 ))}
               </div>
@@ -1838,14 +1875,14 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                   const status = c.future ? ' fp-stat--future' : c.partial ? ' fp-stat--partial' : p !== null ? ' fp-stat--works' : '';
                   return (
                     <div key={i} className={`fp-stat${status}`}>
-                      <dt className="fp-stat__value">{d.count === true ? <StatValue title={str(c.title)} /> : str(c.title)}</dt>
-                      <dd className="fp-stat__label">{str(c.text)}</dd>
+                      <dt className="fp-stat__value" {...f(`columns/${i}/title`)}>{d.count === true ? <StatValue title={str(c.title)} /> : str(c.title)}</dt>
+                      <dd className="fp-stat__label" {...f(`columns/${i}/text`)}>{str(c.text)}</dd>
                       {p !== null ? <dd className="fp-stat__bar"><ProgressBar value={p} /></dd> : null}
                     </div>
                   );
                 })}
               </dl>
-              {colCta}
+              {note}
             </div>
           </section>
         );
@@ -1877,16 +1914,16 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                         renders a javascript:, data: or vbscript: link. */}
                     {tileHref(str(c.href)) ? (
                       <a className="fp-gallery__link" href={tileHref(str(c.href))}>
-                        <ColumnShot token={str(c.imageToken)} alt={str(c.alt)} frameUrl={str(c.frameUrl)} className="fp-gallery__shot" />
+                        <ColumnShot token={str(c.imageToken)} alt={str(c.alt)} frameUrl={str(c.frameUrl)} className="fp-gallery__shot" mark={f(`columns/${placeIn(d.columns, c)}/imageToken`)} />
                       </a>
                     ) : (
-                      <ColumnShot token={str(c.imageToken)} alt={str(c.alt)} frameUrl={str(c.frameUrl)} className="fp-gallery__shot" />
+                      <ColumnShot token={str(c.imageToken)} alt={str(c.alt)} frameUrl={str(c.frameUrl)} className="fp-gallery__shot" mark={f(`columns/${placeIn(d.columns, c)}/imageToken`)} />
                     )}
                     {str(c.title) || str(c.text) || str(c.tag) ? (
                       <figcaption className="fp-gallery__cap">
-                        {str(c.tag) ? <span className="fp-gallery__tag">{str(c.tag)}</span> : null}
-                        {str(c.title) ? <strong className="fp-gallery__title">{str(c.title)}</strong> : null}
-                        {str(c.text) ? <span className="fp-gallery__text">{inlineMarkdown(str(c.text), `gallery-${i}`)}</span> : null}
+                        {str(c.tag) ? <span className="fp-gallery__tag" {...f(`columns/${placeIn(d.columns, c)}/tag`)}>{str(c.tag)}</span> : null}
+                        {str(c.title) ? <strong className="fp-gallery__title" {...f(`columns/${placeIn(d.columns, c)}/title`)}>{str(c.title)}</strong> : null}
+                        {str(c.text) ? <span className="fp-gallery__text" {...f(`columns/${placeIn(d.columns, c)}/text`)}>{inlineMarkdown(str(c.text), `gallery-${i}`)}</span> : null}
                       </figcaption>
                     ) : null}
                   </figure>
@@ -1910,16 +1947,16 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                     <div key={i} className={`fp-lane fp-lane--${status}`}>
                       <h3 className="fp-lane__title">
                         <span className="fp-lane__dot" aria-hidden="true" />
-                        {str(c.title)}
+                        <MarkedWords path={`columns/${i}/title`}>{str(c.title)}</MarkedWords>
                         <span className="fp-lane__count">{formatNumber(items.length)}</span>
                       </h3>
                       {/* ADR 1068 D3 — a lane's own line (the roadmap's proof line). */}
-                      {str(c.text) ? <p className="fp-lane__text">{inlineMarkdown(str(c.text), `lane-${i}`)}</p> : null}
+                      {str(c.text) ? <p className="fp-lane__text" {...f(`columns/${i}/text`)}>{inlineMarkdown(str(c.text), `lane-${i}`)}</p> : null}
                       <ul role="list" className="fp-lane__items">
                         {items.map((it, j) => (
                           <li key={j} className="fp-lane__item">
-                            {str(it.label)}
-                            {str(it.meta) ? <small className="fp-lane__note">{str(it.meta)}</small> : null}
+                            <MarkedWords path={`columns/${i}/items/${placeIn(c.items, it)}/label`}>{str(it.label)}</MarkedWords>
+                            {str(it.meta) ? <small className="fp-lane__note" {...f(`columns/${i}/items/${placeIn(c.items, it)}/meta`)}>{str(it.meta)}</small> : null}
                           </li>
                         ))}
                       </ul>
@@ -1948,8 +1985,8 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                 <ul className={`fp-rows__list${stg}`}>
                   {cols.map((c, i) => (
                     <li key={i} className="fp-row">
-                      {str(c.title) ? <h3 className="fp-row__title">{str(c.title)}</h3> : null}
-                      <p className="fp-row__text">{inlineMarkdown(str(c.text), `row-${i}`)}</p>
+                      {str(c.title) ? <h3 className="fp-row__title" {...f(`columns/${i}/title`)}>{str(c.title)}</h3> : null}
+                      <p className="fp-row__text" {...f(`columns/${i}/text`)}>{inlineMarkdown(str(c.text), `row-${i}`)}</p>
                     </li>
                   ))}
                 </ul>
@@ -1967,7 +2004,7 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                     {rowsList}
                   </div>
                 ) : rowsList}
-                {colCta}
+                {note}
               </div>
             </section>
           );
@@ -1979,12 +2016,12 @@ function usePublicSectionRoot(section: Section): JSX.Element {
               <ul className={`fp-rows__list${stg}`}>
                 {cols.map((c, i) => (
                   <li key={i} className="fp-row">
-                    {str(c.title) ? <h3 className="fp-row__title">{str(c.title)}</h3> : null}
-                    <p className="fp-row__text">{inlineMarkdown(str(c.text), `row-${i}`)}</p>
+                    {str(c.title) ? <h3 className="fp-row__title" {...f(`columns/${i}/title`)}>{str(c.title)}</h3> : null}
+                    <p className="fp-row__text" {...f(`columns/${i}/text`)}>{inlineMarkdown(str(c.text), `row-${i}`)}</p>
                   </li>
                 ))}
               </ul>
-              {colCta}
+              {note}
             </div>
           </section>
         );
@@ -2006,9 +2043,9 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                   <li key={i} className="fp-incident">
                     <CardGlyph icon={c.icon} i={i} />
                     <div className="fp-incident__body">
-                      {str(c.eyebrow) ? <p className="fp-incident__when">{str(c.eyebrow)}</p> : null}
-                      {str(c.title) ? <h3 className="fp-incident__title">{str(c.title)}</h3> : null}
-                      {str(c.text) ? <p className="fp-incident__text">{inlineMarkdown(str(c.text), `incident-${i}`)}</p> : null}
+                      {str(c.eyebrow) ? <p className="fp-incident__when" {...f(`columns/${i}/eyebrow`)}>{str(c.eyebrow)}</p> : null}
+                      {str(c.title) ? <h3 className="fp-incident__title" {...f(`columns/${i}/title`)}>{str(c.title)}</h3> : null}
+                      {str(c.text) ? <p className="fp-incident__text" {...f(`columns/${i}/text`)}>{inlineMarkdown(str(c.text), `incident-${i}`)}</p> : null}
                     </div>
                   </li>
                 ))}
@@ -2040,7 +2077,7 @@ function usePublicSectionRoot(section: Section): JSX.Element {
       }
       if (layout === 'timeline') {
         // ADR 1064 P3f — an optional picture beside the rail on wide screens.
-        const shot = str(d.imageToken) ? <ColumnShot token={str(d.imageToken)} alt={str(d.alt)} frameUrl={str(d.frameUrl)} className="fp-timeline__shot" /> : null;
+        const shot = str(d.imageToken) ? <ColumnShot token={str(d.imageToken)} alt={str(d.alt)} frameUrl={str(d.frameUrl)} className="fp-timeline__shot" mark={f('imageToken')} /> : null;
         // ADR 1073 D2 — `shotSide: 'start'`: the head and the picture on the start
         // side, the rail beside them (the picture before the list on a phone).
         const startSide = d.shotSide === 'start';
@@ -2060,9 +2097,9 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                     {badges
                       ? <span className="fp-timeline__badge" aria-hidden="true">{pad2(i + 1)}</span>
                       : <span className="fp-timeline__dot" aria-hidden="true" />}
-                    {str(c.eyebrow) ? <p className="fp-timeline__when">{str(c.eyebrow)}</p> : null}
-                    {str(c.title) ? <h3 className="fp-timeline__title">{str(c.title)}</h3> : null}
-                    <p className="fp-timeline__text">{inlineMarkdown(str(c.text), `tl-${i}`)}</p>
+                    {str(c.eyebrow) ? <p className="fp-timeline__when" {...f(`columns/${i}/eyebrow`)}>{str(c.eyebrow)}</p> : null}
+                    {str(c.title) ? <h3 className="fp-timeline__title" {...f(`columns/${i}/title`)}>{str(c.title)}</h3> : null}
+                    <p className="fp-timeline__text" {...f(`columns/${i}/text`)}>{inlineMarkdown(str(c.text), `tl-${i}`)}</p>
                   </li>
                 ))}
               </ol>
@@ -2091,7 +2128,7 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                   const countLabel = count !== null ? str(cx.countLabel) : '';
                   // ADR 1070 D3 — the picture at the tile's top instead of its foot.
                   const shotTop = cx.imagePosition === 'top';
-                  const shot = <ColumnShot token={str(c.imageToken)} alt={str(c.alt)} frameUrl={str(c.frameUrl)} className={`fp-bento__shot${shotTop ? ' fp-bento__shot--top' : ''}`} />;
+                  const shot = <ColumnShot token={str(c.imageToken)} alt={str(c.alt)} frameUrl={str(c.frameUrl)} className={`fp-bento__shot${shotTop ? ' fp-bento__shot--top' : ''}`} mark={f(`columns/${placeIn(d.columns, c)}/imageToken`)} />;
                   const tileBody = (
                   <>
                     {/* ADR 1063 P2d — the ADR 1038 D3 count-up (StatValue): the real number
@@ -2103,9 +2140,9 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                     {/* ADR 1070 D4 — a tile's icon, only for a known slug (no node-motif fallback here). */}
                     {c.icon && ICON_BY_SLUG[c.icon] ? <CardGlyph icon={c.icon} i={i} /> : null}
                     {/* ADR 1071 D2 — an eyebrow that is only a number ("01") is a number chip. */}
-                    {str(c.eyebrow) ? <p className={`fp-bento__eyebrow${/^\d{1,3}$/.test(str(c.eyebrow)) ? ' fp-bento__eyebrow--num' : ''}`}>{str(c.eyebrow)}</p> : null}
-                    {str(c.title) ? <h3 className="fp-card__title">{str(c.title)}</h3> : null}
-                    <p className="fp-card__text">{inlineMarkdown(str(c.text), `bento-${i}`)}</p>
+                    {str(c.eyebrow) ? <p className={`fp-bento__eyebrow${/^\d{1,3}$/.test(str(c.eyebrow)) ? ' fp-bento__eyebrow--num' : ''}`} {...f(`columns/${i}/eyebrow`)}>{str(c.eyebrow)}</p> : null}
+                    {str(c.title) ? <h3 className="fp-card__title" {...f(`columns/${i}/title`)}>{str(c.title)}</h3> : null}
+                    <p className="fp-card__text" {...f(`columns/${i}/text`)}>{inlineMarkdown(str(c.text), `bento-${i}`)}</p>
                     {countLabel ? (
                       <p className="fp-bento__stat">
                         <span className="fp-bento__count fp-bento__count--big"><StatValue title={String(count)} /></span>
@@ -2159,7 +2196,7 @@ function usePublicSectionRoot(section: Section): JSX.Element {
               <SectionHead eyebrow={eyebrow} heading={heading} lede={str(d.lede) || undefined} />
               <ul role="list" className={`fp-logos${d.monochrome === true ? ' fp-logos--mono' : ''}`}>
                 {cols.filter((c) => str(c.imageToken)).map((c, i) => {
-                  const img = <img className="fp-logos__img" src={assetUrl(str(c.imageToken))} alt={str(c.alt)} loading="lazy" decoding="async" />;
+                  const img = <img className="fp-logos__img" {...f(`columns/${placeIn(d.columns, c)}/imageToken`)} src={assetUrl(str(c.imageToken))} alt={str(c.alt)} loading="lazy" decoding="async" />;
                   return (
                     <li key={i} className="fp-logos__item">
                       {isInternal(str(c.href)) ? <Link className="fp-logos__link" to={str(c.href)}>{img}</Link>
@@ -2188,9 +2225,9 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                   // #6150 — a picture-only card joins the strip too; its alt text is its name.
                   cards={cols.filter((c) => str(c.title) || str(c.text) || (str(c.imageToken) && str(c.alt))).map((c, i) => (
                     <div className="fp-marquee__card">
-                      <ColumnShot token={str(c.imageToken)} alt={str(c.alt)} frameUrl={str(c.frameUrl)} className="fp-marquee__shot" />
-                      {str(c.title) ? <p className="fp-marquee__card-title">{str(c.title)}</p> : null}
-                      {str(c.text) ? <p className="fp-marquee__card-text">{inlineMarkdown(str(c.text), `mq-${i}`)}</p> : null}
+                      <ColumnShot token={str(c.imageToken)} alt={str(c.alt)} frameUrl={str(c.frameUrl)} className="fp-marquee__shot" mark={f(`columns/${placeIn(d.columns, c)}/imageToken`)} />
+                      {str(c.title) ? <p className="fp-marquee__card-title" {...f(`columns/${placeIn(d.columns, c)}/title`)}>{str(c.title)}</p> : null}
+                      {str(c.text) ? <p className="fp-marquee__card-text" {...f(`columns/${placeIn(d.columns, c)}/text`)}>{inlineMarkdown(str(c.text), `mq-${i}`)}</p> : null}
                     </div>
                   ))}
                 />
@@ -2218,13 +2255,13 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                   <li key={i} className={`fp-step${stepCards && c.highlight ? ' fp-step--highlight fp-tone--inverse' : ''}`}>
                     <span className="fp-step__num">{d.numbers === 'circle' && !stepCards ? i + 1 : pad2(i + 1)}</span>
                     <div className="fp-step__body">
-                      {str(c.title) ? <h3 className="fp-step__title">{str(c.title)}</h3> : null}
-                      <p className="fp-step__text">{inlineMarkdown(str(c.text), `step-${i}`)}</p>
+                      {str(c.title) ? <h3 className="fp-step__title" {...f(`columns/${i}/title`)}>{str(c.title)}</h3> : null}
+                      <p className="fp-step__text" {...f(`columns/${i}/text`)}>{inlineMarkdown(str(c.text), `step-${i}`)}</p>
                     </div>
                   </li>
                 ))}
               </ol>
-              {colCta}
+              {note}
             </div>
           </section>
         );
@@ -2241,8 +2278,8 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                   const href = str(c.href);
                   const inner = (
                     <>
-                      {str(c.title) ? <span className="fp-prompt__tag">{str(c.title)}</span> : null}
-                      <q className="fp-prompt__text">{str(c.text)}</q>
+                      {str(c.title) ? <span className="fp-prompt__tag" {...f(`columns/${i}/title`)}>{str(c.title)}</span> : null}
+                      <q className="fp-prompt__text" {...f(`columns/${i}/text`)}>{str(c.text)}</q>
                       {href ? <span className="fp-prompt__action">{t('promptTry')} <ArrowRightIcon size={16} /></span> : null}
                     </>
                   );
@@ -2252,7 +2289,7 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                   return <li key={i}>{card}</li>;
                 })}
               </ul>
-              {colCta}
+              {note}
             </div>
           </section>
         );
@@ -2267,17 +2304,17 @@ function usePublicSectionRoot(section: Section): JSX.Element {
               <ol className={`fp-split__list${stg}`}>
                 {cols.map((c, i) => (
                   <li key={i} className={`fp-split__row${i % 2 === 1 ? ' fp-split__row--flip' : ''}`}>
-                    {str(c.imageToken) ? <ColumnShot token={str(c.imageToken)} alt={str(c.alt)} frameUrl={str(c.frameUrl)} className="fp-split__media" /> : null}
+                    {str(c.imageToken) ? <ColumnShot token={str(c.imageToken)} alt={str(c.alt)} frameUrl={str(c.frameUrl)} className="fp-split__media" mark={f(`columns/${placeIn(d.columns, c)}/imageToken`)} /> : null}
                     <div className="fp-split__text">
-                      {str(c.eyebrow) ? <p className="fp-split__eyebrow">{str(c.eyebrow)}</p> : null}
-                      {str(c.title) ? <h3 className="fp-split__title">{str(c.title)}</h3> : null}
-                      {str(c.text) ? <p className="fp-split__lede">{inlineMarkdown(str(c.text), `split-${i}`)}</p> : null}
-                      {str(c.ctaLabel) && str(c.ctaUrl) ? <CtaLink label={str(c.ctaLabel)} url={str(c.ctaUrl)} /> : null}
+                      {str(c.eyebrow) ? <p className="fp-split__eyebrow" {...f(`columns/${i}/eyebrow`)}>{str(c.eyebrow)}</p> : null}
+                      {str(c.title) ? <h3 className="fp-split__title" {...f(`columns/${i}/title`)}>{str(c.title)}</h3> : null}
+                      {str(c.text) ? <p className="fp-split__lede" {...f(`columns/${i}/text`)}>{inlineMarkdown(str(c.text), `split-${i}`)}</p> : null}
+                      {str(c.ctaLabel) && str(c.ctaUrl) ? <CtaLink label={str(c.ctaLabel)} url={str(c.ctaUrl)} mark={f(`columns/${i}/ctaLabel`)} /> : null}
                     </div>
                   </li>
                 ))}
               </ol>
-              {colCta}
+              {note}
             </div>
           </section>
         );
@@ -2294,14 +2331,14 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                   <li key={i} className="fp-dive">
                     <div className="fp-dive__text">
                       <span className="fp-dive__num">{pad2(i + 1)}</span>
-                      {str(c.title) ? <h3 className="fp-dive__title">{str(c.title)}</h3> : null}
-                      <p className="fp-dive__lede">{inlineMarkdown(str(c.text), `dive-${i}`)}</p>
+                      {str(c.title) ? <h3 className="fp-dive__title" {...f(`columns/${i}/title`)}>{str(c.title)}</h3> : null}
+                      <p className="fp-dive__lede" {...f(`columns/${i}/text`)}>{inlineMarkdown(str(c.text), `dive-${i}`)}</p>
                     </div>
                     <DiveArt kind={str(c.icon)} />
                   </li>
                 ))}
               </ol>
-              {colCta}
+              {note}
             </div>
           </section>
         );
@@ -2321,8 +2358,8 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                         <CardGlyph icon={c.icon} i={i} />
                         <span className="fp-showcase-card__index">{pad2(i + 1)}</span>
                       </div>
-                      {str(c.title) ? <h3 className="fp-showcase-card__title">{str(c.title)}</h3> : null}
-                      <p className="fp-showcase-card__text">{inlineMarkdown(str(c.text), `showcase-${i}`)}</p>
+                      {str(c.title) ? <h3 className="fp-showcase-card__title" {...f(`columns/${i}/title`)}>{str(c.title)}</h3> : null}
+                      <p className="fp-showcase-card__text" {...f(`columns/${i}/text`)}>{inlineMarkdown(str(c.text), `showcase-${i}`)}</p>
                       {hasLink ? <span className="fp-showcase-card__action">{t('showcaseExplore')} <ArrowRightIcon size={16} /></span> : null}
                     </>
                   );
@@ -2331,7 +2368,7 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                   return <article key={i} className="fp-showcase-card">{cardInner}</article>;
                 })}
               </div>
-              {colCta}
+              {note}
             </div>
           </section>
         );
@@ -2347,9 +2384,9 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                     {str((c as { gauge?: unknown }).gauge)
                       ? <GaugeRing label={str((c as { gauge?: unknown }).gauge)} value={fraction(c.progress) ?? 1} />
                       : <CardGlyph icon={c.icon} i={i} />}
-                    {str(c.title) ? <h3 className="fp-card__title">{str(c.title)}</h3> : null}
+                    {str(c.title) ? <h3 className="fp-card__title" {...f(`columns/${i}/title`)}>{str(c.title)}</h3> : null}
                     {c.optional ? <span className="fp-card__badge">{t('optionalBadge')}</span> : null}
-                    <p className="fp-card__text">{inlineMarkdown(str(c.text), `card-${i}`)}</p>
+                    <p className="fp-card__text" {...f(`columns/${i}/text`)}>{inlineMarkdown(str(c.text), `card-${i}`)}</p>
                     <ActionLink c={c as Record<string, unknown>} />
                   </>
                 );
@@ -2401,18 +2438,18 @@ function usePublicSectionRoot(section: Section): JSX.Element {
         return (
           <section className={`cms-public-section fp-section fp-pricing fp-cols fp-cols--list fp-cols--plans fp-cols--plans-named${mx}`}>
             <div className="fp-shell">
-              <SectionHead eyebrow={eyebrow} heading={heading} lede={str(d.blurb) || undefined} />
+              <SectionHead eyebrow={eyebrow} heading={heading} lede={str(d.blurb) || undefined} ledeField="blurb" />
               <div className="fp-cols__grid">
-                {authored.map((p, i) => (
+                {authored.map((p, i) => [p, i, `plans/${placeIn(d.plans, p)}`] as const).map(([p, i, at]) => (
                   <div key={i} className={`fp-col${p.highlight === true ? ' fp-col--highlight fp-tone--inverse' : ''}`}>
-                    <h3 className="fp-col__title">{str(p.name)}</h3>
-                    {str(p.status) ? <p className="fp-col__status"><span className="fp-col__badge">{str(p.status)}</span></p> : null}
-                    {str(p.blurb) ? <p className="fp-col__text">{str(p.blurb)}</p> : null}
-                    {str(p.ctaLabel) ? <p className="fp-col__cta"><CtaLink label={str(p.ctaLabel)} url={str(p.ctaUrl)} primary={p.highlight === true} /></p> : null}
+                    <h3 className="fp-col__title" {...f(`${at}/name`)}>{str(p.name)}</h3>
+                    {str(p.status) ? <p className="fp-col__status"><span className="fp-col__badge" {...f(`${at}/status`)}>{str(p.status)}</span></p> : null}
+                    {str(p.blurb) ? <p className="fp-col__text" {...f(`${at}/blurb`)}>{str(p.blurb)}</p> : null}
+                    {str(p.ctaLabel) ? <p className="fp-col__cta"><CtaLink label={str(p.ctaLabel)} url={str(p.ctaUrl)} primary={p.highlight === true} mark={f(`${at}/ctaLabel`)} /></p> : null}
                   </div>
                 ))}
               </div>
-              {str(d.ctaLabel) ? <p className="fp-col__cta"><CtaLink label={str(d.ctaLabel)} url={str(d.ctaUrl)} /></p> : null}
+              {str(d.ctaLabel) ? <p className="fp-col__cta"><CtaLink label={str(d.ctaLabel)} url={str(d.ctaUrl)} mark={f('ctaLabel')} /></p> : null}
             </div>
           </section>
         );
@@ -2420,7 +2457,7 @@ function usePublicSectionRoot(section: Section): JSX.Element {
       return (
         <section className={`cms-public-section fp-section fp-pricing${mx}`}>
           <div className="fp-shell">
-            <SectionHead eyebrow={eyebrow} heading={heading} lede={str(d.blurb) || undefined} />
+            <SectionHead eyebrow={eyebrow} heading={heading} lede={str(d.blurb) || undefined} ledeField="blurb" />
             <Suspense fallback={<div className="u-p-2" role="status" aria-label={t('common:loading')}><Skeleton /></div>}>
               <LazyPricingSection
                 tierFilter={Array.isArray(d.tiers) ? (d.tiers as unknown[]).filter((x): x is string => typeof x === 'string') : []}
@@ -2462,16 +2499,16 @@ function usePublicSectionRoot(section: Section): JSX.Element {
               {str(d.imageToken) ? (
                 <div className="fp-formcard__intro">
                   <SectionHead eyebrow={eyebrow} heading={heading} lede={str(d.lede) || undefined} />
-                  <img className="fp-formcard__photo" src={assetUrl(str(d.imageToken))} alt={str(d.alt)} />
+                  <img className="fp-formcard__photo" {...f('imageToken')} src={assetUrl(str(d.imageToken))} alt={str(d.alt)} />
                 </div>
               ) : <SectionHead eyebrow={eyebrow} heading={heading} lede={str(d.lede) || undefined} />}
               <div className="fp-formcard__card">
                 {str(person.name) || str(person.note) ? (
                   <div className="fp-formcard__person">
-                    {str(person.imageToken) ? <img className="fp-formcard__avatar" src={assetUrl(str(person.imageToken))} alt={str(person.alt)} width={48} height={48} /> : null}
+                    {str(person.imageToken) ? <img className="fp-formcard__avatar" {...f('person/imageToken')} src={assetUrl(str(person.imageToken))} alt={str(person.alt)} width={48} height={48} /> : null}
                     <p className="fp-formcard__who">
-                      {str(person.name) ? <strong>{str(person.name)}</strong> : null}
-                      {str(person.note) ? <span>{str(person.note)}</span> : null}
+                      {str(person.name) ? <strong {...f('person/name')}>{str(person.name)}</strong> : null}
+                      {str(person.note) ? <span {...f('person/note')}>{str(person.note)}</span> : null}
                     </p>
                   </div>
                 ) : null}
@@ -2479,7 +2516,7 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                   <LazyPublicFormRenderer formId={formId} hideTitle={Boolean(heading)} card submitLabel={str(d.submitLabel) || undefined} />
                 </Suspense>
                 {/* ADR 1068 D3 — a short note under the form. */}
-                {str(d.note) ? <p className="fp-formcard__note">{inlineMarkdown(str(d.note), 'formcard-note')}</p> : null}
+                {str(d.note) ? <p className="fp-formcard__note" {...f('note')}>{inlineMarkdown(str(d.note), 'formcard-note')}</p> : null}
               </div>
             </div>
           </section>
@@ -2503,24 +2540,34 @@ function usePublicSectionRoot(section: Section): JSX.Element {
     // types only — the section can never surface anything the anonymous wire
     // wouldn't). A missing/non-public type renders the fallback (nothing),
     // never stale copied data — the productGrid model.
-    case 'entityList':
+    // ADR 1365 — the organisation's own component. The parts come from `componentDesign.ts`,
+    // as they do for the server's page.
+    case 'component': {
+      const items = componentItems(d);
+      const lede = str(d.lede);
+      if (items.length === 0 && !heading) return <></>;
       return (
         <section className={`cms-public-section${mx}`}>
           <div className="fp-shell">
-            {eyebrow ? <p className="fp-eyebrow">{eyebrow}</p> : null}
-            {heading ? <SectionTitle id={headingSlug(stripHeadingEmphasis(heading))} className="fp-h2"><HeadingText text={heading} /></SectionTitle> : null}
-            <EntityListSection
-              tenantId={str(d.tenantId)} typeName={str(d.typeName)}
-              titleField={str(d.titleField)} bodyField={str(d.bodyField) || undefined}
-              limit={typeof d.limit === 'number' ? d.limit : 6}
-              sortKey={str(d.sortKey) || undefined}
-              sortDir={d.sortDir === 'asc' || d.sortDir === 'desc' ? d.sortDir : undefined}
-              termId={str(d.termId) || undefined}
-              filterKey={str(d.filterKey) || undefined}
-              filterValue={str(d.filterValue) || undefined}
-            />
+            {eyebrow ? <p className="fp-eyebrow" {...f('eyebrow')}>{eyebrow}</p> : null}
+            {heading ? <SectionTitle id={headingSlug(stripHeadingEmphasis(heading))} className="fp-h2" mark={f('heading')}><HeadingText text={heading} /></SectionTitle> : null}
+            {lede ? <p className="fp-prose__p" {...f('lede')}>{inlineMarkdown(lede, 'component')}</p> : null}
+            {items.length > 0 ? (
+              <div data-cp-list="" {...(typeof d.columns === 'number' && d.columns > 1 ? { 'data-cp-columns': d.columns } : {})}>
+                {items.map(({ at, part }) => <article key={at}><Part part={part} at={`items/${at}/`} /></article>)}
+              </div>
+            ) : null}
           </div>
         </section>
+      );
+    }
+
+    case 'entityList':
+      return (
+        <EntityListSection data={d} sectionId={section.sectionId} className={`cms-public-section${mx}`}>
+          {eyebrow ? <p className="fp-eyebrow">{eyebrow}</p> : null}
+          {heading ? <SectionTitle id={headingSlug(stripHeadingEmphasis(heading))} className="fp-h2"><HeadingText text={heading} /></SectionTitle> : null}
+        </EntityListSection>
       );
 
     case 'entityDetail':
@@ -2529,10 +2576,7 @@ function usePublicSectionRoot(section: Section): JSX.Element {
           <div className="fp-shell">
             {eyebrow ? <p className="fp-eyebrow">{eyebrow}</p> : null}
             {heading ? <SectionTitle id={headingSlug(stripHeadingEmphasis(heading))} className="fp-h2"><HeadingText text={heading} /></SectionTitle> : null}
-            <EntityDetailSection
-              tenantId={str(d.tenantId)} typeName={str(d.typeName)} entityId={str(d.entityId)}
-              titleField={str(d.titleField)} bodyField={str(d.bodyField) || undefined}
-            />
+            <EntityDetailSection data={d} />
           </div>
         </section>
       );
@@ -2546,12 +2590,13 @@ function usePublicSectionRoot(section: Section): JSX.Element {
       const columns: string[] = Array.isArray(d.columns)
         ? (d.columns as unknown[]).filter((x): x is string => typeof x === 'string')
         : [];
-      const rows: { label: string; cells: string[] }[] = Array.isArray(d.rows)
-        ? (d.rows as unknown[]).map((r) => {
+      const rows: { label: string; cells: string[]; at: number }[] = Array.isArray(d.rows)
+        ? (d.rows as unknown[]).map((r, at) => {
           const rr = r as { label?: unknown; cells?: unknown };
           return {
             label: str(rr.label),
             cells: Array.isArray(rr.cells) ? (rr.cells as unknown[]).map(str) : [],
+            at,
           };
         }).filter((r) => r.label.length > 0)
         : [];
@@ -2569,14 +2614,14 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                   <tr>
                     <td className="fp-matrix__corner" />
                     {columns.map((c, i) => (
-                      <th key={i} scope="col" className={i === highlight ? 'fp-matrix__colhead fp-matrix__colhead--hl' : 'fp-matrix__colhead'}>{c}</th>
+                      <th key={i} scope="col" className={i === highlight ? 'fp-matrix__colhead fp-matrix__colhead--hl' : 'fp-matrix__colhead'} {...f(`columns/${i}`)}>{c}</th>
                     ))}
                   </tr>
                 </thead>
                 <tbody>
                   {rows.map((row, ri) => (
                     <tr key={ri}>
-                      <th scope="row" className="fp-matrix__rowhead">{row.label}</th>
+                      <th scope="row" className="fp-matrix__rowhead" {...f(`rows/${row.at}/label`)}>{row.label}</th>
                       {columns.map((_, ci) => {
                         const v = str(row.cells[ci]);
                         // A11Y-2 — an under-authored row (cells shorter than
@@ -2594,7 +2639,7 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                         const aria = compareCellAria(v, t);
                         return (
                           <td key={ci} className={compareCellClass(v, ci === highlight)}>
-                            <span aria-hidden={aria ? true : undefined} className="fp-matrix__mark">{v}</span>
+                            <span aria-hidden={aria ? true : undefined} className="fp-matrix__mark" {...f(`rows/${row.at}/cells/${ci}`)}>{v}</span>
                             {aria ? <span className="sr-only">{aria}</span> : null}
                           </td>
                         );
@@ -2604,8 +2649,8 @@ function usePublicSectionRoot(section: Section): JSX.Element {
                 </tbody>
               </table>
             </div>
-            {legend ? <p className="fp-matrix__legend">{legend}</p> : null}
-            {note ? <p className="fp-matrix__note">{note}</p> : null}
+            {legend ? <p className="fp-matrix__legend" {...f('legend')}>{legend}</p> : null}
+            {note ? <p className="fp-matrix__note" {...f('note')}>{note}</p> : null}
           </div>
         </section>
       );
@@ -2620,7 +2665,7 @@ function usePublicSectionRoot(section: Section): JSX.Element {
       // support for free, no JS state, and the prerender emits FAQPage JSON-LD
       // from the same validated data.
       const items = (Array.isArray(d.items) ? d.items : [])
-        .map((it) => ({ q: str((it as { q?: unknown }).q), a: str((it as { a?: unknown }).a) }))
+        .map((it, at) => ({ at, q: str((it as { q?: unknown }).q), a: str((it as { a?: unknown }).a) }))
         .filter((it) => it.q && it.a);
       if (items.length === 0) return <section className={`cms-public-section${mx}`} />;
       // ADR 1063 D2 — `columns: 2` sets the questions in two columns on wide
@@ -2631,12 +2676,12 @@ function usePublicSectionRoot(section: Section): JSX.Element {
         <section className={`cms-public-section${sx ? ` fp-section fp-faq-section${sx}` : ''}${mx}`}>
           <div className="fp-shell">
             <SectionHead eyebrow={eyebrow} heading={heading} lede={str(d.lede) || undefined} />
-            <ColumnShot token={str(d.imageToken)} alt={str(d.alt)} frameUrl={str(d.frameUrl)} className="fp-faq__shot" />
+            <ColumnShot token={str(d.imageToken)} alt={str(d.alt)} frameUrl={str(d.frameUrl)} className="fp-faq__shot" mark={f('imageToken')} />
             <div className={`fp-faq${faqCols ? ' fp-faq--cols2' : ''}${stg}`}>
               {items.map((it, i) => (
-                <details key={i} className="fp-faq__item" open={d.openFirst === true && i === 0 ? true : undefined}>
-                  <summary className="fp-faq__q">{it.q}</summary>
-                  <p className="fp-faq__a">{it.a}</p>
+                <details key={i} className="fp-faq__item" open={marking || (d.openFirst === true && i === 0) ? true : undefined}>
+                  <summary className="fp-faq__q" {...f(`items/${it.at}/q`)}>{it.q}</summary>
+                  <p className="fp-faq__a" {...f(`items/${it.at}/a`)}>{it.a}</p>
                 </details>
               ))}
             </div>
@@ -2677,9 +2722,9 @@ function usePublicSectionRoot(section: Section): JSX.Element {
       // R2-G10 — attributed social proof. Real <figure>/<blockquote> semantics;
       // an unattributed quote renders with no byline — never an invented one.
       const items = (Array.isArray(d.items) ? d.items : [])
-        .map((it) => {
+        .map((it, at) => {
           const ii = it as { quote?: unknown; name?: unknown; role?: unknown };
-          return { quote: str(ii.quote), name: str(ii.name), role: str(ii.role) };
+          return { quote: str(ii.quote), name: str(ii.name), role: str(ii.role), at };
         })
         .filter((it) => it.quote);
       if (items.length === 0) return <section className={`cms-public-section${mx}`} />;
@@ -2690,12 +2735,12 @@ function usePublicSectionRoot(section: Section): JSX.Element {
             <div className={`fp-quotes${d.style === 'pull' ? ' fp-quotes--pull' : ''}${stg}`}>
               {items.map((it, i) => (
                 <figure key={i} className="fp-quote">
-                  <blockquote className="fp-quote__text"><p>{it.quote}</p></blockquote>
+                  <blockquote className="fp-quote__text"><p {...f(`items/${it.at}/quote`)}>{it.quote}</p></blockquote>
                   {it.name || it.role ? (
                     <figcaption className="fp-quote__byline">
-                      {it.name ? <span className="fp-quote__name">{it.name}</span> : null}
+                      {it.name ? <span className="fp-quote__name" {...f(`items/${it.at}/name`)}>{it.name}</span> : null}
                       {it.name && it.role ? <span aria-hidden="true"> · </span> : null}
-                      {it.role ? <span className="fp-quote__role">{it.role}</span> : null}
+                      {it.role ? <span className="fp-quote__role" {...f(`items/${it.at}/role`)}>{it.role}</span> : null}
                     </figcaption>
                   ) : null}
                 </figure>
@@ -2711,93 +2756,155 @@ function usePublicSectionRoot(section: Section): JSX.Element {
   }
 }
 
-/** The anonymous public-entities wire shape (ADR 0407 D2 projection). */
-interface PublicEntityRow {
-  entityId: string;
-  values: Record<string, string | number | boolean>;
+/** What the server says a list or a single record shows (`entityListResolver`,
+ *  `entityDetailResolver`): the public page drawn on the server is made from the same
+ *  answer, so the two cannot differ. */
+interface ResolvedList {
+  items: Array<{ title: string; body?: string; bodyIsText?: true; href?: string; imageToken?: string; meta?: Array<{ label: string; value: string }> }>;
+  columns?: { title: string; body?: string; meta: string[] };
+  paging?: { page: number; more: boolean; words: { previous: string; next: string; end: string } };
 }
+/** The settings the server needs. The words of the section are not among them. */
+const LIST_QUERY_KEYS = [
+  'typeName', 'titleField', 'bodyField', 'limit', 'sortKey', 'sortDir', 'termId', 'filterKey', 'filterValue',
+  'filters', 'layout', 'imageField', 'linkField', 'metaFields', 'paged',
+];
+const RECORD_QUERY_KEYS = ['typeName', 'entityId', 'titleField', 'bodyField', 'imageField', 'metaFields'];
+const settingsOf = (data: Record<string, unknown>, keys: readonly string[]): string =>
+  JSON.stringify(Object.fromEntries(keys.filter((k) => data[k] !== undefined && data[k] !== '').map((k) => [k, data[k]])));
 
-const publicEntityValue = (row: PublicEntityRow, field: string): string => {
-  const v = row.values?.[field]; // guard a wire row missing `values` (pricing-'*' class)
-  return v === undefined || v === null ? '' : String(v);
-};
-
-/** Live entity rows for the entityList section (one anonymous read per render). */
-function EntityListSection({ tenantId, typeName, titleField, bodyField, limit, sortKey, sortDir, termId, filterKey, filterValue }: {
-  tenantId: string; typeName: string; titleField: string; bodyField?: string | undefined;
-  limit: number; sortKey?: string | undefined; sortDir?: 'asc' | 'desc' | undefined; termId?: string | undefined;
-  filterKey?: string | undefined; filterValue?: string | undefined;
+/** An entityList section: one anonymous read per render (ADR 0407 D1, ADR 1367 D3). */
+function EntityListSection({ data, sectionId, className, children }: {
+  data: Record<string, unknown>; sectionId: string; className: string; children: ReactNode;
 }): JSX.Element | null {
   const { t } = useTranslation('cms');
-  const [rows, setRows] = useState<PublicEntityRow[] | null>(null);
+  const anchorAttrs = useSectionAnchor();
+  const [list, setList] = useState<ResolvedList | null>(null);
   // A failed read is NOT an empty list. Collapsing the two rendered `null`,
   // which on a PUBLIC page silently deletes a whole configured section: the
   // visitor sees a short page, and the operator gets no signal at all. Same
   // separation `PricingSection` already makes below.
   const [error, setError] = useState(false);
+  const tenantId = str(data.tenantId);
+  const ready = Boolean(tenantId && str(data.typeName) && str(data.titleField));
+  const query = settingsOf(data, LIST_QUERY_KEYS);
+  const anchor = sectionAnchorId(sectionId);
+  const page = data.paged === true && anchor ? new URLSearchParams(window.location.search).get(`${anchor}_page`) ?? '' : '';
   useEffect(() => {
-    if (!tenantId || !typeName || !titleField) { setRows([]); return; }
-    const params = new URLSearchParams({ limit: String(limit) });
-    if (sortKey) { params.set('sortKey', sortKey); if (sortDir) params.set('sortDir', sortDir); }
-    if (termId) params.set('termId', termId);
-    if (filterKey && filterValue) params.set('filters', JSON.stringify([{ key: filterKey, op: 'eq', value: filterValue }]));
-    void fetch(`${config.baseUrl}/host/openwop-app/public-entities/${encodeURIComponent(tenantId)}/types/${encodeURIComponent(typeName)}/entities?${params}`, fetchOpts({}))
-      .then(async (r) => { if (!r.ok) throw new Error(String(r.status)); return (await r.json()) as { entities: PublicEntityRow[] }; })
-      // Guard the wire shape: a 200 with a non-array `entities` would slip the
-      // `rows.length` check and crash `rows.map` in render (outside this catch) —
-      // the pricing-'*' crash class. Narrow to an array (empty ⇒ the null fallback).
-      .then((r) => { setError(false); setRows(Array.isArray(r.entities) ? r.entities : []); })
-      .catch(() => { setError(true); setRows([]); });
-  }, [tenantId, typeName, titleField, limit, sortKey, sortDir, termId, filterKey, filterValue]);
-  if (error) return <p className="fp-pricing__note">{t('sectionLoadError', { defaultValue: 'Couldn’t load this section.' })}</p>;
-  if (!rows || rows.length === 0) return null; // a section that legitimately matches nothing stays silent
+    if (!ready) { setList({ items: [] }); return; }
+    const params = new URLSearchParams({ section: query, ...(page ? { page } : {}) });
+    void fetch(`${config.baseUrl}/host/openwop-app/public-entities/${encodeURIComponent(tenantId)}/list?${params}`, fetchOpts({}))
+      .then(async (r) => { if (!r.ok) throw new Error(String(r.status)); return (await r.json()) as ResolvedList; })
+      // A 200 of the wrong shape must not crash the page in render, outside this catch.
+      .then((r) => { setError(false); setList(Array.isArray(r.items) ? r : { items: [] }); })
+      .catch(() => { setError(true); setList({ items: [] }); });
+  }, [ready, tenantId, query, page]);
+  const items = list?.items ?? [];
+  const paging = list?.paging;
+  const empty = list !== null && !error && items.length === 0 && (paging?.page ?? 1) === 1;
+  if (empty && data.hideEmpty === true) return null;
+  const pageLink = (n: number, rel: string, word: string): JSX.Element => (
+    <a rel={rel} href={`${n > 1 ? `?${encodeURIComponent(`${anchor ?? ''}_page`)}=${n}` : '?'}#list-${anchor ?? ''}`}>{word}</a>
+  );
   return (
-    <div className="card-grid">
-      {rows.map((row) => {
-        const title = publicEntityValue(row, titleField);
-        const body = bodyField ? publicEntityValue(row, bodyField) : '';
-        if (!title) return null;
-        return (
-          <article key={row.entityId} className="surface-card u-p-4 u-grid u-gap-2">
-            <strong>{title}</strong>
-            {body ? <p className="u-m-0 u-text-sm muted">{body}</p> : null}
-          </article>
-        );
-      })}
+    <section className={className} {...anchorAttrs}>
+      <div className="fp-shell">
+        {children}
+        {error ? <p className="fp-pricing__note">{t('sectionLoadError', { defaultValue: 'Couldn’t load this section.' })}</p> : null}
+        {/* A list that matches nothing stays silent unless its author wrote what to say. */}
+        {empty && str(data.emptyText) ? <p className="fp-prose__p">{str(data.emptyText)}</p> : null}
+        <div {...(paging && anchor ? { id: `list-${anchor}` } : {})}>
+          {items.length > 0 ? <ListItems items={items} columns={list?.columns} rows={data.layout === 'rows'} /> : paging && paging.page > 1 ? <p className="fp-prose__p">{paging.words.end}</p> : null}
+          {paging && anchor && (paging.page > 1 || paging.more) ? (
+            <p className="fp-list-pages">
+              {paging.page > 1 ? pageLink(paging.page - 1, 'prev', paging.words.previous) : null}
+              {paging.more ? pageLink(paging.page + 1, 'next', paging.words.next) : null}
+            </p>
+          ) : null}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/** A record's picture and details, the same in a list and on its own. */
+function ItemPicture({ item }: { item: ResolvedList['items'][number] }): JSX.Element | null {
+  return item.imageToken ? <img className="fp-list-img" src={assetUrl(item.imageToken)} alt="" loading="lazy" decoding="async" /> : null;
+}
+function ItemFacts({ item }: { item: ResolvedList['items'][number] }): JSX.Element | null {
+  const facts = (item.meta ?? []).filter((m) => m.value);
+  return facts.length > 0 ? <ul role="list" className="fp-list-meta">{facts.map((m) => <li key={m.label}>{m.label}: {m.value}</li>)}</ul> : null;
+}
+
+function ListItems({ items, columns, rows }: { items: ResolvedList['items']; columns: ResolvedList['columns']; rows: boolean }): JSX.Element {
+  const title = (it: ResolvedList['items'][number]): ReactNode =>
+    (it.href && (isInternal(it.href) || isSafeHref(it.href)) ? <a href={it.href} {...(isInternal(it.href) ? {} : { rel: 'noopener noreferrer' })}>{it.title}</a> : it.title);
+  if (columns) {
+    return (
+      <div className="fp-list-scroll">
+        <table className="data-table">
+          <thead><tr>{[columns.title, ...(columns.body ? [columns.body] : []), ...columns.meta].map((c, i) => <th key={i} scope="col">{c}</th>)}</tr></thead>
+          <tbody>
+            {items.map((it, i) => (
+              <tr key={i}>
+                <th scope="row"><ItemPicture item={it} />{title(it)}</th>
+                {columns.body ? <td>{it.body}</td> : null}
+                {(it.meta ?? []).map((m, j) => <td key={j}>{m.value}</td>)}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
+  return (
+    <div className={rows ? 'fp-list-rows' : 'card-grid'}>
+      {items.map((it, i) => (
+        <article key={i} className="surface-card u-p-4 u-grid u-gap-2">
+          <ItemPicture item={it} />
+          <strong>{title(it)}</strong>
+          {it.body ? <p className="u-m-0 u-text-sm muted">{it.body}</p> : null}
+          <ItemFacts item={it} />
+        </article>
+      ))}
     </div>
   );
 }
 
 /** One live entity for the entityDetail section (the entityList rules, one row). */
-function EntityDetailSection({ tenantId, typeName, entityId, titleField, bodyField }: {
-  tenantId: string; typeName: string; entityId: string; titleField: string; bodyField?: string | undefined;
-}): JSX.Element | null {
+function EntityDetailSection({ data }: { data: Record<string, unknown> }): JSX.Element | null {
   const { t } = useTranslation('cms');
-  const [row, setRow] = useState<PublicEntityRow | null | 'missing'>(null);
+  const [item, setItem] = useState<ResolvedList['items'][number] | null>(null);
   // A failed read is NOT a missing entity (same separation as EntityListSection
   // above — this was the one sibling the sweep missed, SITE-R2-3): a 500 used to
   // silently delete a pinned case-study section from the page.
   const [error, setError] = useState(false);
+  const tenantId = str(data.tenantId);
+  const ready = Boolean(tenantId && str(data.typeName) && str(data.entityId) && str(data.titleField));
+  const query = settingsOf(data, RECORD_QUERY_KEYS);
   useEffect(() => {
-    if (!tenantId || !typeName || !entityId) { setRow('missing'); return; }
-    void fetch(`${config.baseUrl}/host/openwop-app/public-entities/${encodeURIComponent(tenantId)}/types/${encodeURIComponent(typeName)}/entities/${encodeURIComponent(entityId)}`, fetchOpts({}))
+    if (!ready) { setItem(null); return; }
+    void fetch(`${config.baseUrl}/host/openwop-app/public-entities/${encodeURIComponent(tenantId)}/record?${new URLSearchParams({ section: query })}`, fetchOpts({}))
       .then(async (r) => {
-        if (r.status === 404 || r.status === 410) return 'missing' as const;
+        if (r.status === 404 || r.status === 410) return null;
         if (!r.ok) throw new Error(String(r.status));
-        return (await r.json()) as PublicEntityRow;
+        // A 200 of the wrong shape shows nothing, and does not crash the page.
+        const { items } = (await r.json()) as Partial<ResolvedList>;
+        return Array.isArray(items) ? items[0] ?? null : null;
       })
-      .then((v) => { setError(false); setRow(v); })
+      .then((v) => { setError(false); setItem(v); })
       .catch(() => setError(true));
-  }, [tenantId, typeName, entityId]);
+  }, [ready, tenantId, query]);
   if (error) return <p className="fp-pricing__note">{t('sectionLoadError', { defaultValue: 'Couldn’t load this section.' })}</p>;
-  if (row === null || row === 'missing') return null;
-  const title = publicEntityValue(row, titleField);
-  if (!title) return null;
-  const body = bodyField ? publicEntityValue(row, bodyField) : '';
+  if (!item?.title) return null;
   return (
     <article className="surface-card u-p-4 u-grid u-gap-2">
-      <strong>{title}</strong>
-      {body ? <p className="u-m-0 muted">{body}</p> : null}
+      <ItemPicture item={item} />
+      <strong>{item.title}</strong>
+      {item.body ? (item.bodyIsText
+        ? <div className="fp-prose__body"><RichText text={item.body} className="fp-prose__p" /></div>
+        : <p className="u-m-0 muted">{item.body}</p>) : null}
+      <ItemFacts item={item} />
     </article>
   );
 }
@@ -2949,8 +3056,11 @@ export function RenderSection({ section, mode = 'editor', pageTitle = false }: {
  * working, so the affordance is an overlay chip, not a whole-block hijack).
  * The wrapper div exists ONLY on this path — the public page's markup (and
  * its `.cms-public-page > .cms-public-section` stagger) is untouched. */
-export function RenderSections({ sections, mode = 'editor', onEditSection, selectedSectionId, pageTitle = false }: {
+export function RenderSections({ sections, mode = 'editor', onEditSection, selectedSectionId, pageTitle = false, dynamicValues }: {
   sections: Section[];
+  /** ADR 1351 (PAG-10) — the values dynamic text shows. Public mode defaults to
+   *  this visit's link; the editor's preview passes the values it is trying out. */
+  dynamicValues?: DynamicValues | undefined;
   /** ADR 1244 — a published page that owns no other <h1>: with no hero, its first
    *  section heading becomes the <h1>. Pages with their own <h1> (a post, Pricing) omit it. */
   pageTitle?: boolean;
@@ -2960,13 +3070,29 @@ export function RenderSections({ sections, mode = 'editor', onEditSection, selec
   selectedSectionId?: string | null | undefined;
 }): JSX.Element {
   const { t } = useTranslation('cms');
-  const list = Array.isArray(sections) ? sections : [];
+  // ADR 1351 (PAG-10) — public text fills its tokens: a safe value from the link
+  // (or the editor's preview values), else the author's default. Text only: React
+  // renders the result as text, as it renders every other section string.
+  const search = mode === 'public' && !dynamicValues && typeof window !== 'undefined' ? window.location.search : '';
+  const list = useMemo(
+    () => {
+      const given = Array.isArray(sections) ? sections : [];
+      return mode === 'public' ? fillDynamicDeep(given, dynamicValues ?? dynamicValuesFrom(search)) : given;
+    },
+    [sections, mode, dynamicValues, search],
+  );
   const titleAt = pageTitle ? pageTitleSectionIndex(list) : -1;
-  if (!onEditSection) return <>{list.map((s, i) => <RenderSection key={s.sectionId} section={s} mode={mode} pageTitle={i === titleAt} />)}</>;
-  return (
+  // PAG-04 (ADR 1287) — sections placed per kind of screen need a container that can
+  // reorder them; a page that places none keeps its exact markup.
+  const ordered = mode === 'public' && anyDeviceOrder(list.filter((s) => s.type !== 'fields'));
+  if (!onEditSection) {
+    const items = list.map((s, i) => <RenderSection key={s.sectionId} section={s} mode={mode} pageTitle={i === titleAt} />);
+    return ordered ? <div data-owp-ordered="">{items}</div> : <>{items}</>;
+  }
+  const wrapped = (
     <>
       {list.map((s) => (
-        <div key={s.sectionId} className="cms-pv-section" data-section-id={s.sectionId} data-selected={s.sectionId === selectedSectionId ? 'true' : undefined}>
+        <div key={s.sectionId} className="cms-pv-section" data-section-id={s.sectionId} data-selected={s.sectionId === selectedSectionId ? 'true' : undefined} {...(ordered && s.type !== 'fields' ? deviceOrderAttrs(s.data.responsive) : {})}>
           <RenderSection section={s} mode={mode} />
           <Button
             variant="secondary"
@@ -2981,4 +3107,5 @@ export function RenderSections({ sections, mode = 'editor', onEditSection, selec
       ))}
     </>
   );
+  return ordered ? <div data-owp-ordered="">{wrapped}</div> : wrapped;
 }

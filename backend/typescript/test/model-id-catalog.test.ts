@@ -34,7 +34,7 @@ import { stripComments } from './helpers/stripComments.js';
 const BACKEND = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const REPO = resolve(BACKEND, '../..');
 
-interface CatalogFile { providers: Array<{ id: string; models?: Array<{ id: string }> }> }
+interface CatalogFile { providers: Array<{ id: string; models?: Array<{ id: string }>; retiredModels?: Array<{ id: string; label: string }> }> }
 const CATALOG = new Set(
   (JSON.parse(readFileSync(join(REPO, 'providers.json'), 'utf8')) as CatalogFile).providers.flatMap((p) => (p.models ?? []).map((m) => m.id)),
 );
@@ -52,6 +52,20 @@ describe('layer 1 — the transcription default is the catalog quick model', () 
       if (!getProviderConfig(id)) continue;
       expect(CATALOG.has(defaultTranscriptionModel(id)), id).toBe(true);
     }
+  });
+});
+
+describe('retired models', () => {
+  it('no id is both current and retired, and every id we removed that a workspace may have saved is listed', () => {
+    const { providers } = JSON.parse(readFileSync(join(REPO, 'providers.json'), 'utf8')) as CatalogFile;
+    const retired = providers.flatMap((p) => (p.retiredModels ?? []).map((m) => `${p.id}/${m.id}`));
+    expect(retired.filter((r) => CATALOG.has(r.slice(r.indexOf('/') + 1)))).toEqual([]);
+    expect(new Set(retired).size).toBe(retired.length);
+    // From the file's git history. The list only grows, unless a model comes back.
+    expect(retired).toEqual(expect.arrayContaining([
+      'anthropic/claude-opus-4-7', 'google/gemini-2.5-flash', 'google/gemini-2.5-pro', 'google/gemini-3.1-flash-lite',
+      'google/gemini-3-flash-preview', 'google/gemini-3.5-flash', 'google/gemini-3.7-flash',
+    ]));
   });
 });
 

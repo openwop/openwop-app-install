@@ -28,6 +28,26 @@
  * exempted: the only read/write signal (`BuiltinTool.effect`) is display-only
  * by contract, MCP tools carry none, and a miss means the replay has already
  * diverged.
+ *
+ * RFC 0256 §D (ADR 1011 phase 2f) adds two rules on the live lane:
+ *   - A record failure FAILS THE NODE (`tool_result_record_failed`) unless the
+ *     tool's `replayPolicy` is `deterministic`. A tool with no declared policy
+ *     is `non-deterministic` (RFC 0256 G3: fail closed until descriptors say
+ *     otherwise). The result already reached the loop, so the failure is raised
+ *     where a replay miss is: before the next model round, and by `miss()`.
+ *   - A result over `MAX_RECORDED_TOOL_RESULT_BYTES` is recorded as its digest
+ *     with a truncation marker, and is a miss on replay.
+ *
+ * RFC 0256 §D (ADR 1011 phase 2g) adds same-attempt RECOVERY, after a lease
+ * reclaim only (`RunEffectContext.recovery`, which the executor sets for the
+ * orphan lane's re-entry of a node that started and never ended). It reads this
+ * run's OWN records at the same attempt and ordinal, as the model rounds do
+ * (`viaReplayLane`). A recorded call is served. The first call with no usable
+ * record (none, a digest, a foreign or malformed record) is the one call in
+ * doubt, and ends the recovery: it is re-run if its `replayPolicy` is
+ * `deterministic` or `idempotent`, and otherwise fails the node
+ * `tool_outcome_unknown` (non-retryable), the miss path above. Each decision is
+ * logged as `turn_recovery_decision`.
  */
 
 import { createHash } from 'node:crypto';
@@ -41,8 +61,9 @@ import { createLogger } from '../observability/logger.js';
 
 const log = createLogger('host.replayToolResults');
 
-/** Results whose serialized record is larger are not recorded; replaying such a
- *  call fails closed (`replay_source_missing`). */
+/** Results whose serialized record is larger are recorded as a digest with a
+ *  truncation marker (RFC 0256 §D); replaying such a call fails closed
+ *  (`replay_source_missing`). */
 export const MAX_RECORDED_TOOL_RESULT_BYTES = 1024 * 1024;
 
 const TOOL_CALL_RECIPE = 'openwop-app.tool-call.v1';
@@ -50,17 +71,26 @@ const RECORD_KIND = 'openwop-app.tool-result';
 
 type ToolResult = Awaited<ReturnType<ExecuteAgentTool>>;
 
-/** What one executed call records. `tenantId` is checked on every replay read. */
+/** What one executed call records. `tenantId` is checked on every replay read.
+ *  `truncated` carries only the result's digest and size: it is never served. */
 interface ToolResultRecord {
   kind: typeof RECORD_KIND;
   tenantId: string;
-  outcome: 'returned' | 'threw';
+  outcome: 'returned' | 'threw' | 'truncated';
   result?: ToolResult;
   error?: { name: string; message: string; code?: string };
+  truncated?: { sha256: string; bytes: number };
 }
+
+/** RFC 0256 G3 — a tool's replay posture (`tool-descriptor.schema.json` `replayPolicy`). */
+export type ToolReplayPolicy = 'deterministic' | 'idempotent' | 'non-deterministic';
 
 export const REPLAY_SOURCE_MISSING = 'replay_source_missing';
 export const REPLAY_TENANT_MISMATCH = 'replay_tenant_mismatch';
+/** RFC 0256 §D — the result of a tool that is not `deterministic` could not be recorded. */
+export const TOOL_RESULT_RECORD_FAILED = 'tool_result_record_failed';
+/** RFC 0256 §D — a lease-reclaim recovery found a call in doubt that is not safe to re-run. */
+export const TOOL_OUTCOME_UNKNOWN = 'tool_outcome_unknown';
 
 /** The `providerKey` of a tool call: name + input. The provider-minted call id is
  *  excluded; a served round carries the source's ids anyway. */
@@ -92,6 +122,11 @@ function decodeToolResultRecord(v: unknown): ToolResultRecord | 'not-a-record' |
     if (!isObject(e) || typeof e.name !== 'string' || typeof e.message !== 'string') return 'invalid';
     return { kind: RECORD_KIND, tenantId: v.tenantId, outcome: 'threw', error: { name: e.name, message: e.message, ...(typeof e.code === 'string' ? { code: e.code } : {}) } };
   }
+  if (v.outcome === 'truncated') {
+    const t = v.truncated;
+    if (!isObject(t) || typeof t.sha256 !== 'string' || typeof t.bytes !== 'number') return 'invalid';
+    return { kind: RECORD_KIND, tenantId: v.tenantId, outcome: 'truncated', truncated: { sha256: t.sha256, bytes: t.bytes } };
+  }
   return 'invalid';
 }
 
@@ -104,7 +139,7 @@ function rethrow(recorded: NonNullable<ToolResultRecord['error']>): never {
 }
 
 /** A replay miss: the first tool call this replay could not serve. */
-export interface ReplayToolMiss { code: typeof REPLAY_SOURCE_MISSING | typeof REPLAY_TENANT_MISMATCH; tool: string; message: string }
+export interface ReplayToolMiss { code: typeof REPLAY_SOURCE_MISSING | typeof REPLAY_TENANT_MISMATCH | typeof TOOL_RESULT_RECORD_FAILED | typeof TOOL_OUTCOME_UNKNOWN; tool: string; message: string }
 
 /** Thrown by `guardModelRound` once a miss is recorded, so no model round runs after it. */
 export class ReplayToolMissError extends Error {
@@ -119,7 +154,8 @@ export class ReplayToolMissError extends Error {
 /** The node outcome for a replay miss: a typed, non-retryable failure. A retry
  *  would replay the same missing record. */
 export function replayMissFailure(miss: ReplayToolMiss): { status: 'failure'; retryable: false; error: { code: string; message: string } } {
-  return { status: 'failure', retryable: false, error: { code: miss.code, message: `replay of tool "${miss.tool}": ${miss.message}` } };
+  const what = miss.code === TOOL_RESULT_RECORD_FAILED ? 'record of tool' : miss.code === TOOL_OUTCOME_UNKNOWN ? 'recovery of tool' : 'replay of tool';
+  return { status: 'failure', retryable: false, error: { code: miss.code, message: `${what} "${miss.tool}": ${miss.message}` } };
 }
 
 export interface ReplayToolGuard {
@@ -136,7 +172,10 @@ export interface ReplayToolGuard {
  * execution (no run effect context) or with no installed invocation backend,
  * `executeTool` is `execute` unchanged and nothing can miss.
  */
-export function createReplayToolGuard(execute: ExecuteAgentTool): ReplayToolGuard {
+export function createReplayToolGuard(
+  execute: ExecuteAgentTool,
+  opts: { replayPolicyOf?: (toolName: string) => ToolReplayPolicy | undefined } = {},
+): ReplayToolGuard {
   let missed: ReplayToolMiss | null = null;
   const refuse = (m: ReplayToolMiss): ToolResult => {
     missed ??= m;
@@ -177,22 +216,65 @@ export function createReplayToolGuard(execute: ExecuteAgentTool): ReplayToolGuar
           return refuse({ code: REPLAY_TENANT_MISMATCH, tool: call.name, message: `the recorded result of "${call.name}" is not this tenant's.` });
         }
         if (recorded.outcome === 'threw' && recorded.error) rethrow(recorded.error);
-        if (recorded.result) return recorded.result;
+        if (recorded.outcome === 'returned' && recorded.result) return recorded.result;
       }
       return refuse({ code: REPLAY_SOURCE_MISSING, tool: call.name, message: `"${call.name}" has no usable recorded result in the source run, so this replay did not execute it.` });
     }
 
+    // RFC 0256 §D (ADR 1011 P2g) — a lease-reclaim recovery of this node at the
+    // same attempt. A call the cut-off execution recorded is SERVED (it is not
+    // executed, and the loop emits the one `agent.toolCalled` the log carries:
+    // the cut-off execution's were never written). The first call with no
+    // usable record is the one call in doubt, and it ends the recovery: it is
+    // re-run only when its tool is `deterministic` or `idempotent`; any other
+    // fails the node `tool_outcome_unknown`, non-retryable, because it may
+    // already have run. Every decision is logged as `turn_recovery_decision`.
+    const recovery = ctx.recovery;
+    if (recovery?.active) {
+      let raw: unknown;
+      try { raw = await invocationLog.get(cacheKey); } catch { raw = undefined; }
+      const recorded = decodeToolResultRecord(raw);
+      const policy = opts.replayPolicyOf?.(call.name) ?? 'non-deterministic';
+      const decided = (decision: string, reasonCode: 'turn_recovery_recorded' | 'turn_recovery_no_record' | 'turn_recovery_unservable_record' | 'turn_recovery_digest_only' | 'turn_recovery_foreign_record'): void => {
+        log.info('turn_recovery_decision', { runId, nodeId, attempt, ordinal, kind: 'tool', tool: call.name, decision, reasonCode, replayPolicy: policy });
+      };
+      if (typeof recorded === 'object' && recorded.tenantId === tenantId && recorded.outcome !== 'truncated') {
+        decided('served', 'turn_recovery_recorded');
+        if (recorded.outcome === 'threw' && recorded.error) rethrow(recorded.error);
+        if (recorded.result) return recorded.result;
+      }
+      recovery.active = false;
+      const [why, code] = recorded === 'not-a-record'
+        ? ['no recorded result: it may have been dispatched before the reclaim', 'turn_recovery_no_record'] as const
+        : recorded === 'invalid' ? ['its record has an unexpected shape', 'turn_recovery_unservable_record'] as const
+          : recorded.tenantId !== tenantId ? ['its record is not this tenant\'s', 'turn_recovery_foreign_record'] as const
+            : ['only its digest was recorded (over the record cap)', 'turn_recovery_digest_only'] as const;
+      if (policy !== 'deterministic' && policy !== 'idempotent') {
+        decided(TOOL_OUTCOME_UNKNOWN, code);
+        return refuse({ code: TOOL_OUTCOME_UNKNOWN, tool: call.name, message: `"${call.name}" was in doubt when the run was recovered (${why}), and its replayPolicy ${policy} is not safe to re-run.` });
+      }
+      decided('re-ran', code);
+    }
+
     const persist = async (record: ToolResultRecord): Promise<void> => {
-      // Same scrub as the model failure envelopes (SR-1). Best-effort: the call
-      // already ran, so a lost write must not fail it.
+      // Same scrub as the model failure envelopes (SR-1).
       const scrubbed = stripSecretsFromPersisted(record);
-      const bytes = Buffer.byteLength(JSON.stringify(scrubbed), 'utf8');
-      if (bytes <= MAX_RECORDED_TOOL_RESULT_BYTES) {
-        await invocationLog.put(cacheKey, scrubbed).catch((err: unknown) => {
-          log.warn('tool result record failed', { runId, nodeId, tool: call.name, err: err instanceof Error ? err.message : String(err) });
-        });
-      } else {
-        log.info('tool result over the record cap; a replay of this call fails closed', { runId, nodeId, tool: call.name, bytes });
+      const serialized = JSON.stringify(scrubbed);
+      const bytes = Buffer.byteLength(serialized, 'utf8');
+      const stored = bytes <= MAX_RECORDED_TOOL_RESULT_BYTES
+        ? scrubbed
+        : { kind: RECORD_KIND, tenantId, outcome: 'truncated' as const, truncated: { sha256: createHash('sha256').update(serialized, 'utf8').digest('hex'), bytes } };
+      if (stored !== scrubbed) log.info('tool result over the record cap; recorded as a digest, and a replay of this call fails closed', { runId, nodeId, tool: call.name, bytes });
+      try {
+        await invocationLog.put(cacheKey, stored);
+      } catch (err) {
+        const policy = opts.replayPolicyOf?.(call.name) ?? 'non-deterministic';
+        log.warn('tool result record failed', { runId, nodeId, tool: call.name, replayPolicy: policy, err: err instanceof Error ? err.message : String(err) });
+        // RFC 0256 §D — only a deterministic tool's result may go unrecorded:
+        // re-running it reproduces it. Any other fails the node.
+        if (policy !== 'deterministic') {
+          missed ??= { code: TOOL_RESULT_RECORD_FAILED, tool: call.name, message: `the result of "${call.name}" (replayPolicy ${policy}) could not be recorded, so the turn stops before the next model round.` };
+        }
       }
     };
     let out: ToolResult;
@@ -212,12 +294,11 @@ export function createReplayToolGuard(execute: ExecuteAgentTool): ReplayToolGuar
   };
   return {
     executeTool,
-    // Off the replay lane nothing can miss, so the model call is passed through
-    // as-is (the same function the executor bound).
-    guardModelRound: (fn) => (!currentEffectContext()?.replaySourceRunId ? fn : async (...args) => {
+    // Off the replay lane only a record failure can set `missed` (RFC 0256 §D).
+    guardModelRound: (fn) => async (...args) => {
       if (missed) throw new ReplayToolMissError(missed);
       return fn(...args);
-    }),
+    },
     miss: () => missed,
   };
 }

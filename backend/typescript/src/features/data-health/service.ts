@@ -21,12 +21,20 @@ import { APP_VERSION } from '../../version.js';
 import { readInstallProvenance, type InstallProvenance } from '../../host/appVersion.js';
 import { defaultRetentionDays } from '../../storage/runRetentionStamp.js';
 import { reportBackfills, type BackfillReport } from '../../host/backfill/backfillRunner.js';
-import { resolveBackendId, MEMORY_BACKEND } from '../../host/surfaceBackends.js';
+import { resolveBackendId, MEMORY_BACKEND, surfaceProfile } from '../../host/surfaceBackends.js';
+import { readPgVectorIndexState } from '../../host/vector/pgVectorVector.js';
+import { largestScannedVectorNamespace, vectorScanLimitMode, vectorScanMaxRows, vectorScanWarnRows } from '../../host/durable/vectorScanLimit.js';
+import { parseHostEmbedderConfig } from '../../host/headlessAi.js';
+import { readLatestRetentionClassReport, type RetentionClassReport } from '../../host/retentionClassReport.js';
 import { countInlineMediaBytes, mediaBytesTarget } from '../../host/inMemorySurfaces.js';
 import { assetScopeMode } from '../../host/assetAccess.js';
 import { readAssetScopeBackfillProgress } from '../../host/assetOwnerBackfill.js';
+import { subjectExportCoverage } from '../../host/subjectExport.js';
+import { dsarDueCounts } from '../../host/dsarRequestLog.js';
 import { readLastOrphanReport } from '../../host/orphanScan.js';
+import { readRunCostReconcile } from '../../host/runCostReconcile.js';
 import { readRunChildGaugeState, runChildTableComplete, runChildTableOrphans } from '../../host/runChildGauge.js';
+import { readTenantIndexAgreement, tenantIndexAgrees } from '../../host/tenantIndexAgreement.js';
 import { RUN_CHILD_TABLES } from '../../storage/runChildren.js';
 import { lastRunChildFkReconcile } from '../../storage/postgres/runChildFks.js';
 import { countRowsByKeyId, LEGACY_V1_UNOPENED } from '../../byok/localKeyRewrap.js';
@@ -56,11 +64,13 @@ import { parsePersistedCensus, parseRlsEnforceState, readinessKnobs, RLS_CENSUS_
 import type { DbIsolationPosture } from '../../storage/isolationPosture.js';
 import { resolveRecoveryTier, type RecoveryTargets, type RecoveryTier, type ResolvedRecoveryTier } from '../../host/recoveryTier.js';
 import { hostExtSchemaSnapshot, type HostExtSchemaSnapshot } from '../../host/hostExtSchema.js';
+import { hostExtValueCapSnapshot, type HostExtValueCapSnapshot } from '../../host/hostExtPersistence.js';
 import { readLatestNamespaceSnapshot, storageGrowthGaugeOff, BUDGETS_PROVISIONAL, type NamespaceOverBudget } from '../../host/storageGrowthGauge.js';
 import { DRILL_OVERDUE_DAYS, readAlertTestObservation, readRecoveryObservations, type AlertTestObservation, type RecoveryObservations } from './recoveryObservations.js';
 import { instanceAlertsReport, type InstanceAlertsReport } from './instanceAlertState.js';
 import { ALERT_INSTALL_STATE_KEY, DEFAULT_INTERVAL_MIN, alertIntervalMs, firingEdges, parseInstallState, type InstallAlertState } from './alertState.js';
 import type { AlertSeverity } from './alertCatalog.js';
+import { tenantOpFenceStats } from '../../host/tenantOpLock.js';
 
 const log = createLogger('data-health');
 
@@ -91,8 +101,8 @@ export const CHECK_CODES = {
   'secret-wrapping': { kms: ['ok'], local: ['attention'] },
   'run-retention': { 'bounded-default': ['ok'], bounded: ['ok'], forever: ['info'] },
   conversions: { paused: ['attention'], failing: ['attention'], stalled: ['attention'], running: ['info'], none: ['ok'], done: ['ok'] },
-  'media-bytes': { 'all-external': ['ok'], 'none-stored': ['info'], moving: ['info'], 'in-database': ['attention'], 'target-blob': ['info'], 'target-inline': ['info'] },
-  'tenant-keys': { complete: ['ok'], filling: ['info'] },
+  'media-bytes': { 'all-external': ['ok'], 'none-stored': ['info'], moving: ['info'], 'in-database': ['attention'], 'target-blob': ['info'], 'target-inline': ['info'], 'in-table': ['info'] },
+  'tenant-keys': { complete: ['ok'], filling: ['info'], unfillable: ['info'] },
   'secret-keys': { failed: ['unknown'], 'missing-key': ['attention'], unreadable: ['attention'], none: ['info'], complete: ['ok'] },
   'asset-owner-scope': { unreadable: ['unknown'], off: ['info'], running: ['info'], residue: ['info'], complete: ['ok'] },
   orphans: { 'not-run': ['info'], found: ['info'], 'cross-tenant': ['info'], unchecked: ['info'], clean: ['ok'] },
@@ -103,6 +113,18 @@ export const CHECK_CODES = {
   'delete-engine': { 'not-run': ['info'], diff: ['info'], clean: ['info'], unverified: ['info'], 'owned-regressed': ['attention'] },
   'tenant-context': { 'not-applicable': ['info'], off: ['info'], 'latched-off': ['attention'], deferred: ['attention'], counting: ['info'] },
   'collection-schemas': { off: ['info'], invalid: ['attention', 'info'], unchecked: ['info'], clean: ['ok'], none: ['info'] },
+  // ADR 1220 D2 / P1: over-cap writes on this process. Attention only when enforce refused one.
+  'value-cap': { off: ['info'], refused: ['attention'], 'over-cap': ['info'], clean: ['ok'] },
+  // ADR 1217 D3: an operator's own store is reported, never red.
+  'undeclared-collections': { none: ['ok'], found: ['info'] },
+  // ADR 1225 D5 (VEC-10): how a vector search runs here, and what embeds new collections.
+  'vector-search': {
+    ann: ['ok'], exact: ['ok'], indexed: ['ok'], 'extension-missing': ['attention'], scan: ['info'],
+    'scan-large': ['attention'], 'process-local': ['attention'], unreadable: ['unknown'],
+  },
+  'search-embedder': { operator: ['ok'], keyword: ['info'] },
+  // ADR 1221 P2b: the class report, stored daily. Counts only; nothing is deleted.
+  'class-retention': { 'not-run': ['info'], reported: ['info'], 'holds-unreadable': ['unknown'] },
   'db-isolation-posture': { 'not-applicable': ['info'], unreadable: ['unknown'], superuser: ['attention'], bypassrls: ['attention'], observed: ['info'] },
   'rls-shadow': { violations: ['attention'], 'not-observable': ['attention'], failed: ['attention'], pending: ['attention'], shadow: ['info'], off: ['info'] },
   'rls-enforce': {
@@ -118,6 +140,14 @@ export const CHECK_CODES = {
   'org-subscribers': { diff: ['info'], clean: ['info'], unreadable: ['unknown'] },
   'recovery-tier': { evaluation: ['info'], 'production-unmet': ['attention'], 'small-team-sqlite': ['attention'], assumed: ['info'], declared: ['info'] },
   'run-child-integrity': { 'not-run': ['info'], orphans: ['info'], scanning: ['info'], clean: ['ok'] },
+  // ADR 1220 D5 / P10: index markers against the rows' tenant_id. Info, not attention: the counts name no entry to act
+  // on. A projected list can show a stale or misfiled entry, which the hourly reconcile (it only adds missing markers)
+  // does not remove (ADR 1220 D3).
+  'tenant-index-agreement': { 'not-run': ['info'], unsupported: ['info'], differ: ['info'], agree: ['ok'] },
+  'run-cost': { 'not-run': ['info'], clean: ['ok'], mismatch: ['attention'], 'legacy-forks': ['info'], unreadable: ['unknown'] },
+  'lock-fence': { none: ['ok'], refused: ['info'] },
+  // ADR 1227 D7: subject rights — exporters for every eraser, and requests on time.
+  'subject-rights': { clean: ['ok'], uncovered: ['attention'], 'requests-due': ['attention'], 'tenant-only': ['info'], unreadable: ['unknown'] },
   // over-budget is info while the budgets are provisional (ADR 1221 D8), attention after.
   'storage-growth': { off: ['info'], unmeasured: ['info', 'unknown'], 'within-budget': ['ok'], 'over-budget': ['attention', 'info'] },
   // ADR 1242 D7. `tested` and `test-stale` arrive with P5's alert-test report.
@@ -228,6 +258,9 @@ export interface DataHealthReport {
   /** ADR 1242 D2 — the last install alert pass, read from its stored state,
    *  never recomputed ("readers see the last pass"). */
   alerts: AlertsReport;
+  /** ADR 1217 D6 — whether the shell may show the "needs an operator" banner.
+   *  `OPENWOP_DATA_HEALTH_BANNER=off` hides it; the page is unaffected. */
+  banner: boolean;
 }
 
 export interface AlertsReport {
@@ -301,9 +334,16 @@ export async function buildDataHealthReport(deps: DataHealthDeps, opts: { deep?:
   const durableBlob = blobBackend !== MEMORY_BACKEND;
 
   // ── database ──
+  // RT-10 (grade fix) — `memory://` / `:memory:` is SQLite held in the process:
+  // nothing survives a restart. Same code (a configuration state, ADR 1242 D5
+  // exempts it), with a `memory` param so the page says so.
+  const dsn = env.OPENWOP_STORAGE_DSN ?? '';
+  const inMemory = dsn === ':memory:' || dsn.startsWith('memory://');
   checks.push(kind === 'postgres'
     ? { id: 'database', label: 'Database', status: 'ok', code: 'postgres', detail: 'Running on Postgres.' }
-    : { id: 'database', label: 'Database', status: 'attention', code: 'sqlite', detail: 'Running on SQLite, the evaluation database.', action: 'For production, point OPENWOP_STORAGE_DSN at a Postgres database.' });
+    : inMemory
+      ? { id: 'database', label: 'Database', status: 'attention', code: 'sqlite', params: { memory: 1 }, detail: 'Running on an in-memory SQLite database: everything is lost when the process stops.', action: 'For production, point OPENWOP_STORAGE_DSN at a Postgres database.' }
+      : { id: 'database', label: 'Database', status: 'attention', code: 'sqlite', detail: 'Running on SQLite, the evaluation database.', action: 'For production, point OPENWOP_STORAGE_DSN at a Postgres database.' });
 
   // ── recovery: NOT observable from inside the app ──
   // ADR 1201 — the check still never turns green; it now carries the tier's
@@ -320,6 +360,12 @@ export async function buildDataHealthReport(deps: DataHealthDeps, opts: { deep?:
   checks.push(durableBlob
     ? { id: 'object-storage', label: 'Object storage', status: 'ok', code: 'configured', params: { backend: blobBackend }, detail: `Files use the "${blobBackend}" object store.` }
     : { id: 'object-storage', label: 'Object storage', status: 'attention', code: 'none', detail: 'No object store is configured, so files are kept in the database.', action: 'Set OPENWOP_SURFACE_BLOB to s3 or gcs. See deploy/README.md.' });
+
+  // ── vector search + the search embedder (ADR 1225 D5) ──
+  checks.push(await vectorSearchCheck(env));
+  checks.push(searchEmbedderCheck(env));
+  // ── retention classes (ADR 1221 P2b) ──
+  checks.push(classRetentionCheck(await readLatestRetentionClassReport(deps.storage).catch(() => null)));
 
   // ── secret wrapping ──
   const kms = (env.OPENWOP_BYOK_KMS_KEY ?? '').trim();
@@ -367,7 +413,10 @@ export async function buildDataHealthReport(deps: DataHealthDeps, opts: { deep?:
   const target = mediaBytesTarget();
   if (opts.deep) {
     const media = await countInlineMediaBytes();
-    if (media.rows === 0) {
+    if (media.rows === 0 && media.inTable > 0) {
+      // ADR 1219 D3 — out of the feature store, still in the database (and its backup).
+      checks.push({ id: 'media-bytes', label: 'Media files', status: 'info', code: 'in-table', params: { rows: media.inTable, kb: Math.round(media.inTableBytes / 1024), external: media.external }, detail: `${media.inTable} media file(s) (${Math.round(media.inTableBytes / 1024)} KB) are in the database's media table.`, action: 'Configure object storage to move them out of the database.' });
+    } else if (media.rows === 0) {
       checks.push({ id: 'media-bytes', label: 'Media files', status: target === 'blob' ? 'ok' : 'info', code: target === 'blob' ? 'all-external' : 'none-stored', params: { external: media.external }, detail: target === 'blob' ? `All ${media.external} media file(s) are in object storage.` : 'No media files are stored.' });
     } else if (target === 'blob') {
       checks.push({ id: 'media-bytes', label: 'Media files', status: 'info', code: 'moving', params: { rows: media.rows, kb: Math.round(media.bytes / 1024) }, detail: `${media.rows} media file(s) (${Math.round(media.bytes / 1024)} KB) are still in the database and are being moved to object storage.` });
@@ -377,10 +426,19 @@ export async function buildDataHealthReport(deps: DataHealthDeps, opts: { deep?:
 
     // ── tenant keys (ADR 1165) ──
     const missing = await deps.storage.countRowsMissingTenant();
-    const total = Object.values(missing).reduce((a, b) => a + b, 0);
-    checks.push(total === 0
-      ? { id: 'tenant-keys', label: 'Tenant keys on run data', status: 'ok', code: 'complete', detail: 'Every run record and audit record carries its tenant.' }
-      : { id: 'tenant-keys', label: 'Tenant keys on run data', status: 'info', code: 'filling', params: { total }, detail: `${total} older record(s) are still being tagged with their tenant.` });
+    // TK-W3-2 — `<table>.unfillable` rows have no tenant and nothing left to read
+    // one from (their run, session or relay device is gone). The conversion
+    // cannot reach them, so they are not "being tagged"; they are counted apart,
+    // and `complete` is said only when both are zero.
+    const entries = Object.entries(missing);
+    const total = entries.filter(([k]) => !k.endsWith('.unfillable')).reduce((a, [, n]) => a + n, 0);
+    const unfillable = entries.filter(([k]) => k.endsWith('.unfillable')).reduce((a, [, n]) => a + n, 0);
+    const unfillableTables = entries.filter(([k, n]) => k.endsWith('.unfillable') && n > 0).map(([k]) => k.slice(0, -'.unfillable'.length)).join(', ');
+    checks.push(total > 0
+      ? { id: 'tenant-keys', label: 'Tenant keys on run data', status: 'info', code: 'filling', params: { total, unfillable }, detail: `${total} older record(s) are still being tagged with their tenant.${unfillable > 0 ? ` ${unfillable} more have no tenant and nothing left to read one from.` : ''}` }
+      : unfillable > 0
+        ? { id: 'tenant-keys', label: 'Tenant keys on run data', status: 'info', code: 'unfillable', params: { unfillable, tables: unfillableTables }, detail: `Every record the conversion can reach carries its tenant. ${unfillable} record(s) have no tenant and nothing left to read one from, because their run, chat session or relay device is gone (${unfillableTables}). Until they are removed, the tenant column cannot be made required.` }
+        : { id: 'tenant-keys', label: 'Tenant keys on run data', status: 'ok', code: 'complete', detail: 'Every run record and audit record carries its tenant.' });
 
     // ── secrets under a removed key (grade KEY-2): ids and counts, never material ──
     const secretKeys = await secretKeysCensusCheck(deps.storage);
@@ -426,6 +484,11 @@ export async function buildDataHealthReport(deps: DataHealthDeps, opts: { deep?:
 
   // ── run children (ADR 1222 D2–D4): the nightly run-child gauge, one kv row ──
   checks.push(await runChildIntegrityCheck(deps.storage, kind));
+  // ── tenant-index agreement (ADR 1220 D5 / P10): the daily gauge's stored result. ──
+  checks.push(await tenantIndexAgreementCheck(deps.storage));
+  checks.push(await runCostCheck(deps.storage));
+  checks.push(lockFenceCheck());
+  checks.push(await subjectRightsCheck(now.getTime()));
 
   // ── analytics export (ADR 1192): engine, backlog, last export ──
   checks.push(await analyticsExportCheck(deps.storage, env, now));
@@ -536,6 +599,10 @@ export async function buildDataHealthReport(deps: DataHealthDeps, opts: { deep?:
   checks.push(tenantContextCheck(kind, env));
   // ── collection schemas (ADR 1182 P5, plan DOC-7): writes and reads that did not match. ──
   checks.push(collectionSchemaCheck(hostExtSchemaSnapshot()));
+  // ── value-size cap (ADR 1220 D2 / P1): over-cap writes on this process. ──
+  checks.push(valueCapCheck(hostExtValueCapSnapshot()));
+  // ── undeclared collections (ADR 1217 D3, WL-11): an operator's own store, reported ──
+  checks.push(undeclaredCollectionsCheck(buildDataCatalog().entries));
 
   // ── database isolation posture (ADR 1185 ISO-12, observe half): catalog only ──
   // One catalog read serves both checks below.
@@ -694,6 +761,7 @@ export async function buildDataHealthReport(deps: DataHealthDeps, opts: { deep?:
   return {
     generatedAt: now.toISOString(),
     appVersion: APP_VERSION,
+    banner: (env.OPENWOP_DATA_HEALTH_BANNER ?? '').trim().toLowerCase() !== 'off',
     install: await readInstallProvenance(deps.storage),
     profile,
     conversions,
@@ -822,6 +890,45 @@ export function secretKeysCheck(counts: Readonly<Record<string, number>>, config
  * `enforcement` is `keys` when Postgres carries at least one run-child foreign
  * key (NOT VALID), else `application` (SQLite always: ADR 1222 D4).
  */
+/** ADR 1220 D5 / P10 — days in the current run of clean agreement passes. */
+const AGREEMENT_GATE_DAYS = 30;
+
+/**
+ * ADR 1220 D5 / P10 — the `tenant-index-agreement` check: the daily gauge's
+ * stored counts. Info, not attention: the counts name no entry to act on. Until
+ * D3's projection read replaces `listForTenantProjected`, a projected list can
+ * show a stale or misfiled entry, and the hourly reconcile (which only adds
+ * missing markers) does not remove it; thirty clean days is the evidence the
+ * Wave 4 marker removal waits for. Counts only, never a tenant id.
+ */
+export async function tenantIndexAgreementCheck(storage: Pick<Storage, 'kvGet'>): Promise<DataHealthCheck> {
+  const label = 'Tenant index agreement';
+  const s = await readTenantIndexAgreement(storage);
+  if (!s) {
+    return { id: 'tenant-index-agreement', label, status: 'info', code: 'not-run', detail: 'The nightly tenant-index check has not run on this install yet.' };
+  }
+  if (!s.supported) {
+    return { id: 'tenant-index-agreement', label, status: 'info', code: 'unsupported', params: { at: s.at }, detail: 'This storage cannot count rows per tenant, so the tenant index cannot be compared with them.' };
+  }
+  const params = {
+    at: s.at, collections: s.collections, tenantsDiffering: s.tenantsDiffering, missingMarkers: s.missingMarkers,
+    extraMarkers: s.extraMarkers, strayMarkers: s.strayMarkers, unstampedRows: s.unstampedRows,
+    truncatedCollections: s.truncatedCollections, failedCollections: s.failedCollections,
+    zeroSince: s.zeroSince ?? '', gateDays: AGREEMENT_GATE_DAYS,
+    cleanDays: s.zeroSince ? Math.max(0, Math.floor((Date.parse(s.at) - Date.parse(s.zeroSince)) / 86_400_000)) : 0,
+  };
+  if (!tenantIndexAgrees(s)) {
+    return {
+      id: 'tenant-index-agreement', label, status: 'info', code: 'differ', params,
+      detail: `The last check (${s.at}) over ${s.collections} indexed collection(s): ${s.tenantsDiffering} tenant(s) whose index entries and rows differ (${s.missingMarkers} entries missing, ${s.extraMarkers} extra), ${s.strayMarkers} entries of tenants with no rows, ${s.truncatedCollections} collection(s) not read whole, ${s.failedCollections} that failed. A list read from stored projections can show a stale or misfiled entry (the hourly reconcile adds missing entries but does not remove these); the index cannot be retired until this reads zero for ${AGREEMENT_GATE_DAYS} days.`,
+    };
+  }
+  return {
+    id: 'tenant-index-agreement', label, status: 'ok', code: 'agree', params,
+    detail: `Every tenant's index entries match its rows in ${s.collections} indexed collection(s) (last check ${s.at}), every check since ${s.zeroSince}: ${params.cleanDays} of the ${AGREEMENT_GATE_DAYS} days the index's retirement waits for.`,
+  };
+}
+
 export async function runChildIntegrityCheck(storage: Pick<Storage, 'kvGet'>, kind: 'postgres' | 'sqlite'): Promise<DataHealthCheck> {
   const fk = kind === 'postgres' ? lastRunChildFkReconcile() : null;
   const keyedTables = fk?.applicable ? fk.tables.filter((t) => t.present).length : 0;
@@ -846,6 +953,49 @@ export async function runChildIntegrityCheck(storage: Pick<Storage, 'kvGet'>, ki
     return { id: 'run-child-integrity', label, status: 'info', code: 'scanning', params, detail: `No leftover rows found so far (last check ${state.at}). ${completeTables} of ${RUN_CHILD_TABLES.length} tables have been read whole; the rest are read a little each night.${enforced}` };
   }
   return { id: 'run-child-integrity', label, status: 'ok', code: 'clean', params, detail: `Every run-child table was read whole with no leftover rows (last check ${state.at}).${enforced}` };
+}
+
+/** ADR 1223 D4 (P5) — writes the tenant-operation lock fence refused in THIS
+ *  process since it started. A refusal is the fence working (a holder whose
+ *  lease passed to another writer was stopped), so it is info, never attention. */
+export function lockFenceCheck(): DataHealthCheck {
+  const label = 'Tenant operation lock';
+  const { refused } = tenantOpFenceStats();
+  if (refused === 0) {
+    return { id: 'lock-fence', label, status: 'ok', code: 'none', detail: 'No write has been refused by the tenant operation lock on this server since it started.' };
+  }
+  return {
+    id: 'lock-fence', label, status: 'info', code: 'refused', params: { refused },
+    detail: `${refused} write(s) on this server were refused because their tenant operation lock had passed to another holder. The operation stopped and nothing was half-written by the old holder.`,
+    action: 'Nothing to repair. Re-run the operation that failed with merge_lock_lost.',
+  };
+}
+
+/**
+ * ADR 1226 D6 (P5b) — the daily run-cost reconcile's stored summary: does each
+ * sampled version-2 cost stamp equal a fresh fold of its own events? Read from
+ * the job's summary, never computed on the page. Params carry counts, the day
+ * and amounts, never a tenant id or a run id.
+ */
+export async function runCostCheck(storage: Pick<Storage, 'kvGet'>): Promise<DataHealthCheck> {
+  const label = 'Run cost';
+  let s: Awaited<ReturnType<typeof readRunCostReconcile>>;
+  try {
+    s = await readRunCostReconcile(storage);
+  } catch {
+    return { id: 'run-cost', label, status: 'unknown', code: 'unreadable', detail: 'The last run-cost check could not be read.' };
+  }
+  if (!s) {
+    return { id: 'run-cost', label, status: 'info', code: 'not-run', detail: 'The daily run-cost check has not run on this install yet. It runs once a day with the retention sweep.' };
+  }
+  const params = { at: s.at, day: s.day, compared: s.compared, mismatches: s.mismatches, maxDiffUsd: s.maxDiffUsd, legacyForks: s.legacyForks, cancelled: s.cancelled, noEvents: s.noEvents, reoffered: s.reoffered, tenantsCapped: s.tenantsCapped, truncated: s.truncated };
+  if (s.mismatches > 0) {
+    return { id: 'run-cost', label, status: 'attention', code: 'mismatch', params, detail: `On ${s.day}, ${s.mismatches} of ${s.compared} run cost(s) checked differ from the spend recorded in their events, by up to $${s.maxDiffUsd}.`, action: 'Read the run_cost reconcile line (integrity_gauge, gauge run-cost) and the runbook "data run-cost mismatch". Spend dashboards and budgets read the stored cost.' };
+  }
+  if (s.legacyForks > 0) {
+    return { id: 'run-cost', label, status: 'info', code: 'legacy-forks', params, detail: `On ${s.day}, ${s.compared} run cost(s) checked match their events. ${s.legacyForks} older fork run(s) carry their source run's spend in their cost; spend totals skip them.` };
+  }
+  return { id: 'run-cost', label, status: 'ok', code: 'clean', params, detail: `On ${s.day}, every one of the ${s.compared} run cost(s) checked matches the spend recorded in its events.` };
 }
 
 export async function analyticsExportCheck(storage: Storage, env: NodeJS.ProcessEnv, now: Date): Promise<DataHealthCheck> {
@@ -1321,17 +1471,47 @@ export function tenantContextCheck(kind: 'postgres' | 'sqlite', env: NodeJS.Proc
     txAborted: c.abortedRequests.transactions, stmtAborted: c.abortedRequests.statements,
     // TXC-8 — foreign-database sites latched off (bare transactions there).
     foreignLatchedSites: c.foreignLatchedSites.map((x) => x.site).join(', '),
+    // TXC-5 (grade-data) — the counters are this process's; on Cloud Run name the
+    // revision, so counts read after a deploy are not mistaken for the old one's.
+    ...(env.K_REVISION?.trim() ? { revision: env.K_REVISION.trim() } : {}),
   };
   const aborted = c.abortedRequests.transactions + c.abortedRequests.statements;
   const stmtTotal = c.statements.tenant + c.statements.bypass + c.statements.none;
   return {
     id: 'tenant-context', label, status: 'info', code: 'counting', params,
-    detail: `Since ${c.since}: ${c.transactions.tenant} transaction(s) carried a tenant, ${c.transactions.bypass} ran as a host job and ${c.transactions.none} carried neither. ${c.statements.none} of ${stmtTotal} single statement(s) outside a transaction had no tenant and no host job, from ${c.untenantedStatementSites.length} call site(s).${params.untenantedStatementSites ? ` Most frequent: ${params.untenantedStatementSites}.` : ''} ${c.afterResponse.transactions + c.afterResponse.statements} ran after their request's response had finished${params.afterResponseSites ? ` (${params.afterResponseSites})` : ''}, and ${c.unbindableTenantIds.transactions + c.unbindableTenantIds.statements} carried a tenant id with a NUL byte; neither was given a tenant.${aborted > 0 ? ` ${aborted} ran for a request whose client disconnected before the response finished (aborted requests, tenant kept).` : ''}${params.foreignLatchedSites ? ` A surface backend's own database refused the tenant setting, so these sites open transactions without it on this instance: ${params.foreignLatchedSites} (read the pg_tenant_context_foreign_latched_off log line).` : ''} Nothing enforces the tenant yet (ADR 1185 ISO-6 onward); these counts are the gap ISO-5c closes.`,
+    detail: `Since ${c.since}: ${c.transactions.tenant} transaction(s) carried a tenant, ${c.transactions.bypass} ran as a host job and ${c.transactions.none} carried neither. ${c.statements.none} of ${stmtTotal} single statement(s) outside a transaction had no tenant and no host job, from ${c.untenantedStatementSites.length} call site(s).${params.untenantedStatementSites ? ` Most frequent: ${params.untenantedStatementSites}.` : ''} ${c.afterResponse.transactions + c.afterResponse.statements} ran after their request's response had finished${params.afterResponseSites ? ` (${params.afterResponseSites})` : ''}, and ${c.unbindableTenantIds.transactions + c.unbindableTenantIds.statements} carried a tenant id with a NUL byte; neither was given a tenant.${aborted > 0 ? ` ${aborted} ran for a request whose client disconnected before the response finished (aborted requests, tenant kept).` : ''}${params.foreignLatchedSites ? ` A surface backend's own database refused the tenant setting, so these sites open transactions without it on this instance: ${params.foreignLatchedSites} (read the pg_tenant_context_foreign_latched_off log line).` : ''} Nothing enforces the tenant yet (ADR 1185 ISO-6 onward); these counts are the gap ISO-5c closes.${params.revision ? ` Counted on revision ${params.revision}, on this instance only.` : ''}`,
   };
 }
 
 /** How many namespaces the `collection-schemas` check names. */
 export const COLLECTION_SCHEMA_TOP = 5;
+
+/** At most this many undeclared namespaces travel in the check (ADR 1217 D3). */
+export const UNDECLARED_COLLECTIONS_SHOWN = 20;
+
+/**
+ * ADR 1217 D3 (P2, plan WL-11) — a collection that no declaration covers. In
+ * this repo the steward ratchet holds the count at 0, so on an install a
+ * non-zero count is an operator's own feature. Such a store works: what it
+ * lacks is a declared erasure and retention, so this is `info`, never
+ * `attention`. Namespace names only (code identifiers, never tenant ids),
+ * indexed `ns0`… because `params` is flat.
+ */
+export function undeclaredCollectionsCheck(entries: readonly { namespace: string; declared: boolean }[]): DataHealthCheck {
+  const label = 'Undeclared collections';
+  const undeclared = entries.filter((e) => !e.declared).map((e) => e.namespace).sort();
+  if (undeclared.length === 0) {
+    return { id: 'undeclared-collections', label, status: 'ok', code: 'none', params: { count: 0 }, detail: 'Every collection has a declaration.' };
+  }
+  const shown = undeclared.slice(0, UNDECLARED_COLLECTIONS_SHOWN);
+  const params: Record<string, string | number> = { count: undeclared.length, shown: shown.length };
+  shown.forEach((ns, i) => { params[`ns${i}`] = ns; });
+  return {
+    id: 'undeclared-collections', label, status: 'info', code: 'found', params,
+    detail: `${undeclared.length} collection(s) have no declaration: ${shown.join(', ')}${undeclared.length > shown.length ? ', …' : ''}. They work, but nothing declares how a subject erasure or the retention sweep treats them.`,
+    action: 'Declare each one with declareCollection (ADR 1182), naming its owner, personal-data fields, erasure and retention.',
+  };
+}
 
 /**
  * ADR 1182 P5 (plan DOC-7) — values that did not match their collection's
@@ -1380,6 +1560,49 @@ export function collectionSchemaCheck(snap: HostExtSchemaSnapshot): DataHealthCh
     detail: snap.declared > 0
       ? `On this server, since it started at ${snap.since}: all ${snap.writesChecked} checked write(s) to the ${snap.declared} collection(s) with a declared schema matched it.`
       : 'No collection declares a schema yet.',
+  };
+}
+
+/** ADR 1220 D2 — how many namespaces the `value-cap` check names. */
+export const VALUE_CAP_TOP = 5;
+
+/**
+ * ADR 1220 D2 / P1 — the `value-cap` check: this process's over-cap writes
+ * since it started. `refused` (attention) only under `enforce`; `over-cap`
+ * (info) lists the top namespaces, exempt ones included and marked.
+ */
+export function valueCapCheck(snap: HostExtValueCapSnapshot): DataHealthCheck {
+  const label = 'Value size cap';
+  if (snap.mode === 'off') {
+    return {
+      id: 'value-cap', label, status: 'info', code: 'off', params: { cap: snap.cap },
+      detail: 'Value sizes are not checked (OPENWOP_HOSTEXT_VALUE_CAP_MODE=off).',
+    };
+  }
+  const topRows = snap.namespaces.slice(0, VALUE_CAP_TOP);
+  const params: Record<string, string | number> = {
+    since: snap.since, mode: snap.mode, cap: snap.cap, overCap: snap.overCap, refused: snap.refused, topCount: topRows.length,
+  };
+  topRows.forEach((n, i) => {
+    params[`ns${i}`] = n.namespace; params[`nsCount${i}`] = n.overCap; params[`nsExempt${i}`] = n.exempt ? 1 : 0;
+  });
+  const top = topRows.map((n) => `${n.namespace}=${n.overCap}${n.exempt ? ' (exempt)' : ''}`).join(', ');
+  if (snap.refused > 0) {
+    return {
+      id: 'value-cap', label, status: 'attention', code: 'refused', params,
+      detail: `On this server, since it started at ${snap.since}: ${snap.refused} write(s) over the ${snap.cap}-byte cap were refused (OPENWOP_HOSTEXT_VALUE_CAP_MODE=enforce). Collections: ${top}.`,
+      action: 'That data was not saved. Read the hostext_value_over_cap errors (collection and size, never the value) and report the writer; set OPENWOP_HOSTEXT_VALUE_CAP_MODE=warn to store such writes again.',
+    };
+  }
+  if (snap.overCap > 0) {
+    return {
+      id: 'value-cap', label, status: 'info', code: 'over-cap', params,
+      detail: `On this server, since it started at ${snap.since}: ${snap.overCap} write(s) over the ${snap.cap}-byte cap, all stored. Collections: ${top}.`,
+    };
+  }
+  return {
+    id: 'value-cap', label, status: 'ok', code: 'clean', params,
+    detail: `On this server, since it started at ${snap.since}: no write was over the ${snap.cap}-byte cap.`,
   };
 }
 
@@ -1689,4 +1912,111 @@ export function alertingCheck(
       ? `Alerts are declared as delivered by ${delivery}. No alert pass has run yet.`
       : `Alerts are declared as delivered by ${delivery}. This is your declaration: the app has not seen an alert arrive.`,
   };
+}
+
+/**
+ * ADR 1225 D5 (VEC-10) — how a vector search runs on this server. Cheap: env,
+ * in-process counters and, on pgvector, one catalog read (never a scan).
+ *  - pgvector: `ann` with a valid HNSW index, `exact` without one,
+ *    `extension-missing` under the `keyword` fallback.
+ *  - a backend whose declared profile is `indexed` (an operator adapter): `indexed`.
+ *  - a full-scan backend: `process-local` when it is not shared across instances
+ *    and the host scales out (Cloud Run); else `scan-large` once a namespace this
+ *    process scanned reached the warn size, `scan` below it.
+ */
+async function vectorSearchCheck(env: NodeJS.ProcessEnv): Promise<DataHealthCheck> {
+  const label = 'Vector search';
+  try {
+    const backend = resolveBackendId('vector');
+    if (backend === 'pgvector') {
+      const st = await readPgVectorIndexState();
+      if (!st) return { id: 'vector-search', label, status: 'unknown', code: 'unreadable', detail: 'The pgvector backend is selected but its state could not be read.', action: 'Check the server log for the vector backend, and that OPENWOP_SURFACE_VECTOR names a registered backend.' };
+      if (!st.denseAvailable) {
+        return { id: 'vector-search', label, status: 'attention', code: 'extension-missing', detail: 'The vector extension is missing, so search matches keywords only (OPENWOP_VECTOR_PG_ON_MISSING_EXTENSION=keyword).', action: 'Run "CREATE EXTENSION vector;" once as a database superuser, or use a Postgres image that ships pgvector, then restart the server.' };
+      }
+      return st.validHnswIndexes > 0
+        ? { id: 'vector-search', label, status: 'ok', code: 'ann', params: { indexes: st.validHnswIndexes }, detail: `pgvector, with ${st.validHnswIndexes} approximate-nearest-neighbour index(es).` }
+        : { id: 'vector-search', label, status: 'ok', code: 'exact', detail: 'pgvector, exact search: no approximate index yet (collections are below the size that builds one, or it is turned off).' };
+    }
+    const profile = surfaceProfile('vector', backend);
+    if (!profile) return { id: 'vector-search', label, status: 'unknown', code: 'unreadable', params: { backend }, detail: `The "${backend}" vector backend declares no query cost.`, action: 'Check the server log for the vector backend, and that OPENWOP_SURFACE_VECTOR names a registered backend.' };
+    if (profile.queryCost === 'indexed') return { id: 'vector-search', label, status: 'ok', code: 'indexed', params: { backend }, detail: `The "${backend}" vector backend searches an index.` };
+    if (!profile.sharedAcrossInstances && Boolean(env.K_SERVICE)) {
+      return { id: 'vector-search', label, status: 'attention', code: 'process-local', params: { backend }, detail: `Vectors are kept in each server instance's memory ("${backend}"), and this host runs several instances, so each sees different vectors and all are lost on restart.`, action: 'Set OPENWOP_SURFACE_VECTOR=pgvector (or durable).' };
+    }
+    const rows = largestScannedVectorNamespace();
+    const warnRows = vectorScanWarnRows();
+    if (rows >= warnRows) {
+      const maxRows = vectorScanMaxRows();
+      const limit = vectorScanLimitMode();
+      return { id: 'vector-search', label, status: 'attention', code: 'scan-large', params: { backend, rows, warnRows, maxRows, limit }, detail: `Every search on the "${backend}" vector backend reads a whole collection, and one has ${rows} vectors (warning at ${warnRows}; writes past ${maxRows} are ${limit === 'enforce' ? 'refused' : 'only logged'}).`, action: 'Use pgvector (OPENWOP_SURFACE_VECTOR=pgvector) for collections this large.' };
+    }
+    return { id: 'vector-search', label, status: 'info', code: 'scan', params: { backend, rows, warnRows }, detail: `Every search on the "${backend}" vector backend reads a whole collection; the largest this server has searched has ${rows} vectors (warning at ${warnRows}).` };
+  } catch {
+    return { id: 'vector-search', label, status: 'unknown', code: 'unreadable', detail: 'The vector backend state could not be read.', action: 'Check the server log for the vector backend, and that OPENWOP_SURFACE_VECTOR names a registered backend.' };
+  }
+}
+
+/** ADR 1225 D5 — what embeds a new collection when its workspace picks no provider. */
+function searchEmbedderCheck(env: NodeJS.ProcessEnv): DataHealthCheck {
+  const label = 'Search embedder';
+  let configured = false;
+  try { configured = parseHostEmbedderConfig(env) !== null; } catch { /* an unsupported value: boot reports it; no operator embedder here */ }
+  return configured
+    ? { id: 'search-embedder', label, status: 'ok', code: 'operator', detail: 'An operator embedding provider is configured, so new collections search by meaning.' }
+    : { id: 'search-embedder', label, status: 'info', code: 'keyword', detail: 'No operator embedding provider is configured: new collections match keywords unless a workspace picks its own provider.' };
+}
+
+/**
+ * ADR 1221 P2b — the latest daily class report: what a sweep by retention class
+ * would select. Never attention: nothing is deleted until an operator confirms
+ * (P3–P4), so a large count is information, not an incident.
+ */
+export function classRetentionCheck(report: RetentionClassReport | null): DataHealthCheck {
+  const label = 'Retention classes';
+  if (!report) return { id: 'class-retention', label, status: 'info', code: 'not-run', detail: 'The daily retention-class report has not run yet. It runs once a UTC day and deletes nothing.' };
+  if (report.holdsUnreadable) {
+    return { id: 'class-retention', label, status: 'unknown', code: 'holds-unreadable', params: { at: report.generatedAt }, detail: 'The last retention-class report could not read the legal holds, so it counted no expired rows.', action: 'Check the server log for retention_class_report_failed and the retention-hold store.' };
+  }
+  const sum = (k: 'expired' | 'heldKept' | 'unresolved'): number => report.rows.reduce((a, r) => a + (r[k] ?? 0), 0);
+  const expired = sum('expired');
+  const heldKept = sum('heldKept');
+  const unresolved = sum('unresolved');
+  const withExpired = report.rows.filter((r) => (r.expired ?? 0) > 0).length;
+  return {
+    id: 'class-retention', label, status: 'info', code: 'reported',
+    params: { at: report.generatedAt, namespaces: report.rows.length, withExpired, expired, heldKept, unresolved },
+    detail: `${report.rows.length} namespaces have a retention class. ${expired} rows in ${withExpired} of them are past their class's window; ${heldKept} are kept by a legal hold and ${unresolved} need their tenant resolved first. Nothing has been deleted.`,
+  };
+}
+
+/**
+ * ADR 1227 D7 — subject rights. From the live registries (every registered
+ * eraser has an exporter or a named exemption), the request log (open requests
+ * past day 20 or overdue, across workspaces) and the catalog (stores whose
+ * personal data leaves only when the workspace is deleted). Counts only: no
+ * subject key, tenant id or email. The request counts are read from the log
+ * itself, the watch's own read, rather than from a stored copy that could lag it.
+ */
+export async function subjectRightsCheck(now: number = Date.now()): Promise<DataHealthCheck> {
+  const label = 'Subject rights';
+  let uncovered: number; let due: { overdue: number; dueSoon: number }; let tenantOnly: number;
+  try {
+    uncovered = subjectExportCoverage().uncovered.length;
+    due = await dsarDueCounts(now);
+    tenantOnly = buildDataCatalog().entries.filter((e) => e.declaration?.erasure === 'tenant-only' && e.declaration.pii.length > 0).length;
+  } catch {
+    return { id: 'subject-rights', label, status: 'unknown', code: 'unreadable', detail: 'The eraser and exporter registries or the request log could not be read.', action: 'Load the page again; if it stays, read the server log for the error.' };
+  }
+  const params = { uncovered, overdue: due.overdue, dueSoon: due.dueSoon, tenantOnly };
+  if (uncovered > 0) {
+    return { id: 'subject-rights', label, status: 'attention', code: 'uncovered', params, detail: `${uncovered} registered eraser(s) have no exporter and no named exemption: a person can have that data deleted but cannot see it first.`, action: 'Register an exporter for each (registerSubjectExporter) or name the exemption with its reason. See the runbook "data subject-rights uncovered".' };
+  }
+  if (due.overdue + due.dueSoon > 0) {
+    return { id: 'subject-rights', label, status: 'attention', code: 'requests-due', params, detail: `${due.overdue} data subject request(s) are past their due date and ${due.dueSoon} are past day 20.`, action: 'Answer them from each workspace\'s privacy requests. See the runbook "data subject-rights requests-due".' };
+  }
+  if (tenantOnly > 0) {
+    return { id: 'subject-rights', label, status: 'info', code: 'tenant-only', params, detail: `Every eraser has an exporter and no request is past day 20. ${tenantOnly} store(s) hold personal data that is removed only when the workspace is deleted.` };
+  }
+  return { id: 'subject-rights', label, status: 'ok', code: 'clean', params, detail: 'Every eraser has an exporter and no request is past day 20.' };
 }

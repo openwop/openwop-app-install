@@ -21,9 +21,15 @@ import { Skeleton } from '../../../ui/Skeleton.js';
 import { CheckIcon } from '../../../ui/icons/index.js';
 import { CheckboxField, SelectField, TextField, TextareaField } from '../../../ui/Field.js';
 import type { FieldError } from '../../../runs/inputSchemaForm.js';
-import { formSteps, validatePublicField, validatePublicValues, visibleFields, type PublicFormField } from './deriveFields.js';
+import { consentVersionsOf, formSteps, hiddenValuesFrom, validatePublicField, validatePublicValues, visibleFields, type PublicFormField } from './deriveFields.js';
 import { useFormEmbed } from './embedContext.js';
 import { utmParams, visitSource, visitorSignal } from '../../site/visitorSignal.js';
+import { adClickFor, syncAdClick } from '../../site/adClick.js';
+import { advertisingAllowedFor, consentTokenFor } from '../../site/visitorConsent.js';
+
+/** The visitor's answers: text, a ticked box, or the ticked options of a multiple-choice
+ *  question (ADR 1323 D1). Hidden fields are not here: they are read from the link at submit. */
+type Answers = Record<string, string | boolean | string[]>;
 
 interface RenderSchema {
   formId: string;
@@ -75,6 +81,30 @@ const DRAFT_TTL_MS = 30 * 60 * 1000;
  * (private mode, sandboxed iframe) — which simply means no resume, the safe
  * direction: a resume that cannot be scoped must not happen.
  */
+/** ADR 1323 D1 — a question answered by ticking options: a fieldset named by its legend,
+ *  with the shared help and error wiring of `ui/Field`, so it reads as the other fields do. */
+function ChoiceGroup({ name, label, required, help, error, sensitivity, children }: {
+  name: string; label: string; required: boolean; help?: string; error?: string; sensitivity?: string;
+  children: (described: { 'aria-describedby'?: string; 'aria-invalid'?: true }) => React.ReactNode;
+}): JSX.Element {
+  const id = useId();
+  const helpId = help ? `${id}-help` : undefined;
+  const errorId = error ? `${id}-error` : undefined;
+  const describedBy = [helpId, errorId].filter(Boolean).join(' ') || undefined;
+  return (
+    <fieldset className="field" data-field={name} {...(sensitivity ? { 'data-owx-sensitivity': sensitivity } : {})}
+      {...(required ? { 'aria-required': true } : {})} {...(error ? { 'aria-invalid': true } : {})}>
+      <legend className="field-label">
+        {label}
+        {required ? <span className="field-required" aria-hidden="true">*</span> : null}
+      </legend>
+      <div className="u-grid u-gap-1">{children({ ...(describedBy ? { 'aria-describedby': describedBy } : {}), ...(error ? { 'aria-invalid': true as const } : {}) })}</div>
+      {help ? <div className="field-help" id={helpId}>{help}</div> : null}
+      {error ? <div className="field-error" id={errorId} role="alert">{error}</div> : null}
+    </fieldset>
+  );
+}
+
 let memoryVisitKey: string | null = null;
 function visitKey(): string {
   const mint = (): string => `v-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -167,7 +197,7 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
   // — a different fact that must never claim "the link is out of date".
   const [schema, setSchema] = useState<RenderSchema | null | 'unavailable' | 'loadFailed'>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
-  const [values, setValues] = useState<Record<string, string | boolean>>({});
+  const [values, setValues] = useState<Answers>({});
   const [honeypot, setHoneypot] = useState('');
   const [errors, setErrors] = useState<FieldError[]>([]);
   const [state, setState] = useState<'idle' | 'submitting' | 'done' | 'failed'>('idle');
@@ -268,11 +298,16 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
             const typeOf = new Map(s.fields.map((f) => [f.key, f.type]));
             const entries = Object.entries(draft).filter(([k, v]) => {
               const ft = typeOf.get(k);
-              if (!ft) return false;
+              if (!ft || ft === 'hidden') return false;
+              // ADR 1323 D2 — a consent box is never ticked for the visitor, not even from
+              // their own earlier visit: the words may have changed since.
+              if (s.fields.some((f) => f.key === k && f.consent)) return false;
+              // ADR 1323 D1 — a multiple-choice draft is a list of strings.
+              if (ft === 'multiselect') return Array.isArray(v) && v.every((x) => typeof x === 'string');
               return ft === 'checkbox' ? typeof v === 'boolean' : typeof v === 'string';
             });
             if (entries.length > 0) {
-              setValues(Object.fromEntries(entries) as Record<string, string | boolean>); setResumed(true);
+              setValues(Object.fromEntries(entries) as Answers); setResumed(true);
               // ADR 0558 — resume on the step the visitor left (clamped at render).
               if (typeof env.step === 'number' && Number.isInteger(env.step) && env.step > 0) setStepIx(env.step);
             }
@@ -333,7 +368,7 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
   const isLastStep = at >= steps.length - 1;
   const stepFields = steps[at]?.fields ?? [];
   const stepLabel = steps[at]?.brk?.label ?? '';
-  const saveDraft = (nextValues: Record<string, string | boolean>, step: number): void => {
+  const saveDraft = (nextValues: Answers, step: number): void => {
     try { localStorage.setItem(draftKey, JSON.stringify({ savedAt: Date.now(), values: nextValues, step })); } catch { /* best-effort */ }
   };
   /** ADR 0558 — move to a step: its errors start clean, the draft remembers it,
@@ -348,19 +383,23 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
 
   const errFor = (key: string): string | undefined => {
     const e = errors.find((x) => x.name === key);
-    return e ? t(`runs:${e.key}`, e.values ?? {}) : undefined;
+    if (!e) return undefined;
+    // ADR 1323 D1 — the author's own words for this field, when they wrote some.
+    // Never in place of "the consent words changed" (ADR 1323 D2), which is not a failed check.
+    const own = e.key === 'errConsentChanged' ? undefined : schema.fields.find((f) => f.key === key)?.errorMessage;
+    return own || t(`runs:${e.key}`, e.values ?? {});
   };
 
   /** Re-judge ONE field through the same engine submit uses, and splice its
    *  result into the error list (never touching the other fields' errors). */
-  const revalidate = (key: string, nextValues: Record<string, string | boolean>): void => {
+  const revalidate = (key: string, nextValues: Answers): void => {
     const found = validatePublicField(visibleFields(schema.fields, nextValues), key, nextValues);
     setErrors((prev) => [...prev.filter((e) => e.name !== key), ...(found ? [found] : [])]);
   };
 
   /** Change handler: record the value, and re-judge only a field the visitor
    *  has already left (so typing into a fresh field stays quiet). */
-  const onValue = (key: string, v: string | boolean): void => {
+  const onValue = (key: string, v: string | boolean | string[]): void => {
     setValues((prevValues) => {
       const nextValues = { ...prevValues, [key]: v };
       if (touched[key]) revalidate(key, nextValues);
@@ -385,6 +424,8 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
 
   const submit = async (ev: React.FormEvent): Promise<void> => {
     ev.preventDefault();
+    // Held now: React clears `currentTarget` once the handler awaits.
+    const formNode = ev.currentTarget as HTMLFormElement;
     // ADR 0558 — before the last step the button is Next: judge THIS step's
     // fields only (the same engine submit uses, filtered), and move on when they
     // pass. Enter in a field submits the form, so it advances the same way.
@@ -422,8 +463,14 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
     }
     setState('submitting');
     try {
-      const kept = Object.fromEntries(shown.filter((f) => f.key in values).map((f) => [f.key, values[f.key]]));
+      // ADR 1323 D1 — a hidden field's value is read from this page's address now, never
+      // from a draft; the server applies the fixed value when there is none.
+      const linked = hiddenValuesFrom(shown, typeof window !== 'undefined' ? window.location.search : '');
+      const kept = { ...Object.fromEntries(shown.filter((f) => f.key in values).map((f) => [f.key, values[f.key]])), ...linked };
       const body: Record<string, unknown> = { values: { ...kept, [schema.honeypotField]: honeypot }, clientKey };
+      // ADR 1323 D2 — the version of each consent text this form showed.
+      const shownConsent = consentVersionsOf(shown);
+      if (Object.keys(shownConsent).length > 0) body.consentVersions = shownConsent;
       // FRM-06 — how long the form was open is the second spam signal. Nothing
       // is asked of the visitor and nothing is rendered for it.
       if (schema.timingToken) body.timing = schema.timingToken;
@@ -446,6 +493,16 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
           body.sessionKey = signal.visitorKey;
           if (signal.consentToken) body.consentToken = signal.consentToken;
         }
+        // ADR 1289 D9 — under an advertising yes, the consent token and the ad click the
+        // visit arrived with, so the lead can be matched to the ad. The server checks the
+        // advertising choice again.
+        if (advertisingAllowedFor(embed.orgId)) {
+          const token = consentTokenFor(embed.orgId);
+          if (token && !body.consentToken) body.consentToken = token;
+          syncAdClick(embed.orgId); // the form's own address may be the landing page
+          const click = adClickFor(embed.orgId);
+          if (click) body.adClick = click;
+        }
         const from = visitSource(embed.orgId);
         if (from.referrer) body.referrer = from.referrer;
         if (from.utm) body.utm = utmParams(from.utm);
@@ -462,6 +519,22 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body),
       }));
+      if (r.status === 409) {
+        // ADR 1323 D2 — the consent words changed while the visitor read the old ones. Show
+        // the new words with those boxes unticked, say so at each, and store nothing.
+        const refusal = (await r.json().catch(() => ({}))) as { details?: { reason?: unknown; fields?: unknown } };
+        const changed = refusal.details?.reason === 'consent_text_changed' && Array.isArray(refusal.details.fields)
+          ? refusal.details.fields.filter((k): k is string => typeof k === 'string') : null;
+        if (changed && changed.length > 0) {
+          const fresh = await fetchPublicForm(formId);
+          setSchema(fresh);
+          setValues((prev) => Object.fromEntries(Object.entries(prev).filter(([k]) => !changed.includes(k))));
+          setErrors(changed.map((name) => ({ name, key: 'errConsentChanged' as const })));
+          setState('idle');
+          requestAnimationFrame(() => { formNode.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus(); });
+          return;
+        }
+      }
       if (!r.ok) throw Object.assign(new Error(String(r.status)), { status: r.status });
       const res = (await r.json()) as { submissionId?: string; message?: unknown; linkUrl?: unknown; redirect?: unknown };
       // FORM-UX-1 (ADR 0584) — THE INVARIANT: a submission id is the only proof
@@ -552,7 +625,8 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
   }
 
   return (
-    <form className={card ? 'u-grid u-gap-2 form-card' : 'u-grid u-gap-2'} onSubmit={(e) => { void submit(e); }} noValidate>
+    // ADR 1322 D1 — the form's public id, so consented form analysis can count it.
+    <form className={card ? 'u-grid u-gap-2 form-card' : 'u-grid u-gap-2'} data-owx-form={formId} onSubmit={(e) => { void submit(e); }} noValidate>
       {hideTitle ? null : titleAs === 'h1' ? <h1 className="u-fs-16 u-m-0">{schema.title}</h1> : <h2 className="u-fs-16 u-m-0">{schema.title}</h2>}
       {/* F-G3 — the error SUMMARY. Focus still lands on the first invalid control
           (FRMX-2/RUX-1, unchanged), so this is announced via role="alert" rather
@@ -605,7 +679,10 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
         const common = {
           label: f.label,
           required: f.required,
-          ...(f.description ? { help: f.description } : {}),
+          // ADR 1323 D2 — a consent box's words come first, then the author's help.
+          ...(f.consent
+            ? { help: <><span data-owp-consent>{f.consent.text}</span>{f.description ? <><br />{f.description}</> : null}</> }
+            : f.description ? { help: f.description } : {}),
           ...(err ? { error: err } : {}),
           // ADR 0951 D2 — the replay recorder refuses any page carrying this attribute.
           ...(f.sensitivity ? { 'data-owx-sensitivity': f.sensitivity } : {}),
@@ -614,8 +691,41 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
         };
         const onBlur = (): void => onBlurField(f.key);
         const ref = (el: HTMLElement | null): void => { controlRefs.current[f.key] = el; };
+        if (f.type === 'hidden') return null; // ADR 1323 D1 — filled from the link, never shown
         if (f.type === 'checkbox') {
           return <CheckboxField key={f.key} ref={ref} {...common} name={f.key} checked={values[f.key] === true} onBlur={onBlur} onChange={(e) => onValue(f.key, e.target.checked)} />;
+        }
+        // ADR 1323 D1 — boxes for a multiple-choice question, radios for a select drawn that
+        // way: one fieldset, named by its legend, one input per option.
+        if (f.type === 'multiselect' || (f.type === 'select' && f.display === 'radio')) {
+          const multi = f.type === 'multiselect';
+          const cur = values[f.key];
+          const picked = Array.isArray(cur) ? cur : [];
+          const options = Array.isArray(f.options) ? f.options : [];
+          const toggle = (o: string, on: boolean): void => {
+            const next = on ? [...picked, o] : picked.filter((x) => x !== o);
+            onValue(f.key, options.filter((x) => next.includes(x)));
+          };
+          return (
+            <ChoiceGroup key={f.key} name={f.key} label={f.label} required={f.required} {...(f.description ? { help: f.description } : {})} {...(err ? { error: err } : {})}
+              {...(f.sensitivity ? { sensitivity: f.sensitivity } : {})}>
+              {(described) => options.map((o, n) => (
+                <label key={o} className="field-check-label u-flex u-items-center u-gap-2 u-fs-13">
+                  <input
+                    type={multi ? 'checkbox' : 'radio'}
+                    name={f.key}
+                    value={o}
+                    {...(n === 0 ? { ref } : {})}
+                    {...described}
+                    checked={multi ? picked.includes(o) : cur === o}
+                    onBlur={onBlur}
+                    onChange={(e) => (multi ? toggle(o, e.target.checked) : onValue(f.key, o))}
+                  />
+                  <span>{o}</span>
+                </label>
+              ))}
+            </ChoiceGroup>
+          );
         }
         if (f.type === 'select') {
           return (

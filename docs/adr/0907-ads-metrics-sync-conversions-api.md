@@ -169,6 +169,12 @@ days old). Before sending each queued event the node **re-checks consent** with 
 `pixelService.ts`** so the route and the node call one function, not a copy; a withdrawn consent drops the
 row instead of sending. The existing manual dispatch route stays.
 
+> **CORRECTED 2026-12-21 (ADR 1289 D7):** both checks now ask the visitor's strict
+> `advertising` choice through `advertisingAllowedForSubject` (`adTags.ts`), and the
+> intake judges the subject of the consent token (`ct`), not the `vk`. The row stores
+> that subject. `marketingAllowedOrUnreadable` is deleted. The unreadable-means-refuse
+> rule and the drop-on-withdrawal rule are unchanged.
+
 **D8 — Erasure.** Register a subject eraser for relay rows keyed by the consent visitor key and by
 email hash (ADR 0464 store census), and add the store to the census test so the completeness check
 covers it.

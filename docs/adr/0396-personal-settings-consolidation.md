@@ -1,6 +1,6 @@
 # ADR 0396 — Personal settings consolidation (settings shell + panel registry + personal budget)
 
-**Status:** implemented (2026-07-17 — Phases P1–P4; see § Implementation record)
+**Status:** implemented (2026-07-17 — Phases P1–P4; see § Implementation record) · **Addition 2026-12-22: accepted, phases open** (workspace settings index)
 **Date:** 2026-07-17
 **Lane:** feature-package (frontend shell + panel registry) + a small core cost-governance extension. No wire change.
 **Depends on:** ADR 0001 (feature-package architecture), ADR 0006 (RBAC), ADR 0015 (workspace-as-tenant), ADR 0139 (the ONE nav grouping/ordering primitive — the registry precedent), ADR 0375 (editable dashboard — the shell-owned `allTiles.ts` registration precedent), ADR 0363 (authored-content a11y + `ui/a11yPrefs` preferences store — **extended**), ADR 0178 (BYOK chat spend governance — **composed**, per-org sibling of this ADR's personal budget), ADR 0118 (Usage Analytics — the read-side rollup this composes, does not duplicate), ADR 0030/RFC 0030 (envelope reasoning directive — the escalation setting's backing mechanism), the `consent` feature (privacy opt-outs — composed).
@@ -175,3 +175,51 @@ A **per-user** daily token budget for BYOK chat dispatch, on the SAME accounting
 Cross-references: ADR 0178 (per-org BYOK budget — **status line is stale; correct to `implemented`**), ADR 0118 (usage data), ADR 0363 (a11y prefs store — extended), ADR 0375 (`allTiles.ts` registry precedent), ADR 0139 (nav grouping primitive), docs/steward/MYNDHYVE-GAP-ANALYSIS.md §Personal settings (:416–:424).
 </content>
 </invoke>
+
+---
+
+## Addition 2026-12-22 — one index of workspace settings for Campaign Studio
+
+> Status: Accepted (2026-12-22, user direction: build all planned work).
+> Supports PLT-01 and PLT-04 and the planned "Settings" page. It adds no setting.
+
+### Context
+
+`/settings` holds personal settings, from `SETTINGS_PANELS` in `frontend/react/src/features/settings-shell/settingsPanels.ts`. Each
+workspace setting already has a page and an owner: `/feature-toggles`, `/users`, `/orgs`, `/billing`, `/domains`, `/connections`,
+`/consent`, `/brand`, `/email`, `/access/api-keys`, `/audit-log`. `/admin` lists every admin page (`settings/AdminOverviewPage.tsx`),
+which is complete but not arranged for someone setting up an agency.
+
+### Decision
+
+- One more group in the settings shell, `workspace`, with one panel: a list of links. The registry gains no form.
+- The list is data: `{ to, titleKey, hintKey, featureId? }` in four headings: **People and access**, **Clients and brand**,
+  **Channels and connections**, **Plan, privacy and records**. Client setup links to `/campaign-ops`, where ADR 1278 put it.
+- A link shows only when the caller can open that page: the same toggle and admin checks as the menu (`useOpenableNav`). So the
+  index can never offer a page the person cannot open, and a renamed page fails the test rather than leaving a dead link.
+  **Corrected 2026-12-22 (PR #7312):** this first read `useResolvedNav`, which also drops pages someone hid from the menu.
+- A page locked by plan shows its existing lock, not an open link.
+- It shows no state such as "connected". Those answers belong to the pages, and to the client setup checks.
+
+**Matrix.** Package: settings-shell, frontend only. Everything else: none. Access: display only; each page keeps its own check. Replay,
+erasure, export: nothing stored. **RFC verdict:** none.
+
+**Alternative.** A new `/workspace-settings` page with forms. Rejected: a second place to change each setting.
+
+### Phase (one PR)
+
+| Phase | Files | Accept when | Tests and sabotage |
+|---|---|---|---|
+| P-index | `settingsPanels.ts`, one panel, 4 locales | an admin sees all four headings; a member sees only pages they can open; every link resolves to a registered route | `frontend/react/src/chrome/__tests__/features.test.ts`, the settings-shell tests. Sabotage: skip the navigation filter; add a wrong path |
+
+**Overlap.** The core area's Studio shell may link here. It should link to `/settings#workspace`, not copy the list.
+
+**Open question, default taken:** should `/settings` open on this group for admins? **No.** Personal settings stay first.
+
+## Corrections from building the workspace tab (2026-12-22, PR #7312)
+
+- The resolved menu alone would hide four pages from people who can open them: `/orgs`, `/connections` and
+  `/access/api-keys` have no menu entry, and `/campaign-ops` leaves the menu when the Campaign Studio console is on. The tab
+  also reads the console tab list, which applies the same toggle and admin gates.
+- A workspace admin gets all four headings but not Features or Audit log. Those two are superadmin pages.
+- **Left open:** a click on a locked page from this tab is not counted in the paywall funnel. It needs a new surface name.

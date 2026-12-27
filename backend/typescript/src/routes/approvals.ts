@@ -28,6 +28,7 @@ import { isSuperadmin } from '../host/superadmin.js';
 import { planExemptScopeOfRequest, planExemptStampOf } from '../host/operatorPlanExemption.js';
 import { isOwnPersonalWorkspace } from '../host/requestSubject.js';
 import { claimApproval, rejectApproval } from '../host/approvalDecision.js';
+import { requireApprovalRespond } from '../host/approvalDecideScope.js';
 import { getApprovalSlaPolicy, setApprovalSlaPolicy, startApprovalSlaSweep } from '../host/approvalSla.js';
 import { getEmailApprovalPref, setEmailApprovalPref } from '../host/emailApprovalDelivery.js';
 import {
@@ -43,7 +44,7 @@ interface Deps {
 }
 
 import { mayViewApproval } from '../host/approvalAudience.js';
-import { callerSubjectSpellings } from '../features/featureRoute.js';
+import { deciderIdentityOf } from '../features/featureRoute.js';
 import { requestSubjectV2 } from '../host/runOwner.js';
 import { isHumanSignInSubject } from '../host/autonomyPolicy/selfApproval.js';
 
@@ -249,9 +250,11 @@ export function registerApprovalRoutes(app: Express, deps: Deps): void {
   // SAME path — this route is a thin caller.
   app.post('/host/openwop-app/approvals/:approvalId/claim', async (req, res, next) => {
     try {
+      const decider = await deciderIdentityOf(req);
+      await requireApprovalRespond(req, req.params.approvalId, decider, 'approved');
       const result = await claimApproval(
         deps,
-        { tenantId: tenantOf(req), decidedBy: req.userId ?? req.principal?.principalId, ...(noteOf(req) !== undefined ? { note: noteOf(req) } : {}), ...(actedForOf(req) !== undefined ? { actedFor: actedForOf(req) } : {}), ...(expectedHashOf(req) !== undefined ? { expectedDefinitionHash: expectedHashOf(req) } : {}), ...(expectedContentHashOf(req) !== undefined ? { expectedContentHash: expectedContentHashOf(req) } : {}), ...(expectedChangeSetHashOf(req) !== undefined ? { expectedChangeSetHash: expectedChangeSetHashOf(req) } : {}), ...(isSuperadmin(req) ? { decidedBySuperadmin: true } : {}), ...(planExemptStampOf(req) ? { decidedByPlanExemption: planExemptScopeOfRequest(req, tenantOf(req)) } : {}), ...(req.principal?.tenants?.includes('*') ? { decidedByWildcardOperator: true } : {}), ...(isOwnPersonalWorkspace(req) ? { decidedByPersonalOwner: true } : {}), decidedBySpellings: await callerSubjectSpellings(req), ...(isHumanSignInSubject(requestSubjectV2(req, tenantOf(req))) ? { decidedByHumanSession: true } : {}) },
+        { tenantId: tenantOf(req), decider, ...(noteOf(req) !== undefined ? { note: noteOf(req) } : {}), ...(actedForOf(req) !== undefined ? { actedFor: actedForOf(req) } : {}), ...(expectedHashOf(req) !== undefined ? { expectedDefinitionHash: expectedHashOf(req) } : {}), ...(expectedContentHashOf(req) !== undefined ? { expectedContentHash: expectedContentHashOf(req) } : {}), ...(expectedChangeSetHashOf(req) !== undefined ? { expectedChangeSetHash: expectedChangeSetHashOf(req) } : {}), ...(isSuperadmin(req) ? { decidedBySuperadmin: true } : {}), ...(planExemptStampOf(req) ? { decidedByPlanExemption: planExemptScopeOfRequest(req, tenantOf(req)) } : {}), ...(req.principal?.tenants?.includes('*') ? { decidedByWildcardOperator: true } : {}), ...(isOwnPersonalWorkspace(req) ? { decidedByPersonalOwner: true } : {}), ...(isHumanSignInSubject(requestSubjectV2(req, tenantOf(req))) ? { decidedByHumanSession: true } : {}) },
         req.params.approvalId,
       );
       res.status(200).json({
@@ -274,9 +277,11 @@ export function registerApprovalRoutes(app: Express, deps: Deps): void {
   // Reject — dismiss the proposal (shared decision path; see claim above).
   app.post('/host/openwop-app/approvals/:approvalId/reject', async (req, res, next) => {
     try {
+      const decider = await deciderIdentityOf(req);
+      await requireApprovalRespond(req, req.params.approvalId, decider, 'rejected');
       const result = await rejectApproval(
         deps,
-        { tenantId: tenantOf(req), decidedBy: req.userId ?? req.principal?.principalId, ...(noteOf(req) !== undefined ? { note: noteOf(req) } : {}), ...(actedForOf(req) !== undefined ? { actedFor: actedForOf(req) } : {}), ...(expectedHashOf(req) !== undefined ? { expectedDefinitionHash: expectedHashOf(req) } : {}), ...(expectedContentHashOf(req) !== undefined ? { expectedContentHash: expectedContentHashOf(req) } : {}), ...(expectedChangeSetHashOf(req) !== undefined ? { expectedChangeSetHash: expectedChangeSetHashOf(req) } : {}), ...(isSuperadmin(req) ? { decidedBySuperadmin: true } : {}), ...(planExemptStampOf(req) ? { decidedByPlanExemption: planExemptScopeOfRequest(req, tenantOf(req)) } : {}), ...(req.principal?.tenants?.includes('*') ? { decidedByWildcardOperator: true } : {}), ...(isOwnPersonalWorkspace(req) ? { decidedByPersonalOwner: true } : {}), decidedBySpellings: await callerSubjectSpellings(req), ...(isHumanSignInSubject(requestSubjectV2(req, tenantOf(req))) ? { decidedByHumanSession: true } : {}) },
+        { tenantId: tenantOf(req), decider, ...(noteOf(req) !== undefined ? { note: noteOf(req) } : {}), ...(actedForOf(req) !== undefined ? { actedFor: actedForOf(req) } : {}), ...(expectedHashOf(req) !== undefined ? { expectedDefinitionHash: expectedHashOf(req) } : {}), ...(expectedContentHashOf(req) !== undefined ? { expectedContentHash: expectedContentHashOf(req) } : {}), ...(expectedChangeSetHashOf(req) !== undefined ? { expectedChangeSetHash: expectedChangeSetHashOf(req) } : {}), ...(isSuperadmin(req) ? { decidedBySuperadmin: true } : {}), ...(planExemptStampOf(req) ? { decidedByPlanExemption: planExemptScopeOfRequest(req, tenantOf(req)) } : {}), ...(req.principal?.tenants?.includes('*') ? { decidedByWildcardOperator: true } : {}), ...(isOwnPersonalWorkspace(req) ? { decidedByPersonalOwner: true } : {}), ...(isHumanSignInSubject(requestSubjectV2(req, tenantOf(req))) ? { decidedByHumanSession: true } : {}) },
         req.params.approvalId,
       );
       res.status(200).json({

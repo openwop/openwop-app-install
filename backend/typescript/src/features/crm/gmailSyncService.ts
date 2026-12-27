@@ -35,13 +35,14 @@ import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { OpenwopError } from '../../types.js';
 import { createLogger } from '../../observability/logger.js';
 import { findUserConnection, getConnection, reviveConnection, type Connection } from '../connections/connectionsService.js';
-import { registerJob, updateJob, deleteJob } from '../../host/schedulingService.js';
+import { registerJob, updateJob, deleteJob, type ScheduledJob, type ScheduleSkipReason } from '../../host/schedulingService.js';
 import { personSubject } from '../../host/subject.js';
 import { registerWorkflowFeature } from '../../host/workflowFeatureGate.js';
 import { getChain, expandChain } from '../../host/workflowChainPackLoader.js';
 import { registerWorkflowDurable, getRegisteredWorkflowAsync } from '../../host/workflowsRegistry.js';
 import { recordRevision } from '../../host/workflowRevisions.js';
-import { recordOwnership } from '../../host/workflowOwnership.js';
+import { isAuthoredByOtherTenant, recordOwnership } from '../../host/workflowOwnership.js';
+import { hostDriverWorkflowId } from '../../host/workflowId.js';
 import { lifecycleOf, withLifecycle } from '../../host/workflowLifecycle.js';
 import { startWorkflowRun, type StartRunDeps } from '../../host/runStarter.js';
 import { createActivity, getActivity, type LinkValidators } from './crmEntitiesService.js';
@@ -53,6 +54,10 @@ const log = createLogger('features.crm.gmailSync');
 const GMAIL_SYNC_CHAIN_ID = 'crm-ops.gmail-sync';
 /** The toggle id the Gmail sync job and its workflow belong to. */
 const CRM_FEATURE_ID = 'crm';
+/** The one node a per-sync workflow holds. */
+const GMAIL_SYNC_NODE_TYPE = 'feature.crm.nodes.gmail-sync';
+/** `createGmailSync` names each job `gmailsync:<syncId>`. */
+const GMAIL_SYNC_JOB_PREFIX = 'gmailsync:';
 
 /** ADR 0820 §7 / G6 — every per-sync workflow is expanded from this chain, so
  *  declaring the CHAIN as crm-owned gates each tenant copy at the launch funnel
@@ -132,7 +137,7 @@ export interface GmailSync {
 // Tenant-prefixed id ⇒ `listForTenant` is a bounded scan (mirrors knowledge-sync's SyncSource).
 const syncs = new DurableCollection<GmailSync>('crm:gmailsync', (s) => `${s.tenantId}:${s.syncId}`);
 declareCollection('crm:gmailsync', { // ADR 1169 P2
-  owner: 'crm', description: 'One app user Gmail sync: the bound connection, cadence, scheduler job and message cursor', tenantKey: 'id-prefix', pii: ['userId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept while the sync is enabled; deleted with its job when removed or the user is erased' },
+  owner: 'crm', description: 'One app user Gmail sync: the bound connection, cadence, scheduler job and message cursor', tenantKey: 'id-prefix', pii: ['userId'], erasure: 'eraser', eraser: 'eraseCrmSubject', retention: { kind: 'permanent', reason: 'kept while the sync is enabled; deleted with its job when removed or the user is erased' },
 });
 
 function cronForCadence(cadence: GmailSyncCadence): string {
@@ -157,7 +162,43 @@ function assertCadence(value: unknown): GmailSyncCadence {
 /** Deterministic per-sync workflowId — stable across retries so re-deriving it
  *  (e.g. on a cold instance) is a byte-identical no-op re-registration. */
 function gmailSyncWorkflowId(syncId: string): string {
-  return `${GMAIL_SYNC_CHAIN_ID}:${syncId}`;
+  return hostDriverWorkflowId(GMAIL_SYNC_CHAIN_ID, syncId);
+}
+
+/**
+ * Is the stored definition the one this feature registers for `syncId`: exactly one
+ * gmail-sync node bound to that sync, no edges? The SHAPE, not the content hash, so a
+ * definition expanded from an older pack version still runs (WF-CRM-2).
+ */
+async function gmailSyncDefinitionIntact(syncId: string): Promise<boolean> {
+  const def = await getRegisteredWorkflowAsync(gmailSyncWorkflowId(syncId));
+  const node = def?.nodes.length === 1 ? def.nodes[0] : undefined;
+  const config = node?.config as Record<string, unknown> | undefined;
+  return Boolean(def && node
+    && (def.edges ?? []).length === 0
+    && node.typeId.split('@')[0] === GMAIL_SYNC_NODE_TYPE
+    && config?.gmailSyncId === syncId);
+}
+
+/** Does the fire gate own `job`? By job id: a job created before ADR 0820 carries no
+ *  `featureId`. Owning a job here can only skip its fire. */
+export function ownsGmailSyncJob(job: ScheduledJob): boolean {
+  return job.jobId.startsWith(GMAIL_SYNC_JOB_PREFIX);
+}
+
+/** FIRE-time integrity, as `knowledgeSyncFireRefusal`: a Gmail sync job fires only its
+ *  own workflow, and only while that holds the definition this feature registered. */
+export async function gmailSyncFireRefusal(job: ScheduledJob): Promise<ScheduleSkipReason | null> {
+  const syncId = job.jobId.slice(GMAIL_SYNC_JOB_PREFIX.length);
+  if (!syncId || job.workflowId !== gmailSyncWorkflowId(syncId)) {
+    log.warn('gmail_sync_fire_refused', { jobId: job.jobId, reason: 'job_shape' });
+    return 'target-refused';
+  }
+  if (!(await gmailSyncDefinitionIntact(syncId))) {
+    log.warn('gmail_sync_fire_refused', { jobId: job.jobId, reason: 'definition_shape' });
+    return 'target-refused';
+  }
+  return null;
 }
 
 /**
@@ -201,6 +242,12 @@ function gmailSyncWorkflowId(syncId: string): string {
  */
 async function ensureGmailSyncWorkflow(tenantId: string, syncId: string): Promise<string> {
   const workflowId = gmailSyncWorkflowId(syncId);
+  // Before the short-circuit: an existing definition is adopted only when no other
+  // workspace holds a row on the id.
+  if (await isAuthoredByOtherTenant(tenantId, workflowId)) {
+    log.error('gmail_sync_workflow_id_unavailable', { tenantId, syncId });
+    throw new OpenwopError('conflict', 'This Gmail sync cannot run on this host. Remove it and add it again.', 409, { syncId });
+  }
   const existing = await getRegisteredWorkflowAsync(workflowId);
   if (existing) {
     await recordRevision(tenantId, existing);
@@ -283,7 +330,7 @@ export async function createGmailSync(input: CreateGmailSyncInput): Promise<Gmai
   }
   const syncId = `gmailsync:${randomUUID()}`;
   const workflowId = await ensureGmailSyncWorkflow(input.tenantId, syncId);
-  const jobId = `gmailsync:${syncId}`;
+  const jobId = `${GMAIL_SYNC_JOB_PREFIX}${syncId}`;
   const res = await registerJob({
     jobId,
     tenantId: input.tenantId,
@@ -532,7 +579,7 @@ export async function deleteGmailSync(tenantId: string, syncId: string): Promise
   await deleteJob(existing.jobId);
   const workflowId = gmailSyncWorkflowId(syncId);
   const def = await getRegisteredWorkflowAsync(workflowId);
-  if (def && !lifecycleOf(def).archivedAt) {
+  if (def && !lifecycleOf(def).archivedAt && !(await isAuthoredByOtherTenant(tenantId, workflowId))) {
     const archivedAt = new Date().toISOString();
     const archived = withLifecycle(def, { archivedAt });
     await registerWorkflowDurable(archived);
@@ -601,6 +648,11 @@ export async function syncGmailNow(deps: StartRunDeps, tenantId: string, syncId:
   if (!sync) throw new OpenwopError('not_found', 'Gmail sync not found.', 404, { syncId });
   assertGmailSyncRunnable(sync); // ADR 0627 D5 — paused / needs-reconsent is a typed refusal, never a run.
   const workflowId = await ensureGmailSyncWorkflow(sync.tenantId, sync.syncId);
+  // The check the scheduled fire makes (`gmailSyncFireRefusal`).
+  if (!(await gmailSyncDefinitionIntact(sync.syncId))) {
+    log.warn('gmail_sync_now_refused', { tenantId, syncId, reason: 'definition_shape' });
+    throw new OpenwopError('conflict', 'This Gmail sync cannot run on this host. Remove it and add it again.', 409, { syncId });
+  }
   return startWorkflowRun(deps, {
     tenantId,
     workflowId,

@@ -20,6 +20,11 @@
  * de-duplicated. Every refusal asserts its exact code + message (several share
  * `validation_error`/403). Each case seeds its own state: the governance policy
  * is reset before every case and the audit-view case writes its own row.
+ *
+ * ADR 0942 D13 (Campaign Studio GOV-01) — the spender rule is off until set; turning it
+ * on is refused while nobody holds `host:ads:spend`; changing it keeps the threshold;
+ * when on, a decider without the right is refused, an admin is not, and a failed
+ * governance read refuses. Red when the spender check is skipped or the 409 is dropped.
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -33,6 +38,10 @@ import { __resetAssistantStore } from '../src/features/assistant/assistantServic
 import { getPendingAction } from '../src/host/actionQueue/store.js';
 import { enqueueActionWithApproval, decideActionViaApproval, contentHashOf } from '../src/host/actionQueue/approval.js';
 import { __hostExtStorage } from '../src/host/hostExtPersistence.js';
+import { createOrg, createMember } from '../src/host/accessControlService.js';
+import { assertApprovalEligibility } from '../src/host/approvalService.js';
+import type { PendingApproval } from '../src/host/approvalService.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 /** ADR 1035 — these cases test selection, not a destination: a host-fixed egress. */
 const FIXED = { fixedEndpoint: 'test: selection only' } as const;
@@ -321,6 +330,38 @@ describe('media-budget editable override (ADR 0106)', () => {
     expect(policy.body.policy.providerAllowlist).toEqual(['github']); // preserved
     expect(policy.body.policy.mediaBudget?.ttsChars).toBe(10);
     await __resetGovernanceStore();
+  });
+
+  it('ADR 0942 D13: the spender rule is off by default, refused while nobody holds the right, and keeps the threshold', async () => {
+    const read = async () => (await jf<{ policy: { adSpend?: { approvalThresholdMinor?: number; requireSpender?: boolean } } }>('/host/openwop-app/governance/policy')).body.policy.adSpend;
+    expect((await read())?.requireSpender).toBeUndefined();
+    await jf('/host/openwop-app/governance/policy', { method: 'PUT', body: JSON.stringify({ adSpend: { approvalThresholdMinor: 50000 } }) });
+    const lone = await jf<{ error?: string; details?: { reason?: string } }>('/host/openwop-app/governance/policy', { method: 'PUT', body: JSON.stringify({ adSpend: { requireSpender: true } }) });
+    // This tenant has no members yet, so nobody holds host:ads:spend.
+    expect(lone.status).toBe(409);
+    expect(lone.body).toMatchObject({ error: 'conflict', details: { reason: 'no_spender' } });
+    expect((await read())?.requireSpender).toBeUndefined();
+    const org = await createOrg({ tenantId: TENANT, createdBy: 'oidc:gov-spender-owner', name: 'Spend Co', ownerSubject: 'oidc:gov-spender-owner' });
+    await createMember({ tenantId: TENANT, orgId: org.orgId, subject: 'oidc:gov-spender-admin', displayName: 'Ada', roles: ['admin'] });
+    expect((await jf('/host/openwop-app/governance/policy', { method: 'PUT', body: JSON.stringify({ adSpend: { requireSpender: true } }) })).status).toBe(200);
+    expect(await read()).toEqual({ approvalThresholdMinor: 50000, requireSpender: true }); // threshold kept
+    await jf('/host/openwop-app/governance/policy', { method: 'PUT', body: JSON.stringify({ adSpend: { approvalThresholdMinor: 70000 } }) });
+    expect(await read()).toEqual({ approvalThresholdMinor: 70000, requireSpender: true }); // switch kept
+    await jf('/host/openwop-app/governance/policy', { method: 'PUT', body: JSON.stringify({ adSpend: { requireSpender: false } }) });
+    expect(await read()).toEqual({ approvalThresholdMinor: 70000 });
+  });
+
+  it('ADR 0942 D13: with the rule on, deciding ad spend needs the spender right on the row\'s org', async () => {
+    const org = await createOrg({ tenantId: TENANT, createdBy: 'oidc:gov-sp2-owner', name: 'Spend Two', ownerSubject: 'oidc:gov-sp2-owner' });
+    await createMember({ tenantId: TENANT, orgId: org.orgId, subject: 'oidc:gov-sp2-editor', displayName: 'Ed', roles: ['editor'] });
+    await createMember({ tenantId: TENANT, orgId: org.orgId, subject: 'oidc:gov-sp2-admin', displayName: 'Ad', roles: ['admin'] });
+    const row = { approvalId: 'appr-sp2', tenantId: TENANT, kind: 'campaign-spend', orgId: org.orgId, status: 'pending' } as unknown as PendingApproval;
+    // Off: nobody is asked for the right.
+    await expect(assertApprovalEligibility(TENANT, actor('oidc:gov-sp2-editor'), row, { outcome: 'approved' })).resolves.toBeUndefined();
+    await setGovernancePolicy(TENANT, { adSpend: { requireSpender: true } });
+    await expect(assertApprovalEligibility(TENANT, actor('oidc:gov-sp2-editor'), row, { outcome: 'approved' })).rejects.toMatchObject({ code: 'forbidden_scope', details: { reason: 'spender_required', requiredScope: 'host:ads:spend' } });
+    await expect(assertApprovalEligibility(TENANT, undefined, row, { outcome: 'approved' })).rejects.toMatchObject({ details: { reason: 'spender_required' } });
+    await expect(assertApprovalEligibility(TENANT, actor('oidc:gov-sp2-admin'), row, { outcome: 'approved' })).resolves.toBeUndefined();
   });
 
   it('rejects a negative budget (400) and a non-admin (403)', async () => {

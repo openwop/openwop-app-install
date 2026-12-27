@@ -344,5 +344,22 @@ has no client consumer (`no_eligible_tasks` and its siblings are read nowhere ou
 > a canonical-keyed member arriving unbound is defensive only: the workspace switch
 > refuses that caller, so it cannot reach a shared tenant over HTTP.
 >
+> **D5 in workflow runs (2026-12-24).** The `ctx.kanban` writes (`boardCreate`,
+> `taskAssign`, `taskCreateBatch`, `materializeWorkItems`, `moveTask`) follow the same
+> rule for the run's person (`runOrgScopeSubject`: the actor, else whoever caused the
+> run), as canvases do (`assertCanvasRunAccess`). A project's board takes write on that
+> project, any other board takes `workspace:write` (`runPersonHasWorkflowScope`). A board
+> the person may not see answers as the missing card or board. The run's actor may still
+> move a card assigned to them (ADR 0049 D4). A run with no person is unchanged. One
+> exception to the routes' rule: a run of a configured operator key, the workspace's own
+> principal, writes any project's board, as it did before.
+>
+> A child run carries its parent's person but not the parent's `personalTenant` stamp, and
+> the owner of a personal workspace need not hold a member row there. Both this floor and
+> the canvas one (ADR 0865 B17) read the stamp off the parent runs, in the same tenant and
+> for the same person only. It is not copied onto the child, because that stamp grants
+> (ADR 0832 D3). Cases: `test/kanban-surface.test.ts`,
+> `test/adr0865-canvas-run-lane-and-binding.test.ts`.
+>
 > Grade-ux found that the D6 chip shipped as a per-card live region, and still said
 > "needs review" after the card was moved on (`KSUX-1/2`). Both are fixed.

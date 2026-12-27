@@ -106,6 +106,28 @@ describe('runs — major 2 on the wire, bare ids in the app', () => {
   });
 });
 
+describe('pollEvents with a page size (the SDK method takes none)', () => {
+  it('sends `limit` on the same major-2 read, and the events come back translated and unbound', async () => {
+    stub(() => json({ runId: BOUND, events: [{ eventId: 'e1', runId: BOUND, type: 'agent.tool-called', payload: {}, timestamp: 't', sequence: 8, schemaVersion: 3 }], lastSequence: 8, status: 'running', isTerminal: false }));
+    const { pollEvents } = await import('../runsClient.js');
+    const page = await pollEvents(BARE, 7, 1000);
+    const call = calls.find((c) => c.url.includes('/events/poll'))!;
+    const u = new URL(call.url);
+    expect(u.pathname).toBe(`/runs/${ENC}/events/poll`);
+    expect(Object.fromEntries(u.searchParams)).toEqual({ afterSequence: '7', limit: '1000' });
+    expect(headerOf(call.init, 'OpenWOP-Version')).toBe('2.0');
+    expect(page.events[0]).toMatchObject({ runId: BARE, type: 'agent.toolCalled' });
+  });
+
+  it('a refusal keeps its code: the chat tells a dead run by it', async () => {
+    stub(() => json({ error: 'run_not_found', message: 'no such run' }, 404));
+    const { pollEvents } = await import('../runsClient.js');
+    const err: unknown = await pollEvents(BARE, 0, 1000).then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(WopError);
+    expect(err).toMatchObject({ status: 404, envelope: { error: 'run_not_found' } });
+  });
+});
+
 describe('identity.md §5 on the request side', () => {
   it('never puts a BARE run id in a major-2 path — every /runs/{runId} request carries tenant~2Fopaque', async () => {
     stub(() => json({ runId: BOUND, workflowId: 'wf', status: 'completed' }));

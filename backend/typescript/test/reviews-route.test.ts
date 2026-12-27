@@ -183,4 +183,18 @@ describe('POST /reviews/:id/actions — broadcasts review.updated (ADR 0074)', (
     // Broadcast (no recipient) so it reaches every tenant member's stream.
     expect(frame!.recipientUserId).toBeUndefined();
   });
+
+  it('a workspace\'s own configured key decides its items, with enforcement off and on', async () => {
+    const prev = process.env.OPENWOP_AUTHORIZATION_ENFORCEMENT;
+    try {
+      for (const on of [false, true]) {
+        if (on) process.env.OPENWOP_AUTHORIZATION_ENFORCEMENT = 'true'; else delete process.env.OPENWOP_AUTHORIZATION_ENFORCEMENT;
+        const { approvalId } = await createApproval({ tenantId: 't-reviews-other', rosterId: 'roster:x', persona: 'Scout', workflowId: 'wf.x', proposal: 'Run it' });
+        const r = await api<ErrorBody>(`/host/openwop-app/approvals/${encodeURIComponent(approvalId)}/reject`, { method: 'POST', body: '{}' }, OTHER_TOKEN);
+        expect(r.status, `enforcement ${on}: ${JSON.stringify(r.body)}`).toBe(200);
+      }
+    } finally {
+      if (prev === undefined) delete process.env.OPENWOP_AUTHORIZATION_ENFORCEMENT; else process.env.OPENWOP_AUTHORIZATION_ENFORCEMENT = prev;
+    }
+  });
 });

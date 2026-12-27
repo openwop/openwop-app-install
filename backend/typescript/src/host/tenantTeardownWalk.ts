@@ -691,6 +691,24 @@ function teardownRefSecret(env: NodeJS.ProcessEnv = process.env): string | undef
   return v !== undefined && v.length > 0 ? v : undefined;
 }
 
+/** TDW-N5 — the secret the account reference was keyed with before a rotation.
+ *  Rotating `OPENWOP_TEARDOWN_REF_SECRET` (or the session secret it falls back
+ *  to) changes every account key, so an unfinished record was stranded under its
+ *  old key until it expired. During a rotation the operator sets the old secret
+ *  here, as `OPENWOP_ASSET_SIGNING_PREVIOUS_SECRET` works for signed URLs, and a
+ *  record found under the old key is moved to the current one. Read per call. */
+function teardownRefPreviousSecret(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const v = env.OPENWOP_TEARDOWN_REF_PREVIOUS_SECRET;
+  return v !== undefined && v.length > 0 ? v : undefined;
+}
+
+function accountRefDigest(tenantId: string, secret: string | undefined): string {
+  const digest = secret !== undefined
+    ? createHmac('sha256', secret).update(tenantId).digest('hex')
+    : createHash('sha256').update(tenantId).digest('hex');
+  return digest.slice(0, 32);
+}
+
 /** Review H2 — the `account` lane's tenant reference: a hash, so the record a
  *  failed account delete leaves never holds the deleted person's tenant id.
  *  TDW-7: an HMAC-SHA256 keyed by a host secret, so knowing a uid is not enough
@@ -698,16 +716,21 @@ function teardownRefSecret(env: NodeJS.ProcessEnv = process.env): string | undef
  *  SHA-256 it used before. The label stays `sha256:` either way. */
 export function teardownTenantRef(tenantId: string, lane: TeardownLane): string {
   if (lane === 'anon') return tenantId;
-  const secret = teardownRefSecret();
-  const digest = secret !== undefined
-    ? createHmac('sha256', secret).update(tenantId).digest('hex')
-    : createHash('sha256').update(tenantId).digest('hex');
-  return `sha256:${digest.slice(0, 32)}`;
+  return `sha256:${accountRefDigest(tenantId, teardownRefSecret())}`;
 }
 
 const progressKey = (tenantId: string, lane: TeardownLane): string => {
   const ref = teardownTenantRef(tenantId, lane);
   return `${TEARDOWN_PROGRESS_PREFIX}${lane === 'anon' ? ref : `h:${ref.slice('sha256:'.length)}`}`;
+};
+
+/** TDW-N5 — where an account record sat before a rotation (`null` when no
+ *  previous secret is set, or it gives the same key). */
+const previousProgressKey = (tenantId: string, lane: TeardownLane): string | null => {
+  const previous = teardownRefPreviousSecret();
+  if (lane !== 'account' || previous === undefined) return null;
+  const key = `${TEARDOWN_PROGRESS_PREFIX}h:${accountRefDigest(tenantId, previous)}`;
+  return key === progressKey(tenantId, lane) ? null : key;
 };
 
 const STEP_IDS = new Set<string>(TENANT_TEARDOWN_STEPS.map((s) => s.id));
@@ -800,14 +823,26 @@ export async function startTeardownProgress(
   let current: TeardownProgress = { version: 1, tenant: teardownTenantRef(tenantId, lane), lane, status: 'running', startedAt: iso(t0), updatedAt: iso(t0), expiresAt: iso(t0 + TEARDOWN_PROGRESS_TTL_MS), steps: [] };
   // A record left by a crashed run is kept as history: its steps stay listed,
   // and its start, expiry and attempt count carry over (TDW-1).
+  // TDW-N5: one written before a secret rotation is found under its old key
+  // and moved here (the old copy is deleted after the first write below).
+  let movedFrom: string | null = null;
   try {
-    const prior = await storage.kvGet(key);
+    let prior = await storage.kvGet(key);
+    const oldKey = prior === null ? previousProgressKey(tenantId, lane) : null;
+    if (oldKey !== null) {
+      prior = await storage.kvGet(oldKey);
+      if (prior !== null) movedFrom = oldKey;
+    }
     const p = prior === null ? null : parseProgress(prior);
     // A `done` record is a finished teardown whose delete failed: not history.
     if (p && p.status !== 'done') {
       current = {
         ...current, startedAt: p.startedAt, expiresAt: new Date(expiresAtMs(p)).toISOString(), steps: p.steps,
         ...(p.lastStep ? { lastStep: p.lastStep } : {}), ...(p.attempts !== undefined ? { attempts: p.attempts } : {}),
+        // TDW-N8 — a claimed retry keeps the lease its claim set. Dropping it
+        // here released the claim the moment the run started, so a peer's
+        // sweep could claim and run the same teardown once this one stalled.
+        ...(opts.claimed === true && p.leaseOwner !== undefined && p.leaseUntil !== undefined ? { leaseOwner: p.leaseOwner, leaseUntil: p.leaseUntil } : {}),
       };
     }
   } catch { /* best-effort */ }
@@ -816,17 +851,19 @@ export async function startTeardownProgress(
   let lastWriteAt = t0;
   // Writes are serialized, so a heartbeat issued before a step can never land
   // after it, and `done()`'s delete is never followed by a late write.
-  let chain: Promise<void> = Promise.resolve();
-  const write = (): Promise<void> => {
+  let chain: Promise<boolean> = Promise.resolve(true);
+  // Resolves whether THIS write landed (a failure is logged, never thrown).
+  const write = (): Promise<boolean> => {
     const snapshot = JSON.stringify(current);
     const expiresAt = current.expiresAt;
     lastWriteAt = Date.parse(current.updatedAt);
     chain = chain.then(async () => {
-      if (finished) return;
+      if (finished) return false;
       // No `tenant_id` stamp: the SQL half of the teardown deletes every stamped
       // row. `expiresAt` rides the ADR 1180 `expires_at` column as well.
-      try { await storage.kvSet(key, snapshot, expiresAt !== undefined ? { expiresAt } : undefined); } catch (err) {
+      try { await storage.kvSet(key, snapshot, expiresAt !== undefined ? { expiresAt } : undefined); return true; } catch (err) {
         log.warn('teardown_progress_write_failed', { lane, error: err instanceof Error ? err.message : String(err) });
+        return false;
       }
     });
     return chain;
@@ -834,9 +871,17 @@ export async function startTeardownProgress(
   // TDW-1: a write moves `updatedAt` only; `expiresAt` stays where it was set.
   const touch = (ms: number, patch: Partial<TeardownProgress> = {}): void => {
     current = { ...current, ...patch, updatedAt: iso(ms) };
+    // TDW-N8 — a held lease is renewed with every write, so a long retry keeps
+    // its claim for as long as it makes progress.
+    if (current.leaseUntil !== undefined && current.status === 'running') current = { ...current, leaseUntil: iso(ms + TEARDOWN_RETRY_LEASE_MS) };
   };
   touch(t0);
-  await write();
+  const moved = await write();
+  // Delete the old record only once the new one is written: a failed move leaves
+  // it under its old key, and the next start moves it (review of #7806).
+  if (movedFrom !== null && moved) {
+    try { await storage.kvDelete(movedFrom); } catch { /* it expires with its own TTL */ }
+  }
   return {
     ran,
     async step(step) {
@@ -874,13 +919,19 @@ export async function startTeardownProgress(
       // retry was counted when it was claimed, so it is not counted twice.
       const attempts = opts.claimed === true ? Math.max(1, current.attempts ?? 0) : (current.attempts ?? 0) + 1;
       touch(ms, { status: 'failed', failedAt: iso(ms), attempts });
+      // TDW-N8 — a failed run gives its lease up, so the next sweep may retry it.
+      const { leaseOwner: _owner, leaseUntil: _until, ...released } = current;
+      current = released;
       await write();
     },
   };
 }
 
 export async function readTeardownProgress(storage: Storage, tenantId: string, lane: TeardownLane): Promise<TeardownProgress | null> {
-  const raw = await storage.kvGet(progressKey(tenantId, lane));
+  let raw = await storage.kvGet(progressKey(tenantId, lane));
+  // TDW-N5: not yet moved from its pre-rotation key.
+  const oldKey = raw === null ? previousProgressKey(tenantId, lane) : null;
+  if (oldKey !== null) raw = await storage.kvGet(oldKey);
   return raw === null ? null : parseProgress(raw);
 }
 

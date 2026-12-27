@@ -36,16 +36,17 @@ import { getToggleDefault, registerToggleDefault } from '../src/host/featureTogg
 import { consentFeature } from '../src/features/consent/feature.js';
 import { setGovernancePolicy } from '../src/host/governanceService.js';
 import { listApprovals, resolveApproval } from '../src/host/approvalService.js';
-import { makeAdsAdapter } from '../src/host/adsAdapter.js';
+import { makeAdsAdapter, setAdsAccountHoldersReader } from '../src/host/adsAdapter.js';
 
 // Storage-only boot: every subject here is a host-ext DurableCollection.
 let storage: Storage;
 beforeAll(async () => {
   storage = await openStorage('memory://');
   initHostExtPersistence(storage);
+  setAdsAccountHoldersReader(async () => new Set()); // what createApp's feature boot would register; nobody holds the account here
   if (consentFeature.toggleDefault) registerToggleDefault(consentFeature.toggleDefault); // what createApp's feature boot would do
 });
-afterAll(async () => { await storage.close(); __resetHostExtPersistence(); });
+afterAll(async () => { setAdsAccountHoldersReader(null); await storage.close(); __resetHostExtPersistence(); });
 
 const sha256 = (s: string): string => createHash('sha256').update(s).digest('hex');
 
@@ -149,7 +150,7 @@ describe('ADR 0217 — syncAudience gate (default require-approval)', () => {
     memberHashes: ['a'.repeat(64)], membersKey: 'k'.repeat(64),
   };
   it('unset policy → approval required; approved → proceeds; disabled → refused', async () => {
-    const adapter = makeAdsAdapter({ storage: storageOrThrow(), tenantId: T, runId: 'run-a', actingUserId: 'u1' });
+    const adapter = makeAdsAdapter({ storage: storageOrThrow(), tenantId: T, runId: 'run-a', actingUserId: 'u1', orgId: T });
 
     const r1 = await adapter.syncAudience(args);
     if (r1.outcome !== 'requires_approval') throw new Error(`expected requires_approval, got ${JSON.stringify(r1)}`);

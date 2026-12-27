@@ -102,3 +102,77 @@ test('scope relaxes nothing: an author in this repo still bumps every pack they 
   const t = repo();
   assert.equal(t.hook('scope').trim(), '');
 });
+
+const LOG = (...fixed) => `# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n${fixed.join('\n\n')}\n\n### Changed\n\n- **Old change.**\n`;
+/** Two cars that each write CHANGELOG.md, the first one merged and the second one's merge left in conflict. */
+function logClash(a, b) {
+  const t = repo();
+  t.w('CHANGELOG.md', LOG('- **Old fix.** It works.'));
+  t.commit('changelog');
+  const A = car(t, 'a', () => t.w('CHANGELOG.md', a));
+  const B = car(t, 'b', () => t.w('CHANGELOG.md', b));
+  t.g('checkout', '-q', '-b', 'train', 'main');
+  board(t, A);
+  return { t, B };
+}
+
+test('two cars that each add a changelog entry at one place both keep their entry', () => {
+  const { t, B } = logClash(LOG('- **Fix A.** One.', '- **Old fix.** It works.'), LOG('- **Fix B.** Two.', '- **Old fix.** It works.'));
+  board(t, B);
+  assert.equal(t.rd('CHANGELOG.md'), LOG('- **Fix A.** One.', '- **Fix B.** Two.', '- **Old fix.** It works.'));
+});
+
+test('a changelog conflict that edits or removes an existing line is refused', () => {
+  const edited = logClash(LOG('- **Old fix.** It works well.'), LOG('- **Old fix.** It works, mostly.'));
+  assert.throws(() => board(edited.t, edited.B), /CHANGELOG\.md: a conflict in more than added entries/);
+  const removed = logClash(LOG('- **Old fix, reworded.**'), LOG('- **Fix B.** Two.'));
+  assert.throws(() => board(removed.t, removed.B), /CHANGELOG\.md: a conflict in more than added entries/);
+});
+
+test('a changelog conflict that brings its own heading is refused', () => {
+  const at = (x) => LOG('- **Old fix.** It works.').replace('### Changed', `${x}\n\n### Changed`);
+  const { t, B } = logClash(at('### Security\n\n- **A.**'), at('### Removed\n\n- **B.**'));
+  assert.throws(() => board(t, B), /CHANGELOG\.md: a conflict in more than added entries/);
+});
+
+test('a changelog conflict where one car continues an existing entry is refused, either way round', () => {
+  const more = LOG('- **Old fix.** It works.\n  And on phones.');
+  const added = LOG('- **Old fix.** It works.\n- **Fix B.** Two.');
+  for (const [a, b] of [[more, added], [added, more]]) {
+    const { t, B } = logClash(a, b);
+    assert.throws(() => board(t, B), /CHANGELOG\.md: a conflict in more than added entries/);
+  }
+});
+
+test('a changelog conflict inside an entry is refused', () => {
+  const t = repo();
+  const long = (x) => LOG(`- **Old fix.** It works.\n${x}  Its second line.`);
+  t.w('CHANGELOG.md', long(''));
+  t.commit('changelog');
+  const A = car(t, 'a', () => t.w('CHANGELOG.md', long('- **Fix A.** One.\n')));
+  const B = car(t, 'b', () => t.w('CHANGELOG.md', long('- **Fix B.** Two.\n')));
+  t.g('checkout', '-q', '-b', 'train', 'main');
+  board(t, A);
+  assert.throws(() => board(t, B), /CHANGELOG\.md: a conflict in more than added entries/);
+});
+
+test('a changelog conflict where both cars add the same entry, or one title in two wordings, is refused', () => {
+  const old = '- **Old fix.** It works.';
+  for (const [ours, theirs] of [
+    ['- **Fix A.** One.', '- **Fix B.** Two.\n- **Fix A.** One.'],
+    ['- **Fix A.** One.', '- **Fix A.** Said another way.'],
+    ['- Fix A, with no title.', '- **Fix B.** Two.\n- Fix A, with no title.'],
+  ]) {
+    const { t, B } = logClash(LOG(`${ours}\n${old}`), LOG(`${theirs}\n${old}`));
+    assert.throws(() => board(t, B), /CHANGELOG\.md: a conflict in more than added entries/);
+  }
+});
+
+test('two added entries in another file are still refused', () => {
+  const t = repo();
+  const A = car(t, 'a', () => t.w('NOTES.md', 'a\n'));
+  const B = car(t, 'b', () => t.w('NOTES.md', 'b\n'));
+  t.g('checkout', '-q', '-b', 'train', 'main');
+  board(t, A);
+  assert.throws(() => board(t, B), /NOTES\.md: a conflict in more than pack versions/);
+});

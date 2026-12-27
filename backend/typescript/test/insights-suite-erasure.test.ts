@@ -12,13 +12,13 @@
  * reaches another tenant; it leaves a job, a subscription or the row; it stops
  * reporting what it touched; a second run touches anything.
  */
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { openStorage } from '../src/storage/index.js';
-import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
+import { DurableCollection, initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { listJobs, registerJob, resetScheduling } from '../src/host/schedulingService.js';
 import { __resetTriggerBridgeStore, listSubscriptions, registerSubscription } from '../src/host/triggerBridgeService.js';
 import {
-  __resetInsightsSuiteStore, applyConfig, eraseInsightsSuiteSubject, getConfig,
+  __resetInsightsSuiteStore, applyConfig, eraseInsightsSuiteSubject, getConfig, resumeWeeklySchedule,
 } from '../src/features/insights-suite/insightsSuiteService.js';
 
 const ARMED = { scheduleCron: '0 6 * * 2', planSource: { projectId: 'acme-analytics' } };
@@ -73,6 +73,21 @@ describe('eraseInsightsSuiteSubject (ADR 1102 D8)', () => {
     expect(await getConfig('ws-b'), 'the erasure reached another tenant').not.toBeNull();
     expect(await insightsJobs('ws-b')).toHaveLength(1);
     expect(await insightsSubs('ws-b')).toHaveLength(1);
+  });
+
+  it('a weekly job made again before the settings are gone is erased too', async () => {
+    await seed('ws-a', 'u-dana');
+    const real = DurableCollection.prototype.delete;
+    const spy = vi.spyOn(DurableCollection.prototype, 'delete').mockImplementation(async function (this: DurableCollection<unknown>, id: string) {
+      if (id === 'ws-a') {
+        spy.mockRestore();
+        expect(await resumeWeeklySchedule((await getConfig('ws-a'))!), 'the Resume saw the settings still there').toBe(true);
+      }
+      return real.call(this, id);
+    });
+    try { await eraseInsightsSuiteSubject('ws-a', 'u-dana'); } finally { spy.mockRestore(); }
+    expect(await getConfig('ws-a')).toBeNull();
+    expect(await insightsJobs('ws-a')).toEqual([]);
   });
 
   it('is idempotent: a second run touches nothing', async () => {

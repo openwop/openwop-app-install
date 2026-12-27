@@ -129,7 +129,7 @@ async function appendWorkflowRunTurn(
 export function registerNotebooksAgentTools(deps: StartRunDeps): void {
   // ── READ: raw ranked hits + citations over the notebook's bound sources. ────
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'outside',
     effect: 'read',
     def: {
       name: NOTEBOOKS_SEARCH_TOOL_ID,
@@ -182,7 +182,7 @@ export function registerNotebooksAgentTools(deps: StartRunDeps): void {
 
   // ── READ: the grounded ASK — a fenced, context-level-filtered augmented block. ─
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'outside',
     effect: 'read',
     def: {
       name: NOTEBOOKS_ASK_TOOL_ID,
@@ -231,7 +231,7 @@ export function registerNotebooksAgentTools(deps: StartRunDeps): void {
   // ── ACTION: author a transformation as a notebook-owned Document. ───────────
   const templateIds = NOTEBOOK_TRANSFORMATIONS.map((t) => t.id);
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: NOTEBOOKS_WRITE_TRANSFORMATION_TOOL_ID,

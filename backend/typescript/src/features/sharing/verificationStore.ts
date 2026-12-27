@@ -49,7 +49,7 @@ const codes = new DurableCollection<CodeRow>(
   (r) => r.tenantId,
 );
 declareCollection('sharing:verify-code', { // ADR 1169 P2
-  owner: 'sharing', description: 'The pending one-time code of a recipient-bound share link, held only as an HMAC with its expiry and attempt count', tenantKey: 'indexed', pii: [], erasure: 'eraser', retention: { kind: 'scratch', hours: 25 }, references: [{ field: 'tokenHash', target: 'sharing:link', onDelete: 'cascade' }],
+  owner: 'sharing', description: 'The pending one-time code of a recipient-bound share link, held only as an HMAC with its expiry and attempt count', tenantKey: 'indexed', pii: [], erasure: 'eraser', eraser: 'eraseSharingRecipientSubject', retention: { kind: 'scratch', hours: 25 }, references: [{ field: 'tokenHash', target: 'sharing:link', onDelete: 'cascade' }],
 });
 
 const verified = new DurableCollection<VerifiedRow>(
@@ -63,7 +63,7 @@ const verified = new DurableCollection<VerifiedRow>(
   (r) => r.tenantId,
 );
 declareCollection('sharing:verified', { // ADR 1169 P2
-  owner: 'sharing', description: 'A browser session verified for a recipient-bound share link: the link token hash, a random session id and the session expiry', tenantKey: 'indexed', pii: [], erasure: 'eraser', retention: { kind: 'operational', days: 31 }, references: [{ field: 'tokenHash', target: 'sharing:link', onDelete: 'cascade' }],
+  owner: 'sharing', description: 'A browser session verified for a recipient-bound share link: the link token hash, a random session id and the session expiry', tenantKey: 'indexed', pii: [], erasure: 'eraser', eraser: 'eraseSharingRecipientSubject', retention: { kind: 'operational', days: 31 }, references: [{ field: 'tokenHash', target: 'sharing:link', onDelete: 'cascade' }],
 });
 
 // A dead row (expired code, expired session) is reclaimed a day after it died.

@@ -58,8 +58,11 @@ export interface BackgroundTurnContext {
   conversationId: string;
   turnIndex: number;
   provider?: string;
+  /** The model CHOSEN before the turn; `modelsCalled` says what was called. */
   model?: string;
   toolAgent: boolean;
+  /** Live list of the models the turn has called so far (`modelsCalled.ts`). */
+  modelsCalled?: readonly string[];
 }
 
 export interface BackgroundTurnDeps {
@@ -85,6 +88,7 @@ export function runBackgroundTurn(
     ...(ctx.provider ? { provider: ctx.provider } : {}), ...(ctx.model ? { model: ctx.model } : {}),
     toolAgent: ctx.toolAgent,
   };
+  const called = (): { modelsCalled?: readonly string[] } => (ctx.modelsCalled?.length ? { modelsCalled: [...ctx.modelsCalled] } : {});
   // A holder, not a bare `let`: the timer and the work both write it, and a bare
   // let would be narrowed across the awaits below.
   const turn: { state: 'running' | 'committing' | 'abandoned' | 'done' } = { state: 'running' };
@@ -124,7 +128,7 @@ export function runBackgroundTurn(
       }
       turn.state = 'abandoned';
       // `reasonCode` (ADR 0900 D2), not `reason`: the PII mask hashes `reason`.
-      logger.error('chat_turn_deadline_exceeded', { ...base, deadlineMs, durationMs: now() - startedAt, code: 'internal_error', reasonCode: 'turn_deadline_exceeded' });
+      logger.error('chat_turn_deadline_exceeded', { ...base, ...called(), deadlineMs, durationMs: now() - startedAt, code: 'internal_error', reasonCode: 'turn_deadline_exceeded' });
       void (async () => {
         await writeError('internal_error', `The reply did not finish within ${Math.round(deadlineMs / 1000)} s.`, TURN_DEADLINE_REASON);
         await release();
@@ -142,7 +146,7 @@ export function runBackgroundTurn(
         return;
       }
       turn.state = 'done';
-      logger.info('chat_turn_settled', { ...base, durationMs: now() - startedAt });
+      logger.info('chat_turn_settled', { ...base, ...called(), durationMs: now() - startedAt });
     } catch (err) {
       const durationMs = now() - startedAt;
       if (turn.state === 'abandoned') {
@@ -160,7 +164,7 @@ export function runBackgroundTurn(
       const toolError = err instanceof OpenwopError ? err.details?.['toolError'] : undefined;
       // The reason rides the event; on a log line the PII mask would hash it.
       logger.error('chat_turn_failed', {
-        ...base, durationMs, code,
+        ...base, ...called(), durationMs, code,
         ...(typeof toolError === 'string' ? { toolError } : {}),
         errorName: err instanceof Error ? err.name : 'unknown',
       });

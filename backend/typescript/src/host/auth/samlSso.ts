@@ -18,6 +18,8 @@ import { SAML, ValidateInResponseTo, type SamlConfig, type CacheProvider, type C
 import type { Storage } from '../../storage/storage.js';
 import { createHash } from 'node:crypto';
 import { registerKvAgeOut } from '../kvAgeOut.js';
+import type { WorkspaceSsoConnection } from './workspaceSso.js';
+import { samlEnv } from './samlEnv.js';
 
 /** How long a pending SP-initiated AuthnRequest id stays replay-valid. */
 const SAML_REQUEST_TTL_MS = 10 * 60 * 1000;
@@ -31,26 +33,38 @@ const SAML_REQUEST_TTL_MS = 10 * 60 * 1000;
  * memory), so the request may be minted on one instance and consumed on
  * another (Cloud Run scale-out). Single-use: the id is removed on consume.
  */
+const REQUEST_ID_PREFIX = 'saml:reqid:';
+
 /** The kv subset the replay cache needs — a full `Storage` satisfies it. */
 type KvStore = Pick<Storage, 'kvGet' | 'kvSet' | 'kvDelete'>;
 
-export function createSamlReplayCache(storage: KvStore): CacheProvider {
-  const k = (key: string | null) => `saml:reqid:${key ?? ''}`;
+/** ADR-1345 D2 — `scope` is a workspace connection's id: a request minted for one
+ *  connection is not a known request on another. Empty for the env provider, whose
+ *  keys are unchanged.
+ *
+ *  `browser` is the session id of the browser that asked (workspace connections
+ *  only). It is stored, hashed, with the request, and to any other browser the
+ *  request does not exist: it can neither use it nor use it up. */
+export function createSamlReplayCache(storage: KvStore, scope = '', browser?: string): CacheProvider {
+  const k = (key: string | null) => `${REQUEST_ID_PREFIX}${scope ? `${scope}:` : ''}${key ?? ''}`;
+  const browserHash = browser === undefined ? undefined : createHash('sha256').update(browser).digest('hex');
+  const ownedByAnother = (item: { browser?: string }): boolean => item.browser !== browserHash;
   return {
     async saveAsync(key: string, value: string): Promise<CacheItem | null> {
-      const item: CacheItem = { value, createdAt: Date.now() };
+      const item: CacheItem & { browser?: string } = { value, createdAt: Date.now(), ...(browserHash ? { browser: browserHash } : {}) };
       await storage.kvSet(k(key), JSON.stringify(item));
       return item;
     },
     async getAsync(key: string): Promise<string | null> {
       const raw = await storage.kvGet(k(key));
       if (!raw) return null;
-      let item: CacheItem;
+      let item: CacheItem & { browser?: string };
       try {
-        item = JSON.parse(raw) as CacheItem;
+        item = JSON.parse(raw) as CacheItem & { browser?: string };
       } catch {
         return null;
       }
+      if (ownedByAnother(item)) return null;
       if (Date.now() - item.createdAt > SAML_REQUEST_TTL_MS) {
         await storage.kvDelete(k(key));
         return null;
@@ -58,6 +72,9 @@ export function createSamlReplayCache(storage: KvStore): CacheProvider {
       return item.value;
     },
     async removeAsync(key: string | null): Promise<string | null> {
+      // node-saml removes the request on ANY failure, so another browser's attempt
+      // would otherwise cancel the real one.
+      if (browserHash && key && (await this.getAsync(key)) === null) return null;
       await storage.kvDelete(k(key));
       return key;
     },
@@ -71,10 +88,20 @@ export interface SamlSettings {
   issuer: string;
   /** Our ACS URL (where the IdP POSTs the SAMLResponse). */
   callbackUrl: string;
-  /** The IdP's signing certificate (X.509). */
-  idpCert: string;
+  /** The IdP's signing certificate (X.509), or the two of a rotation. */
+  idpCert: string | string[];
   /** Tenant SAML-authenticated users belong to (a white-label org tenant). */
   tenantId: string;
+  /** ADR-1345 — set when the provider is a WORKSPACE's own. Absent for the
+   *  environment-configured provider. */
+  connection?: {
+    connectionId: string;
+    /** The only issuer an assertion for this connection may name. */
+    idpEntityId: string;
+    assumeMfa: boolean;
+    /** Stamped on the session: see `WorkspaceSsoConnection.trust`. */
+    trust: number;
+  };
 }
 
 /** Wrap a bare base64 cert (env-friendly, single line) as PEM; pass full PEM through. */
@@ -88,17 +115,28 @@ function normalizeCert(raw: string): string {
 /** The SAML SP config from env, or `null` when not configured (→ feature OFF,
  *  un-advertised, routes 404 — honest: never claim SAML we can't back). */
 export function samlSettings(): SamlSettings | null {
-  const entryPoint = process.env.OPENWOP_SAML_IDP_SSO_URL;
-  const idpCert = process.env.OPENWOP_SAML_IDP_CERT;
-  const issuer = process.env.OPENWOP_SAML_SP_ENTITY_ID;
-  const callbackUrl = process.env.OPENWOP_SAML_ACS_URL;
-  if (!entryPoint || !idpCert || !issuer || !callbackUrl) return null;
+  const env = samlEnv();
+  return env && { ...env, idpCert: normalizeCert(env.idpCert) };
+}
+
+/**
+ * ADR-1345 D2 — the settings of ONE provider: the environment's, or a workspace
+ * connection's at this host's `serviceUrls`. Everything downstream (validation,
+ * single use, metadata) reads this value and nothing else, so an assertion can
+ * only be checked against the connection it was posted to.
+ */
+export function samlSettingsFor(source: 'env'): SamlSettings | null;
+export function samlSettingsFor(source: WorkspaceSsoConnection, serviceUrls: { entityId: string; acsUrl: string }): SamlSettings;
+export function samlSettingsFor(source: 'env' | WorkspaceSsoConnection, serviceUrls?: { entityId: string; acsUrl: string }): SamlSettings | null {
+  if (source === 'env') return samlSettings();
+  if (!serviceUrls) throw new Error('A workspace sign-on connection needs its service addresses.');
   return {
-    entryPoint,
-    issuer,
-    callbackUrl,
-    idpCert: normalizeCert(idpCert),
-    tenantId: process.env.OPENWOP_SAML_TENANT ?? 'default',
+    entryPoint: source.saml.ssoUrl,
+    issuer: serviceUrls.entityId,
+    callbackUrl: serviceUrls.acsUrl,
+    idpCert: source.saml.certs,
+    tenantId: source.tenantId,
+    connection: { connectionId: source.connectionId, idpEntityId: source.saml.idpEntityId, assumeMfa: source.assumeMfa, trust: source.trust },
   };
 }
 
@@ -106,7 +144,7 @@ export function samlConfigured(): boolean {
   return samlSettings() !== null;
 }
 
-function client(s: SamlSettings, storage?: Storage): SAML {
+function client(s: SamlSettings, storage?: Storage, browser?: string): SAML {
   const cfg: SamlConfig = {
     idpCert: s.idpCert,
     issuer: s.issuer,
@@ -131,12 +169,13 @@ function client(s: SamlSettings, storage?: Storage): SAML {
     // cache would let IdP-initiated flows keep replay protection too.
     ...(storage
       ? {
+          // ADR-1345 — a workspace's provider may only ANSWER a sign-in started here.
           validateInResponseTo:
-            process.env.OPENWOP_SAML_VALIDATE_INRESPONSETO === 'always'
+            s.connection || process.env.OPENWOP_SAML_VALIDATE_INRESPONSETO === 'always'
               ? ValidateInResponseTo.always
               : ValidateInResponseTo.ifPresent,
           requestIdExpirationPeriodMs: SAML_REQUEST_TTL_MS,
-          cacheProvider: createSamlReplayCache(storage),
+          cacheProvider: createSamlReplayCache(storage, s.connection?.connectionId, s.connection ? browser : undefined),
         }
       : {}),
   };
@@ -145,9 +184,16 @@ function client(s: SamlSettings, storage?: Storage): SAML {
 
 /** SP-initiated: the Okta redirect URL carrying a (relay-stated) AuthnRequest.
  *  Pass `storage` so the minted AuthnRequest id is persisted for replay
- *  validation at the ACS (SEC-1). */
-export async function samlAuthorizeUrl(s: SamlSettings, relayState: string, storage?: Storage): Promise<string> {
-  return client(s, storage).getAuthorizeUrlAsync(relayState, undefined, {});
+ *  validation at the ACS (SEC-1). `browser` is required for a workspace
+ *  connection: only that browser may bring the answer back. */
+export async function samlAuthorizeUrl(s: SamlSettings, relayState: string, storage?: Storage, browser?: string): Promise<string> {
+  requireBrowser(s, storage, browser);
+  return client(s, storage, browser).getAuthorizeUrlAsync(relayState, undefined, {});
+}
+
+/** ADR-1345 — fail closed: without the browser or the store there is nothing to bind to. */
+function requireBrowser(s: SamlSettings, storage: Storage | undefined, browser: string | undefined): void {
+  if (s.connection && (!storage || !browser)) throw new Error('A workspace sign-on needs the browser session that started it.');
 }
 
 export interface SamlIdentity {
@@ -185,8 +231,10 @@ export async function samlValidate(
   samlResponse: string,
   relayState?: string,
   storage?: Storage,
+  browser?: string,
 ): Promise<SamlIdentity> {
-  const { profile } = await client(s, storage).validatePostResponseAsync({
+  requireBrowser(s, storage, browser);
+  const { profile } = await client(s, storage, browser).validatePostResponseAsync({
     SAMLResponse: samlResponse,
     ...(relayState ? { RelayState: relayState } : {}),
   });
@@ -194,13 +242,20 @@ export async function samlValidate(
   const a = profile as Record<string, unknown>;
   const getXml = (profile as { getAssertionXml?: () => string }).getAssertionXml;
   const assertionXml = typeof getXml === 'function' ? getXml.call(profile) : undefined;
+  // ADR-1345 D2 — before the claim, so a misdirected assertion is not burned.
+  if (s.connection) {
+    const requestId = assertForConnection(s, s.connection.idpEntityId, assertionXml, asString(a.issuer), asString(a.nameIDFormat));
+    // One request, one answer. node-saml's read-then-remove is not atomic, so two
+    // different assertions for one request could both pass it.
+    if (!(await claimOnce(storage, `request|${s.connection.connectionId}|${requestId}`))) throw new Error('SAML sign-in request was already answered.');
+  }
   // ADR 0833 D5 — every accepted assertion is SINGLE-USE, on both lanes. The
   // InResponseTo cache alone is not that: its get + remove is not atomic, it is
   // skipped when the UNSIGNED outer `InResponseTo` is absent (node-saml reads
   // it from the Response wrapper), and an IdP-initiated assertion has none at
   // all — so one captured response replayed until `NotOnOrAfter` (S6). The ID
   // and Issuer are read from the SIGNATURE-VERIFIED assertion XML.
-  await claimAssertionOnce(assertionXml, storage);
+  await claimAssertionOnce(assertionXml, storage, s.connection?.connectionId);
   const acr = assertionXml
     ? /<(?:\w+:)?AuthnContextClassRef[^>]*>([^<]+)</.exec(assertionXml)?.[1]?.trim()
     : undefined;
@@ -220,18 +275,51 @@ export async function samlValidate(
   };
 }
 
+/**
+ * ADR-1345 D2 — what node-saml leaves unchecked at sign-in and a workspace
+ * connection must have: the assertion names THIS connection's provider and is
+ * addressed to THIS connection's ACS. Two workspaces may share one provider (and
+ * so one certificate); the signature alone would then accept either's assertion.
+ * (node-saml has already checked the signature and the audience.) Everything is
+ * read from the signature-verified assertion.
+ *
+ * Returns the request it answers. node-saml looks the UNSIGNED outer
+ * `InResponseTo` up in the browser-bound cache and compares it to the signed one
+ * only when there is a signed one, so an assertion that answers nothing could be
+ * wrapped in a request id: the signed one is required here.
+ */
+function assertForConnection(s: SamlSettings, idpEntityId: string, assertionXml: string | undefined, issuer: string | undefined, nameIdFormat: string | undefined): string {
+  if (!assertionXml || issuer?.trim() !== idpEntityId) throw new Error('SAML assertion names another identity provider.');
+  const confirmations = assertionXml.match(/<(?:[\w.-]+:)?SubjectConfirmationData\b[^>]*>/g) ?? [];
+  const recipients = confirmations.map((c) => /\sRecipient=(["'])([^"']*)\1/.exec(c)?.[2]);
+  // Every one, not any one: a second confirmation for another service is refused.
+  if (recipients.length === 0 || recipients.some((r) => r !== s.callbackUrl)) throw new Error('SAML assertion is addressed to another service.');
+  const answers = new Set(confirmations.map((c) => /\sInResponseTo=(["'])([^"']+)\1/.exec(c)?.[2]));
+  const [requestId] = answers;
+  if (answers.size !== 1 || !requestId) throw new Error('SAML assertion does not answer one sign-in request.');
+  // A transient NameID is a new name each time: every sign-in would be a new person.
+  if (nameIdFormat?.endsWith(':nameid-format:transient')) throw new Error('SAML assertion carries a transient NameID.');
+  return requestId;
+}
+
 /** How long a claimed assertion id is kept. Far longer than any IdP's
  *  `NotOnOrAfter` window plus clock skew, so a replay inside the assertion's
  *  validity always meets its claim. */
 const ASSERTION_CLAIM_TTL_DAYS = 2;
 const ASSERTION_CLAIM_PREFIX = 'saml:assertion:';
 
+/** One sweep for both kinds of `saml:` row: assertion claims, and the request ids of
+ *  sign-ins nobody finished. Anyone can start one, so those rows would pile up; an id
+ *  is dead after ten minutes ({@link SAML_REQUEST_TTL_MS}), this removes the row. A
+ *  request's `createdAt` is a number (node-saml's `CacheItem`), hence the derivation. */
 registerKvAgeOut({
-  id: 'saml:assertion',
-  prefix: ASSERTION_CLAIM_PREFIX,
+  id: 'saml',
+  prefix: 'saml:',
   ttlDays: ASSERTION_CLAIM_TTL_DAYS,
   timestampField: 'claimedAt',
-  // A claim is keyed on the IdP's assertion id; no tenant owns it.
+  deriveTimestamp: (row) => (typeof row.createdAt === 'number' && Number.isFinite(row.createdAt) ? new Date(row.createdAt).toISOString() : undefined),
+  // Keyed on the IdP's assertion id, or on a request id minted before anyone was
+  // known; no tenant owns either.
   hostGlobal: true,
 });
 
@@ -241,15 +329,20 @@ registerKvAgeOut({
  * is no storage to make the claim durable across instances: an ACS that cannot
  * prove single use does not accept the assertion.
  */
-async function claimAssertionOnce(assertionXml: string | undefined, storage: Storage | undefined): Promise<void> {
+async function claimAssertionOnce(assertionXml: string | undefined, storage: Storage | undefined, scope?: string): Promise<void> {
   if (!storage) throw new Error('SAML assertion replay protection needs durable storage; refusing.');
   const root = assertionXml ? /<(?:[\w.-]+:)?Assertion\b[^>]*>/.exec(assertionXml)?.[0] : undefined;
   const id = root ? /\sID=(["'])([^"']+)\1/.exec(root)?.[2] : undefined;
   if (!id) throw new Error('SAML assertion carries no ID; it cannot be made single-use.');
   const issuer = assertionXml ? /<(?:[\w.-]+:)?Issuer[^>]*>([^<]+)</.exec(assertionXml)?.[1]?.trim() ?? '' : '';
-  const key = `${ASSERTION_CLAIM_PREFIX}${createHash('sha256').update(`${issuer}|${id}`).digest('hex')}`;
-  const { swapped } = await storage.kvCompareAndSwap(key, null, JSON.stringify({ claimedAt: new Date().toISOString() }));
-  if (!swapped) throw new Error('SAML assertion was already used.');
+  if (!(await claimOnce(storage, `${scope ? `${scope}|` : ''}${issuer}|${id}`))) throw new Error('SAML assertion was already used.');
+}
+
+/** Atomic put-if-absent; false when `what` was claimed before. */
+async function claimOnce(storage: Storage | undefined, what: string): Promise<boolean> {
+  if (!storage) return false;
+  const key = `${ASSERTION_CLAIM_PREFIX}${createHash('sha256').update(what).digest('hex')}`;
+  return (await storage.kvCompareAndSwap(key, null, JSON.stringify({ claimedAt: new Date().toISOString() }))).swapped;
 }
 
 /** SP metadata XML — the company uploads this (or its URL) to Okta. */

@@ -78,7 +78,7 @@ import {
 import { getRosterEntry } from '../host/rosterService.js';
 import { openSseChannel } from '../host/sseChannel.js';
 import { tenantOf } from '../host/tenantGuard.js';
-import { callerSubject, personalTenantOf, isDurableCaller, isOwnPersonalWorkspace } from '../host/requestSubject.js';
+import { callerSubject, personalTenantOf, isDurableCaller, isOwnPersonalWorkspace, isPersonalTenantId } from '../host/requestSubject.js';
 import { keyDeclarationPermits } from '../host/protocolAuthorization.js';
 import { callerHoldsTenantScope, callerSubjectSpellings } from '../features/featureRoute.js';
 import { resolveCallerUser } from '../features/users/usersGuards.js';
@@ -624,7 +624,8 @@ export function registerKanbanRoutes(app: Express, deps: Deps): void {
       }
       let runId: string | null;
       try {
-        runId = await deliverReservedWorkItem(deps, reservation, Date.now(), callerSubject(req));
+        const startedByOwner = isPersonalTenantId(board.tenantId) && personalTenantOf(req) === board.tenantId;
+        runId = await deliverReservedWorkItem(deps, reservation, Date.now(), callerSubject(req), startedByOwner);
       } catch (err) {
         recordKanbanWorkItemDelivery('manual', 'failed');
         throw err;

@@ -9,12 +9,18 @@
  *
  * Sabotage (recorded in the ADR's implementation record): make `embedderIsSemantic`
  * return `true` for `local` ⇒ the predicate leg AND the local-collection leg go red.
+ *
+ * ADR 1225 D5 (P4): under the pgvector `keyword` fallback the KB stores the document,
+ * writes no vector and answers search lexical-only, labelled. Red when the hydrate or the
+ * inline upsert ignores `vectorDenseAvailable()`.
  */
 import { describe, it, expect, beforeAll, afterEach } from 'vitest';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createCollection, ingestDocument, setRetrievalConfig, collectionQuality, KB_MAINTENANCE_CALLER } from '../src/features/kb/kbService.js';
+import { createCollection, ingestDocument, setRetrievalConfig, collectionQuality, searchDetailed, KB_MAINTENANCE_CALLER } from '../src/features/kb/kbService.js';
+import { __setVectorDenseAvailableForTest } from '../src/host/vector/pgVectorVector.js';
+import { buildHostSurfaceBundle } from '../src/host/inMemorySurfaces.js';
 import { registerKbEmbeddingBudget } from '../src/features/kb/embedBudget.js';
 import { __setHeadlessEmbedderForTest, __setHostEmbedderForTest, type HeadlessEmbedder } from '../src/host/headlessAi.js';
 import { embedderIsSemantic, formatEmbedderId, localEmbedderId } from '../src/host/vector/embedderIdentity.js';
@@ -105,5 +111,35 @@ describe('ADR 1225 D1 — the model-facing knowledge tool text', () => {
       expect(text).toMatch(/meaning-based matching only where a collection uses an AI embedding provider/);
       expect(text).not.toMatch(/semantic and keyword|plus meaning-based|keyword matching over/);
     }
+  });
+});
+
+describe('ADR 1225 D5 — the KB under the pgvector keyword fallback', () => {
+  afterEach(() => __setVectorDenseAvailableForTest(true));
+  const vectorsIn = async (tenantId: string, collectionId: string): Promise<number> => {
+    const res = await buildHostSurfaceBundle({ tenantId }).db.vector.query({
+      namespace: `${ORG}/${collectionId}`, vector: embedText('parental leave weeks', DEFAULT_EMBEDDING_DIMS), topK: 10,
+      embedderId: localEmbedderId(DEFAULT_EMBEDDING_DIMS),
+    }) as { matches: unknown[] };
+    return res.matches.length;
+  };
+
+  it('stores the document, writes no vector, and answers search lexical-only; dense works again once available', async () => {
+    const off = tenant();
+    __setVectorDenseAvailableForTest(false);
+    const cOff = await collectionWith(off, { mode: 'hybrid' });
+    const r = await searchDetailed(off, ORG, cOff, 'parental leave', 5, 'hybrid', KB_MAINTENANCE_CALLER);
+    expect(r.embedding.mode).toBe('lexical-only');
+    expect(r.hits.length).toBeGreaterThan(0);
+    expect(r.hits[0]?.text).toMatch(/Parental leave/);
+    expect(await vectorsIn(off, cOff)).toBe(0);
+
+    // Positive control: the same path writes and reads vectors when dense is available.
+    __setVectorDenseAvailableForTest(true);
+    const on = tenant();
+    const cOn = await collectionWith(on, { mode: 'hybrid' });
+    const r2 = await searchDetailed(on, ORG, cOn, 'parental leave', 5, 'hybrid', KB_MAINTENANCE_CALLER);
+    expect(r2.embedding.mode).toBe('local');
+    expect(await vectorsIn(on, cOn)).toBeGreaterThan(0);
   });
 });

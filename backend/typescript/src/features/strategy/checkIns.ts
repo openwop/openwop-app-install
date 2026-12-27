@@ -56,7 +56,7 @@ const checkIns = new DurableCollection<StrategyCheckIn>(
   (c) => c.tenantId,
 );
 declareCollection('strategy:checkin', { // ADR 1169 P2
-  owner: 'strategy', description: 'One measurement check-in under a key result of a strategy: value, note, confidence, status, origin, the acting principal or run and the deciding user', tenantKey: 'indexed', pii: ['actor', 'decidedBy', 'note'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest 200 per key result are kept; deleted when the strategy is hard-deleted' }, references: [{ field: 'strategyId', target: 'strategy:record', onDelete: 'cascade' }],
+  owner: 'strategy', description: 'One measurement check-in under a key result of a strategy: value, note, confidence, status, origin, the acting principal or run and the deciding user', tenantKey: 'indexed', pii: ['actor', 'decidedBy', 'note'], erasure: 'eraser', eraser: 'eraseSubjectStrategy', retention: { kind: 'permanent', reason: 'the newest 200 per key result are kept; deleted when the strategy is hard-deleted' }, references: [{ field: 'strategyId', target: 'strategy:record', onDelete: 'cascade' }],
 });
 
 export const CHECKIN_CAP_PER_KR = 200;

@@ -48,6 +48,7 @@ function fixture(type: Section['type']): Section {
     case 'entityList': return { ...base, data: { heading: 'Team', tenantId: 't', typeName: 'x', titleField: 'name', limit: 6 } };
     case 'entityDetail': return { ...base, data: { heading: 'Spotlight', tenantId: 't', typeName: 'x', entityId: 'e1', titleField: 'name' } };
     case 'comparison': return { ...base, data: { heading: 'Compare', columns: ['Us', 'Them'], rows: [{ label: 'Replay', cells: ['Y', 'N'] }] } };
+    case 'component': return { ...base, data: { heading: 'Team', ref: 'c', version: 1, items: [{ texts: [{ key: 'n', text: 'Ana' }] }], design: { tree: { id: 'a', part: 'stack', children: [{ id: 'b', part: 'heading', field: 'n' }] }, fields: [{ key: 'n', label: 'Name', kind: 'text' }], variants: [] } } };
     case 'faq': return { ...base, data: { heading: 'FAQ', items: [{ q: 'Why?', a: 'Because.' }] } };
     case 'quotes': return { ...base, data: { items: [{ quote: 'Great.', name: 'Ana', role: 'CTO' }, { quote: 'Anon.' }] } };
     case 'fields': return { ...base, data: { heading: 'Plain', seats: 3 } };

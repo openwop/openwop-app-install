@@ -23,6 +23,8 @@ import {
   __resetVisitorConsentForTests, consentTokenFor, decisionFor, getVisitorKey, loadPosture, recordChoice, repairConsentTokenFrom, storedChoice,
 } from '../visitorConsent.js';
 import { VisitorConsentBanner } from '../VisitorConsentBanner.js';
+import { __resetDisplayMemoryForTests, readDisplayMemory, rememberDisplay } from '../displayMemory.js';
+import { displayToOffer, displayToOpen, type DisplayMoment, type DisplayRule } from '../displayRules.js';
 import { messages as en } from '../i18n/en.js';
 
 type Route = (url: string, init?: RequestInit) => { status: number; body?: unknown };
@@ -43,7 +45,7 @@ const posture = (regime: 'opt-in' | 'opt-out' | null): Route => (url, init) => {
   return { status: 404 };
 };
 
-beforeEach(() => { localStorage.clear(); calls.length = 0; __resetVisitorConsentForTests(); });
+beforeEach(() => { localStorage.clear(); sessionStorage.clear(); calls.length = 0; __resetVisitorConsentForTests(); __resetDisplayMemoryForTests(); });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 const ORG = 'org-a';
@@ -282,5 +284,72 @@ describe('the banner (D6)', () => {
     const { container } = render(<VisitorConsentBanner orgId={ORG} />);
     await act(async () => { await loadPosture(ORG); });
     expect(container.innerHTML).toBe('');
+  });
+});
+
+// FRM-10 (ADR-1324 P1) — when something may open over a public page. Red when any one
+// limit is removed: once per view, the first 5 seconds, a money or application step,
+// a busy visitor, a mouse for `leave`, "every N days", done, returning.
+describe('what may open over a page (ADR-1324 D2)', () => {
+  const T0 = Date.UTC(2026, 0, 10);
+  const DAY = 86_400_000;
+  const rule = (over: Partial<DisplayRule> = {}): DisplayRule => ({ displayId: 'd1', as: 'popup', trigger: { kind: 'delay', seconds: 10 }, audience: 'everyone', everyDays: 30, ...over });
+  const at = (over: Partial<DisplayMoment> = {}): DisplayMoment => ({
+    place: 'landing', arrivedAt: T0, now: T0 + 60_000, scrolledPercent: 0, leaving: false, hasMouse: true, busy: false, returning: false, shownThisView: false, seen: {}, ...over,
+  });
+  const opens = (r: DisplayRule, m: DisplayMoment): boolean => displayToOpen([r], m) !== null;
+
+  it('opens on its trigger and not before', () => {
+    expect([opens(rule(), at({ now: T0 + 9_999 })), opens(rule(), at({ now: T0 + 10_000 }))]).toEqual([false, true]);
+    const scroll = rule({ trigger: { kind: 'scroll', percent: 50 } });
+    expect([opens(scroll, at({ scrolledPercent: 49 })), opens(scroll, at({ scrolledPercent: 50 }))]).toEqual([false, true]);
+    const leave = rule({ trigger: { kind: 'leave' } });
+    expect([opens(leave, at()), opens(leave, at({ leaving: true })), opens(leave, at({ leaving: true, hasMouse: false }))]).toEqual([false, true, false]);
+    expect(opens(rule({ trigger: { kind: 'button', label: 'Go' } }), at()), 'a button never opens itself').toBe(false);
+  });
+
+  it('keeps the limits no setting can lift', () => {
+    const scroll = rule({ trigger: { kind: 'scroll', percent: 10 } });
+    expect(opens(scroll, at({ scrolledPercent: 90, now: T0 + 4_999 })), 'the first 5 seconds').toBe(false);
+    expect(opens(rule(), at({ shownThisView: true })), 'once per view').toBe(false);
+    expect(opens(rule(), at({ busy: true })), 'a busy visitor').toBe(false);
+    for (const place of ['checkout', 'upsell', 'downsell', 'application']) {
+      expect(opens(rule(), at({ place })), place).toBe(false);
+      expect(displayToOffer([rule({ trigger: { kind: 'button', label: 'Go' } })], at({ place })), `${place} button`).toBeNull();
+    }
+  });
+
+  it('rests for its days, never returns once done, and respects its audience', () => {
+    expect(opens(rule(), at({ seen: { d1: { shownAt: T0 + 60_000 - 30 * DAY + 1 } } }))).toBe(false);
+    expect(opens(rule(), at({ seen: { d1: { shownAt: T0 + 60_000 - 30 * DAY } } }))).toBe(true);
+    expect(opens(rule(), at({ seen: { d1: { doneAt: 1 } } }))).toBe(false);
+    expect([opens(rule({ audience: 'returning' }), at()), opens(rule({ audience: 'returning' }), at({ returning: true }))]).toEqual([false, true]);
+  });
+
+  it('offers at most one button, still offered after a close and gone once done', () => {
+    const b = (displayId: string): DisplayRule => rule({ displayId, trigger: { kind: 'button', label: displayId } });
+    expect(displayToOffer([b('a'), b('b')], at({ seen: { a: { shownAt: T0 } } }))?.displayId).toBe('a');
+    expect(displayToOffer([b('a'), b('b')], at({ seen: { a: { doneAt: T0 } } }))?.displayId).toBe('b');
+  });
+
+  it('keeps what was seen on the device only with consent, and drops it there on refusal', async () => {
+    const key = `owp:displays:${ORG}`;
+    stubFetch(posture('opt-in'));
+    await loadPosture(ORG);
+    readDisplayMemory(ORG, T0);
+    expect([localStorage.getItem(key), sessionStorage.getItem(key)], 'nothing seen, nothing written').toEqual([null, null]);
+    rememberDisplay(ORG, 'd1', { shownAt: T0 }, T0);
+    expect(localStorage.getItem(key)).toBeNull();
+    expect(sessionStorage.getItem(key)).not.toContain('firstDay');
+    expect(readDisplayMemory(ORG, T0 + 5 * DAY).returning, 'never recognised without consent').toBe(false);
+
+    await act(async () => { await recordChoice(ORG, true); });
+    expect(readDisplayMemory(ORG, T0)).toEqual({ seen: { d1: { shownAt: T0 } }, returning: false });
+    expect([localStorage.getItem(key) !== null, sessionStorage.getItem(key)]).toEqual([true, null]);
+    expect(readDisplayMemory(ORG, T0 + DAY).returning, 'a later day').toBe(true);
+
+    await act(async () => { await recordChoice(ORG, false); });
+    expect(readDisplayMemory(ORG, T0 + DAY)).toEqual({ seen: { d1: { shownAt: T0 } }, returning: false });
+    expect(localStorage.getItem(key)).toBeNull();
   });
 });

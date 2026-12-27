@@ -30,6 +30,8 @@ import { finalizeFromBrief } from '../src/features/campaign-orchestration/campai
 import { eraseSubject } from '../src/host/subjectErasure.js';
 import { createContact } from '../src/features/crm/contactsService.js';
 import { DurableCollection } from '../src/host/hostExtPersistence.js';
+import { readCustomerCohorts } from '../src/features/campaign-intel/customerCohorts.js';
+import { linkSession } from '../src/features/analytics/identityLinkService.js';
 
 let BASE: string; let server: http.Server; let n = 0;
 
@@ -52,7 +54,7 @@ async function post(path: string, body: unknown, cookie = ''): Promise<{ status:
   return { status: res.status, body: (await res.json().catch(() => ({}))) as Body, cookie: session };
 }
 
-async function shop(): Promise<{ tenantId: string; orgId: string; productId: string; campaignId: string }> {
+async function shop(): Promise<{ tenantId: string; orgId: string; productId: string; campaignId: string; cookie: string }> {
   const tenantId = `org:ovs-${Date.now()}-${n++}`;
   const login = await post('/test/login', { email: `ovs-${Date.now()}-${n++}@acme.test`, tenantId });
   expect(login.status).toBe(201);
@@ -68,7 +70,7 @@ async function shop(): Promise<{ tenantId: string; orgId: string; productId: str
   await setKernel(tenantId, brief.id, kernel);
   await updateBrief(tenantId, brief.id, { status: 'confirmed' }, 'test');
   const campaign = await finalizeFromBrief(tenantId, { ...brief, kernel, status: 'confirmed' as const, utm: { campaign: 'aug' } }, 'test');
-  return { tenantId, orgId, productId: product.productId, campaignId: campaign.id };
+  return { tenantId, orgId, productId: product.productId, campaignId: campaign.id, cookie: login.cookie };
 }
 
 /** A visitor who allowed analytics and whose page view was recorded with its campaign. */
@@ -203,5 +205,100 @@ describe('the visit behind a paid order', () => {
     const seen = await surface.getOrder!({ orgId, orderId: o.orderId });
     expect(JSON.stringify(seen)).toContain(o.orderId);
     expect(JSON.stringify(seen)).not.toContain('vk-hidden');
+  });
+});
+
+// ADR 1343 D3/D4 (ANL-12): cohorts and observed lifetime value, read from these orders.
+// Red when: refunds do not lower value; currencies are added together; the month
+// that has not ended is drawn as a drop (or not marked); a fully refunded order makes
+// a customer; a guest order joins a cohort; 19 customers get an average; the source
+// ignores the first touch, or the order's own source, or drops the `unknown` row;
+// the route skips the org scope or takes a time zone it cannot use.
+describe('ADR 1343 — customer cohorts and lifetime value', () => {
+  const rows = new DurableCollection<Order>('commerce:order', (r) => r.orderId, undefined, (r) => r.tenantId);
+  type Shop = Awaited<ReturnType<typeof shop>>;
+  async function sale(s: Shop, contactId: string | undefined, paidAt: string, over: Partial<Order> = {}): Promise<void> {
+    const o = await createOrder({ tenantId: s.tenantId, orgId: s.orgId, createdBy: 'test', lines: [{ productId: s.productId, quantity: 1 }] });
+    const { contactId: _drop, ...rest } = o;
+    await rows.put({ ...rest, ...(contactId ? { contactId } : {}), status: 'paid', paidAt, createdAt: paidAt, updatedAt: paidAt, ...over });
+  }
+  const person = async (s: Shop, name: string) => (await createContact({ tenantId: s.tenantId, orgId: s.orgId, name, email: `${name}-${n++}@x.test` })).contactId;
+  const NOW = new Date('2026-12-15T12:00:00Z');
+
+  it('refunds lower value, currencies stay apart, the open month is marked open, guests and full refunds join no cohort', async () => {
+    const s = await shop();
+    const [ann, ben, cat, dee] = [await person(s, 'ann'), await person(s, 'ben'), await person(s, 'cat'), await person(s, 'dee')];
+    await sale(s, ann, '2026-09-03T10:00:00Z');
+    await sale(s, ann, '2026-09-20T10:00:00Z');
+    await sale(s, ann, '2026-11-02T10:00:00Z', { status: 'partially_refunded', refundedAmount: 15 });
+    await sale(s, ben, '2026-09-10T10:00:00Z', { currency: 'EUR', total: 30 });
+    await sale(s, ben, '2026-12-01T10:00:00Z');
+    await sale(s, undefined, '2026-09-11T10:00:00Z');
+    await sale(s, cat, '2026-10-01T10:00:00Z', { status: 'refunded', refundedAmount: 40 });
+    await sale(s, dee, '2026-12-02T10:00:00Z');
+
+    const r = await readCustomerCohorts(s.tenantId, s.orgId, { now: NOW });
+    expect(r.openMonth).toBe('2026-12');
+    expect(r.coverage).toMatchObject({ ordersWithoutContact: 1, customers: 3 });
+    expect(r.cohorts.map((c) => [c.cohort, c.size])).toEqual([['2026-12', 1], ['2026-09', 2]]);
+    const sep = r.cohorts[1]!;
+    expect(sep.retention).toEqual([
+      { month: 0, active: 1, share: 0.5, open: false },
+      { month: 1, active: 0, share: 0, open: false },
+      { month: 2, active: 1, share: 0.5, open: false },
+      { month: 3, active: 1, share: 0.5, open: true },
+    ]);
+    expect(sep.value).toEqual([
+      { currency: 'EUR', totalMinor: 3000, customers: 1, perCustomerMinor: null },
+      { currency: 'USD', totalMinor: 4000 + 4000 + 2500 + 4000, customers: 2, perCustomerMinor: null },
+    ]);
+    expect(r.cohorts[0]!.retention).toEqual([{ month: 0, active: 0, share: 0, open: true }]);
+  });
+
+  it('a lifetime value needs 20 customers old enough; 19 show their count and no average; unknown is always a row', async () => {
+    const s = await shop();
+    for (let i = 0; i < 20; i += 1) await sale(s, await person(s, `cpc${i}`), '2026-01-10T10:00:00Z', { source: { visitorKey: `vk-c${i}`, utm: { medium: 'CPC' } } });
+    for (let i = 0; i < 19; i += 1) await sale(s, await person(s, `em${i}`), '2026-02-10T10:00:00Z', { source: { visitorKey: `vk-e${i}`, utm: { medium: 'email' } } });
+    const r = await readCustomerCohorts(s.tenantId, s.orgId, { now: NOW });
+    const row = (src: string) => r.sources.find((x) => x.source === src)!;
+    expect(row('cpc').customers).toBe(20);
+    expect(row('cpc').ltv).toEqual([
+      { months: 3, eligible: 20, value: [{ currency: 'USD', avgMinor: 4000 }] },
+      { months: 6, eligible: 20, value: [{ currency: 'USD', avgMinor: 4000 }] },
+      { months: 12, eligible: 0, value: [] },
+    ]);
+    expect(row('email').ltv[0]).toEqual({ months: 3, eligible: 19, value: [{ currency: 'USD', avgMinor: null }] });
+    expect(row('unknown')).toEqual({ source: 'unknown', customers: 0, ltv: [{ months: 3, eligible: 0, value: [] }, { months: 6, eligible: 0, value: [] }, { months: 12, eligible: 0, value: [] }] });
+    const only = await readCustomerCohorts(s.tenantId, s.orgId, { now: NOW, source: 'email' });
+    expect(only.cohorts.map((c) => [c.cohort, c.size])).toEqual([['2026-02', 19]]);
+  });
+
+  it('the source is the first touch before the first order; the signup basis shows who later bought', async () => {
+    const s = await shop();
+    const v = { visitorKey: `vk-coh-${n++}`, consentToken: (await post(`/public-consent/${s.orgId}`, { categories: { analytics: true } })).body.subjectToken! };
+    expect((await post(`/public-analytics/${s.orgId}/collect`, { type: 'pageview', path: '/p/x', sessionKey: v.visitorKey, consentToken: v.consentToken, utm: { source: 'fb', medium: 'Social', campaign: 'aug' } })).body.recorded).toBe(true);
+    const eve = await person(s, 'eve');
+    await person(s, 'fay');
+    expect(await linkSession(s.tenantId, v.visitorKey, eve, 'form-submit')).not.toBeNull();
+    await sale(s, eve, new Date(Date.now() + 1000).toISOString(), { source: { visitorKey: v.visitorKey, utm: { medium: 'email' } } });
+    const r = await readCustomerCohorts(s.tenantId, s.orgId);
+    // The visit's touch comes before the order, so the order's own `email` does not win.
+    expect(r.sources.filter((x) => x.customers > 0).map((x) => [x.source, x.customers])).toEqual([['social', 1]]);
+    expect(r.coverage.customersWithTouch).toBe(1);
+    const signup = await readCustomerCohorts(s.tenantId, s.orgId, { basis: 'signup' });
+    expect(signup.cohorts.map((c) => [c.size, c.buyers])).toEqual([[2, 1]]);
+  });
+
+  it('the route checks the org and the time zone, and answers per org', async () => {
+    const s = await shop();
+    const d = getToggleDefault('campaign-intel'); if (d) await saveConfig({ ...d, status: 'on' }, 'test');
+    const get = async (q: string, cookie = s.cookie) => { const res = await fetch(`${BASE}/host/openwop-app/campaign-intel/orgs/${s.orgId}/cohorts${q}`, { headers: { cookie } }); return { status: res.status, body: await res.json() as Record<string, unknown> }; };
+    expect((await get('?tz=Not/AZone')).status).toBe(400);
+    expect((await get('?basis=forecast')).status).toBe(400);
+    const stranger = await post('/test/login', { email: `coh-x-${n++}@acme.test`, tenantId: `org:coh-other-${n++}` });
+    expect([403, 404]).toContain((await get('', stranger.cookie)).status);
+    const ok = await get('?tz=America/New_York');
+    expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+    expect(ok.body).toMatchObject({ status: 'ok', timeZone: 'America/New_York', basis: 'purchase', note: 'computed_from_data_held_today' });
   });
 });

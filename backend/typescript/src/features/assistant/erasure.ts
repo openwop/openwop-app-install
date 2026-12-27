@@ -147,12 +147,12 @@
 
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
-import { getCard, updateCardFields } from '../../host/kanbanService.js';
+import { updateCardFields } from '../../host/kanbanService.js';
 import { createLogger } from '../../observability/logger.js';
 import { freeTextMentionForms, mentionsSubject as mentionsSubjectText, subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { subjectEraserRowGuard, type SubjectEraserRowGuard } from '../../host/subjectErasure.js';
 import type { SubjectExportSections } from '../../host/subjectExport.js';
-import { casUpdateCommitment, isCommitmentRow } from './assistantService.js';
+import { casUpdateCommitment, getTenantBoardCard, isCommitmentRow } from './assistantService.js';
 import { erasePendingActionsForSubject } from '../../host/actionQueue/erasure.js';
 import type {
   Commitment,
@@ -362,8 +362,11 @@ export async function eraseAssistantSubject(tenantId: string, subjectKey: string
       const c = out.next;
       touched += 1;
       if (c.kanbanCardId) {
-        const card = await getCard(c.kanbanCardId);
-        if (card) {
+        // Only a card on this workspace's own board. A deleted card and any other are
+        // left alone; the link is not this erasure's to follow, and it never fails it.
+        const card = await getTenantBoardCard(tenantId, c.kanbanCardId);
+        if (!card) log.info('assistant_erasure_linked_card_skipped', { tenantId });
+        else {
           // `description` only when the card HAS one — patching it unconditionally
           // would mint a tombstone field on a card that never carried the text.
           await updateCardFields(c.kanbanCardId, {

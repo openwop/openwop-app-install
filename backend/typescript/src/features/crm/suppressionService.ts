@@ -52,7 +52,7 @@ export interface SuppressionEntry {
 
 const suppressions = new DurableCollection<SuppressionEntry>('crm:suppression', (s) => s.key);
 declareCollection('crm:suppression', { // ADR 1169 P2
-  owner: 'crm', description: 'A suppressed address (unsubscribe, bounce or complaint) for a channel and sender, with reason, note and actor', tenantKey: 'id-prefix', pii: ['email', 'address', 'note', 'actor'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the record that honours a refusal; an erasure keeps the address and removes the note and actor' },
+  owner: 'crm', description: 'A suppressed address (unsubscribe, bounce or complaint) for a channel and sender, with reason, note and actor', tenantKey: 'id-prefix', pii: ['email', 'address', 'note', 'actor'], erasure: 'eraser', eraser: 'eraseCrmSubject', retention: { kind: 'permanent', reason: 'the record that honours a refusal; an erasure keeps the address and removes the note and actor' },
 });
 
 const DEFAULT_MAX_PER_TENANT = 50_000;

@@ -59,11 +59,11 @@ export interface PathCoverage {
 const CLICK_ID_CHANNEL: Record<ClickIdKind, string> = { gclid: 'paid:google', fbclid: 'paid:meta', ttclid: 'paid:tiktok', li_fat_id: 'paid:linkedin' };
 const CLICK_ID_ORDER: readonly ClickIdKind[] = ['gclid', 'fbclid', 'ttclid', 'li_fat_id'];
 
-function isTouch(e: AnalyticsEvent): boolean {
+export function isTouch(e: AnalyticsEvent): boolean {
   return e.utm !== undefined || e.clickIds !== undefined || e.owx !== undefined;
 }
 
-function toTouch(e: AnalyticsEvent, resolveCampaign: (utmCampaign: string) => string | null): Touch {
+export function toTouch(e: AnalyticsEvent, resolveCampaign: (utmCampaign: string) => string | null): Touch {
   const clickIdKind = e.clickIds ? CLICK_ID_ORDER.find((k) => e.clickIds?.[k]) : undefined;
   const medium = e.utm?.medium?.toLowerCase();
   const channel = e.owx ? 'email' : clickIdKind ? CLICK_ID_CHANNEL[clickIdKind] : medium ?? 'unknown';
@@ -81,7 +81,7 @@ function toTouch(e: AnalyticsEvent, resolveCampaign: (utmCampaign: string) => st
   };
 }
 
-const sameTouch = (a: Touch, b: Touch): boolean =>
+export const sameTouch = (a: Touch, b: Touch): boolean =>
   a.sessionKey !== undefined && a.sessionKey === b.sessionKey && a.utmCampaign === b.utmCampaign && a.source === b.source
   && a.medium === b.medium && a.content === b.content && a.utmId === b.utmId && a.clickIdKind === b.clickIdKind && a.channel === b.channel;
 

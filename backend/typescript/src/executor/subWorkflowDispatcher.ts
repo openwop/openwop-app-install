@@ -31,6 +31,7 @@
 import { randomUUID } from 'node:crypto';
 import { chargedAdmission, insertRunWithStartContext } from '../host/runInsert.js';
 import { stripReservedRunMetadata } from '../host/runDispatch.js';
+import { parentStepStamp } from './childInDoubt.js';
 import { inheritedRunMetadata } from '../host/inheritedRunMetadata.js';
 import { scoreOnlineEvalsOnTerminal } from '../host/workflowEvalOnline.js';
 import { stampRunCostOnTerminal } from '../observability/costEmitter.js';
@@ -311,6 +312,10 @@ export async function dispatchSubWorkflow(
     ? parentMetadata.actingUserId
     : typeof parentMetadata?.orgScopeSubject === 'string' && parentMetadata.orgScopeSubject ? parentMetadata.orgScopeSubject : undefined;
 
+  // ADR 1211 D5.1 — a child opens the project files its parent could: the parent acted
+  // for a person, or the person it names started it.
+  const parentPersonStarted = parentPerson !== undefined && (parentPerson === parentMetadata?.actingUserId || parentMetadata?.orgScopeSubjectStartedRun === true);
+
   // Spawn child run.
   const childRunId = randomUUID();
   const now = new Date().toISOString();
@@ -323,7 +328,7 @@ export async function dispatchSubWorkflow(
     inputs: childInputs,
     // ADR 0941 D2b — registered host stamps (the campaign run tag + frozen goal)
     // are projected from the PARENT ROW, after the handoff strip.
-    metadata: { ...stripReservedRunMetadata(opts.childMetadata), ...inheritedRunMetadata(parentMetadata), ...(parentPerson ? { orgScopeSubject: parentPerson } : {}), ...childExemption },
+    metadata: { ...stripReservedRunMetadata(opts.childMetadata), ...inheritedRunMetadata(parentMetadata), ...(parentPerson ? { orgScopeSubject: parentPerson } : {}), ...(parentPersonStarted ? { orgScopeSubjectStartedRun: true } : {}), ...childExemption, ...parentStepStamp(opts.parentRunId) },
     configurable: {
       ...(opts.parentCredentialRefs && opts.parentCredentialRefs.length > 0 ? { credentialRefs: [...opts.parentCredentialRefs] } : {}),
       ...(opts.parentAi ? { ai: { ...opts.parentAi } } : {}),

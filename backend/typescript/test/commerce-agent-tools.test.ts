@@ -93,6 +93,7 @@ describe('CFP-1 — Store Assistant reads gate on toggle + acting user', () => {
     expect(out.isError).toBeFalsy();
     const body = parse(out.content) as { products: { productId: string }[] };
     expect(body.products.some((p) => p.productId === productId)).toBe(true);
+    expect(out.content, 'ADR-1329 — the price record is evidence, not catalog text').not.toContain('priceHistory');
   });
 
   it('ADR 1110 P2 — list-products pages: 50 at a time, then `nextCursor` reads the rest', async () => {

@@ -139,7 +139,7 @@ describe('entity localization (ADR 0406)', () => {
       name: 'bad-type',
       fields: [{ key: 'count', label: 'Count', type: 'number', required: false, localizable: true }],
     });
-    await expectRefusal(bad, '`localizable` is only valid for a `string` field');
+    await expectRefusal(bad, '`localizable` is only valid for a `string` or `longText` field');
     // The same type with the flag on a STRING field saves (positive control).
     const ok = await o.post(`${B}/types`, {
       name: 'bad-type',
@@ -227,6 +227,35 @@ describe('entity localization (ADR 0406)', () => {
     } finally {
       await setToggle('entities-localization', 'on');
     }
+  });
+
+  // ADR 1367 D2. Red when: `longText` loses its own limit, its translation or its excerpt,
+  // or it can be sorted or filtered on.
+  it('a long text is saved, translated and served with its first words; it is not sorted or filtered on', async () => {
+    const o = await owner();
+    const type = { name: 'essay', status: 'published', fields: [
+      { key: 'title', label: 'Title', type: 'string', required: true, maxLength: 200 },
+      { key: 'body', label: 'Body', type: 'longText', required: false, localizable: true },
+    ] };
+    expect((await o.post(`${B}/types`, type)).status).toBe(201);
+    expect((await o.patch(`${B}/types/essay`, { status: 'published' })).status).toBe(200);
+    expect((await o.patch(`${B}/types/essay`, { publicRead: true })).status).toBe(200);
+    const body = `### Why\n\nWe **listen** to [guests](/guests).\n\n${'More words. '.repeat(1000)}`.trim();
+    const save = (values: Record<string, unknown>, localizations?: unknown): Promise<Response> =>
+      o.post(`${B}/types/essay/entities`, { entityId: 'es-1', values, ...(localizations ? { localizations } : {}) });
+    await expectRefusal(await save({ title: 'x'.repeat(201) }), '`Title` holds up to 200 characters; this text has 201.');
+    await expectRefusal(await save({ title: 'A', body: 'x'.repeat(20_001) }), '`Body` holds up to 20000 characters');
+    expect((await save({ title: 'A'.repeat(180), body }, { es: { body: 'Escuchamos.' } })).status).toBe(201);
+
+    const a = client();
+    const read = async (locale: string): Promise<{ values: Record<string, unknown>; excerpts?: Record<string, string> }> =>
+      (await a.get(`${P}/${T}/types/essay/entities/es-1?locale=${locale}`)).json() as Promise<{ values: Record<string, unknown>; excerpts?: Record<string, string> }>;
+    expect(await read('en')).toMatchObject({ values: { body }, excerpts: { body: 'We listen to guests.' } });
+    expect(await read('es')).toMatchObject({ values: { body: 'Escuchamos.' }, excerpts: { body: 'Escuchamos.' } });
+
+    await expectRefusal(await o.post(`${B}/types/essay/query`, { sort: { key: 'body' } }), 'cannot be sorted by');
+    await expectRefusal(await o.post(`${B}/types/essay/query`, { filters: [{ key: 'body', op: 'contains', value: 'x' }] }), 'cannot be filtered on');
+    await expectRefusal(await o.post(`${B}/types`, { name: 'wide', fields: [{ key: 'a', label: 'A', type: 'string', required: false, maxLength: 501 }] }), '`maxLength` is a whole number from 1 to 500');
   });
 
   it('round-trips overlays through NDJSON export/import; toggle-off rows error per-row', async () => {

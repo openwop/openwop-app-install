@@ -38,6 +38,8 @@ vi.mock('../../client/useEffectiveAccess.js', async (orig) => ({
 }));
 const listStoredRefs = vi.fn<typeof ByokClient.listStoredRefs>();
 const deleteKey = vi.fn<typeof ByokClient.deleteKey>();
+const putActiveConfig = vi.fn<typeof ByokClient.putActiveConfig>();
+const activeConfig: { current: ByokClient.ActiveConfigEnvelope['config'] } = { current: null };
 // ADR 1212 A3 — the page reads the host's speech-provider list; stub it (ADR 0661).
 vi.mock('../lib/speechProvidersClient.js', async (orig) => ({
   ...(await orig<typeof import('../lib/speechProvidersClient.js')>()),
@@ -47,7 +49,8 @@ vi.mock('../lib/byokClient.js', async (orig) => ({
   ...(await orig<object>()),
   listStoredRefs: () => listStoredRefs(),
   deleteKey: (...a: Parameters<typeof ByokClient.deleteKey>) => deleteKey(...a),
-  getActiveConfig: () => Promise.resolve({ config: null, valid: false, anonymous: false }),
+  getActiveConfig: () => Promise.resolve({ config: activeConfig.current, valid: false, anonymous: false }),
+  putActiveConfig: (...a: Parameters<typeof ByokClient.putActiveConfig>) => putActiveConfig(...a),
   getAiDefault: () => Promise.resolve(null),
 }));
 vi.mock('../../chrome/hubContext.js', () => ({ useHub: () => ({ embedded: true }) }));
@@ -61,6 +64,8 @@ const { KeysPage } = await import('../KeysPage.js');
 beforeEach(() => {
   // mockReset: a `…Once` queued by a case that failed early must not answer the next.
   deleteKey.mockReset();
+  activeConfig.current = null;
+  putActiveConfig.mockReset().mockImplementation(async (c) => ({ config: c, valid: true, anonymous: false }));
   confirmMock.mockReset();
   access.current = { access: { basis: 'tenant-owner', scopes: [] }, resolved: true };
   listStoredRefs.mockReset().mockResolvedValue(['anthropic:prod']);
@@ -156,5 +161,29 @@ describe('KeysPage — ADR 0779 D7', () => {
     render(<KeysPage />);
     expect(await screen.findByText('No API keys yet')).toBeTruthy();
     expect(screen.queryByRole('button', { name: /Add .* key/ })).toBeNull();
+  });
+});
+
+describe('KeysPage — the chat\'s saved model left the catalog', () => {
+  const RETIRED = { provider: 'google', model: 'gemini-3.5-flash', credentialRef: 'google:prod' };
+
+  it('says so, changes nothing by itself, and a pick changes the model only (same key)', async () => {
+    activeConfig.current = RETIRED;
+    render(<KeysPage />);
+    expect(await screen.findByText('Gemini 3.5 Flash is no longer in our list')).toBeTruthy();
+    expect(putActiveConfig, 'never changed silently').not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText('Choose a model from our list'), { target: { value: 'gemini-3.6-flash' } });
+    expect(putActiveConfig, 'choosing is not saving').not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Use this model' }));
+    await waitFor(() => expect(putActiveConfig).toHaveBeenCalledWith({ ...RETIRED, model: 'gemini-3.6-flash' }));
+    await waitFor(() => expect(screen.queryByText('Gemini 3.5 Flash is no longer in our list')).toBeNull());
+  });
+
+  it('a member is told, and offered no change', async () => {
+    access.current = { access: { basis: 'member', scopes: ['workspace:read'] }, resolved: true };
+    activeConfig.current = RETIRED;
+    render(<KeysPage />);
+    expect(await screen.findByText('Gemini 3.5 Flash is no longer in our list')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Use this model' })).toBeNull();
   });
 });

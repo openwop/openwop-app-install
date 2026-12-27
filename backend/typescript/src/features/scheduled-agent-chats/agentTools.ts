@@ -25,7 +25,7 @@ import { registerFeatureAgentTool } from '../../host/agentToolProvider.js';
 import { listJobsForSubject, registerJob, MAX_FUTURE_HORIZON_MS, MAX_FUTURE_HORIZON_DAYS, ONE_SHOT_CRON } from '../../host/schedulingService.js';
 import { parseCron, computeNextFire, isValidTimeZone } from '../../host/cronSchedule.js';
 import { SCHEDULED_CHAT_TURN_WORKFLOW_ID, SCHEDULED_CHAT_CREDENTIAL_REF } from './scheduledChatTurnWorkflow.js';
-import { SCHEDULED_AGENT_CHATS_TOGGLE, cadenceRefusal } from './scheduledChatService.js';
+import { SCHEDULED_AGENT_CHATS_TOGGLE, FOLLOWUP_JOB_PREFIX, RECURRING_JOB_PREFIX, cadenceRefusal } from './scheduledChatService.js';
 import { hasWorkflowScope } from '../../host/workflowWriteAuthority.js';
 import { isAnonTenantId } from '../../host/requestSubject.js';
 import { untrustedToolError, resolveFeatureAccess, type ToolAccessScope } from '../../host/agentToolKit.js';
@@ -82,7 +82,7 @@ function toolError(error: string, message: string): { content: string; isError: 
 
 export function registerScheduledFollowupTool(): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: SCHEDULE_FOLLOWUP_TOOL_ID,
@@ -148,7 +148,7 @@ export function registerScheduledFollowupTool(): void {
         .update([scope.runId ?? conversationId, SCHEDULE_FOLLOWUP_TOOL_ID, task, runAtISO].join('\u0000'))
         .digest('hex').slice(0, 32);
       const result = await registerJob({
-        jobId: `followup:${key}`,
+        jobId: `${FOLLOWUP_JOB_PREFIX}${key}`,
         tenantId: scope.tenantId,
         cronExpr: ONE_SHOT_CRON, // ADR 0309 D1 — explicit sentinel + firstFireAtMs = one-shot
         firstFireAtMs: runAtMs,
@@ -207,7 +207,7 @@ export function registerScheduledFollowupTool(): void {
  */
 export function registerScheduledRecurringTool(): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: SCHEDULE_RECURRING_TOOL_ID,
@@ -286,7 +286,7 @@ export function registerScheduledRecurringTool(): void {
         .update([scope.runId ?? conversationId, SCHEDULE_RECURRING_TOOL_ID, task, cronExpr, timezone].join('\u0000'))
         .digest('hex').slice(0, 32);
       const result = await registerJob({
-        jobId: `recurring:${key}`,
+        jobId: `${RECURRING_JOB_PREFIX}${key}`,
         tenantId: scope.tenantId,
         cronExpr, // a recurring cadence — the daemon recomputes nextFireAt after each fire
         timezone,

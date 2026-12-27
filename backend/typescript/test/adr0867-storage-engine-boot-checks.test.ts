@@ -27,6 +27,12 @@
  * accepts an object that did not read back, skips the list or the presigned
  * fetch, writes outside the reserved tenant root, or skips its cleanup; the s3
  * check runs when s3 is not selected.
+ *
+ * ADR 1225 D5 (VEC-10): pg_extension is read before CREATE EXTENSION. Red when: an
+ * installed extension is re-created; the default `fail` drops the fix from its message;
+ * `keyword` runs vector DDL, skips the lexical tables, or answers a dense call from the
+ * memory store instead of `vector_backend_unavailable`; a failed pg_extension read is
+ * treated as a missing extension; an unknown policy value is accepted.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -34,6 +40,8 @@ const pg = vi.hoisted(() => ({
   queries: [] as string[],
   poolOpts: [] as Array<Record<string, unknown>>,
   failOn: null as RegExp | null,
+  /** ADR 1225 D5 — the `extversion` pg_extension reports; null = not installed. */
+  extversion: null as string | null,
 }));
 vi.mock('pg', async (importOriginal) => {
   const original = await importOriginal<typeof import('pg')>();
@@ -42,6 +50,7 @@ vi.mock('pg', async (importOriginal) => {
     async query(sql: string) {
       pg.queries.push(sql);
       if (pg.failOn?.test(sql)) throw new Error(`refused: ${sql}`);
+      if (/FROM pg_extension/.test(sql)) return { rows: pg.extversion ? [{ extversion: pg.extversion }] : [], rowCount: pg.extversion ? 1 : 0 };
       if (/format_type/.test(sql)) return { rows: [{ embedding_type: `vector(${process.env.OPENWOP_VECTOR_PG_DIM})` }], rowCount: 1 };
       return { rows: [], rowCount: 0 };
     }
@@ -50,7 +59,10 @@ vi.mock('pg', async (importOriginal) => {
   return { ...original, default: { ...original.default, Pool }, Pool };
 });
 
-import { registerPgVectorAdapter, verifyPgVectorBackend, CREATE_EXTENSION_SQL, HNSW_BACKOFF_TABLE_SQL } from '../src/host/vector/pgVectorVector.js';
+import { registerPgVectorAdapter, verifyPgVectorBackend, CREATE_EXTENSION_SQL, EXTENSION_VERSION_SQL, HNSW_BACKOFF_TABLE_SQL, vectorDenseAvailable, readPgVectorStats } from '../src/host/vector/pgVectorVector.js';
+import { resolveSurface } from '../src/host/surfaceBackends.js';
+import { purgeTenantVectors } from '../src/host/vector/vectorTenantPurge.js';
+import type { VectorSurface } from '../src/host/inMemorySurfaces.js';
 import { lexicalIndex, lexicalMaintenanceIndex } from '../src/host/vector/pgLexical.js';
 import { registerPgSqlAdapter, verifyPgSqlBackend } from '../src/host/sql/pgSql.js';
 import { verifyS3BlobBackend, type S3Config } from '../src/host/blob/s3Blob.js';
@@ -58,12 +70,13 @@ import { verifyS3BlobBackend, type S3Config } from '../src/host/blob/s3Blob.js';
 const ENV_KEYS = [
   'OPENWOP_SURFACE_BACKEND', 'OPENWOP_SURFACE_VECTOR', 'OPENWOP_SURFACE_SQL', 'OPENWOP_SURFACE_BLOB',
   'OPENWOP_VECTOR_PG_DSN', 'OPENWOP_VECTOR_PG_DIM', 'OPENWOP_VECTOR_PG_POOL_MAX', 'OPENWOP_VECTOR_PG_EMBEDDER_INDEX',
+  'OPENWOP_VECTOR_PG_ON_MISSING_EXTENSION', 'OPENWOP_VECTOR_PG_HNSW',
   'OPENWOP_SQL_PG_DSN', 'OPENWOP_SQL_PG_POOL_MAX', 'OPENWOP_SQL_PG_ROLE_PASSWORD_KEY',
 ] as const;
 const saved = new Map<string, string | undefined>(ENV_KEYS.map((k) => [k, process.env[k]]));
 beforeEach(() => {
   for (const k of ENV_KEYS) delete process.env[k];
-  pg.queries.length = 0; pg.poolOpts.length = 0; pg.failOn = null;
+  pg.queries.length = 0; pg.poolOpts.length = 0; pg.failOn = null; pg.extversion = null;
 });
 afterEach(() => {
   for (const [k, v] of saved) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
@@ -77,25 +90,27 @@ describe('ADR 0867 — pgvector boot check', () => {
     Object.assign(process.env, { OPENWOP_SURFACE_VECTOR: 'pgvector', OPENWOP_VECTOR_PG_DSN: PG, OPENWOP_VECTOR_PG_DIM: '256', OPENWOP_VECTOR_PG_POOL_MAX: '2', OPENWOP_VECTOR_PG_EMBEDDER_INDEX: 'off' });
     registerPgVectorAdapter();
     await verifyPgVectorBackend();
-    expect(pg.queries[0]).toBe(CREATE_EXTENSION_SQL);
-    expect(pg.queries[1]).toMatch(/^CREATE TABLE IF NOT EXISTS host_vectors .*vector\(256\)/);
-    expect(pg.queries[2]).toMatch(/format_type/);
+    // ADR 1225 D5 — pg_extension is read first; only an absent extension is created.
+    expect(pg.queries[0]).toBe(EXTENSION_VERSION_SQL);
+    expect(pg.queries[1]).toBe(CREATE_EXTENSION_SQL);
+    expect(pg.queries[2]).toMatch(/^CREATE TABLE IF NOT EXISTS host_vectors .*vector\(256\)/);
+    expect(pg.queries[3]).toMatch(/format_type/);
     // ADR 1184 — catalog check, then the column under a bounded lock_timeout on one client.
-    expect(pg.queries[3]).toMatch(/attname = 'embedder_id'/);
-    expect(pg.queries[4]).toBe('SET lock_timeout = 3000');
-    expect(pg.queries[5]).toBe('ALTER TABLE host_vectors ADD COLUMN IF NOT EXISTS embedder_id text');
-    expect(pg.queries[6]).toBe('RESET lock_timeout');
+    expect(pg.queries[4]).toMatch(/attname = 'embedder_id'/);
+    expect(pg.queries[5]).toBe('SET lock_timeout = 3000');
+    expect(pg.queries[6]).toBe('ALTER TABLE host_vectors ADD COLUMN IF NOT EXISTS embedder_id text');
+    expect(pg.queries[7]).toBe('RESET lock_timeout');
     // ADR 1184 HNSW-5 (grade fix, c6febb344) — the HNSW build's backoff table is boot DDL
     // now, created deliberately before the lexical tables (HNSW mode is on by default;
     // only the B-tree embedder index is switched off above).
-    expect(pg.queries[7]).toBe(HNSW_BACKOFF_TABLE_SQL);
+    expect(pg.queries[8]).toBe(HNSW_BACKOFF_TABLE_SQL);
     // ADR 0904 P3 — the KB's persisted lexical side table, on the SAME pool (one pool).
-    expect(pg.queries[8]).toMatch(/^CREATE TABLE IF NOT EXISTS kb_lexical /);
-    expect(pg.queries[9]).toMatch(/^CREATE TABLE IF NOT EXISTS kb_lexical_state /);
-    expect(pg.queries[10]).toMatch(/^ALTER TABLE kb_lexical /);
-    expect(pg.queries[11]).toMatch(/^ALTER TABLE kb_lexical_state /);
-    expect(pg.queries[12]).toMatch(/^CREATE INDEX IF NOT EXISTS kb_lexical_tsv_gin /);
-    expect(pg.queries[13]).toBe('SELECT 1');
+    expect(pg.queries[9]).toMatch(/^CREATE TABLE IF NOT EXISTS kb_lexical /);
+    expect(pg.queries[10]).toMatch(/^CREATE TABLE IF NOT EXISTS kb_lexical_state /);
+    expect(pg.queries[11]).toMatch(/^ALTER TABLE kb_lexical /);
+    expect(pg.queries[12]).toMatch(/^ALTER TABLE kb_lexical_state /);
+    expect(pg.queries[13]).toMatch(/^CREATE INDEX IF NOT EXISTS kb_lexical_tsv_gin /);
+    expect(pg.queries[14]).toBe('SELECT 1');
     // No plain (blocking) CREATE INDEX on host_vectors is ever on the boot path.
     expect(pg.queries.some((q) => /CREATE INDEX(?! CONCURRENTLY).* ON host_vectors/.test(q))).toBe(false);
     expect(pg.poolOpts).toHaveLength(1);
@@ -120,7 +135,58 @@ describe('ADR 0867 — pgvector boot check', () => {
     Object.assign(process.env, { OPENWOP_SURFACE_VECTOR: 'pgvector', OPENWOP_VECTOR_PG_DSN: PG, OPENWOP_VECTOR_PG_DIM: '256' });
     pg.failOn = /CREATE EXTENSION/;
     registerPgVectorAdapter();
-    await expect(verifyPgVectorBackend()).rejects.toThrow(/CREATE EXTENSION/);
+    // ADR 1225 D5 — the default `fail` names the extension, both fixes and the fallback.
+    const err = await verifyPgVectorBackend().then(() => null, (e: unknown) => e as Error & { code?: string });
+    expect(err?.code).toBe('vector_extension_missing');
+    expect(err?.message).toMatch(/CREATE EXTENSION vector/);
+    expect(err?.message).toMatch(/superuser/);
+    expect(err?.message).toMatch(/pgvector\/pgvector/);
+    expect(err?.message).toMatch(/OPENWOP_VECTOR_PG_ON_MISSING_EXTENSION=keyword/);
+    expect(vectorDenseAvailable()).toBe(true);
+  });
+  it('ADR 1225 D5 — keyword: boot passes without the vector table; dense calls throw typed, never fall back to memory', async () => {
+    Object.assign(process.env, { OPENWOP_SURFACE_VECTOR: 'pgvector', OPENWOP_VECTOR_PG_DSN: PG, OPENWOP_VECTOR_PG_DIM: '256', OPENWOP_VECTOR_PG_EMBEDDER_INDEX: 'off', OPENWOP_VECTOR_PG_ON_MISSING_EXTENSION: 'keyword' });
+    pg.failOn = /CREATE EXTENSION/;
+    registerPgVectorAdapter();
+    await verifyPgVectorBackend();
+    expect(vectorDenseAvailable()).toBe(false);
+    // No vector DDL ran; the lexical tables were still created, so keyword search scales.
+    expect(pg.queries.some((q) => /host_vectors|HNSW|openwop_vector_index_backoff/i.test(q))).toBe(false);
+    expect(pg.queries.some((q) => q.startsWith('CREATE TABLE IF NOT EXISTS kb_lexical '))).toBe(true);
+    const v = resolveSurface<VectorSurface>('vector', () => { throw new Error('memory fallback'); }, { tenantId: 't-1' });
+    const code = (p: Promise<unknown>) => p.then(() => 'resolved', (e: { code?: string }) => e.code);
+    expect(await code(v.upsert({ namespace: 'n', items: [{ id: 'a', vector: new Array(256).fill(0.1) }], embedderId: 'local-hash-v1:256' }))).toBe('vector_backend_unavailable');
+    expect(await code(v.query({ namespace: 'n', vector: new Array(256).fill(0.1), topK: 3, embedderId: 'local-hash-v1:256' }))).toBe('vector_backend_unavailable');
+    expect(await v.delete({ namespace: 'n', ids: ['a'] })).toEqual({ deleted: 0 });
+    // Teardown and the growth gauge stay quiet instead of failing on a table that cannot exist.
+    const before = pg.queries.length;
+    const purge = await purgeTenantVectors('t-1');
+    expect(purge.failed).not.toContain('pgvector');
+    expect(pg.queries.slice(before).some((q) => /host_vectors/.test(q))).toBe(false);
+    expect(await readPgVectorStats(1000)).toBeNull();
+  });
+  // HNSW off in both: with the extension present its background build opens a real `pg`
+  // Client, which this fake does not cover (it has its own tests).
+  it('ADR 1225 D5 — an installed extension is never re-created', async () => {
+    Object.assign(process.env, { OPENWOP_SURFACE_VECTOR: 'pgvector', OPENWOP_VECTOR_PG_DSN: PG, OPENWOP_VECTOR_PG_DIM: '256', OPENWOP_VECTOR_PG_EMBEDDER_INDEX: 'off', OPENWOP_VECTOR_PG_HNSW: 'off', OPENWOP_VECTOR_PG_ON_MISSING_EXTENSION: 'keyword' });
+    pg.extversion = '0.8.0';
+    registerPgVectorAdapter();
+    await verifyPgVectorBackend();
+    expect(pg.queries[0]).toBe(EXTENSION_VERSION_SQL);
+    expect(pg.queries).not.toContain(CREATE_EXTENSION_SQL);
+    expect(pg.queries.some((q) => q.startsWith('CREATE TABLE IF NOT EXISTS host_vectors'))).toBe(true);
+    expect(vectorDenseAvailable()).toBe(true);
+  });
+  it('ADR 1225 D5 — a failed pg_extension read is not a missing extension: it stays fatal under keyword', async () => {
+    Object.assign(process.env, { OPENWOP_SURFACE_VECTOR: 'pgvector', OPENWOP_VECTOR_PG_DSN: PG, OPENWOP_VECTOR_PG_DIM: '256', OPENWOP_VECTOR_PG_EMBEDDER_INDEX: 'off', OPENWOP_VECTOR_PG_HNSW: 'off', OPENWOP_VECTOR_PG_ON_MISSING_EXTENSION: 'keyword' });
+    pg.failOn = /FROM pg_extension/;
+    registerPgVectorAdapter();
+    await expect(verifyPgVectorBackend()).rejects.toThrow(/refused: SELECT extversion/);
+    expect(vectorDenseAvailable()).toBe(true);
+  });
+  it('ADR 1225 D5 — an unknown OPENWOP_VECTOR_PG_ON_MISSING_EXTENSION is refused at registration', () => {
+    Object.assign(process.env, { OPENWOP_SURFACE_VECTOR: 'pgvector', OPENWOP_VECTOR_PG_DSN: PG, OPENWOP_VECTOR_PG_DIM: '256', OPENWOP_VECTOR_PG_ON_MISSING_EXTENSION: 'keywords' });
+    expect(() => registerPgVectorAdapter()).toThrow(/must be "fail" or "keyword"/);
   });
   it('is a no-op when pgvector is not selected', async () => {
     registerPgVectorAdapter();

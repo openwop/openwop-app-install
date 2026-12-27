@@ -206,7 +206,7 @@ describe('ADR 0490 — the eager/lazy namespace split stays safe', () => {
     expect(offenders).toEqual([]);
   });
 
-  it('ADR 0819 — the lazy AREA catalog `featureToggles` is rendered only by its lazy panel', () => {
+  it('ADR 0819 — the lazy AREA catalog `featureToggles` is rendered only by its lazy panel and the lazy locked line', () => {
     // It is deferred out of the eager chunk; any OTHER renderer (shell or
     // feature) would paint raw keys until the admin panel happened to load it.
     const users: string[] = [];
@@ -220,7 +220,23 @@ describe('ADR 0490 — the eager/lazy namespace split stays safe', () => {
       }
     };
     walk(SRC);
-    expect(users).toEqual(['featureToggles/FeatureTogglePanel.tsx']);
+    expect(users.sort()).toEqual(['featureToggles/FeatureTogglePanel.tsx', 'featureToggles/LockedLine.tsx']);
+    // ADR 0419 — the locked line is reached only through FeatureGate's lazy import, inside a
+    // <Suspense>, so it waits for the catalog as it waits for its code. A static import
+    // anywhere would paint raw keys.
+    const gate = readFileSync(join(SRC, 'featureToggles', 'FeatureGate.tsx'), 'utf8');
+    expect(gate).toContain("lazy(() => import('./LockedLine.js')");
+    expect(gate).toMatch(/<Suspense[^\n]*><LockedLine /);
+    const staticImporters: string[] = [];
+    const walkImports = (dir: string): void => {
+      for (const entry of readdirSync(dir)) {
+        const p = join(dir, entry);
+        if (statSync(p).isDirectory()) { if (entry !== '__tests__') walkImports(p); continue; }
+        if (/\.tsx?$/.test(entry) && /^import (?!type )[^;]*\/LockedLine\.js'/m.test(readFileSync(p, 'utf8'))) staticImporters.push(p.slice(SRC.length + 1));
+      }
+    };
+    walkImports(SRC);
+    expect(staticImporters).toEqual([]);
     const chrome = readFileSync(join(SRC, 'chrome', 'features.tsx'), 'utf8');
     expect(chrome).toContain("lazy(() => import('../featureToggles/FeatureTogglePanel.js')");
   });

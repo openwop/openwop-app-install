@@ -100,6 +100,8 @@ export const messages = {
   typeCommentResolved: 'Comentario resuelto',
   typeReviewRequested: 'Revisión solicitada',
   typeReviewDecided: 'Revisión decidida',
+  typeReleaseFailed: "Lanzamiento detenido",
+  typeFormSubmitted: 'Nuevas respuestas de formularios',
 
   // ─── ApprovalsInbox ─────────────────────────────────────────────────
   approveLabel: 'Aprobar',
@@ -291,6 +293,7 @@ export const messages = {
 
   // ── ADR 0593 D3/D4 — la tarjeta de revisión editorial del CMS ──
   approvalsOpenPage: 'Abrir «{{title}}»',
+  approvalsOpenRelease: "Abrir el lanzamiento «{{title}}»",
   approvalsPinnedVersion: 'revisando v{{version}}',
   approvalsAiDrafted_one: '{{count}} idioma redactado por IA: {{locales}}',
   approvalsAiDrafted_other: '{{count}} idiomas redactados por IA: {{locales}}',

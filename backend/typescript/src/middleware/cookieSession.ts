@@ -72,6 +72,11 @@ export interface SessionPayload {
    *  which matches a row that was never bumped. Only meaningful alongside
    *  `userId`; anon / unbound-subject sessions carry none. */
   epoch?: number;
+  /** ADR-1345 D3 — the workspace sign-on connection that issued this session.
+   *  Such a session lives in that one workspace (`tenantId`): no personal
+   *  workspace, no switch, never superadmin. A re-mint inherits it. `trust` is the
+   *  connection's value at sign-in; the session ends when the row's differs. */
+  workspaceSso?: { connectionId: string; trust: number };
   /** ADR 0833 D3 — the session FAMILY: minted on a fresh authentication and
    *  carried by every refresh, re-pin and re-mint (switch, promotion). Logout
    *  revokes the family, so a cookie copied BEFORE a re-mint dies with it.
@@ -141,6 +146,9 @@ export function buildSessionPayload(
     fid: source ? familyOf(source) : base64urlEncode(randomBytes(12)),
     authAt,
     ...(noRefresh ? { noRefresh: true } : {}),
+    // ADR-1345 D3 — never dropped by a re-mint, so no route can turn a
+    // workspace-only session into a full one.
+    ...(source?.workspaceSso ? { workspaceSso: source.workspaceSso } : {}),
     iat: now,
     exp,
   };
@@ -292,6 +300,8 @@ export function issueUserSession(
  *  cookie it replaces as `source` — never both, never neither by accident. */
 export type UserSessionOpts = {
   userId: string; tenantId: string; personalTenant?: string; subject?: string; mfa?: boolean; epoch: number;
+  /** ADR-1345 D3 — the workspace connection this login came through. */
+  workspaceSso?: SessionPayload['workspaceSso'];
 } & ({ freshAuth: true; source?: undefined } | { source: SessionPayload | undefined; freshAuth?: undefined });
 
 /**
@@ -316,6 +326,7 @@ export function mintUserSessionCookieValue(opts: UserSessionOpts): string {
     // ADR 0389 P1: carry the verified-second-factor mark across re-issues
     // (bind, workspace switch) so the session doesn't silently lose it.
     ...(opts.mfa ? { mfa: true } : {}),
+    ...(opts.workspaceSso ? { workspaceSso: opts.workspaceSso } : {}),
     // The caller's intrinsic tenant — defaults to the active tenant at login
     // (their personal workspace), preserved verbatim across a later switch.
     personalTenant: opts.personalTenant ?? opts.tenantId,

@@ -1,6 +1,6 @@
 # ADR 0877 — commerce-connect: who may take live money, and on whose account
 
-Status: implemented (2026-10-12, feature-loop row 38)
+Status: implemented (2026-10-12, feature-loop row 38) · **Addition 2026-12-22: accepted, phases open** (client disputes and payout truth)
 
 Feature-loop round 2, row 38 (`commerce-connect`: Stripe Connect seller
 marketplace). Extends ADR 0385 (Connect marketplace), ADR 0576 (seller binding),
@@ -370,3 +370,83 @@ are in the trackers (`CC2CD-4/5/7/11/14`, `CC2UX-7/10..13`, `CC2WF-3`, `WF-MKT-1
    payments. Each such tenant onboards from `/commerce-connect`.
 4. The Stripe Connect platform profile must allow Express accounts with the
    `card_payments` + `transfers` capabilities (D8 now requests them).
+
+---
+
+## Addition (2026-12-22) — disputes on a client's own sales are visible and answerable
+
+Status: Accepted (2026-12-22, user direction: build all planned work). Campaign Studio
+**COM-14**: clients receive their own payments.
+
+### What exists
+
+The settlement half is done: an agency client's sales go only to that client's own Stripe
+account, or the store is demo (`resolveStorefrontSettlement`,
+`features/commerce-connect/storefrontSettlement.ts:114`; ADR 0948 P0b). Refunds reverse the
+transfer and the fee.
+
+Left over from this ADR's own follow-ups: a dispute on a storefront sale is only a log line
+(`webhookHandlers.ts:309-321`). These are destination charges, so **the platform pays the
+dispute first**, and the seller, whose sale it is, never hears about it and cannot answer.
+
+### Split with ADR-1296 P2
+
+ADR-1296 P2 (COM-13) resolves a storefront dispute to its order and records it there. This
+addition starts from that record and must not build a second lookup or webhook branch. If
+1296 P2 has not landed, wait for it.
+
+### Decision
+
+**D-A1 — one dispute ledger.** The existing `commerce-connect:dispute` row gains
+`source: 'marketplace' | 'storefront'` and `orgId`; a missing `source` reads as
+`marketplace`. For a storefront dispute, `sellerTenantId` is the order's tenant. The upsert
+also keeps `evidenceDueBy` and the dispute's status from Stripe. The existing exception feed
+(`exceptionSources.ts`) and the superadmin loss list then show both kinds. Money-truth
+applies: it is recorded even if the toggle is off.
+
+**D-A2 — the seller sees it.** `GET ${COMMERCE}/disputes`, scoped to the org with
+`workspace:read`, returns order, amount, reason, status and due date. The Store page's "Needs
+you" list and the order page show it. A person with access to one client sees only that
+client's. The event also creates one in-app notification for the org's editors, with no
+buyer details.
+
+**D-A3 — the seller answers; a person submits.** The dispute belongs to the platform's Stripe
+account, so the seller cannot answer in their own dashboard. The order page collects text
+fields and at most five files from the media library. `submitDisputeEvidence`, in the one
+Stripe client, sends it. Submission is final at Stripe, so it needs an approval through the
+existing approval service, and the preview shows exactly what leaves. Files keep their media
+access rules. A second submit is `409 already_submitted`. No agent tool or node can submit.
+Accepting a dispute (giving up) stays in Stripe.
+
+**D-A4 — who bears the loss is stated, not moved.** A lost dispute shows "Paid by the
+platform" with the amount in the loss ledger. The product **does not** reverse the transfer or
+debit the client by itself. Recovering it is the operator's decision in Stripe.
+
+**D-A5 — other regions stay refused.** `connect_region` remains a clear "not available in your
+country yet" reason. Taking payments across regions changes who the merchant is and needs
+Stripe's and legal agreement, so it is not planned here.
+
+### Safety, erasure and RFC
+
+One webhook URL, both secrets and the routing order are unchanged: dispute types already
+reach this handler first. Repeated or late events are idempotent by dispute id, and a closed
+dispute cannot reopen from an older event. Evidence text may name a buyer. It is stored only
+until submitted, is declared as personal data, is exported and erased with the linked
+contact, and is never logged. The money record stays, as this ADR's retention rule says.
+A fork cannot submit. RFC verdict: none. No new package, store, toggle or agent tool.
+
+**Payments review required** for A1 and A3 (review lane payments area, a sabotage witness,
+Stripe's current dispute docs). Live proof on a real connected account is **outside this
+work**: it needs a real client's account and the user's go.
+
+### Phases
+
+| Phase | One PR | Done when | Tests to extend, and the sabotage |
+|---|---|---|---|
+| A1 | Ledger row and exception for storefront disputes | A dispute on a client's sale appears once, with a due date | `commerce-connect-disputes.test.ts`, `commerce-money-truth.test.ts`. Sabotage: return early for `storefront`; the ledger case goes red |
+| A2 | Seller read, Needs you, order page | Client A cannot see client B's | `adr0948-p0b-client-seller.test.ts`, `adr1185-iso10-cross-tenant-routes.test.ts`, `OrderDetailPage.test.tsx`. Sabotage: drop the org filter; the two-client case goes red |
+| A3 | Evidence with approval | Nothing leaves before approval; one submit only | `commerce-connect-disputes.test.ts`, `commerce-connect-rbac.test.ts`. Sabotage: skip the approval check; the unapproved case goes red |
+
+Open questions, with defaults: email the seller too? **Yes**, through the owner's normal
+notification settings. Refund a disputed order from the app? **No**: refused while a dispute
+is open, so the buyer is not paid twice.

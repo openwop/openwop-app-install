@@ -44,7 +44,7 @@
  */
 import { readFileSync, readdirSync, existsSync, statSync } from 'node:fs';
 import { join, dirname, resolve, relative, sep } from 'node:path';
-import { moduleEdges, registryDirToId } from './distribution-import-closure.mjs';
+import { moduleEdges, relativeSpecifierCandidates, registryDirToId } from './distribution-import-closure.mjs';
 
 const CODE_EXT = /\.(m?js|tsx?)$/;
 
@@ -125,6 +125,53 @@ export function reach(graph, entries, stop = () => false) {
   return { seen, parent };
 }
 
+/**
+ * The files `reach(moduleGraph(srcDir), entries, stop).seen` holds, without building
+ * the graph: only a file the walk reaches can matter, and a reached file is parsed
+ * only while one of its relative specifiers could still add a file.
+ *
+ * Exact, not an estimate. `relativeSpecifierCandidates` returns every specifier an
+ * edge can carry (null = parse to know), so when each one is seen, stopped or
+ * unresolvable, the parse could add nothing. Files are taken smallest first: by the
+ * time the big ones come up, most of what they import has been seen. Order cannot
+ * change the set.
+ */
+export function reachedFiles(srcDir, entries, stop = () => false) {
+  const nodes = new Set();
+  for (const file of walk(srcDir)) nodes.add(resolve(file));
+  const seen = new Set();
+  const pending = []; // { file, src }, sorted by length, longest first
+  const add = (file) => {
+    if (seen.has(file) || stop(file)) return;
+    seen.add(file);
+    if (!nodes.has(file)) return; // outside the graph (a test helper, another tree): no edges out
+    const src = readFileSync(file, 'utf8');
+    if (!src.includes('./')) return;
+    let lo = 0;
+    let hi = pending.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (pending[mid].src.length > src.length) lo = mid + 1; else hi = mid;
+    }
+    pending.splice(lo, 0, { file, src });
+  };
+  const adds = (from, spec) => {
+    const to = resolveSpecifier(from, spec);
+    return to !== null && !seen.has(to) && !stop(to);
+  };
+  for (const e of entries) add(e);
+  while (pending.length > 0) {
+    const { file, src } = pending.pop();
+    const candidates = relativeSpecifierCandidates(src);
+    if (candidates !== null && !candidates.some((spec) => adds(file, spec))) continue;
+    for (const m of moduleEdges(src, file)) {
+      const to = resolveSpecifier(file, m.spec);
+      if (to !== null) add(to);
+    }
+  }
+  return seen;
+}
+
 /** `features/<dir>/…` → feature id through the layer's registry, else null. */
 export function featureOwner(featuresDir, dirToId) {
   return (abs) => {
@@ -150,6 +197,41 @@ export const LAYERS = [
   { layer: 'frontend', srcDir: 'frontend/react/src', registry: 'frontend/react/src/features/registry.ts', secondaryRegistries: ['frontend/react/src/features/dashboardTiles.registry.ts'], entries: ['frontend/react/src/main.tsx'] },
 ];
 
+/** One layer's paths, and the files no walk may enter. */
+function layerPaths(root, L) {
+  const registry = resolve(root, L.registry);
+  const srcDir = resolve(root, L.srcDir);
+  // Never enter the registry (composition, not boot) or adopter code (ADR 1031:
+  // an adopter's own imports are not upstream's to list; generation checks them).
+  const adopterDir = resolve(srcDir, 'adopter');
+  // Secondary registries are composition too: gen-distribution filters them per
+  // build (the dashboard tile registry, core-shrink S8), so their imports are not core's.
+  const registries = new Set([registry, ...(L.secondaryRegistries ?? []).map((r) => resolve(root, r))]);
+  return { registry, srcDir, featuresDir: resolve(srcDir, 'features'), stop: (f) => registries.has(f) || f.startsWith(adopterDir + sep) };
+}
+
+const noEntry = (L) => new Error(`core reachability: no entry module for the ${L.layer} layer (${L.entries.join(', ')})`);
+
+/**
+ * `entryReachableIds(analyzeCoreReachability(…))` at a fraction of the cost: the ids
+ * each layer's boot walk reaches, and nothing else. The catalog check needs only this.
+ */
+export function bootReachableIds({ root, layers = LAYERS }) {
+  const ids = new Set();
+  for (const L of layers) {
+    const { registry, srcDir, featuresDir, stop } = layerPaths(root, L);
+    if (!existsSync(registry)) continue;
+    const owner = featureOwner(featuresDir, registryDirToId(readFileSync(registry, 'utf8')));
+    const entries = L.entries.map((e) => resolve(root, e)).filter(isFile);
+    if (entries.length === 0) throw noEntry(L);
+    for (const f of reachedFiles(srcDir, entries, stop)) {
+      const id = owner(f);
+      if (id !== null) ids.add(id);
+    }
+  }
+  return ids;
+}
+
 /**
  * Per layer: the features each walk touches, and HOW each non-core feature in
  * R_core is first reached:
@@ -164,21 +246,12 @@ export function analyzeCoreReachability({ root, core, layers = LAYERS }) {
   const coreSet = new Set(core);
   const out = [];
   for (const L of layers) {
-    const registry = resolve(root, L.registry);
+    const { registry, srcDir, featuresDir, stop } = layerPaths(root, L);
     if (!existsSync(registry)) continue;
-    const srcDir = resolve(root, L.srcDir);
-    const featuresDir = resolve(srcDir, 'features');
     const owner = featureOwner(featuresDir, registryDirToId(readFileSync(registry, 'utf8')));
     const graph = moduleGraph(srcDir);
-    // Never enter the registry (composition, not boot) or adopter code (ADR 1031:
-    // an adopter's own imports are not upstream's to list; generation checks them).
-    const adopterDir = resolve(srcDir, 'adopter');
-    // Secondary registries are composition too: gen-distribution filters them per
-    // build (the dashboard tile registry, core-shrink S8), so their imports are not core's.
-    const registries = new Set([registry, ...(L.secondaryRegistries ?? []).map((r) => resolve(root, r))]);
-    const stop = (f) => registries.has(f) || f.startsWith(adopterDir + sep);
     const entries = L.entries.map((e) => resolve(root, e)).filter((e) => graph.has(e));
-    if (entries.length === 0) throw new Error(`core reachability: no entry module for the ${L.layer} layer (${L.entries.join(', ')})`);
+    if (entries.length === 0) throw noEntry(L);
     const rEntry = reach(graph, entries, stop);
     const coreEntries = registryEntryModules(registry).filter((e) => coreSet.has(e.id)).map((e) => e.file);
     const rCore = reach(graph, [...entries, ...coreEntries], stop);

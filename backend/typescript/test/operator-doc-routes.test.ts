@@ -37,12 +37,14 @@
  * steward-lane test.
  */
 import { createHmac } from 'node:crypto';
-import { readFileSync, readdirSync, existsSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { tmpdir } from 'node:os';
+import { checkShippedLinks } from '../../../scripts/check-shipped-links.mjs';
 import { createApp } from '../src/index.js';
 import { resolveSecret } from '../src/byok/secretResolver.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
@@ -195,5 +197,35 @@ describe('S01-T1 — the README Stripe recipe, run as written', () => {
       expect(((await res.json()) as { error?: string }).error, `${method} ${path}`).toBe('protocol_version_unsupported');
     }
     expect(await resolveSecret('billing:stripe-key')).toBeNull();
+  });
+});
+
+describe('ADR 1217 D7 (WL-13) — every path an operator is told to read ships in the bundle', () => {
+  // The prefixes build-whitelabel-zip.sh deletes, read from the script, so a new
+  // strip is checked without editing this test.
+  const STRIPPED = [...readFileSync(join(REPO, 'scripts/build-whitelabel-zip.sh'), 'utf8').matchAll(/"\$\{PREFIX\}([^"*]+)\*?"/g)].map((m) => m[1]!);
+
+  it('the operator docs and Data Health actions name no stripped or missing path', () => {
+    expect(STRIPPED).toEqual(expect.arrayContaining(['docs/steward/', 'docs/research/', '.claude/']));
+    expect(checkShippedLinks(REPO, { stripped: STRIPPED })).toEqual([]);
+  });
+
+  it('flags a stripped link, a missing backticked path and an action path; honours the upstream marker and .example', () => {
+    const root = mkdtempSync(join(tmpdir(), 'shipped-links-'));
+    mkdirSync(join(root, 'scripts'), { recursive: true });
+    mkdirSync(join(root, 'backend/typescript/src/features/data-health'), { recursive: true });
+    writeFileSync(join(root, 'scripts/deploy.env.example'), 'X=1\n');
+    writeFileSync(join(root, 'README.md'), [
+      'See [the audit](docs/steward/AUDIT.md) and `docs/research/map.md` § 2.',
+      'Tracked in `docs/steward/X.md` (upstream only).',
+      'Copy `scripts/deploy.env` from its example.',
+      '```', '`scripts/inside-a-fence.sh`', '```',
+    ].join('\n'));
+    writeFileSync(join(root, 'backend/typescript/src/features/data-health/service.ts'), "    action: 'Run scripts/gone.sh first.',\n");
+    expect(checkShippedLinks(root)).toEqual([
+      'README.md:1: docs/steward/AUDIT.md',
+      'README.md:1: `docs/research/map.md`',
+      'backend/typescript/src/features/data-health/service.ts:1: scripts/gone.sh',
+    ]);
   });
 });

@@ -10,7 +10,9 @@
  *
  * HONESTY GATE (the whole point of the phase split). Enforcement is OFF by
  * default and turns on with `OPENWOP_AUTHORIZATION_ENFORCEMENT=true`:
- *   - OFF — `requireProtocolScope` is a no-op, the decision seam 404s, and
+ *   - OFF — `requireProtocolScope` makes no membership decision (one exception:
+ *     `webhooks:manage` in a shared workspace, ADR 0755 correction 2026-12-23), the
+ *     decision seam 404s, and
  *     discovery advertises `authorization.supported: false`. Every existing
  *     protocol caller (the conformance harness, Bearer principals with a tenant
  *     allow-list but no accessControl membership) is unaffected.
@@ -34,6 +36,9 @@ import { OpenwopError, type Principal } from '../types.js';
 import {
   resolveEffectiveAccess,
   resolveSubjectScopesUnion,
+  hasDistinctScopeHolder,
+  isMultiMemberWorkspace,
+  isSamlTenant,
   BUILT_IN_ROLE_IDS,
   BUILT_IN_ROLES,
   type Scope,
@@ -254,7 +259,7 @@ function keyNarrowingRefuses(req: Request, scope: string): boolean {
   return auth?.kind === 'api-key' && !keyDeclarationPermits(auth.scopes, scope);
 }
 
-function refuseScope(req: Request, scope: string, basis: string, subject: string | undefined): never {
+function refuseScope(req: Request, scope: string, basis: string, subject: string | undefined, hint = ''): never {
   log.warn('authorization.denied', { scope, subject: subject ?? '(anonymous)', basis });
   // RFC 0200 §B.1 — a 403 for insufficient scope carries
   // `Bearer error="insufficient_scope", scope="<every scope the operation
@@ -264,7 +269,7 @@ function refuseScope(req: Request, scope: string, basis: string, subject: string
   // (§B.2). Only a SCOPE deny carries it — a resource-binding 403 (`run_forbidden`,
   // `id_tenant_mismatch`) MUST NOT, and those are thrown elsewhere.
   if (req.res) setBearerChallenge(req, req.res, { presented: true, error: 'insufficient_scope', scope: [scope] });
-  throw new OpenwopError('forbidden', `Missing required scope: ${scope}`, 403, { requiredScope: scope });
+  throw new OpenwopError('forbidden', `Missing required scope: ${scope}${hint}`, 403, { requiredScope: scope });
 }
 
 /**
@@ -344,9 +349,10 @@ function noteMembershipCensus(req: Request, tenantId: string, scope: EnforcedPro
 /**
  * The KEY-LANE half of `requireProtocolScope` alone: an `owk_` key that declares
  * scopes is refused one it did not declare, with no membership decision. For a
- * route whose membership authority belongs to someone else — today only the
- * `/reviews` approval arm for a kind whose owner decides (ADR 0910 D11
- * correction, `approvalKindOwnsDecideAuthority`). Narrowing only removes
+ * route whose membership authority is decided elsewhere — the `/reviews`
+ * approval arm for a kind whose owner decides (ADR 0910 D11 correction,
+ * `approvalKindOwnsDecideAuthority`), and live agent dispatch, which then asks
+ * `callerHoldsTenantScope` (ADR 0889 D3 note). Narrowing only removes
  * authority, so this half is never skipped.
  */
 export function requireKeyDeclaredScope(req: Request, scope: EnforcedProtocolScope): void {
@@ -365,14 +371,51 @@ export async function requireProtocolScope(req: Request, scope: EnforcedProtocol
  * tenant, which is what `isOwnPersonalWorkspace` reads.
  */
 export async function requireProtocolScopeIn(req: Request, tenantId: string, scope: EnforcedProtocolScope): Promise<void> {
+  const refusal = await scopeRefusalIn(req, tenantId, scope);
+  if (refusal) refuseScope(req, scope, refusal.basis, refusal.subject, await unadministeredHint(tenantId, scope, refusal));
+}
+
+/**
+ * A SAML login seats no member row, so a SAML tenant can have nobody who holds the
+ * scope and nobody inside it who could grant it. The refusal then says what to do.
+ */
+async function unadministeredHint(tenantId: string, scope: EnforcedProtocolScope, refusal: ScopeRefusal): Promise<string> {
+  if (scope !== 'webhooks:manage' || refusal.basis === 'key-scopes' || !isSamlTenant(tenantId)) return '';
+  if (await hasDistinctScopeHolder(tenantId, scope, '')) return '';
+  return '. This workspace has no administrator yet: seat the first one with the operator key (README, "Who administers the SAML tenant").';
+}
+
+/**
+ * May the caller manage webhooks in `tenantId`? The same decision as
+ * `requireProtocolScopeIn(req, tenantId, 'webhooks:manage')`, for a read that is
+ * open to more people and only leaves the webhook target out for the others.
+ */
+export async function mayManageWebhooksIn(req: Request, tenantId: string): Promise<boolean> {
+  return (await scopeRefusalIn(req, tenantId, 'webhooks:manage')) === null;
+}
+
+/**
+ * ADR 0755 correction (2026-12-23) — a webhook sends the workspace's events to an
+ * address of the registrant's choice, so in a shared workspace `webhooks:manage` is
+ * decided by membership whether or not RFC 0049 enforcement is on. An operator key
+ * from the host's own environment keeps the posture it has today: it holds no
+ * membership row by design (ADR 0601).
+ */
+function membershipAlwaysDecides(req: Request, tenantId: string, scope: EnforcedProtocolScope): boolean {
+  return scope === 'webhooks:manage' && isMultiMemberWorkspace(tenantId) && req.principal?.auth?.kind !== 'env-key';
+}
+
+type ScopeRefusal = { basis: Parameters<typeof refuseScope>[2]; subject: string | undefined };
+
+async function scopeRefusalIn(req: Request, tenantId: string, scope: EnforcedProtocolScope): Promise<ScopeRefusal | null> {
   // ADR 0745 D2 — a self-service `owk_` key that DECLARES scopes is narrowed to
   // them, always: before the enforcement flag, before the wildcard and personal-
   // workspace escapes. A key narrowing its own delegation can only remove
   // authority, so there is no posture in which honouring it is unsafe.
-  if (keyNarrowingRefuses(req, scope)) refuseScope(req, scope, 'key-scopes', req.principal?.principalId);
-  if (!isAuthorizationEnforced()) {
+  if (keyNarrowingRefuses(req, scope)) return { basis: 'key-scopes', subject: req.principal?.principalId };
+  if (!isAuthorizationEnforced() && !membershipAlwaysDecides(req, tenantId, scope)) {
     noteMembershipCensus(req, tenantId, scope);
-    return;
+    return null;
   }
   // Wildcard bearer (OPENWOP_API_KEYS / admin token / conformance harness) is the
   // trusted full-access operator principal — the SAME escape hatch the
@@ -380,14 +423,14 @@ export async function requireProtocolScopeIn(req: Request, tenantId: string, sco
   // turning enforcement ON would 403 every API-key / conformance / curl caller
   // (they hold no accessControl membership), so enforcement could never be
   // enabled on a host that also serves bearer integrations (e.g. the demo).
-  if (req.principal?.tenants?.includes('*')) return;
+  if (req.principal?.tenants?.includes('*')) return null;
   // ADR 0015: the caller owns their OWN personal workspace (single-principal
   // scope) — full protocol scopes there without a seeded member. Shared `ws:`
   // workspaces stay strictly membership-derived (fail-closed) below.
-  if (tenantId === tenantOf(req) && isOwnPersonalWorkspace(req)) return;
+  if (tenantId === tenantOf(req) && isOwnPersonalWorkspace(req)) return null;
   const subject = callerSubject(req);
   const decision = await decideProtocolAuthorization(tenantId, subject, scope);
   // Observable, auditable denial (auth.md §"Decision event" — the SHOULD that
   // feeds the audit log). `subject` is an opaque RFC 0048 id, no PII.
-  if (!decision.allowed) refuseScope(req, scope, decision.basis, subject);
+  return decision.allowed ? null : { basis: decision.basis, subject };
 }

@@ -6,11 +6,12 @@
  * Sabotages (each run, each red): showing "none connected" on a failed read reds 2;
  * keeping the verification value in the field after saving reds 3; building the
  * address without the API base reds 1; removing without the confirm reds 4; a plain
- * text field for a SendGrid or Postmark value reds 5.
+ * text field for a SendGrid or Postmark value reds 5; a refusal shown as a failed read reds 6.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type * as EC from '../emailClient.js';
+import { EmailApiError } from '../emailErrors.js';
 
 const listBounceWebhooks = vi.fn<typeof EC.listBounceWebhooks>();
 const saveBounceWebhook = vi.fn<typeof EC.saveBounceWebhook>();
@@ -93,5 +94,20 @@ describe('LIF-07 — EmailBounceWebhookCard', () => {
     expect((screen.getByLabelText('Webhook user name and password') as HTMLInputElement).type).toBe('password');
     fireEvent.change(screen.getByLabelText('Provider'), { target: { value: 'ses' } });
     expect((screen.getByLabelText('SNS topic ARN') as HTMLInputElement).type).toBe('text');
+  });
+
+  it('6. someone who is not an admin is told to ask one, with no retry and nothing to fill in', async () => {
+    listBounceWebhooks.mockImplementation(async () => { throw new EmailApiError('Missing required scope: webhooks:manage', 403, 'forbidden'); });
+    const { unmount } = render(<EmailBounceWebhookCard orgId="org:1" id="b" />);
+    expect((await screen.findAllByText(/Only a workspace admin can see or change this webhook/)).length).toBeGreaterThan(0);
+    expect(screen.queryAllByRole('button')).toEqual([]);
+    expect(screen.queryByLabelText('Verification key')).toBeNull();
+    expect(screen.queryByTestId('bounce-none')).toBeNull();
+    unmount();
+    // Any other failure keeps its own words and the retry.
+    listBounceWebhooks.mockImplementation(async () => { throw new EmailApiError('down', 503); });
+    render(<EmailBounceWebhookCard orgId="org:1" id="b" />);
+    expect((await screen.findAllByText(/Could not read the webhook set-up/)).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/Only a workspace admin/)).toBeNull();
   });
 });

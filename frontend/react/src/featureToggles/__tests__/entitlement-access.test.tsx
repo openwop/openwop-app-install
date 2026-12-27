@@ -18,7 +18,9 @@ const { fetchAssignments, fetchEntitlements } = vi.hoisted(() => ({ fetchAssignm
 vi.mock('../../client/featureTogglesClient.js', () => ({ fetchAssignments, fetchEntitlements }));
 vi.mock('../../client/config.js', () => ({ onAuthChange: () => () => {} }));
 vi.mock('../../platform/telemetry.js', () => ({ telemetry: { reportError: vi.fn() } }));
+vi.mock('../LockedLine.js', () => ({ LockedLine: ({ parts }: { parts: Array<{ label: string }> }) => <p>{`locked: ${parts.map((p) => p.label).join(' + ')}`}</p> }));
 import { FeatureAccessProvider, useFeatureAccess, useFeatureLocked } from '../FeatureAccessContext.js';
+import { FeatureGate, LockedParts } from '../FeatureGate.js';
 
 function Probe({ id }: { id: string }): JSX.Element {
   const a = useFeatureAccess(id);
@@ -65,5 +67,67 @@ describe('feature-access entitlement signal (ADR 0419)', () => {
     view('crm');
     await waitFor(() => expect(screen.getByText(/enabled=true/)).toBeTruthy());
     expect(screen.getByText('enabled=true entitled=true locked=false hook=false')).toBeTruthy();
+  });
+});
+
+/** `FeatureGate` — the same signal, for a part of an open page. Sabotage: `off`
+ *  decided after `locked`; `unknown` read as `off`; `quiet` ignored. */
+describe('FeatureGate', () => {
+  const on = (id: string, enabled = true) => ({ id, status: enabled ? 'on' : 'off', enabled, variant: null });
+  const Card = (): JSX.Element => <p>the card</p>;
+  const page = (quiet = false) => render(
+    <FeatureAccessProvider>
+      <FeatureGate featureId="crm" label="Deals" off={<p>switched off</p>} quiet={quiet}><Card /></FeatureGate>
+      <LockedParts parts={quiet ? [{ featureId: 'crm', label: 'Deals' }, { featureId: 'email', label: 'Email' }, { featureId: 'cms', label: 'Pages' }] : []} />
+    </FeatureAccessProvider>,
+  );
+
+  it('in the plan, or an exempt operator ("*"): the card, and no lock', async () => {
+    fetchEntitlements.mockResolvedValue('*');
+    page();
+    expect(await screen.findByText('the card')).toBeTruthy();
+    expect(screen.queryByText(/^locked:/)).toBeNull();
+  });
+
+  it('not in the plan: the lock instead of the card, which never mounts', async () => {
+    fetchEntitlements.mockResolvedValue([]);
+    page();
+    expect(await screen.findByText('locked: Deals')).toBeTruthy();
+    expect(screen.queryByText('the card')).toBeNull();
+    expect(screen.queryByText('switched off')).toBeNull();
+  });
+
+  it('switched off by the workspace says so, even when the plan lacks it too', async () => {
+    fetchAssignments.mockResolvedValue({ assignments: [on('crm', false)] });
+    fetchEntitlements.mockResolvedValue([]);
+    page();
+    expect(await screen.findByText('switched off')).toBeTruthy();
+    expect(screen.queryByText(/^locked:/)).toBeNull();
+    expect(screen.queryByText('the card')).toBeNull();
+  });
+
+  it('a failed read is not "off": the card shows and asks the server itself', async () => {
+    fetchAssignments.mockRejectedValue(Object.assign(new Error('503'), { status: 503 }));
+    fetchEntitlements.mockResolvedValue([]);
+    page();
+    expect(await screen.findByText('the card')).toBeTruthy();
+    expect(screen.queryByText('switched off')).toBeNull();
+  });
+
+  it('a failed PLAN read locks nothing: the card shows', async () => {
+    fetchEntitlements.mockRejectedValue(Object.assign(new Error('fetchEntitlements returned 500'), { status: 500 }));
+    page();
+    expect(await screen.findByText('the card')).toBeTruthy();
+    expect(screen.queryByText(/^locked:/)).toBeNull();
+    expect(screen.queryByText('switched off')).toBeNull();
+  });
+
+  it('several locked parts are one line that names only the locked ones', async () => {
+    fetchAssignments.mockResolvedValue({ assignments: [on('crm'), on('email'), on('cms')] });
+    fetchEntitlements.mockResolvedValue(['cms']);
+    page(true);
+    expect(await screen.findByText('locked: Deals + Email')).toBeTruthy();
+    expect(screen.getAllByText(/^locked:/)).toHaveLength(1);
+    expect(screen.queryByText('the card')).toBeNull();
   });
 });

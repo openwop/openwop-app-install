@@ -12,18 +12,19 @@
  * where it stopped (never double-fires a platform).
  *
  * D7 — consent is RE-CHECKED at send, not only at intake: a row can sit queued
- * for an hour, and the visitor may withdraw marketing consent (or be erased) in
- * between. Withdrawn ⇒ the row is DROPPED, nothing sent. Unreadable, or a row
- * with no visitor key to check ⇒ the row is HELD (not sent, not lost) and the
- * next run asks again. The check is `marketingAllowedOrUnreadable`, the same
- * function the public intake calls.
+ * for an hour, and the visitor may withdraw their advertising choice (or be
+ * erased) in between. Withdrawn ⇒ the row is DROPPED, nothing sent. Unreadable,
+ * or a row with no consent subject to check ⇒ the row is HELD (not sent, not
+ * lost) and the next run asks again. The check is `advertisingAllowedForSubject`
+ * (ADR 1289 D7), the one the public intake uses on the consent token's subject.
  */
 import type { AdsAdapter } from '../../host/adsAdapter.js';
 import { adsSenderEnabled, conversionOutsideWindow, type GoogleConsent } from '../../host/adsWire.js';
 import {
-  dispatchQueuedConversionsDetailed, listPixels, listConversions, marketingAllowedOrUnreadable,
+  dispatchQueuedConversionsDetailed, listPixels, listConversions,
   type ConversionAdmission, type ConversionEvent, type DispatchOutcome, type PixelConfig, type PixelPlatform,
 } from './pixelService.js';
+import { advertisingAllowedForSubject } from './adTags.js';
 
 /** ADR 0907 D7 — the sub-toggle the SCHEDULED delivery node checks (off by default). */
 export const SCHEDULED_CONVERSIONS_TOGGLE = 'campaign-connectors.scheduled-conversions';
@@ -34,9 +35,10 @@ export const CONVERSION_PLATFORMS: readonly PixelPlatform[] = ['meta', 'tiktok',
 /** The conversion senders that may send right now. */
 export const enabledConversionPlatforms = (): PixelPlatform[] => CONVERSION_PLATFORMS.filter((p) => adsSenderEnabled(p));
 
-/** Google's EEA consent signals for a row. A row exists only because the
- *  visitor granted MARKETING consent at intake, which in this app covers both
- *  sharing user data for ads and ad personalisation (ad pixels are marketing). */
+/** Google's EEA consent signals for a row. A row is sent only while its visitor's
+ *  strict `advertising` choice is a recorded yes (ADR 1289 D7, checked at intake
+ *  and again at send), and that choice covers both sharing user data for ads and
+ *  ad personalisation. */
 const GRANTED: GoogleConsent = { adUserData: 'GRANTED', adPersonalization: 'GRANTED' };
 
 /** Can `platform` take this row at all? */
@@ -50,7 +52,7 @@ export function conversionApplies(platform: PixelPlatform, row: ConversionEvent,
 /** The send-time consent decision for one row (D7). */
 export async function admitByConsent(tenantId: string, row: ConversionEvent): Promise<ConversionAdmission> {
   if (!row.visitor) return 'hold'; // nothing to check against — never send unverified
-  const allowed = await marketingAllowedOrUnreadable(tenantId, row.visitor, 'conversions-send');
+  const allowed = await advertisingAllowedForSubject(tenantId, row.visitor, 'conversions-send');
   return allowed === true ? 'send' : allowed === 'unreadable' ? 'hold' : 'drop';
 }
 

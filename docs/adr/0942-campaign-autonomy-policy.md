@@ -1,6 +1,6 @@
 # ADR 0942 — Campaign autonomy policy: per-campaign HITL, frozen at run start
 
-Status: Accepted (P0–P3a, P4a, P4b, P5, P6 implemented 2026-10-20; P3b core built as ADR 0924 P2a, pending gate; the `client_and_agency` mode itself is ADR 0924 P2b, open)
+Status: Accepted (P0–P3a, P4a, P4b, P5, P6 implemented 2026-10-20; P3b core built as ADR 0924 P2a, pending gate; the `client_and_agency` mode itself is ADR 0924 P2b, open) · **Additions 2026-12-22: accepted, phases open** (email send policy; approval steps roles and stop)
 Date: 2026-10-19
 
 Program: **Campaign Studio** (ADRs 0941–0962), Tier 0, the governance keystone.
@@ -1359,3 +1359,236 @@ policy's approver spec for a person's page review is a follow-up.
 client…", "only the client's own rule counts…"). 8 deliberate breaks: 7 caught. The
 one not caught is the unreadable-binding branch (`dangling` ⇒ gate), which no test
 can reach without the store's internals; it is kept because it only ever closes.
+
+---
+
+## Addition — a client's policy also gates SENDING its email (2026-12-22, AGT-06)
+
+**Status:** accepted (user direction 2026-12-22: build all planned work). Not built.
+
+### What is true today
+
+The action classes include `email.campaign-send`. A run cannot send an email: it submits it
+for review (`submitForReview`, `features/email/sendApproval.ts:89`) and a person's approval
+sends it. So no run gets past a person. The decision below makes the client's own
+policy for that class apply to email, as it already does to pages. The details are in #7297.
+
+### Decision
+
+1. **`clientPolicyForSend(tenantId, orgId, exemption?)`** returns `'none' | 'approve' |
+   'blocked'`, by the rule `clientPolicyGatesPublish` uses. The policy applies only while
+   autonomy is on. A preset bound to a new client counts too.
+   (Corrected 2026-12-22 from the build, PR #7297: new clients are bound to Guarded, the stored binding looks the same
+   as a chosen one, and the page rule already counts it. So with autonomy on, a client on Guarded needs an approval for
+   each campaign email.) A dangling policy reference is `'approve'`. No matching rule is `'approve'`.
+   The shared part moves to `host/autonomyPolicy/clientRule.ts` and both callers use it.
+   It is not copied.
+2. **`assertSendAllowed` asks it as well as the toggle.** Either one requires the approval.
+   Neither can switch the other off. This covers the send button, the scheduled sweep
+   (`scheduledSendSweep.ts`) and send-on-approval, because all of them call it.
+3. **`blocked`** refuses the submit and the send with `autonomy_blocked`, naming the client
+   setting. A scheduled send that meets it stops with that reason and tells the scheduler.
+4. **A read that fails refuses the send.** This matches `emailApprovalGateOn`.
+5. **Who may approve** does not change: the email approval's existing rule. The policy's
+   `approver` roles are added to that rule when the client's rule names them, through
+   `compileApproverSpec`; no one approves their own request.
+6. **In-flight sends continue.** The `sending` continuation in `assertSendAllowed` stays:
+   half a send is worse. A stop (ADR 1300 D2) is the way to
+   halt one.
+7. The email page and the policy panel say "This client's rules need an approval before
+   email is sent", in four locales. Journey and transactional messages are not campaign
+   sends and are not covered; journeys keep their own activation approval.
+
+### Replay, consent, wire
+
+No new store or toggle. A run still only submits, and a replay serves the recorded
+outcome. Consent, suppression, warm-up and domain checks run after this one, unchanged.
+RFC verdict: host only.
+
+### Phase (one PR)
+
+| Phase | Files | Done when | Tests to extend, and the sabotage |
+|---|---|---|---|
+| P7 | `host/autonomyPolicy/clientRule.ts`, `cms/contentApproval.ts`, `email/emailService.ts`, `email/sendApproval.ts`, email page notice | with the toggle off, a client rule of approve needs an approval in all three lanes; blocked refuses each; a client on the Guarded preset needs an approval; an unreadable policy refuses | `adr1154-d8-email-send-on-approval.test.ts`, `adr0942-p2-autonomy-gate.test.ts`, and the existing page policy test. Remove the call from `assertSendAllowed`: red in three lanes |
+
+Overlap: `assertSendAllowed` and `sendApproval.ts` are also edited by the email builder branch
+(ADR-1293) and the ADR 0354 addition P7 (content checks). The order inside the check is stop, policy,
+approval, then content.
+
+---
+
+## Addition, 2026-12-22 — ordered approval, publisher and spender rights, and a stop that reports
+
+Status of this addition: Accepted (2026-12-22, user direction: build all planned work).
+Requirements: GOV-01 (publisher and spender roles, R1), GOV-03 (sequential review and the
+missing screens, R2), GOV-08 (emergency stop for campaign, channel and agent, R2).
+Stopping a whole client, and every client, is ADR 1300 D2.
+
+### Context (backend paths under `backend/typescript/src/`, `origin/main` @ `f3d6e28813`)
+
+- **Approvers.** `ApproverSpec` (`host/autonomyPolicy/types.ts:76`) carries one to three
+  approvers, majority rejection and one-per-party. It has no order. The policy screen
+  (`AutonomyPolicyPanel.tsx`, `decisionFor`) always writes one approver.
+- **Creative review.** `POST …/creative-reviews` works and no screen calls it. A picture
+  refused with `fidelity_needs_review` (`host/creativePublishGate.ts:104`) is a dead end.
+- **Roles.** A custom role may carry protocol scopes and `DELEGABLE_HOST_SCOPES`
+  (`host/accessControlService.ts:238`), today only `host:comments:write`. Publishing a
+  page needs `host:members:manage` (`features/cms/routes.ts:796` and its siblings), so the
+  only way to let someone publish is to let them manage members. Who may
+  decide an ad-spend approval that names no approvers is set by the decision below.
+- **Stop.** Pausing a campaign now pauses its ads and refuses later sends
+  (`setCampaignStatus`, `features/campaign-orchestration/campaignPause.ts:133`;
+  `campaignStopReason`, `host/autonomyPolicy/enforce.ts:93`). It reports on ads only. Runs
+  in progress go on until they try to act. One channel cannot be stopped. Pausing an agent
+  (`RosterEntry.enabled`) stops its board triggers; a campaign run it started is not asked.
+
+### D11 — Ordered steps
+
+`ApproverSpec` and `ApprovalPolicy` gain one optional field:
+
+```ts
+steps?: Array<{ label: string; roleRefs?: string[]; groupRefs?: string[];
+                subjectRefs?: string[]; min: 1 | 2 }>;   // 2 to 4 steps
+```
+
+- `requiredApprovals` must equal the sum of the `min` values, so a stepped row is always a
+  quorum row and can never take the single-approver path in `evaluateQuorum`
+  (`host/approvalDecision.ts:226`). A spec where they differ is refused.
+- A vote counts for the first step that is not yet met. The voter must be eligible for
+  **that** step; anyone else gets a typed 403, `not_your_step`. The review ledger row
+  records `step`. One person counts once in the whole row.
+- A rejection at any step closes the review.
+- When a step is met, the next step's approvers are notified and the reminder clock
+  restarts. The approvers of later steps see it as "Waiting for Legal first".
+- The completion re-check already drops a vote whose voter lost the right. A dropped vote
+  reopens its step.
+- `steps` cannot be combined with `perParty` or `clientApprover` in v1.
+
+`COMPILED_APPROVER_FIELDS` is a total map, so the compiler cannot forget the field. A gate
+inside a run uses the interrupt lane, whose quorum is defined by the protocol and has no
+order. `compileApproverSpec` **refuses** `steps` there (`steps_not_supported_in_run`),
+when the policy is saved. It never drops the order quietly.
+
+`compare.ts` treats removing a step, or moving to fewer approvals, as loosening.
+
+### D12 — The missing screens
+
+- The policy rule editor gains "How many people", "What a rejection does", "One after
+  another" and "May they delegate". It edits the fields above and shows the result as a
+  sentence. It keeps every field it does not show.
+- Where a picture is refused with `fidelity_needs_review`, the screen offers "Ask for a
+  review". It calls the existing route and then shows who has it. Asking twice returns the
+  same review. The existing inbox card decides it.
+
+### D13 — Publisher and spender
+
+Two scopes join `DELEGABLE_HOST_SCOPES`:
+
+| Scope | Allows | Implied by |
+|---|---|---|
+| `host:content:publish` | publish, schedule, unpublish and roll back a page, and decide its review | `host:members:manage` |
+| `host:ads:spend` | decide a `campaign-spend` approval when the workspace asks for a spender | `host:members:manage` |
+
+`IMPLIED_SCOPES` gives both to everyone who manages members, so **nobody loses anything**.
+The rule in the comment above `DELEGABLE_HOST_SCOPES` ("strictly less than
+`workspace:write`") is rewritten to what it protects: an entry administers nothing. It may
+not manage people, roles, credentials, billing or policy.
+
+Every place that asks for `host:members:manage` in order to publish a page asks for
+`host:content:publish`: the cms routes, the content approval decision and its
+separation-of-duties lookup (`features/cms/contentApproval.ts`), and the live branch of
+`features/campaign-ops/adapters/cmsPage.ts`. They change in one PR; a half-changed set
+would let a person schedule what they cannot publish. Funnel publishing stays at
+`workspace:write`. Raising it would take a right away from editors.
+
+A **spender** is asked for only when `GovernancePolicy.adSpend.requireSpender` is true.
+Default: off, so today's approvers keep working. When on, `campaign-spend` needs
+`host:ads:spend` as well as every existing check. Turning it on is refused when nobody in
+the workspace holds the scope. A failed read of the setting refuses the decision.
+
+> **ADDED 2026-12-24 (ADR 1022 follow-up):** the scope is read on the row's org. An
+> audience upload (`spendKind: 'audience'`) now names its ad account's client, so on that
+> row the scope counts when it is held on the workspace itself or in that client, never in
+> another client. The check that stops a requester from approving their own upload counts
+> only one person who holds both this scope and the role ADR 0068 asks for on that row. Other spend rows are
+> unchanged.
+
+The role editor lists the two rights in plain words. No new built-in role is added: the
+page offers "Publisher" and "Spender" as starting points for a custom role.
+
+> **ADDED 2026-12-23:** both starting points also carry `runs:read`, which Reviews asks
+> for before it shows an item. The editor now offers the three delegable host scopes
+> (`DELEGABLE_HOST_SCOPES`); it had hidden every `host:` scope, so neither right could be
+> chosen. Roles already made are not changed.
+
+### D14 — One stop, for a campaign, a channel or an agent, that says what happened
+
+`stopCampaignWork({ tenantId, target, actor, reason? })` in campaign-orchestration, beside
+`campaignPause.ts`. `target` is `{campaign}`, `{campaign, channel}` or `{agentId}`.
+
+1. **Write the stop first.** Campaign: the existing pause. Channel: a new
+   `stoppedChannels` list on `MarketingCampaign`. Agent: `updateRosterEntry(…, { enabled:
+   false })`. If this write fails, the stop fails, and the screen says so.
+2. **Enforcement reads it.** `campaignStopReason` takes an optional channel, taken from the
+   action class, and returns `channel_stopped`. `runCampaignStopReason` also reads the run
+   tag's `agentId` and returns `agent_stopped`. Both join `CAMPAIGN_STOP_REASONS`, so
+   every current caller refuses, with or without a policy. A roster row that cannot be
+   read is not "running".
+3. **Then act on what is under way,** each through its owner: `pauseCampaignAds`,
+   `holdSchedule` for emails, `cancelScheduledLaunch`, and `cancelRunAndCascade` for the
+   tagged runs (`listCampaignRuns`). A scheduled social post needs no write: its publish is
+   already refused by step 2. It is listed as "will not post".
+4. **Report** one row per item: `stopped`, `already-stopped`, `could-not-stop` with a
+   reason, or `already-sent`. Ads the platform has not confirmed stay in `adPause`, with
+   its existing retry. An email that has started is reported with the number sent.
+
+A stop is never gated, never waits for approval, and works with the autonomy toggle off.
+Who: `workspace:write` on the client for a campaign or channel; `host:members:manage` for
+an agent, which may serve several clients. **Resuming** needs `host:members:manage`,
+clears the stop only, and never turns on an ad, releases an email or restarts a run.
+
+The campaign page has one "Stop" button in its header, with "Everything", "One channel"
+and the report. The agent's page has the same button.
+
+### Matrix changes
+
+Rows not listed are unchanged. **1:** same packages, no store. **2:** existing toggles; the
+stop needs none. **5, 6:** a chat stop tool belongs to
+ADR 1301 and calls D14. No tool resumes. **8:**
+two delegable scopes. **9:** a replay reads the stamped policy and never re-asks live stop
+state, as now. **10:** policy panel, role editor, campaign header; four locales.
+
+**RFC verdict:** none. The scopes are `host:` management names, outside the RFC 0049
+protocol set. Steps are refused on the interrupt lane, whose wire shape does not change.
+
+**Tenancy, erasure:** `steps.subjectRefs` are people. They sit in the same rows as
+`subjectRefs`, and `host/autonomyPolicy/erasure.ts` is extended to them, as is the eraser
+of the approval row.
+
+### Alternatives weighed
+
+- Several approvals in a chain, one per step: rejected. Each would need its own hash and
+  could be decided after the content changed.
+- `emergencyHalt` on every run: rejected. The field stays unused; the campaign, channel
+  and agent states are the facts, and one resolver reads them.
+- Require a spender by default: rejected. It would freeze waiting approvals on upgrade.
+
+### Phases
+
+| Phase | Scope and files | Acceptance | Tests and sabotage |
+|---|---|---|---|
+| **P8** | D14 backend: `stopCampaignWork`, `enforce.ts`, `campaign-orchestration/types.ts`, routes, `RunTimeline.tsx` codes | A stopped email channel sends nothing while ads go on; a stopped agent's live run cannot act; one failed hold is listed and the rest still stop | Extend `campaign-pause-stops-everything.test.ts`, `adr0942-p3-chokepoints.test.ts`. Sabotage: act before writing the stop, and make the second step throw (red) |
+| **P9** | D14 screens | "Could not stop" is never drawn as stopped | Extend `campaignDetailPage.test.tsx`. Sabotage: count unknown as stopped (red) |
+| **P10** | D13: `accessControlService.ts`, cms, contentApproval, cmsPage adapter, `spendEligibility.ts`, governance field, role editor | A custom publisher publishes and cannot add a member; an admin still can do both; the spender rule is off until set | Extend `access-control.test.ts`, `cms-approval-gate.test.ts`, `governance.test.ts`. Sabotage: remove the implication (red); skip the spender check (red) |
+| **P11** | D11 backend: types, validate, compile, compare, `approvalDecision.ts`, erasure | Legal cannot vote before Brand; a policy with steps on an in-run gate cannot be saved | Extend `adr0924-p2a-vote-ledger.test.ts`, `adr0924-p2a-compile-per-party.test.ts`, `approval-quorum.test.ts`. Sabotage: accept a vote for any step (red) |
+| **P12** | D12 screens | A saved rule keeps the fields the form does not show | Extend `autonomyPolicyPanel.test.tsx`, `creativeReviewCard.test.tsx`. Sabotage: rebuild the approver from the form alone (red) |
+
+**Dependencies:** P8 follows P1 of ADR 1300, which edits the
+same lines of `enforce.ts`; its client stop then calls `stopCampaignWork` per campaign. P9
+follows #7284. P10 touches cms routes that the pages area also edits.
+
+### Open questions, with defaults
+
+1. **(User)** Ask for a spender by default? **Default: no**, a workspace turns it on.
+2. **(User)** Who may resume? **Default: a client admin.** Any editor may stop.
+3. Should a stopped channel also cancel its drafts? **Default: no.** Drafts are harmless.

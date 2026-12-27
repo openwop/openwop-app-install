@@ -48,7 +48,7 @@ const progress = new DurableCollection<WalkthroughProgressRecord>(
   (r) => r.tenantId,
 );
 declareCollection('walkthrough-progress', { // ADR 1169 P2
-  owner: 'walkthroughs', description: 'The started or completed status of one walkthrough for a user (or, on legacy rows, for the whole tenant) with its run', tenantKey: 'indexed', pii: ['userId', 'key'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the user is erased; legacy tenant rows have no person' },
+  owner: 'walkthroughs', description: 'The started or completed status of one walkthrough for a user (or, on legacy rows, for the whole tenant) with its run', tenantKey: 'indexed', pii: ['userId', 'key'], erasure: 'eraser', eraser: 'eraseWalkthroughProgressForSubject', retention: { kind: 'permanent', reason: 'kept until the user is erased; legacy tenant rows have no person' },
   references: [{ field: 'runId', target: 'run', onDelete: 'keep' }],
 });
 

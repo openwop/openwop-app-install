@@ -22,6 +22,14 @@
  * finishReason) is mistaken for a cut stream; or a replay of the failed run
  * re-dispatches instead of reproducing the recorded failure.
  *
+ * Also the opposite end (campaign-brief, 2026-12-23): red when a stream that SENT its
+ * terminal signal and then stayed open is waited on until the call's deadline, which
+ * reported a complete reply as a timeout; when its connection is left open; or when a
+ * stream still sending after an early finish reason is cut; when the deadline (not a
+ * cancel) inside those last seconds loses the reply; or when keep-alive comments hold it
+ * open. And when the retry after a cut-off reply asks for no more room than the first try, or
+ * reports the larger budget's refusal instead of the cut-off.
+ *
  * Sabotage-witnessed (2026-11-02), each reverted after its run: the google,
  * anthropic, openai and OpenAI-compatible checks disabled one at a time; the
  * blockReason exemption and the Anthropic `message_stop` acceptance dropped; the Anthropic error-type capture, the sidecar
@@ -167,6 +175,89 @@ describe('ADR 1026 — each streaming dispatcher', () => {
   });
 });
 
+describe('ADR 1026 — a finished stream whose connection stays open', () => {
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+  /** Sends the frames, the later ones after a delay, and never closes. */
+  function openStream(frames: string[], later: Array<{ afterMs: number; frame: string }> = []): { cancelled: () => boolean } {
+    let cancelled = false;
+    const enc = new TextEncoder();
+    vi.stubGlobal('fetch', async () => new Response(new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(enc.encode(sseBody(frames)));
+        for (const l of later) setTimeout(() => { if (!cancelled) c.enqueue(enc.encode(sseBody([l.frame]))); }, l.afterMs);
+      },
+      cancel() { cancelled = true; },
+    }), { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+    return { cancelled: () => cancelled };
+  }
+  const finishOnly = data({ choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }] });
+  const cases: Array<[string, 'google' | 'anthropic' | 'openai' | 'minimax', string, string[]]> = [
+    ['google', 'google', 'gemini-2.5-flash', gemini.complete()],
+    ['anthropic', 'anthropic', 'claude-sonnet-4-5', anthropic.complete],
+    ['openai without [DONE]', 'openai', 'gpt-test', [finishOnly]],
+    ['minimax without [DONE]', 'minimax', 'MiniMax-M2.7', [finishOnly]],
+    ['openai with [DONE]', 'openai', 'gpt-test', [finishOnly, 'data: [DONE]']],
+  ];
+  it.each(cases)('%s: the reply is returned and the connection released', async (_name, provider, model, frames) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const s = openStream(frames);
+    // A deadline far past the tail: before the fix the reply was lost to it.
+    const deadline = new AbortController();
+    const out = dispatchChat({ provider, model, apiKey: 'k', messages: msgs, signal: deadline.signal });
+    let settled = false;
+    void out.then(() => { settled = true; }, () => { settled = true; });
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(settled, 'still waiting for the socket to close').toBe(true);
+    expect((await out).finishReason).toBeTruthy();
+    expect(s.cancelled()).toBe(true);
+  });
+
+  it('keep-alive comments do not hold a finished call open', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    openStream(gemini.complete(), [2, 4, 6, 8, 10].map((s) => ({ afterMs: s * 1_000, frame: ': keep-alive' })));
+    let settled = false;
+    void dispatchChat({ provider: 'google', model: 'gemini-2.5-flash', apiKey: 'k', messages: msgs, signal: new AbortController().signal }).then(() => { settled = true; }, () => { settled = true; });
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(settled).toBe(true);
+  });
+
+  /** A finished stream that stays open and, like a real one, breaks when the call is aborted. */
+  function abortableStream(): void {
+    vi.stubGlobal('fetch', async (_url: unknown, init?: RequestInit) => new Response(new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode(sseBody(gemini.complete())));
+        init?.signal?.addEventListener('abort', () => c.error(init.signal!.reason));
+      },
+    }), { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+  }
+  it.each([['the deadline', new DOMException('late', 'TimeoutError'), true], ['a cancel', undefined, false]])('%s after the finish reason: reply kept = %s', async (_name, reason, kept) => {
+    abortableStream();
+    const ctl = new AbortController();
+    setTimeout(() => ctl.abort(reason), 50);
+    const out = dispatchChat({ provider: 'google', model: 'gemini-2.5-flash', apiKey: 'k', messages: msgs, signal: ctl.signal });
+    if (kept) expect((await out).completion).toBe('{"title":"Half"}');
+    else await expect(out).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('text that keeps arriving after a finish reason is kept', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const part = (text: string): string => data({ candidates: [{ content: { parts: [{ text }] }, finishReason: 'STOP' }] });
+    openStream([part('a')], [{ afterMs: 4_000, frame: part('b') }, { afterMs: 8_000, frame: part('c') }]);
+    const out = dispatchChat({ provider: 'google', model: 'gemini-2.5-flash', apiKey: 'k', messages: msgs });
+    await vi.advanceTimersByTimeAsync(14_000);
+    expect((await out).completion).toBe('abc');
+  });
+
+  it('a silent stream with NO finish reason is still the deadline\'s to end', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    openStream(gemini.cut);
+    let settled = false;
+    void dispatchChat({ provider: 'google', model: 'gemini-2.5-flash', apiKey: 'k', messages: msgs, signal: new AbortController().signal }).then(() => { settled = true; }, () => { settled = true; });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(settled).toBe(false);
+  });
+});
+
 describe('ADR 1026 — loopback lanes (copilot sidecar, compat)', () => {
   let server: http.Server | undefined;
   const prevPrivate = process.env.OPENWOP_WEBHOOK_ALLOW_PRIVATE;
@@ -237,13 +328,14 @@ describe('ADR 1026 — retry classification', () => {
 const SCHEMA = { type: 'object', required: ['title'], properties: { title: { type: 'string' } } };
 type Emitted = Array<{ type: string; payload: Record<string, unknown> }>;
 
-function adapter(emitted: Emitted, runId: string, replayFrom?: string) {
+function adapter(emitted: Emitted, runId: string, replayFrom?: string, timeoutMs?: number) {
   const policyResolver: ProviderPolicyResolver = { async resolveForRun() { return []; } };
   return createAiProvidersAdapter({
     runId, nodeId: 'n-1026', tenantId: 't-1026', attempt: 1,
     secrets: { google: 'AIza-test-1026-not-a-real-key' },
     policyResolver,
     ...(replayFrom ? { replayInvocationsFromRunId: replayFrom } : {}),
+    ...(timeoutMs ? { timeoutMs } : {}),
     emit: async (type: string, payload: unknown) => {
       emitted.push({ type, payload: payload as Record<string, unknown> });
       return { eventId: 'e', sequence: emitted.length };
@@ -286,6 +378,73 @@ describe('ADR 1026 — structured output through the adapter', () => {
     // Absorbed from #5463 (bookai-ea): the retry request must not carry the
     // bad-JSON correction. The fragment was a provider fault, not a model slip.
     expect(f.bodies[1]).not.toContain('not valid JSON');
+  });
+
+  it('the call limit reached after the finish reason: the reply is used, not timed out', async () => {
+    let calls = 0;
+    vi.stubGlobal('fetch', async (_url: unknown, init?: RequestInit) => {
+      calls += 1;
+      return new Response(new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new TextEncoder().encode(sseBody(gemini.complete())));
+          init?.signal?.addEventListener('abort', () => c.error(init.signal!.reason));
+        },
+      }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    });
+    const out = await adapter([], 'r-1026-late', undefined, 300).callAI({ provider: 'google', model: 'gemini-2.5-flash', messages: msgs, responseSchema: SCHEMA });
+    expect(out.data).toEqual({ title: 'Half' });
+    expect(calls).toBe(1);
+  });
+
+  it('a cut-off reply is retried with more room than the most the first try can have had', async () => {
+    const cutOff = [data({ candidates: [{ content: { parts: [{ text: PARTIAL }] }, finishReason: 'MAX_TOKENS' }] })];
+    const f = stubFetch([cutOff, gemini.complete()]);
+    // No maxTokens, as campaign-brief extract-seeds calls it.
+    const out = await adapter([], 'r-1026-room').callAI({ provider: 'google', model: 'gemini-2.5-flash', messages: msgs, responseSchema: SCHEMA });
+    expect(out.data).toEqual({ title: 'Half' });
+    const room = f.bodies.map((b) => (JSON.parse(b) as { generationConfig: { maxOutputTokens: number } }).generationConfig.maxOutputTokens);
+    expect(room).toHaveLength(2);
+    expect(room[1]).toBeGreaterThan(room[0]!);
+    expect(room[1], 'a model that thinks gets 8192 on the first try').toBeGreaterThan(8192);
+  });
+
+  it('a budget above 64,000 the caller asked for is not lowered on the retry', async () => {
+    const cutOff = [data({ candidates: [{ content: { parts: [{ text: PARTIAL }] }, finishReason: 'MAX_TOKENS' }] })];
+    const f = stubFetch([cutOff, gemini.complete()]);
+    await adapter([], 'r-1026-own-room').callAI({ provider: 'google', model: 'gemini-2.5-flash', messages: msgs, responseSchema: SCHEMA, maxTokens: 65_000 });
+    const room = f.bodies.map((b) => (JSON.parse(b) as { generationConfig: { maxOutputTokens: number } }).generationConfig.maxOutputTokens);
+    expect(room).toHaveLength(2);
+    expect(room[1]).toBe(room[0]);
+  });
+
+  it('a refusal for another reason after a cut-off is named in the run and in the error, without the key', async () => {
+    const cutOff = [data({ candidates: [{ content: { parts: [{ text: PARTIAL }] }, finishReason: 'MAX_TOKENS' }] })];
+    const key = `AIza${'x'.repeat(35)}`;
+    const replies = [() => sseResponse(cutOff), () => new Response(`{"error":{"code":400,"message":"credit balance is too low for ${key}"}}`, { status: 400 })];
+    let calls = 0;
+    vi.stubGlobal('fetch', async () => replies[Math.min(calls++, replies.length - 1)]!());
+    const emitted: Emitted = [];
+    const err = await providerRejection(adapter(emitted, 'r-1026-credit').callAI({ provider: 'google', model: 'gemini-2.5-flash', messages: msgs, responseSchema: SCHEMA }));
+    expect(err.code).toBe('envelope_truncation_unrecoverable');
+    expect(err.details.refusedAfterCutOff).toContain('credit balance is too low');
+    const exhausted = JSON.stringify(emitted.filter((e) => e.type === 'envelope.retry.exhausted'));
+    expect(exhausted).toContain('finish_reason=');
+    expect(exhausted).toContain('invalid_request (HTTP 400)');
+    expect(exhausted).toContain('credit balance is too low');
+    expect(exhausted + JSON.stringify(err.details)).not.toContain(key);
+  });
+
+  it.each([['at once', []], ['after a 503', [503]]])('the provider refuses the larger budget %s: the failure is still the cut-off', async (name, before) => {
+    const cutOff = [data({ candidates: [{ content: { parts: [{ text: PARTIAL }] }, finishReason: 'MAX_TOKENS' }] })];
+    const replies = [() => sseResponse(cutOff), ...before.map((code) => () => new Response('busy', { status: code })),
+      () => new Response('{"error":{"code":400,"message":"max_tokens is too large","type":"invalid_request_error"}}', { status: 400 })];
+    let calls = 0;
+    vi.stubGlobal('fetch', async () => replies[Math.min(calls++, replies.length - 1)]!());
+    const emitted: Emitted = [];
+    const err = await providerRejection(adapter(emitted, `r-1026-cap-${name}`).callAI({ provider: 'google', model: 'gemini-2.5-flash', messages: msgs, responseSchema: SCHEMA }));
+    expect(err.code).toBe('envelope_truncation_unrecoverable');
+    expect(calls).toBe(replies.length);
+    expect(emitted.filter((e) => e.type === 'envelope.retry.exhausted').map((e) => [e.payload.totalAttempts, e.payload.finalReason])).toEqual([[replies.length, 'truncation']]);
   });
 
   it('every attempt cut: the run fails provider_unavailable, never a parse error', async () => {

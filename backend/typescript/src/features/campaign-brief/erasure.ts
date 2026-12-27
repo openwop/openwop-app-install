@@ -35,7 +35,7 @@ const ACTOR = { maskGloballyByFieldName: false } as const;
 declarePiiFields('campaign-brief:brief', ['createdBy'], ACTOR);
 declarePiiFields('campaign-brief:briefversion', ['actor'], ACTOR);
 declarePiiFields('campaign-brief:persona', ['createdBy'], ACTOR);
-declarePiiFields('campaign-brief:hook', ['createdBy'], ACTOR);
+declarePiiFields('campaign-brief:hook', ['createdBy', 'decidedBy'], ACTOR);
 declarePiiFields('campaign-brief:ad-angle', ['createdBy'], ACTOR);
 declarePiiFields('campaign-brief:targeting-pack', ['createdBy'], ACTOR);
 declarePiiFields('campaign-brief:voc-evidence', ['createdBy'], ACTOR);

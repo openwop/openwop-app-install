@@ -20,7 +20,7 @@ import pg from 'pg';
 import type { Storage } from '../src/storage/storage.js';
 import { openPostgresStorage } from '../src/storage/postgres/index.js';
 import { compileTableDef, tableVersionSeq } from '../src/storage/typedTable.js';
-import { TEST_NOTE_DDL, TEST_NOTE_TABLE, TEST_TABLE, TEST_TABLE_DDL, TEST_TABLE_SPEC, typedTableContract } from './helpers/adr1203TypedTableFixture.js';
+import { TEST_CHILD_SPEC, TEST_CHILD_TABLE, TEST_NOTE_DDL, TEST_NOTE_TABLE, TEST_PARENT_TABLE, TEST_REF_DDL, TEST_TABLE, TEST_TABLE_DDL, TEST_TABLE_SPEC, typedTableContract } from './helpers/adr1203TypedTableFixture.js';
 import { diffShape, expectedShape, postgresShape } from './helpers/adr1203TableShape.js';
 
 function dockerReachable(): boolean {
@@ -43,7 +43,7 @@ async function useScratchDatabase(dsn: string): Promise<string> {
   } catch {
     await admin.end();
     cleanup = async () => {
-      for (const t of [TEST_TABLE, TEST_NOTE_TABLE]) {
+      for (const t of [TEST_TABLE, TEST_NOTE_TABLE, TEST_CHILD_TABLE, TEST_PARENT_TABLE]) {
         await client?.query(`DROP TABLE IF EXISTS ${t}`);
         await client?.query(`DROP SEQUENCE IF EXISTS ${t}_version_seq`);
       }
@@ -80,13 +80,13 @@ beforeAll(async () => {
   }
   client = new pg.Client({ connectionString: dsn });
   await client.connect();
-  for (const t of [TEST_TABLE, TEST_NOTE_TABLE]) {
+  for (const t of [TEST_TABLE, TEST_NOTE_TABLE, TEST_CHILD_TABLE, TEST_PARENT_TABLE]) {
     await client.query(`DROP TABLE IF EXISTS ${t}`);
     await client.query(`DROP SEQUENCE IF EXISTS ${t}_version_seq`);
   }
   // The fixture first, as a migration would be: the adapter caches its
   // tenant_id table list on first use.
-  for (const sql of [...TEST_TABLE_DDL.postgres, ...TEST_NOTE_DDL.postgres]) await client.query(sql);
+  for (const sql of [...TEST_TABLE_DDL.postgres, ...TEST_NOTE_DDL.postgres, ...TEST_REF_DDL.postgres]) await client.query(sql);
   storage = await openPostgresStorage(dsn);
 }, 180_000);
 
@@ -105,6 +105,12 @@ live('typed tables on real Postgres (ADR 1203)', () => {
     expect(diffShape(expectedShape(def, 'postgres'), shape)).toEqual([]);
     const seq = await client!.query(`SELECT 1 FROM pg_class WHERE relkind = 'S' AND relname = $1`, [tableVersionSeq(def)]);
     expect(seq.rowCount).toBe(1);
+  });
+
+  it('ADR 1222 D6: the keyed child equals its declaration, keys composite, deferred and acting as declared', async () => {
+    const shape = await postgresShape((sql, params) => client!.query(sql, params), TEST_CHILD_TABLE);
+    expect(diffShape(expectedShape(compileTableDef(TEST_CHILD_SPEC), 'postgres'), shape)).toEqual([]);
+    expect(shape.foreignKeys).toHaveLength(2);
   });
 });
 

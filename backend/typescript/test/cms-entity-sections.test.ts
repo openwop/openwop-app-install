@@ -27,6 +27,20 @@ describe('ADR 0407 entity-backed sections — validation', () => {
     });
   });
 
+  it('keeps the list look, at most three details and filters, and no unknown layout (ADR 1367 D3)', () => {
+    const base = { tenantId: 'a', typeName: 't', titleField: 'n' };
+    const [s] = validateSections(sec('entityList', {
+      ...base, layout: 'table', imageField: 'photo', linkField: 'url', metaFields: ['a', '', 'b', 'c', 'd'],
+      filters: [{ key: 'kind', value: 'talk' }, { key: 'x' }, { key: 'y', value: 'z' }, { key: 'over', value: 'cap' }],
+      paged: true, emptyText: 'Nothing yet.', hideEmpty: false,
+    }));
+    expect(s?.data).toEqual({
+      ...base, layout: 'table', imageField: 'photo', linkField: 'url', metaFields: ['a', 'b'],
+      filters: [{ key: 'kind', value: 'talk' }, { key: 'y', value: 'z' }], paged: true, emptyText: 'Nothing yet.',
+    });
+    expect(validateSections(sec('entityList', { ...base, layout: 'mosaic', filters: 'no', metaFields: 3 }))[0]?.data).toEqual(base);
+  });
+
   it('rejects an entityList missing its reference triplet (tenantId/typeName/titleField)', () => {
     expect(() => validateSections(sec('entityList', { typeName: 't', titleField: 'x' }))).toThrow(/tenantId/);
     expect(() => validateSections(sec('entityList', { tenantId: 'a', titleField: 'x' }))).toThrow(/typeName/);
@@ -54,9 +68,9 @@ describe('ADR 0407 entity-backed sections — validation', () => {
 
   it('accepts entityDetail and requires its entityId', () => {
     const [s] = validateSections(sec('entityDetail', {
-      tenantId: 'a', typeName: 'team-member', entityId: 'e-42', titleField: 'name',
+      tenantId: 'a', typeName: 'team-member', entityId: 'e-42', titleField: 'name', imageField: 'photo', metaFields: ['a', '', 'b', 'c'], linkField: 'x',
     }));
-    expect(s?.data).toMatchObject({ tenantId: 'a', typeName: 'team-member', entityId: 'e-42', titleField: 'name' });
+    expect(s?.data).toEqual({ tenantId: 'a', typeName: 'team-member', entityId: 'e-42', titleField: 'name', imageField: 'photo', metaFields: ['a', 'b'] });
     expect(() => validateSections(sec('entityDetail', { tenantId: 'a', typeName: 't', titleField: 'n' }))).toThrow(/entityId/);
   });
 });

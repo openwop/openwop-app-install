@@ -168,7 +168,7 @@ export async function getPublicSlots(slug: string, fromMs: number, toMs: number,
 
 export async function claimSlot(
   slug: string,
-  input: { slotStartUtcMs: number; durationMin: number; inviteeName: string; inviteeEmail: string; inviteeNote?: string; idempotencyKey: string; _hp_ref?: string },
+  input: { slotStartUtcMs: number; durationMin: number; inviteeName: string; inviteeEmail: string; inviteeNote?: string; inviteeTimezone?: string; idempotencyKey: string; _hp_ref?: string },
 ): Promise<ClaimResult> {
   const { idempotencyKey, ...body } = input;
   const res = await fetch(`${pubBase}/${encodeURIComponent(slug)}/claim`, fetchOpts({

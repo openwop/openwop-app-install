@@ -30,7 +30,9 @@ import type { Storage } from '../src/storage/storage.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { setProjectVisibility } from '../src/features/projects/projectsService.js';
-import { storeMediaAsset } from '../src/host/inMemorySurfaces.js';
+import { resolveMediaAsset, storeMediaAsset, type MediaOwner } from '../src/host/inMemorySurfaces.js';
+import { invalidatePrivateProjects } from '../src/host/runProjectAccess.js';
+import { createAsset } from '../src/features/media/mediaService.js';
 import { buildPodcastsSurface } from '../src/features/podcasts/surface.js';
 import { ingestAudioAccess } from '../src/features/podcasts/podcastsAccess.js';
 import {
@@ -191,6 +193,53 @@ describe('ADR 1115 D2 — the run lane gives the doors\' answer', () => {
     // The episode holds no clips; the node passes a real asset's URL. Nothing is muxed.
     const out = as<{ url: string; refused?: string }>(await asActor(f.tenantId, f.ownerId).mixClips({ episodeId: f.a.episodeId, clips: [{ url: foreign.url }] }));
     expect(out).toEqual({ url: '' });
+  });
+
+  it('R6b a run adds and mixes only audio its person can open, and the mix stays in that project', async () => {
+    // ADR 1211 D5.1. The editor is not in the private project; the workspace owner reads it.
+    const f = await fixture();
+    const priv = (await f.owner.post(`${H}/notebooks`, { orgId: f.orgA, name: 'Board minutes' })).body.notebook as { id: string };
+    await setProjectVisibility(f.tenantId, priv.id, 'private');
+    const audio = async (owner: { orgId: string; ownerSubject?: { kind: 'project'; id: string } }): Promise<string> =>
+      (await storeMediaAsset(f.tenantId, { owner, contentBase64: Buffer.from('ID3fake-mp3').toString('base64'), contentType: 'audio/mpeg' })).url;
+    const inPrivate = { orgId: f.orgA, ownerSubject: { kind: 'project' as const, id: priv.id } };
+    const [secret, secret2, open] = [await audio(inPrivate), await audio(inPrivate), await audio({ orgId: f.orgA })];
+    const [owner, editor] = [asActor(f.tenantId, f.ownerId), asActor(f.tenantId, f.editorId)];
+    const add = async (s: ReturnType<typeof asActor>, args: Record<string, unknown>) => as<Write>(await s.recordEpisodeResult({ episodeId: f.a.episodeId, ...args }));
+    const clip = (url: string) => ({ speaker: 'Ana', voiceId: 'v1', url, mimeType: 'audio/mpeg' });
+    const mix = async (s: ReturnType<typeof asActor>) => as<{ url: string }>(await s.mixClips({ episodeId: f.a.episodeId })).url;
+
+    expect((await add(editor, { clips: [clip(secret)] })).refused).toBe('podcast_ingest_audio_missing');
+    expect((await add(editor, { audioMediaRef: secret })).refused).toBe('podcast_ingest_audio_missing');
+    expect((await getEpisode(f.tenantId, f.a.episodeId))?.clips, 'the refused write landed nothing').toEqual([]);
+    expect((await add(editor, { clips: [clip(open)] })).recorded).toBe(true);
+    const plain = (await mix(editor)).split('/').pop()!;
+    expect(await resolveMediaAsset(plain)).toMatchObject({ orgId: f.orgA });
+    expect((await resolveMediaAsset(plain))?.ownerSubject).toBeUndefined();
+
+    expect((await add(owner, { clips: [clip(secret)] })).recorded).toBe(true);
+    // What the episode holds is kept; a second private file is a new pick.
+    expect((await add(editor, { clips: [clip(secret), clip(open)] })).recorded).toBe(true);
+    expect((await add(editor, { clips: [clip(secret), clip(secret2)] })).refused).toBe('podcast_ingest_audio_missing');
+    expect(await mix(editor)).toBe('');
+    expect(await resolveMediaAsset((await mix(owner)).split('/').pop()!)).toMatchObject(inPrivate);
+
+    // A file stored before ADR 1211: only the library knows its project, and the mix keeps it.
+    const old = await storeMediaAsset(f.tenantId, { owner: undefined as unknown as MediaOwner, contentBase64: Buffer.from('ID3fake-mp3').toString('base64'), contentType: 'audio/mpeg' });
+    await createAsset({ tenantId: f.tenantId, orgId: f.orgA, name: 'old.mp3', contentType: 'audio/mpeg', sizeBytes: 11, storageRef: old.token, serveToken: old.token, uploadedBy: f.ownerId, ownerSubject: inPrivate.ownerSubject });
+    expect((await add(owner, { clips: [clip(old.url)] })).recorded).toBe(true);
+    expect(await resolveMediaAsset((await mix(owner)).split('/').pop()!)).toMatchObject(inPrivate);
+
+    // One file has one project: two private ones are refused with the audio code, before the
+    // clips are saved. A project made private after they were saved is refused by the mix.
+    const priv2 = (await f.owner.post(`${H}/notebooks`, { orgId: f.orgA, name: 'Second minutes' })).body.notebook as { id: string };
+    const other = await audio({ orgId: f.orgA, ownerSubject: { kind: 'project', id: priv2.id } });
+    expect((await add(owner, { clips: [clip(secret), clip(other)] })).recorded, 'the second project is still open').toBe(true);
+    await setProjectVisibility(f.tenantId, priv2.id, 'private');
+    invalidatePrivateProjects(f.tenantId);
+    expect(as<{ url: string; refused?: string }>(await owner.mixClips({ episodeId: f.a.episodeId }))).toEqual({ url: '', refused: 'podcast_audio_projects' });
+    expect((await add(owner, { clips: [clip(other), clip(secret)] })).refused).toBe('podcast_audio_projects');
+    expect((await getEpisode(f.tenantId, f.a.episodeId))?.clips.map((c) => c.url), 'the refused write landed nothing').toEqual([secret, other]);
   });
 });
 

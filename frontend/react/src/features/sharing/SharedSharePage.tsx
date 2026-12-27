@@ -34,6 +34,8 @@ const PublicApprovalView = lazy(() =>
 // ADR 0957 D5 — a client's link-only report page (its own chunk, like the approval page).
 const PublicClientReportView = lazy(() =>
   import('../campaign-ops/PublicClientReportView.js').then((m) => ({ default: m.PublicClientReportView })));
+// ADR 1366 D4 — a site with a release applied, page by page.
+const SharedReleaseView = lazy(() => import('../cms/SharedReleaseView.js').then((m) => ({ default: m.SharedReleaseView })));
 // ADR 0328 P7 — the notes-free shared deck pager, same lazy posture.
 const SharedDeckViewer = lazy(() => import('../slides/SharedDeckViewer.js').then((m) => ({ default: m.SharedDeckViewer })));
 
@@ -262,6 +264,14 @@ export function SharedSharePage({ token }: { token: string }): JSX.Element {
     return (
       <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}>
         <PublicApprovalView token={token} resource={shared.resource} />
+      </Suspense>
+    );
+  }
+
+  if (shared.resourceType === 'cms_release') {
+    return (
+      <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}>
+        <SharedReleaseView token={token} />
       </Suspense>
     );
   }

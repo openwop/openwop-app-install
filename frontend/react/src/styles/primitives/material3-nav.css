@@ -91,28 +91,21 @@
 }
 :where(body:has(.app-shell, .app-gate)) .app-workspace-name,
 :where(body:has(.app-shell, .app-gate)) .app-workspace-select { font-weight: var(--app-weight-title); }
-/* The switcher's native select stays borderless inside the card: the
- * material3.css field outline is for form fields, not this inline picker.
- * Its arrow sits at the end edge with a small room, not a field's 16px inset
- * and ~42px room, so the name gets the column's width and ellipsizes only
- * when it is truly longer (the full name is the select's title). */
+/* The switcher's native select lies invisibly over the name and its caret
+ * (global.css .app-workspace-picker): the name and caret are drawn as their own
+ * boxes, so the name ellipsizes before the caret and the full name is the
+ * picker's title. This picker is a nav label, not a form field: body size (a
+ * field's text is body-large, material3.css), and the field outline and height
+ * stay off the hidden select. */
+:where(body:has(.app-shell, .app-gate)) .app-sidebar .app-workspace-picker > .app-workspace-name {
+  font-size: var(--text-body);
+  line-height: var(--app-line-title);
+}
 :where(body:has(.app-shell, .app-gate)) .app-sidebar select.app-workspace-select {
-  --select-arrow-room: calc(var(--space-1) + 0.7em);
   min-block-size: 0;
   padding-block: 0;
   padding-inline-start: 0;
-  padding-inline-end: var(--select-arrow-room);
   border: 0;
-  background-color: transparent;
-  /* A form field's text is body-large (16px, material3.css); this picker is a
-   * nav label, so it keeps body size and the name keeps its room. */
-  font-size: var(--text-body);
-  line-height: var(--app-line-title);
-  background-position: calc(100% - 0.35em) 50%, 100% 50%;
-  text-overflow: ellipsis;
-}
-[dir="rtl"] :where(body:has(.app-shell, .app-gate)) .app-sidebar select.app-workspace-select {
-  background-position: 0 50%, 0.35em 50%;
 }
 :where(body:has(.app-shell, .app-gate)) .app-workspace-manage {
   flex-basis: calc(var(--app-nav-item-height) - var(--space-2));
@@ -299,29 +292,51 @@
   color: var(--ink-2);
 }
 :where(body:has(.app-shell, .app-gate)) .app-nav-subitem:hover { background: var(--app-state-hover); color: var(--ink); }
-/* A pinned child is subordinate: the quieter secondary container, not the
- * parent's primary one. The guide-rail bar (global.css) stays. */
+/* A pinned child takes the same indicator role as every other destination
+ * (ADR 1350 D4, corrected 2026-12-23: one role, --app-container, everywhere).
+ * It stays subordinate through its shorter row, smaller text and the
+ * guide-rail bar (global.css). */
 :where(body:has(.app-shell, .app-gate)) .app-nav-link.app-nav-subitem.is-active {
-  background: var(--app-container-2);
-  color: var(--app-on-container-2);
+  background: var(--app-container);
+  color: var(--app-on-container);
   font-weight: var(--app-weight-label);
 }
 :where(body:has(.app-shell, .app-gate)) .app-nav-subitem .app-nav-icon { color: var(--ink-2); }
-:where(body:has(.app-shell, .app-gate)) .app-nav-subitem.is-active .app-nav-icon { color: var(--app-on-container-2); }
-:where(body:has(.app-shell, .app-gate)) .app-nav-subitem.is-active::before { background: var(--app-on-container-2); }
+:where(body:has(.app-shell, .app-gate)) .app-nav-subitem.is-active .app-nav-icon { color: var(--app-on-container); }
+:where(body:has(.app-shell, .app-gate)) .app-nav-subitem.is-active::before { background: var(--app-on-container); }
 
-/* ── 5. Collapsed: a Material 3 navigation rail (desktop) ────────────────
- * Items stay 48px rows (labels are sr-only), and the indicator is a 56×32
- * pill around the icon rather than a filled row. "not all and (max-width:
- * 860px)" is the desktop side of the drawer breakpoint (the vocabulary gate
- * holds 861px to its old uses). */
-@media not all and (max-width: 860px) {
+/* ── 5. Collapsed: a Material 3 navigation rail (600px and up) ──────────
+ * The rail is 80px (`--sidebar-w-collapsed`); each item is a column: a 56×32
+ * pill indicator around the 24px icon, the label under it (ADR 1350 D2). It is
+ * always the layout at medium widths (600–839px) and the collapsed drawer from
+ * 840px up. "not all and (max-width: 599px)" is everything but the compact
+ * window. Logical properties only, so RTL mirrors it. */
+@media not all and (max-width: 599px) {
   :where(body:has(.app-shell, .app-gate)) .app-sidebar.is-collapsed .app-sidebar-nav { padding-inline: var(--space-1); }
   :where(body:has(.app-shell, .app-gate)) .app-sidebar.is-collapsed .app-nav-link,
   :where(body:has(.app-shell, .app-gate)) .admin-shell.is-collapsed .admin-nav-link {
+    flex-direction: column;
     justify-content: center;
-    padding: var(--space-2) 0;
+    gap: var(--space-1);
+    padding: var(--space-1) 0;
     background: transparent;
+  }
+  :where(body:has(.app-shell, .app-gate)) .app-sidebar.is-collapsed .app-nav-link.is-active,
+  :where(body:has(.app-shell, .app-gate)) .admin-shell.is-collapsed .admin-nav-link.is-active,
+  :where(body:has(.app-shell, .app-gate)) .app-sidebar.is-collapsed .app-nav-link.is-active:hover,
+  :where(body:has(.app-shell, .app-gate)) .admin-shell.is-collapsed .admin-nav-link.is-active:hover { background: transparent; color: var(--ink); }
+  :where(body:has(.app-shell, .app-gate)) .nav-rail-item-rail-label {
+    display: -webkit-box;
+    max-inline-size: 100%;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    font-size: var(--text-eyebrow);
+    font-weight: var(--app-weight-label);
+    line-height: 1.3;
+    text-align: center;
+    overflow-wrap: anywhere;
   }
   :where(body:has(.app-shell, .app-gate)) .app-sidebar.is-collapsed .app-nav-link .app-nav-icon,
   :where(body:has(.app-shell, .app-gate)) .admin-shell.is-collapsed .admin-nav-link .admin-nav-icon {
@@ -339,9 +354,12 @@
     padding-top: var(--space-2);
     border-top-color: var(--app-outline-variant);
   }
-  /* The admin icon strip widens from 44px to fit the 56px indicator. */
+}
+/* The admin icon strip is a rail from 840px (below that it is a disclosure),
+ * as wide as the app rail so its labels fit. */
+@media not all and (max-width: 839px) {
   :where(body:has(.app-shell, .app-gate)) .admin-shell.is-collapsed {
-    grid-template-columns: calc(var(--app-nav-item-height) + var(--space-2)) minmax(0, 1fr);
+    grid-template-columns: var(--sidebar-w-collapsed) minmax(0, 1fr);
   }
 }
 
@@ -360,7 +378,7 @@
   outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text));
   outline-offset: calc(-1 * max(2px, var(--focus-ring-width, 2px)));
 }
-@media (max-width: 860px) {
+@media (max-width: 839px) {
   :where(body:has(.app-shell, .app-gate)) .admin-rail { border-bottom-color: var(--app-outline-variant); }
   /* The phone disclosure row is a filled tonal card, 56px. */
   :where(body:has(.app-shell, .app-gate)) .admin-rail-mobile-toggle {
@@ -419,7 +437,7 @@
 :where(body:has(.app-shell, .app-gate)) .app-sidebar-foot .icon-button:hover { background: var(--app-state-hover); color: var(--ink); }
 :where(body:has(.app-shell, .app-gate)) .app-sidebar-account-row { gap: var(--space-1); }
 :where(body:has(.app-shell, .app-gate)) .app-sidebar-foot:has(> .language-switcher) > .app-sidebar-account-row:not(:has(.signin-trigger, .account-menu)) { grid-column: 3; }
-@media not all and (max-width: 860px) {
+@media not all and (max-width: 599px) {
   :where(body:has(.app-shell, .app-gate)) .app-sidebar.is-collapsed .app-sidebar-foot { grid-template-columns: minmax(0, 1fr); justify-items: center; }
   :where(body:has(.app-shell, .app-gate)) .app-sidebar.is-collapsed .app-sidebar-foot > .app-sidebar-account-row:not(:has(.signin-trigger, .account-menu)) { grid-column: 1 / -1; }
 }
@@ -463,8 +481,8 @@
   color: var(--ink);
 }
 
-/* ── 8. Phone: Material 3 navigation bar and modal drawer ──────────────── */
-@media (max-width: 860px) {
+/* ── 8. Compact (under 600px): Material 3 navigation bar and modal drawer ─ */
+@media (max-width: 599px) {
   :where(body:has(.app-shell, .app-gate)) .app-mobile-nav {
     border-top: 0;
     background: var(--app-surface-container);
@@ -496,9 +514,10 @@
     color: var(--ink);
     font-weight: var(--app-weight-title);
   }
+  /* One indicator role across bar, rail and drawer (ADR 1350 D4). */
   :where(body:has(.app-shell, .app-gate)) .app-mobile-nav__item.is-active > svg {
-    background: var(--app-container-2);
-    color: var(--app-on-container-2);
+    background: var(--app-container);
+    color: var(--app-on-container);
   }
   :where(body:has(.app-shell, .app-gate)) .app-mobile-nav__item:focus-visible {
     outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text));

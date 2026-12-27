@@ -130,7 +130,7 @@ async function normalizeModel(tenantId: string, model: unknown): Promise<{ paylo
 export function registerCadAgentTools(): void {
   // ── The canvas-state read path: the model READS the current model. ────────
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     // ADR 0604 (TOCC-2) — closed world: an elided enum/id list here makes the
     // model author against a catalog that is not this host's.
@@ -187,7 +187,7 @@ export function registerCadAgentTools(): void {
 
   // ── The deliverable path: normalize → validate → persist → real reference. ─
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: CAD_RENDER_TOOL_ID,

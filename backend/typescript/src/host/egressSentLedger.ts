@@ -59,6 +59,8 @@ export interface EgressSentRecord {
   providerRef: string;
   /** ADR 0783 D7 — the HTTP status a data-source write was accepted with. */
   status?: number;
+  /** ADR 0953 D9 — how a `social` post was labelled as AI-made when it went out. */
+  disclosure?: 'caption_label' | 'none';
   createdAt: string;
 }
 

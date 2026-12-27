@@ -24,6 +24,20 @@ import { createExperiment, listExperiments, type Experiment, type SurfaceKind } 
 import { ExperimentStatusChip } from './ExperimentStatusChip.js';
 import { ServeDefaultsSwitch } from './ServeDefaultsSwitch.js';
 import { SplitWatchChoice } from './SplitWatchChoice.js';
+import { OneChangeVersion } from './OneChangeVersion.js';
+
+/** ADR 1290 (EXP-02) — variants besides A each surface takes (its arm cap minus the control). */
+const MAX_VARIANTS: Record<SurfaceKind, number> = { 'cms.page': 5, 'funnel.step': 3 };
+const letterOf = (i: number): string => String.fromCharCode(66 + i); // B, C, D…
+
+/** An even split in whole percents; A takes the remainder, so the total is 100. */
+export function evenArms(refs: readonly string[]): Array<{ key: string; ref: string | null; weight: number }> {
+  const each = Math.floor(100 / (refs.length + 1));
+  return [
+    { key: 'control', ref: null, weight: 100 - each * refs.length },
+    ...refs.map((ref, i) => ({ key: letterOf(i).toLowerCase(), ref, weight: each })),
+  ];
+}
 
 const SKELETON = ['40%', '20%', '15%', '15%'];
 
@@ -82,8 +96,20 @@ export function ExperimentsPage(): JSX.Element {
   const [group, setGroup] = useState<ExperimentGroup>('all');
   useEffect(() => { setQuery(''); setGroup('all'); }, [orgId]);
   const shown = useMemo(() => filterExperiments(rows ?? [], query, group), [rows, query, group]);
+  /** How many tests each status filter holds, shown beside its name (the board's "Running 1"). */
+  const groupCounts = useMemo(() => {
+    const counts = {} as Record<ExperimentGroup, number>;
+    for (const g of EXPERIMENT_GROUPS) counts[g] = filterExperiments(rows ?? [], '', g).length;
+    return counts;
+  }, [rows]);
 
-  // The create form: a name, a target (page or funnel step) and the variant B ref.
+  // ADR 1267 — the list comes first, as the board shows it; the create form opens
+  // from "New test". It starts open when there is nothing to list yet, or when a
+  // deep link came to set a test up.
+  const [formOpen, setFormOpen] = useState(false);
+  const showForm = formOpen || deepTarget !== null || (rows !== null && rows.length === 0);
+
+  // The create form: a name, a target (page or funnel step) and one ref per variant (B, C…).
   const [name, setName] = useState('');
   const [kind, setKind] = useState<SurfaceKind>('cms.page');
   const [mode, setMode] = useState<'decide' | 'optimize'>('decide');
@@ -91,13 +117,13 @@ export function ExperimentsPage(): JSX.Element {
   const [funnels, setFunnels] = useState<Funnel[]>([]);
   const [target, setTarget] = useState('');
   const [versions, setVersions] = useState<PageVersionSummary[]>([]);
-  const [variantRef, setVariantRef] = useState('');
+  const [variantRefs, setVariantRefs] = useState<string[]>(['']);
   const [busy, setBusy] = useState(false);
   // A picker whose read failed says so; an empty list must mean "none exist".
   const [pickerFailed, setPickerFailed] = useState(false);
   useEffect(() => {
     if (!orgId) return;
-    setTarget(''); setVariantRef(''); setPickerFailed(false);
+    setTarget(''); setVariantRefs(['']); setPickerFailed(false);
     void listPages(orgId).then(setPages, () => setPickerFailed(true));
     void listFunnels(orgId).then(setFunnels, () => setPickerFailed(true));
     if (deepTarget && !deepTargetApplied.current && orgId === deepLinkOrg) {
@@ -107,22 +133,37 @@ export function ExperimentsPage(): JSX.Element {
     }
   }, [orgId, deepTarget, deepLinkOrg]);
   useEffect(() => {
-    setVariantRef(''); setVersions([]);
+    setVariantRefs(['']); setVersions([]);
     if (kind === 'cms.page' && orgId && target) void listVersions(orgId, target).then(setVersions, () => setPickerFailed(true));
   }, [kind, orgId, target]);
 
   const stepOptions = useMemo(() => funnels.flatMap((f) => f.steps.map((s) => ({ ref: `${f.funnelId}:${s.stepId}`, label: `${f.name} › ${s.name ?? s.kind}` }))), [funnels]);
   const variantOptions = kind === 'cms.page'
-    ? versions.map((v) => ({ ref: v.versionId, label: t('versionOption', { n: fmt.number(v.version), title: v.snapshot.title }) }))
+    ? versions.map((v) => ({ ref: v.versionId, label: v.origin === 'variant' && v.variantOf
+      ? t('oneChangeOption', { n: fmt.number(v.version), fields: v.variantOf.fields.join(', ') })
+      : t('versionOption', { n: fmt.number(v.version), title: v.snapshot.title }) }))
     : pages.filter((p) => p.status === 'published').map((p) => ({ ref: p.pageId, label: p.title }));
 
+  const maxVariants = MAX_VARIANTS[kind];
+  const ready = variantRefs.length > 0 && variantRefs.every(Boolean) && new Set(variantRefs).size === variantRefs.length;
+  const setRef = (i: number, ref: string): void => setVariantRefs((rs) => rs.map((r, j) => (j === i ? ref : r)));
+  // A version made here goes into the first empty variant, or a new one under the cap.
+  const madeVersion = useCallback((v: PageVersionSummary) => {
+    setVersions((vs) => [v, ...vs]);
+    setVariantRefs((rs) => {
+      const free = rs.indexOf('');
+      if (free >= 0) return rs.map((r, j) => (j === free ? v.versionId : r));
+      return rs.length < MAX_VARIANTS['cms.page'] ? [...rs, v.versionId] : rs;
+    });
+  }, []);
+
   const add = useCallback(async () => {
-    if (!orgId || !name.trim() || !target || !variantRef) return;
+    if (!orgId || !name.trim() || !target || !ready) return;
     setBusy(true);
     try {
       const exp = await createExperiment(orgId, {
         name: name.trim(), surface: { kind, ref: target },
-        arms: [{ key: 'control', ref: null, weight: 50 }, { key: 'b', ref: variantRef, weight: 50 }],
+        arms: evenArms(variantRefs),
         // ADR 0949 P4 — Optimize starts with safe defaults the experiment page can edit.
         ...(mode === 'optimize' ? { mode, optimize: { rewardMetric: { kind: 'conversion' as const, name: 'conversion' }, floorPct: 5, epochMinutes: 1440 } } : {}),
       });
@@ -130,7 +171,7 @@ export function ExperimentsPage(): JSX.Element {
       navigate(`/experiments/${encodeURIComponent(exp.experimentId)}?org=${encodeURIComponent(orgId)}`);
     } catch (e) { toast.error(e instanceof Error ? e.message : t('createFailed')); }
     finally { setBusy(false); }
-  }, [orgId, name, target, variantRef, kind, mode, navigate, t]);
+  }, [orgId, name, target, ready, variantRefs, kind, mode, navigate, t]);
 
   const href = useCallback((id: string) => `/experiments/${encodeURIComponent(id)}?org=${encodeURIComponent(orgId)}`, [orgId]);
   const columns = useMemo<DataColumn<Experiment>[]>(() => [
@@ -160,64 +201,12 @@ export function ExperimentsPage(): JSX.Element {
 
   return (
     <section className="u-grid u-gap-4" data-walkthrough="experiments.page">
-      <PageHeader eyebrow={t('eyebrow')} title={t('title')} lede={t('lede')} />
+      <PageHeader eyebrow={t('eyebrow')} title={t('title')} lede={t('lede')}
+        actions={orgs && orgs.length > 0 ? (
+          <Button variant="primary" aria-expanded={showForm} aria-controls={showForm ? 'experiments-create' : undefined} onClick={() => setFormOpen((o) => !o)}>{t('newTest')}</Button>
+        ) : null} />
       <OrgSelectionState orgs={orgs} orgsFailed={orgsFailed} retry={retryOrgs} emptyBody={t('orgsEmptyClause')} failedBody={t('orgsFailedClause')}>
         {pickerFailed ? <Notice variant="error" announce={t('pickerFailed')}>{t('pickerFailed')}</Notice> : null}
-        <ServeDefaultsSwitch orgId={orgId} />
-        <SplitWatchChoice orgId={orgId} />
-        <form className="surface-card u-p-4 surface-form" onSubmit={(e) => { e.preventDefault(); void add(); }} aria-label={t('createFormLabel')}>
-          <label className="u-grid u-gap-1">
-            <span className="u-label-sm">{t('ui:orgPickerLabel')}</span>
-            <select value={orgId} onChange={(e) => setOrgId(e.target.value)}>
-              {orgs === null ? <option value="">{t('ui:orgPickerLoading')}</option> : null}
-              {(orgs ?? []).map((o) => <option key={o.orgId} value={o.orgId}>{o.name}</option>)}
-            </select>
-          </label>
-          <label className="u-grid u-gap-1">
-            <span className="u-label-sm">{t('fieldName')}</span>
-            <input value={name} onChange={(e) => setName(e.target.value)} placeholder={t('namePlaceholder')} />
-          </label>
-          {/* DESIGN.md §5.1 — the radio-group precedent (RevokePackDialog): option
-              text in the sans field-check register, its help tied by aria-describedby. */}
-          <fieldset className="field">
-            <legend className="field-label">{t('fieldMode')}</legend>
-            <label className="field-check-label u-iflex u-gap-2 u-items-center">
-              <input type="radio" name="exp-mode" checked={mode === 'decide'} onChange={() => setMode('decide')} aria-describedby="exp-mode-decide-help" />
-              <span>{t('modeDecide')}</span>
-            </label>
-            <p id="exp-mode-decide-help" className="u-label-sm muted u-m-0">{t('modeDecideHelp')}</p>
-            <label className="field-check-label u-iflex u-gap-2 u-items-center">
-              <input type="radio" name="exp-mode" checked={mode === 'optimize'} onChange={() => setMode('optimize')} aria-describedby="exp-mode-optimize-help" />
-              <span>{t('modeOptimize')}</span>
-            </label>
-            <p id="exp-mode-optimize-help" className="u-label-sm muted u-m-0">{t('modeOptimizeHelp')}</p>
-          </fieldset>
-          <label className="u-grid u-gap-1">
-            <span className="u-label-sm">{t('fieldKind')}</span>
-            <select value={kind} onChange={(e) => { setKind(e.target.value as SurfaceKind); setTarget(''); }}>
-              <option value="cms.page">{t('surfaceCmsPage')}</option>
-              <option value="funnel.step">{t('surfaceFunnelStep')}</option>
-            </select>
-          </label>
-          <label className="u-grid u-gap-1">
-            <span className="u-label-sm">{t(kind === 'cms.page' ? 'fieldPage' : 'fieldStep')}</span>
-            <select value={target} onChange={(e) => setTarget(e.target.value)}>
-              <option value="">{t('choose')}</option>
-              {kind === 'cms.page'
-                ? pages.map((p) => <option key={p.pageId} value={p.pageId}>{p.title}</option>)
-                : stepOptions.map((s) => <option key={s.ref} value={s.ref}>{s.label}</option>)}
-            </select>
-          </label>
-          <label className="u-grid u-gap-1">
-            <span className="u-label-sm">{t(kind === 'cms.page' ? 'fieldVariantVersion' : 'fieldVariantPage')}</span>
-            <select value={variantRef} onChange={(e) => setVariantRef(e.target.value)} disabled={!target}>
-              <option value="">{t('choose')}</option>
-              {variantOptions.map((o) => <option key={o.ref} value={o.ref}>{o.label}</option>)}
-            </select>
-            <span className="u-label-sm muted">{t('variantHelp')}</span>
-          </label>
-          <Button variant="primary" type="submit" disabled={busy || !orgId || !name.trim() || !target || !variantRef}>{t('create')}</Button>
-        </form>
 
         {rowsFailed ? (
           <StateCard announce title={tc('loadFailedTitle')} body={tc('loadFailedBody')} action={<Button variant="secondary" onClick={() => void load(orgId)}>{tc('retry')}</Button>} />
@@ -231,7 +220,7 @@ export function ExperimentsPage(): JSX.Element {
               <input type="search" className="ui-input filterbar-search" value={query} onChange={(e) => setQuery(e.target.value)}
                 placeholder={t('filterSearchPlaceholder')} aria-label={t('filterSearchLabel')} />
               <select value={group} onChange={(e) => setGroup(e.target.value as ExperimentGroup)} aria-label={t('filterStatusLabel')} className="u-w-auto">
-                {EXPERIMENT_GROUPS.map((g) => <option key={g} value={g}>{t(`filterGroup_${g}`)}</option>)}
+                {EXPERIMENT_GROUPS.map((g) => <option key={g} value={g}>{t('filterGroupCount', { label: t(`filterGroup_${g}`), n: fmt.number(groupCounts[g]) })}</option>)}
               </select>
               <span className="u-fs-12 muted" role="status" data-testid="experiments-count">{t('filterCount', { shown: shown.length, total: rows.length })}</span>
             </div>
@@ -243,6 +232,78 @@ export function ExperimentsPage(): JSX.Element {
             )}
           </>
         )}
+        {showForm ? (
+          <form id="experiments-create" className="surface-card u-p-4 surface-form" onSubmit={(e) => { e.preventDefault(); void add(); }} aria-label={t('createFormLabel')}>
+            <label className="u-grid u-gap-1">
+              <span className="u-label-sm">{t('ui:orgPickerLabel')}</span>
+              <select value={orgId} onChange={(e) => setOrgId(e.target.value)}>
+                {orgs === null ? <option value="">{t('ui:orgPickerLoading')}</option> : null}
+                {(orgs ?? []).map((o) => <option key={o.orgId} value={o.orgId}>{o.name}</option>)}
+              </select>
+            </label>
+            <label className="u-grid u-gap-1">
+              <span className="u-label-sm">{t('fieldName')}</span>
+              <input value={name} onChange={(e) => setName(e.target.value)} placeholder={t('namePlaceholder')} />
+            </label>
+            {/* DESIGN.md §5.1 — the radio-group precedent (RevokePackDialog): option
+                text in the sans field-check register, its help tied by aria-describedby. */}
+            <fieldset className="field">
+              <legend className="field-label">{t('fieldMode')}</legend>
+              <label className="field-check-label u-iflex u-gap-2 u-items-center">
+                <input type="radio" name="exp-mode" checked={mode === 'decide'} onChange={() => setMode('decide')} aria-describedby="exp-mode-decide-help" />
+                <span>{t('modeDecide')}</span>
+              </label>
+              <p id="exp-mode-decide-help" className="u-label-sm muted u-m-0">{t('modeDecideHelp')}</p>
+              <label className="field-check-label u-iflex u-gap-2 u-items-center">
+                <input type="radio" name="exp-mode" checked={mode === 'optimize'} onChange={() => setMode('optimize')} aria-describedby="exp-mode-optimize-help" />
+                <span>{t('modeOptimize')}</span>
+              </label>
+              <p id="exp-mode-optimize-help" className="u-label-sm muted u-m-0">{t('modeOptimizeHelp')}</p>
+            </fieldset>
+            <label className="u-grid u-gap-1">
+              <span className="u-label-sm">{t('fieldKind')}</span>
+              <select value={kind} onChange={(e) => { setKind(e.target.value as SurfaceKind); setTarget(''); }}>
+                <option value="cms.page">{t('surfaceCmsPage')}</option>
+                <option value="funnel.step">{t('surfaceFunnelStep')}</option>
+              </select>
+            </label>
+            <label className="u-grid u-gap-1">
+              <span className="u-label-sm">{t(kind === 'cms.page' ? 'fieldPage' : 'fieldStep')}</span>
+              <select value={target} onChange={(e) => setTarget(e.target.value)}>
+                <option value="">{t('choose')}</option>
+                {kind === 'cms.page'
+                  ? pages.map((p) => <option key={p.pageId} value={p.pageId}>{p.title}</option>)
+                  : stepOptions.map((s) => <option key={s.ref} value={s.ref}>{s.label}</option>)}
+              </select>
+            </label>
+            {variantRefs.map((ref, i) => (
+              <div key={i} className="u-flex u-gap-2 u-items-end">
+                <label className="u-grid u-gap-1 u-flex-1">
+                  <span className="u-label-sm">{t(kind === 'cms.page' ? 'fieldVariantVersion' : 'fieldVariantPage', { letter: letterOf(i) })}</span>
+                  <select value={ref} onChange={(e) => setRef(i, e.target.value)} disabled={!target}>
+                    <option value="">{t('choose')}</option>
+                    {/* A version already in another variant is not offered twice. */}
+                    {variantOptions.filter((o) => o.ref === ref || !variantRefs.includes(o.ref)).map((o) => <option key={o.ref} value={o.ref}>{o.label}</option>)}
+                  </select>
+                </label>
+                {variantRefs.length > 1 ? (
+                  <Button variant="quiet" className="u-w-auto" onClick={() => setVariantRefs((rs) => rs.filter((_, j) => j !== i))}>{t('removeVariant', { letter: letterOf(i) })}</Button>
+                ) : null}
+              </div>
+            ))}
+            <span className="u-label-sm muted">{t('variantHelp')}</span>
+            {variantRefs.length < maxVariants ? (
+              <Button variant="secondary" className="u-w-auto" disabled={!target} onClick={() => setVariantRefs((rs) => [...rs, ''])}>{t('addVariant', { letter: letterOf(variantRefs.length) })}</Button>
+            ) : <span className="u-label-sm muted">{t('variantCap', { n: fmt.number(maxVariants) })}</span>}
+            {kind === 'cms.page' && target ? <OneChangeVersion orgId={orgId} pageId={target} onMade={madeVersion} /> : null}
+            <Button variant="primary" type="submit" disabled={busy || !orgId || !name.trim() || !target || !ready}>{t('create')}</Button>
+          </form>
+        ) : null}
+        <section className="u-grid u-gap-3" aria-labelledby="experiments-settings">
+          <h2 id="experiments-settings" className="u-m-0">{t('settingsHeading')}</h2>
+            <ServeDefaultsSwitch orgId={orgId} />
+            <SplitWatchChoice orgId={orgId} />
+        </section>
       </OrgSelectionState>
     </section>
   );

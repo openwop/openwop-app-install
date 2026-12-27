@@ -14,6 +14,7 @@ import { PageHeader } from '../../ui/PageHeader.js';
 import { Notice } from '../../ui/Notice.js';
 import { StateCard } from '../../ui/StateCard.js';
 import { FunnelArchitectPocket } from './FunnelArchitectPanel.js';
+import { FunnelTemplatePicker } from './FunnelTemplatePicker.js';
 import { useOrgSelection } from '../../ui/useOrgSelection.js';
 import { OrgSelectionState } from '../../ui/OrgSelectionState.js';
 import { SkeletonRows } from '../../ui/Skeleton.js';
@@ -52,6 +53,11 @@ export function FunnelsPage(): JSX.Element {
   const [busy, setBusy] = useState(false);
 
   const [newName, setNewName] = useState('');
+  // The board keeps "New funnel" in the header; the name field opens from it
+  // (and is open from the start when there is nothing to list yet).
+  const [creating, setCreating] = useState(false);
+  // ADR 1277 (FUN-05) — the template gallery, which needs no AI.
+  const [pickingTemplate, setPickingTemplate] = useState(false);
   // The open funnel rides the URL (`?org=&funnel=`, the CRM deep-link pattern —
   // routing-correction wave): shareable, reload-stable, back/forward-friendly.
   const [searchParams] = useSearchParams();
@@ -79,6 +85,13 @@ export function FunnelsPage(): JSX.Element {
   // so filtering the table never drops the URL selection.
   const [query, setQuery] = useState('');
   const [fStatus, setFStatus] = useState('');
+
+  const statusCounts = useMemo(() => {
+    const c = { draft: 0, published: 0, archived: 0 };
+    for (const f of rows ?? []) c[f.status] += 1;
+    return c;
+  }, [rows]);
+  const showCreate = creating || (rows !== null && !rowsFailed && rows.length === 0);
 
   const visibleRows = useMemo(() => (rows ?? []).filter((f) =>
     (!query.trim() || f.name.toLowerCase().includes(query.trim().toLowerCase()))
@@ -108,6 +121,7 @@ export function FunnelsPage(): JSX.Element {
     try {
       const funnel = await createFunnel(orgId, { name: newName.trim() });
       setNewName('');
+      setCreating(false);
       toast.success(t('funnelAdded'));
       // Land on the new funnel's OWN URL — creating and staying on the table
       // would hide the thing you just made among the rows.
@@ -158,7 +172,6 @@ export function FunnelsPage(): JSX.Element {
     // looked identical and silently broke cmd-click, middle-click, "copy link
     // address", and Back/Forward.
     { key: 'name', header: t('colName'), render: (f) => <Link to={funnelHref(f.funnelId)}>{f.name}</Link>, sortValue: (f) => f.name },
-    { key: 'slug', header: t('colSlug'), render: (f) => <code>{f.slug}</code> },
     { key: 'status', header: t('colStatus'), render: (f) => <span className={statusChip(f.status)}>{t(`status_${f.status}`)}</span>, sortValue: (f) => f.status },
     { key: 'steps', header: t('colSteps'), render: (f) => fmt.number(f.steps.length), sortValue: (f) => f.steps.length },
     { key: 'actions', header: '', render: (f) => (
@@ -200,7 +213,14 @@ export function FunnelsPage(): JSX.Element {
 
   return (
     <section className="u-grid u-gap-4" data-walkthrough="funnels.page">
-      <PageHeader eyebrow={t('eyebrow')} title={t('title')} lede={t('lede')} />
+      <PageHeader eyebrow={t('eyebrow')} title={t('title')} lede={t('lede')}
+        actions={orgId ? (
+          <span className="action-bar">
+            <Button variant="primary" disabled={!orgAccess.canWrite} aria-expanded={showCreate}
+              onClick={() => setCreating(true)}>{t('newFunnel')}</Button>
+            <Button variant="secondary" disabled={!orgAccess.canWrite} onClick={() => setPickingTemplate(true)}>{t('tplOpen')}</Button>
+          </span>
+        ) : undefined} />
       {error ? <Notice variant="error">{error}</Notice> : null}
 
       {/* Branch order is load-bearing, and it is no longer this page's to get
@@ -235,11 +255,18 @@ export function FunnelsPage(): JSX.Element {
             {(orgs ?? []).map((o) => <option key={o.orgId} value={o.orgId}>{o.name}</option>)}
           </select>
         </label>
-        <label className="u-grid u-gap-1">
-          <span className="u-label-sm">{t('fieldName')}</span>
-          <input value={newName} onChange={(e) => setNewName(e.target.value)} placeholder={t('namePlaceholder')} disabled={!orgAccess.canWrite} />
-        </label>
-        <Button variant="primary" type="submit" disabled={busy || !orgId || !newName.trim() || !orgAccess.canWrite}>{t('addFunnel')}</Button>
+        {showCreate ? (
+          <div id="funnel-new" className="u-grid u-gap-2">
+            <label className="u-grid u-gap-1">
+              <span className="u-label-sm">{t('fieldName')}</span>
+              <input value={newName} onChange={(e) => setNewName(e.target.value)} placeholder={t('namePlaceholder')} disabled={!orgAccess.canWrite} />
+            </label>
+            <div className="u-flex u-gap-2 u-wrap">
+              <Button variant="primary" type="submit" disabled={busy || !orgId || !newName.trim() || !orgAccess.canWrite}>{t('addFunnel')}</Button>
+              {creating && (rows?.length ?? 0) > 0 ? <Button variant="quiet" type="button" onClick={() => { setCreating(false); setNewName(''); }}>{tc('cancel')}</Button> : null}
+            </div>
+          </div>
+        ) : null}
       </form>
       {orgAccess.known && !orgAccess.canWrite ? <Notice variant="info">{t('readOnlyNotice')}</Notice> : null}
       {orgAccess.failed ? (
@@ -252,7 +279,8 @@ export function FunnelsPage(): JSX.Element {
             {rows === null ? <SkeletonRows rows={4} columns={["40%","20%","15%","10%"]} /> : rowsFailed ? (
         <StateCard announce title={tc('loadFailedTitle')} body={tc('loadFailedBody')} action={<Button variant="secondary" onClick={() => void refresh()}>{tc('retry')}</Button>} />
       ) : rows.length === 0 ? (
-        <StateCard title={t('noFunnelsTitle')} body={t('noFunnelsBody')} />
+        <StateCard title={t('noFunnelsTitle')} body={t('noFunnelsBody')}
+          action={orgAccess.canWrite ? <Button variant="secondary" onClick={() => setPickingTemplate(true)}>{t('tplOpen')}</Button> : undefined} />
       ) : (
         <div className="u-grid u-gap-3">
           <div className="filterbar" role="group" aria-label={t('filterGroup')}>
@@ -266,12 +294,18 @@ export function FunnelsPage(): JSX.Element {
                 onChange={(e) => setQuery(e.target.value)}
               />
             ) : null}
-            {/* Self-describing "All statuses" option carries the facet's label — an
-                eyebrow label would break the one-row filterbar baseline. */}
-            <select className="ui-input filterbar-select" value={fStatus} onChange={(e) => setFStatus(e.target.value)} aria-label={t('filterStatus')}>
-              <option value="">{t('filterAllStatuses')}</option>
-              {(['draft', 'published', 'archived'] as const).map((s) => <option key={s} value={s}>{t(`status_${s}`)}</option>)}
-            </select>
+            {/* The board's status chips, each with its count. Archived shows only
+                when there is one, so an empty facet is never offered. */}
+            <span className="u-flex u-gap-2 u-wrap" role="group" aria-label={t('filterStatus')}>
+              <Button variant="primary" className="chip" aria-pressed={fStatus === ''} onClick={() => setFStatus('')}>
+                {t('filterAllCount', { n: fmt.number(rows.length) })}
+              </Button>
+              {(['published', 'draft', 'archived'] as const).filter((s) => s !== 'archived' || statusCounts.archived > 0).map((s) => (
+                <Button key={s} variant="primary" className="chip" aria-pressed={fStatus === s} onClick={() => setFStatus(s)}>
+                  {t('filterStatusCount', { label: t(`status_${s}`), n: fmt.number(statusCounts[s]) })}
+                </Button>
+              ))}
+            </span>
           </div>
           {visibleRows.length === 0 ? (
             <StateCard
@@ -291,6 +325,10 @@ export function FunnelsPage(): JSX.Element {
       {orgId && rows !== null && !rowsFailed && orgAccess.canWrite ? (
         <FunnelArchitectPocket key={orgId} orgId={orgId} orgName={orgs?.find((o) => o.orgId === orgId)?.name}
           defaultOpen={rows.length === 0} onTurnSettled={() => void refresh()} />
+      ) : null}
+      {pickingTemplate && orgId ? (
+        <FunnelTemplatePicker orgId={orgId} onClose={() => setPickingTemplate(false)}
+          onCreated={(funnel) => { setPickingTemplate(false); toast.success(t('funnelAdded')); navigate(funnelHref(funnel.funnelId)); }} />
       ) : null}
       </OrgSelectionState>
 

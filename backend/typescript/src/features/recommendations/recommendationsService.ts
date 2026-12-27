@@ -24,6 +24,7 @@ import { rankByPriority } from '../priority-matrix/scoring.js';
 import type { CriteriaSet } from '../priority-matrix/types.js';
 import { listProductsPage, getProducts, getProduct, listOrders, isPubliclyListed, type Product } from '../commerce/commerceService.js';
 import { resolveSegmentMembers } from '../crm/segmentsService.js';
+import { orgAudience } from '../crm/contactAudience.js';
 import { createLogger } from '../../observability/logger.js';
 import { tenantFeatureCheck } from '../../host/tenantFeatureGate.js';
 import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
@@ -69,7 +70,7 @@ export interface RecoAffinity {
 const placements = new DurableCollection<RecoPlacement>('reco:placement', (p) => p.placementId, undefined, (p) => p.tenantId);
 const affinity = new DurableCollection<RecoAffinity>('reco:affinity', (a) => a.key, undefined, (a) => a.tenantId);
 declareCollection('reco:placement', { // ADR 1169 P2
-  owner: 'recommendations', description: 'A recommendation placement of an org: storefront slot, recommendation source, CRM segment target, holdout percentage, active flag and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the merchant deletes it' },
+  owner: 'recommendations', description: 'A recommendation placement of an org: storefront slot, recommendation source, CRM segment target, holdout percentage, active flag and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseRecommendationsSubject', retention: { kind: 'permanent', reason: 'kept until the merchant deletes it' },
   references: [{ field: 'segmentId', target: 'crm:segment', onDelete: 'keep' }],
 });
 declareCollection('reco:affinity', { // ADR 1169 P2
@@ -334,7 +335,9 @@ export async function resolveRecommendations(input: ResolveInput): Promise<Resol
     // is never validated at write, so a typo is the likely case, not the exotic one.
     let members: { contactId: string }[] = [];
     try {
-      members = await resolveSegmentMembers(tenantId, p.segmentId);
+      // ADR 1256 P4 (Q2) — this store's org's audience, never another client's contacts.
+      const audience = await orgAudience(tenantId, orgId || tenantId);
+      members = (await resolveSegmentMembers(tenantId, p.segmentId)).filter((m) => audience.reaches(m));
     } catch (err) {
       log.warn('recommendation placement targets a segment that could not be resolved — skipping it', {
         tenantId, orgId, placementId: p.placementId, segmentId: p.segmentId,

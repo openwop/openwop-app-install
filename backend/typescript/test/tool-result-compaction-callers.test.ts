@@ -74,6 +74,13 @@ const CLASSIFIED: Record<string, { kind: Kind; why: string; decisionSource?: Reg
     why: 'The workflow agent node. Forwards ctx.compaction, which the executor read from run.metadata.',
     decisionSource: /compaction:\s*ctx\.compaction/,
   },
+  // RFC 0256 — the conformance tool-turn fixture runs the run lane's loop, so it
+  // forwards the same frozen decision the agent node does.
+  'bootstrap/conformanceToolTurnFixture.ts': {
+    kind: 'MUST_SUPPLY',
+    why: 'The RFC 0256 tool-turn fixture node runs runToolLoop like the agent node. Forwards ctx.compaction, which the executor read from run.metadata.',
+    decisionSource: /compaction:\s*ctx\.compaction/,
+  },
   // ADR 1099 D5 — the turn's run insert and loop moved to host/scopedToolTurn.ts; the
   // anon lane still names `executeTool` (its wrapper, and the deferred approve).
   'host/scopedToolTurn.ts': {

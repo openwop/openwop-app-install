@@ -179,6 +179,28 @@ const CATALOG = [
     threshold: status('a namespace is over its retention class budget on the last daily snapshot, with the budgets no longer provisional; ADR 1221 D8'),
     runbook: 'data storage over budget',
   },
+  // ADR 1226 D6 (P5b) — a cost stamp disagrees with its own events.
+  {
+    name: 'data.cost.run-mismatch', owner: 'data-health', scope: 'install',
+    source: { kind: 'check', match: [{ checkId: 'run-cost', codes: ['mismatch'] }] },
+    severity: T(null, 'ticket', 'ticket'),
+    threshold: status('a sampled run cost stamp differs from a fresh fold of its events on the last daily check; ADR 1226 D6'),
+    runbook: 'data run-cost mismatch',
+  },
+  {
+    name: 'data.privacy.uncovered-erasers', owner: 'data-health', scope: 'install',
+    source: { kind: 'check', match: [{ checkId: 'subject-rights', codes: ['uncovered'] }] },
+    severity: T(null, 'ticket', 'ticket'),
+    threshold: status('a registered eraser has no exporter and no named exemption; ADR 1227 D7'),
+    runbook: 'data subject-rights uncovered',
+  },
+  {
+    name: 'data.privacy.requests-due', owner: 'data-health', scope: 'install',
+    source: { kind: 'check', match: [{ checkId: 'subject-rights', codes: ['requests-due'] }] },
+    severity: T(null, 'ticket', 'ticket'),
+    threshold: { value: 0, unit: 'count', chosen: false, source: 'at least 1 open request past day 20 of its 30; ADR 1178 D4' },
+    runbook: 'data subject-rights requests-due',
+  },
   {
     name: 'data.secrets.unreadable', owner: 'data-health', scope: 'install',
     source: { kind: 'check', match: [{ checkId: 'secret-keys', codes: ['missing-key', 'unreadable'] }] },
@@ -199,6 +221,13 @@ const CATALOG = [
     severity: T(null, 'ticket', 'ticket'),
     threshold: status('the status; ADR 1192'),
     runbook: 'data analytics behind',
+  },
+  {
+    name: 'data.vector.degraded', owner: 'data-health', scope: 'install',
+    source: { kind: 'check', match: [{ checkId: 'vector-search', codes: ['extension-missing', 'scan-large', 'process-local'] }] },
+    severity: T(null, 'ticket', 'ticket'),
+    threshold: status('the status; ADR 1225 D5'),
+    runbook: 'data vector degraded',
   },
   {
     name: 'data.delete.regressed', owner: 'data-health', scope: 'install',
@@ -299,6 +328,14 @@ const CATALOG = [
     severity: T(null, 'ticket', 'ticket'),
     threshold: status('attention only under enforce; ADR 1217 D3'),
     runbook: 'data schemas invalid',
+  },
+  {
+    // ADR 1220 D2 / P1: a write over the value cap was refused (enforce only).
+    name: 'data.values.too-large', owner: 'data-health', scope: 'instance',
+    source: { kind: 'check', match: [{ checkId: 'value-cap', codes: ['refused'] }] },
+    severity: T(null, 'ticket', 'ticket'),
+    threshold: status('attention only under enforce; ADR 1220 D2'),
+    runbook: 'data values too-large',
   },
   {
     name: 'data.tenant.context-latched', owner: 'data-health', scope: 'instance',
@@ -459,6 +496,8 @@ export const ALERT_EXEMPTIONS: readonly AlertExemption[] = [
   { kind: 'gauge', name: 'commerce-catalog-index', adr: 'ADR 1242 D5', reason: 'ADR 1104 declares no failing value for this gauge yet.' },
   { kind: 'gauge', name: 'cms', adr: 'ADR 1242 D5', reason: 'ADR 1104 declares no failing value for this gauge yet.' },
   { kind: 'gauge', name: 'tutorials', adr: 'ADR 1242 D5', reason: 'ADR 1104 declares no failing value for this gauge yet.' },
+  { kind: 'gauge', name: 'run-cost', adr: 'ADR 1242 D5', reason: 'Its result is the run-cost check, the single source, whose mismatch code carries data.cost.run-mismatch (ADR 1226 P5b). A gauge signal would raise the same fact twice.' },
+  { kind: 'gauge', name: 'tenant-index-agreement', adr: 'ADR 1242 D5', reason: 'Its result is the tenant-index-agreement check, the single source. ADR 1220 D5 keeps its differ code info until the index has agreed for 30 days, so the gauge has no failing value yet.' },
   { kind: 'gauge', name: 'run-children', adr: 'ADR 1242 D5', reason: 'Its result is the run-child-integrity check, the single source. ADR 1222 reports leftover rows as info until its P7 cleanup and P8 validation, so the gauge has no failing value yet.' },
 ];
 
@@ -493,6 +532,10 @@ export interface AlertEvalContext {
   readonly since?: Readonly<Record<string, number>>;
   /** Parsed `OPENWOP_DATA_ALERT_<SIGNAL>` overrides (`parseAlertOverrides`). */
   readonly overrides?: ReadonlyMap<string, number>;
+  /** ADR 1242 P4 — how many times a log line was counted in a window, in this
+   *  process (`alertLogCount`). Absent ⇒ log-sourced signals are not judged
+   *  (the install pass: they are instance-scoped). */
+  readonly logCount?: (msg: string, window: '15m' | '1h') => number;
 }
 
 export interface AlertCondition {
@@ -624,6 +667,25 @@ export function evaluateAlerts(
       if (prior === undefined || RANK[severity] > RANK[prior.severity]) {
         firing.set(signal.name, { signal: signal.name, owner: signal.owner, scope: signal.scope, severity, checkId: c.id, code: c.code, observed, threshold });
       }
+    }
+  }
+
+  // ADR 1242 P4 — log-sourced signals: the count of their line in the window, at
+  // or over the threshold. `checkId` is 'log' and `code` the message, so the
+  // app_alert line names the source without an id, path or tenant.
+  if (ctx.logCount !== undefined) {
+    for (const signal of ALERT_CATALOG) {
+      if (signal.source.kind !== 'log') continue;
+      if (opts.scope !== undefined && signal.scope !== opts.scope) continue;
+      const threshold = effectiveThreshold(signal, ctx.overrides);
+      const observed = ctx.logCount(signal.source.msg, signal.source.window);
+      if (observed < (threshold ?? 1)) continue;
+      const severity = signal.severity[tier];
+      if (severity === null) {
+        quietOnTier.push({ signal: signal.name, checkId: 'log', code: signal.source.msg });
+        continue;
+      }
+      firing.set(signal.name, { signal: signal.name, owner: signal.owner, scope: signal.scope, severity, checkId: 'log', code: signal.source.msg, observed, threshold });
     }
   }
 

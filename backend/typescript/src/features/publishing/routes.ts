@@ -3,6 +3,8 @@
  *   - AUTHED  /v1/host/openwop-app/publishing/orgs/:orgId/pages/:pageId/seo
  *       (requireCmsScope — GET workspace:read, PUT workspace:write; this preserves
  *       normal org RBAC while admitting the superadmin-owned system site)
+ *   - AUTHED  /host/openwop-app/publishing/orgs/:orgId/pages/:pageId/checks
+ *       (ADR-1316 — GET the kept pre-publish check result, POST runs the checks)
  *   - PUBLIC  /v1/host/openwop-app/public/:orgId/*  (NO auth — org→tenant from URL,
  *       published-only). The `/v1/host/openwop-app/public` prefix is on
  *       PUBLIC_PATH_PREFIXES (auth.ts).
@@ -14,44 +16,59 @@
  * @see docs/adr/0012-publishing-seo.md · docs/adr/0027-cms-front-page-and-always-on-content.md
  */
 
+import { renderDynamicText } from './dynamicText.js';
 import { spaShellHtml } from '../../host/siteShell.js';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { createLogger } from '../../observability/logger.js';
 import { throttleLog } from '../../observability/logSampler.js';
 import { publicBaseUrl } from '../featureRoute.js';
+import { callerSubject } from '../../host/requestSubject.js';
 import { getOrg } from '../../host/accessControlService.js';
 import { consentTokenHeaderOf, visitorConsentContextOf, type VisitorConsentContext } from '../../host/consentSeam.js';
 import { requireCmsScope, requireLiveTier } from '../cms/cmsScope.js';
-import { getPublishedBySlug, isLiveTierPage } from '../cms/cmsService.js';
+import { getPublishedBySlug, isLiveTierPage, pagesHeldByRelease } from '../cms/cmsService.js';
 import { publicDocsTenant } from '../../host/publicDocsLane.js';
 import {
   isBotUserAgent,
   prerenderBlogIndex,
   prerenderDisabled,
+  prerenderEditedPage,
   prerenderPage,
   prerenderPageCached,
-  prerenderTtlSeconds,
+  publicPageCacheControl,
 } from './prerenderService.js';
-import { sendPrerenderHtml, serveRuntimeAsset, setPrerenderSecurityHeaders } from './siteRuntime.js';
+import { cleanSiteLook } from '../../host/siteBrand.js';
+import { languageAsked } from './siteLanguage.js';
+import type { DrawnFields } from './fieldMarks.js';
+import { pageTestVisitorOf, sendPrerenderHtml, serveRuntimeAsset, setPrerenderSecurityHeaders, sitePreviewStyleFor, withStyleTag } from './siteRuntime.js';
 import {
+  publishedPageAddress,
   blogFeedXml,
   feedRss,
   getSeo,
   listPublicBlog,
   listPublicNav,
+  type PageSeo,
   publicPageBySlug,
+  pageSeoEtag,
   putSeo,
   robotsTxt,
+  siteLlmsTxt,
   rootRobotsTxt,
+  siteOriginOf,
   sitemapXml,
   negotiatePublicLocale,
 } from './publishingService.js';
+import { lastPageChecks, runPageChecks } from './pageChecks.js';
 import { pageMarkdown } from './sectionMarkdown.js';
 import { sendError } from '../../middleware/errorEnvelope.js';
 import { boundSiteOf, boundSiteOrigin } from '../../host/boundSite.js';
-import { PUBLIC_FORM_SECTION_PARAM, publicFormPort, type PublicFormOutcome } from '../../host/publicFormPort.js';
+import { askedPath, sendSiteRedirect, siteRedirectFor, typedPath } from '../../host/siteRedirects.js';
+import { listPagesOf } from '../../host/contentDataSources.js';
+import { PUBLIC_FORM_SECTION_PARAM, publicFormPort, type PublicFormOutcome, type PublicFormPlacement } from '../../host/publicFormPort.js';
 import { OpenwopError } from '../../types.js';
+import { etagHeader, parseIfMatch } from '../../host/entityVersion.js';
 import { llmsTxtAnswers } from '../../host/llmsTxtAnswers.js';
 import { planExemptScopeOfRequest } from '../../host/operatorPlanExemption.js';
 
@@ -70,10 +87,45 @@ export function registerPublishingRoutes(deps: RouteDeps): void {
   // ── authed: per-page SEO metadata ──
   const SEO = '/host/openwop-app/publishing/orgs/:orgId/pages/:pageId/seo';
 
+  /** The record with its version, as an `ETag` and an `etag` field (host/entityVersion.ts). */
+  const sendSeo = (res: Response, seo: PageSeo, more: { address?: string | null } = {}): void => {
+    const etag = pageSeoEtag(seo);
+    res.setHeader('ETag', etagHeader(etag));
+    res.json({ seo: { ...seo, etag }, ...more });
+  };
+
   app.get(SEO, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await requireCmsScope(req, 'workspace:read');
-      res.json({ seo: await getSeo(tenantId, orgId, req.params.pageId) });
+      const seo = await getSeo(tenantId, orgId, req.params.pageId);
+      // ADR 1349 — where a visitor can open this page (null: connect a domain).
+      const address = await publishedPageAddress(tenantId, orgId, req.params.pageId);
+      if (seo) sendSeo(res, seo, { address }); else res.json({ seo: null, address });
+    } catch (err) { next(err); }
+  });
+
+  // ADR 1362 D3 — what a visitor would get for the page as it is being edited. Nothing
+  // is stored. `available: false` when the organisation has no address of its own:
+  // then no visitor gets this document, and the editor keeps its own preview.
+  app.post('/host/openwop-app/publishing/orgs/:orgId/pages/:pageId/render', async (req, res, next) => {
+    try {
+      const { orgId, tenantId } = await requireCmsScope(req, 'workspace:write');
+      res.setHeader('Cache-Control', 'private, no-store');
+      const body = (req.body ?? {}) as { title?: unknown; sections?: unknown; locale?: unknown; look?: unknown; marked?: unknown };
+      if (!Array.isArray(body.sections)) throw new OpenwopError('validation_error', '`sections` must be an array.', 400, { field: 'sections' });
+      // ADR 1363 D3 — a look being chosen: shown here, stored nowhere.
+      const look = body.look === undefined ? undefined : await cleanSiteLook(tenantId, orgId, body.look);
+      const origin = prerenderDisabled() ? null : await siteOriginOf(tenantId, orgId);
+      if (!origin) { res.json({ available: false }); return; }
+      const drawn: DrawnFields | undefined = body.marked === true ? {} : undefined; // ADR 1364 D7
+      const out = await prerenderEditedPage(tenantId, orgId, req.params.pageId, {
+        sections: body.sections,
+        ...(drawn ? { drawn } : {}),
+        ...(typeof body.title === 'string' ? { title: body.title } : {}),
+        ...(typeof body.locale === 'string' && body.locale ? { locale: body.locale.slice(0, 35) } : {}),
+      }, publicBaseUrl(req), origin, process.env.OPENWOP_PUBLIC_SITE_NAME);
+      if (!out) { res.json({ available: false }); return; }
+      res.json({ available: true, locale: out.locale, ...(drawn ? { fields: drawn } : {}), html: withStyleTag(renderDynamicText(out.html), await sitePreviewStyleFor(tenantId, orgId, out.html, look)) });
     } catch (err) { next(err); }
   });
 
@@ -84,12 +136,34 @@ export function registerPublishingRoutes(deps: RouteDeps): void {
       // ADR 0836 D6 — a live (or scheduled) page's title, description, og image,
       // `noindex` and canonical URL are what its readers and crawlers get: the
       // admin tier, as for the page body, whatever the approval-gate setting.
-      res.json({
-        seo: await putSeo(tenantId, orgId, req.params.pageId, user.userId, body, {
-          authorize: async (page) => { if (isLiveTierPage(page)) await requireLiveTier(req); },
-          exemption: planExemptScopeOfRequest(req, tenantId),
-        }),
-      });
+      sendSeo(res, await putSeo(tenantId, orgId, req.params.pageId, user.userId, body, {
+        authorize: async (page) => { if (isLiveTierPage({ ...page, heldBy: (await pagesHeldByRelease(tenantId, orgId)).get(page.pageId) })) await requireLiveTier(req); },
+        exemption: planExemptScopeOfRequest(req, tenantId),
+        subject: callerSubject(req),
+        ifMatch: parseIfMatch(req.header('If-Match')),
+        createOnly: req.header('If-None-Match')?.trim() === '*',
+      }));
+    } catch (err) { next(err); }
+  });
+
+  // ── authed: the pre-publish checks (ADR-1316 P1) ──
+  // GET is the kept result (`checks: null` = not run on this version); POST runs them.
+  const CHECKS = '/host/openwop-app/publishing/orgs/:orgId/pages/:pageId/checks';
+
+  app.get(CHECKS, async (req, res, next) => {
+    try {
+      const { orgId, tenantId } = await requireCmsScope(req, 'workspace:read');
+      res.json({ checks: await lastPageChecks(tenantId, orgId, req.params.pageId) });
+    } catch (err) { next(err); }
+  });
+
+  app.post(CHECKS, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await requireCmsScope(req, 'workspace:write');
+      const { pageId } = req.params;
+      const checks = await runPageChecks({ tenantId, orgId, pageId, subject: user.userId });
+      if (!checks) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId });
+      res.json({ checks });
     } catch (err) { next(err); }
   });
 
@@ -182,6 +256,19 @@ export function registerPublishingRoutes(deps: RouteDeps): void {
     } catch (err) { next(err); }
   });
 
+  // A customer site's own index for AI tools. Off a customer address this path is the docs
+  // feature's (`docs/routes.ts`, registered later), so the request goes on to it.
+  app.get(`${PUB}/llms.txt`, async (req, res, next) => {
+    try {
+      const origin = boundSiteOrigin(res);
+      if (!origin) { next(); return; }
+      const txt = await siteLlmsTxt(req.params.orgId, origin);
+      // Authored text on a public boundary: declare the type and pin it.
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.type('text/plain').send(txt);
+    } catch (err) { next(err); }
+  });
+
   app.get(`${PUB}/feed.rss`, async (req, res, next) => {
     try {
       const rss = await feedRss(req.params.orgId, publicBaseUrl(req));
@@ -244,15 +331,21 @@ export function registerPublishingRoutes(deps: RouteDeps): void {
         return;
       }
       const site = boundSiteOf(res);
+      const language = await languageAsked(res, req.params.slug);
+      if (language === null) { logDoc(await noSuchLanguage(req, res)); return; }
       const forms = publicFormPort();
-      const out = await prerenderPageCached(
+      // ADR 1362 D6 — a visitor who may be in a page test gets a document of their own.
+      const visitor = pageTestVisitorOf(req, res);
+      const args = [
         req.params.orgId, req.params.slug, publicBaseUrl(req),
-        req.headers['accept-language'], process.env.OPENWOP_PUBLIC_SITE_NAME,
+        language ?? req.headers['accept-language'], process.env.OPENWOP_PUBLIC_SITE_NAME,
         boundSiteOrigin(res),
         // ADR 0295 correction 2026-12-15 — no SPA runs on a customer hostname, so
         // the page carries its form. Elsewhere the SPA has it, as before.
-        site && forms ? (at) => forms.render(req, site, at) : undefined,
-      );
+        site && forms ? (at: PublicFormPlacement) => forms.render(req, site, at) : undefined,
+      ] as const;
+      const listPages = listPagesOf(req.originalUrl);
+      const out = visitor ? await prerenderPage(...args, visitor, listPages) : await prerenderPageCached(...args, listPages);
       if (out === null) {
         // Unrenderable (unknown future section type): honest-off. On a custom
         // domain there is no SPA to fall back to — uniform 404 over a broken page.
@@ -260,14 +353,22 @@ export function registerPublishingRoutes(deps: RouteDeps): void {
         sendError(res, 404, 'not_found', 'That page cannot be prerendered.');
         return;
       }
+      // ADR 1315 D3 — on a customer site a renamed page has one address, the new one.
+      if (site && out.movedTo) { logDoc('site_page_moved'); sendSiteRedirect(req, res, site, { status: 301, to: out.movedTo }); return; }
       logDoc('prerender_served');
       res.setHeader('Content-Language', out.locale);
-      res.vary('Accept-Language, Accept-Encoding');
-      res.setHeader('Cache-Control', out.hasForm ? 'private, no-cache' : `public, max-age=${prerenderTtlSeconds()}`);
+      res.vary(language ? 'Accept-Encoding' : 'Accept-Language, Accept-Encoding');
+      res.setHeader('Cache-Control', visitor ? 'private, no-store' : out.hasForm ? 'private, no-cache' : publicPageCacheControl());
       // ADR 1015 — CSP always; the visitor runtime only on a bound host whose
       // workspace turned it on.
-      await sendPrerenderHtml(res, out.html);
-    } catch (err) { notFoundNoStore(res, err); next(err); }
+      await sendPrerenderHtml(res, out.html, out.experiment);
+    } catch (err) {
+      // ADR 1315 D3 — no page here: the site may have a redirect saved for the address.
+      const site = err instanceof OpenwopError && err.code === 'not_found' ? boundSiteOf(res) : null;
+      const saved = site ? await siteRedirectFor(site, typedPath(req, site)) ?? await siteRedirectFor(site, askedPath(req, site)) : null;
+      if (site && saved) { logDoc('site_redirect_served'); sendSiteRedirect(req, res, site, saved); return; }
+      notFoundNoStore(res, err); next(err);
+    }
   });
 
   // ADR 0295 correction 2026-12-15 — a visitor posts a form to the page it is on
@@ -286,10 +387,12 @@ export function registerPublishingRoutes(deps: RouteDeps): void {
     }
     const wanted = new URLSearchParams(req.originalUrl.split('?')[1] ?? '').get(PUBLIC_FORM_SECTION_PARAM);
     const answer = async (bodyStatus?: number): Promise<void> => {
+      const language = await languageAsked(res, req.params.slug);
+      if (language === null) { logDoc(await noSuchLanguage(req, res)); return; }
       let outcome: PublicFormOutcome | null = null;
       const out = await prerenderPage(
         req.params.orgId, req.params.slug, publicBaseUrl(req),
-        req.headers['accept-language'], process.env.OPENWOP_PUBLIC_SITE_NAME, boundSiteOrigin(res),
+        language ?? req.headers['accept-language'], process.env.OPENWOP_PUBLIC_SITE_NAME, boundSiteOrigin(res),
         async (at) => {
           if (outcome !== null || at.sectionId !== wanted) return forms.render(req, site, at);
           outcome = await forms.submit(req, site, at, bodyStatus);
@@ -327,6 +430,8 @@ export function registerPublishingRoutes(deps: RouteDeps): void {
         sendError(res, 404, 'not_found', 'Prerendering is disabled on this host.');
         return;
       }
+      const language = await languageAsked(res);
+      if (language === null) { logDoc(await noSuchLanguage(req, res)); return; }
       // PUB2-B2 — this response has always advertised `Vary: Accept-Language`
       // (below), while the renderer never received the header and stamped a
       // hardcoded `lang="en"`. The claim came first; now it is true.
@@ -334,17 +439,17 @@ export function registerPublishingRoutes(deps: RouteDeps): void {
         req.params.orgId,
         publicBaseUrl(req),
         process.env.OPENWOP_PUBLIC_SITE_NAME,
-        req.headers['accept-language'],
+        language ?? req.headers['accept-language'],
         boundSiteOrigin(res),
       );
       logDoc('blog_index_prerender');
       // ADR 0668 D3 — this route has advertised `Vary: Accept-Language` since PUB2-B2 and
       // never declared WHICH language it returned. `prerenderBlogIndex` stamps `<html lang>`
       // from the same negotiation, so the header and the document now agree.
-      const blogLocale = await negotiatePublicLocale(req.params.orgId, req.headers['accept-language'] ?? null);
+      const blogLocale = language ?? await negotiatePublicLocale(req.params.orgId, req.headers['accept-language'] ?? null);
       if (blogLocale) res.setHeader('Content-Language', blogLocale);
-      res.vary('Accept-Language, Accept-Encoding');
-      res.setHeader('Cache-Control', `public, max-age=${prerenderTtlSeconds()}`);
+      res.vary(language ? 'Accept-Encoding' : 'Accept-Language, Accept-Encoding');
+      res.setHeader('Cache-Control', publicPageCacheControl());
       await sendPrerenderHtml(res, html);
     } catch (err) { next(err); }
   });
@@ -402,6 +507,18 @@ export function registerPublishingRoutes(deps: RouteDeps): void {
       res.type('application/xml').send(await sitemapXml(siteOrg, publicBaseUrl(req)));
     } catch (err) { next(err); }
   });
+}
+
+/** ADR 1370 D5 — an address that names a language the site, or this page, does not serve.
+ *  `/faq` and `/our-team` only look like one: a redirect saved for the whole address wins
+ *  (ADR 1315 D3). */
+async function noSuchLanguage(req: Request, res: Response): Promise<string> {
+  const site = req.method === 'GET' || req.method === 'HEAD' ? boundSiteOf(res) : null;
+  const saved = site ? await siteRedirectFor(site, typedPath(req, site)) : null;
+  if (site && saved) { sendSiteRedirect(req, res, site, saved); return 'site_redirect_served'; }
+  res.setHeader('Cache-Control', 'no-store');
+  sendError(res, 404, 'not_found', 'Not found.');
+  return 'site_language_404';
 }
 
 /** The document doors log under the same component as the shell (`host/siteShell.ts`). */
@@ -480,15 +597,15 @@ export function platformDocumentDoor(slugOf: (req: Request) => string, opts: Doc
           logDocServe('bot_prerender');
           if (admission.locale) res.setHeader('Content-Language', admission.locale);
           setPrerenderSecurityHeaders(res);
-          res.type('html').send(admission.html);
+          res.type('html').send(renderDynamicText(admission.html)); // ADR 1351: defaults only, no runtime here
           return;
         }
-        const out = await prerenderPageCached(siteOrg, admission.slug, publicBaseUrl(req), req.headers['accept-language'], process.env.OPENWOP_PUBLIC_SITE_NAME);
+        const out = await prerenderPageCached(siteOrg, admission.slug, publicBaseUrl(req), req.headers['accept-language'], process.env.OPENWOP_PUBLIC_SITE_NAME, undefined, undefined, listPagesOf(req.originalUrl));
         if (out !== null) {
           logDocServe('bot_prerender');
           res.setHeader('Content-Language', out.locale);
           setPrerenderSecurityHeaders(res); // ADR 1015 D7 (no runtime: not a bound host)
-          res.type('html').send(out.html);
+          res.type('html').send(renderDynamicText(out.html)); // ADR 1351
           return;
         }
         // fall through: unrenderable → serve the shell (the SPA can render it)

@@ -17,23 +17,25 @@
  * CancelTask case (`tb-cancelboth-r2`).
  *
  * Tracker TST-BG1-12. Red when (probe-witnessed, wave 58): `readableBy` lets a
- * bound record cross tenants, or drops the strict or the legacy arm; the
+ * bound record cross tenants, or drops the strict or the operator arm; the
  * `tenant` hint selects the tenant; ListTasks reads beyond the tenant slice; the
  * message claim loses its denormalized `tenantId` (teardown misses it); both
- * CancelTask guards go.
+ * CancelTask guards go. The "record and run" cases hold a record whose run is in
+ * the other tenant, so there the inner CancelTask guard is witnessed on its own.
  *
  * @see spec/v1/a2a-integration.md §"A2A 1.0 versioned composition" §E
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { handleA2aRequest10 } from '../src/host/a2aServer10.js';
-import { handleA2aRequest } from '../src/host/a2aServer.js';
+import { derivedA2aTaskId, handleA2aRequest } from '../src/host/a2aServer.js';
+import { getAgentRegistry } from '../src/executor/agentRegistry.js';
 import { initHostExtPersistence, purgeTenantHostExt } from '../src/host/hostExtPersistence.js';
 import { createHostAdapterSuite } from '../src/host/index.js';
 import { openStorage } from '../src/storage/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import type { A2aPrincipal, A2aServiceDeps } from '../src/host/a2aService.js';
-import { __resetA2aTaskStore, getA2aMessageClaim, getA2aTask, upsertA2aTask } from '../src/host/a2aTaskStore.js';
+import { __resetA2aTaskStore, getA2aMessageClaim, getA2aTask, setA2aPushSink, upsertA2aTask } from '../src/host/a2aTaskStore.js';
 
 let storage: Storage;
 let deps: A2aServiceDeps;
@@ -194,7 +196,7 @@ describe('ADR 0464 / ADR 0284 — the tenant-teardown claim is enforced, not ass
   });
 });
 
-describe('ADR 0552 P2 — the strict / legacy read arms are BOTH real', () => {
+describe('ADR 0552 P2 — the strict / operator read arms are BOTH real', () => {
   it('the 1.0 arm is STRICT: an unbound pre-P2 record is unreadable, not readable-by-all', async () => {
     // The permissive-resolver trap: a single lenient rule would serve unbound
     // rows to every tenant forever and nothing would notice, because the
@@ -205,20 +207,37 @@ describe('ADR 0552 P2 — the strict / legacy read arms are BOTH real', () => {
     expect(got.error?.code).toBe(-32001);
   });
 
-  it('the 0.3 arm is LEGACY: the same unbound record IS readable, so no existing peer loses its task', async () => {
+  it('at 0.3 an unbound record is not found for a tenant, on every method, and the row is kept', async () => {
     await upsertA2aTask({ taskId: 'legacy-task', runId: 'legacy-task', state: 'working' });
-    const got = await handleA2aRequest(req('tasks/get', { id: 'legacy-task' }, 10), {
-      agentCard: {},
-      durableTasks: true,
-      tenantId: ALICE.tenantId,
+    const before = await getA2aTask('legacy-task');
+    // `default` is a tenant like any other here: the operator is a flag, not a name.
+    for (const tenantId of [ALICE.tenantId, 'default']) {
+      const opts = { agentCard: {}, durableTasks: true, tenantId };
+      for (const [method, params] of [
+        ['tasks/get', {}],
+        ['tasks/resubscribe', {}],
+        ['tasks/pushNotificationConfig/set', { pushNotificationConfig: { url: 'https://hooks.example.com/push' } }],
+        ['message/send', { agentId: 'peer.agent', message: { parts: [{ text: 'go' }] } }],
+      ] as const) {
+        const got = await handleA2aRequest(req(method, { ...params, id: 'legacy-task' }, 10), opts);
+        expect(got.error, `${tenantId} ${method}`).toEqual({ code: -32001, message: 'task not found: legacy-task' });
+      }
+    }
+    expect(await getA2aTask('legacy-task')).toEqual(before);
+  });
+
+  it('at 0.3 the wildcard operator still reads it, but not a record bound to a tenant', async () => {
+    await upsertA2aTask({ taskId: 'legacy-task', runId: 'legacy-task', state: 'working' });
+    await upsertA2aTask({ taskId: 'bound-task', runId: 'bound-task', state: 'working', tenantId: ALICE.tenantId });
+    const get = (id: string) => handleA2aRequest(req('tasks/get', { id }, 10), {
+      agentCard: {}, durableTasks: true, tenantId: 'default', operator: true,
     });
-    expect(got.error).toBeUndefined();
-    expect((got.result as { id?: string }).id).toBe('legacy-task');
+    expect(((await get('legacy-task')).result as { id?: string } | undefined)?.id).toBe('legacy-task');
+    expect((await get('bound-task')).error?.code).toBe(-32001);
   });
 
   it('the 0.3 arm still refuses a record BOUND to another tenant', async () => {
-    // Leniency is scoped to "no binding", not to "0.3". A bound record is a
-    // decision someone made; the legacy arm does not undo it.
+    // A bound record is a decision someone made; no read arm undoes it.
     await upsertA2aTask({ taskId: 'bound-task', runId: 'bound-task', state: 'working', tenantId: ALICE.tenantId });
     const got = await handleA2aRequest(req('tasks/get', { id: 'bound-task' }, 11), {
       agentCard: {},
@@ -227,5 +246,163 @@ describe('ADR 0552 P2 — the strict / legacy read arms are BOTH real', () => {
     });
     expect(got.result).toBeUndefined();
     expect(got.error?.code).toBe(-32001);
+  });
+});
+
+describe('ADR 1045 D4 — a task record and its run are in the same tenant', () => {
+  const HOOK = 'https://hooks.example.com/push';
+  const pushed: unknown[] = [];
+
+  beforeEach(() => {
+    process.env.OPENWOP_A2A_STREAMING = 'true'; // or SubscribeToTask is refused before the record
+    pushed.length = 0;
+    setA2aPushSink((_target, event) => { pushed.push(event); });
+    getAgentRegistry().register({
+      agentId: 'peer.agent', persona: 'Peer', modelClass: 'general', systemPrompt: 'Respond.',
+      packName: 'test', packVersion: '0', toolAllowlist: [], confidence: { defaultThreshold: 0.5 },
+    });
+  });
+  afterEach(() => {
+    delete process.env.OPENWOP_A2A_STREAMING;
+    vi.restoreAllMocks();
+    setA2aPushSink(null);
+    getAgentRegistry()._resetForTest();
+  });
+
+  const send03 = (principal: A2aPrincipal, method: string, params: Record<string, unknown>) =>
+    handleA2aRequest(req(method, params), {
+      agentCard: {}, durableTasks: true, tenantId: principal.tenantId, principalId: principal.principalId,
+    });
+  const message03 = (principal: A2aPrincipal, extra: Record<string, unknown> = {}) =>
+    send03(principal, 'message/send', { agentId: 'peer.agent', message: { parts: [{ text: 'go' }] }, ...extra });
+
+  /** Alice's run, waiting on a `credential` interrupt. */
+  async function alicesWaitingRun(messageId: string): Promise<string> {
+    const runId = await openTask(ALICE, messageId);
+    await storage.insertInterrupt({
+      interruptId: `int-${messageId}`, runId, nodeId: 'gate', kind: 'credential', token: `tok-${messageId}`,
+      data: { provider: 'example', scopes: ['read'], connectUrl: 'https://connect.example.com/a' },
+      createdAt: new Date().toISOString(),
+    });
+    await storage.updateRun(runId, { status: 'waiting-input' });
+    return runId;
+  }
+
+  it('every 1.0 method returns such a record as stored and never reads the other tenant\'s run', async () => {
+    const runId = await alicesWaitingRun('m-run-1');
+    // Control: Alice's own task does project the interrupt.
+    expect((await send(ALICE, 'GetTask', { id: runId })).error).toBeUndefined();
+    expect((await getA2aTask(runId))?.state).toBe('auth-required');
+
+    await upsertA2aTask({ taskId: 'mallory-task', runId, tenantId: MALLORY.tenantId, state: 'working' });
+    const interrupts = vi.spyOn(storage, 'listOpenInterrupts');
+    const id = 'mallory-task';
+    const answers = {
+      push: await send(MALLORY, 'CreateTaskPushNotificationConfig', { taskId: id, url: HOOK }),
+      get: await send(MALLORY, 'GetTask', { id }),
+      list: await send(MALLORY, 'ListTasks', {}),
+      subscribe: await send(MALLORY, 'SubscribeToTask', { id }),
+      pushRead: await send(MALLORY, 'ListTaskPushNotificationConfigs', { taskId: id }),
+      message: await send(MALLORY, 'SendMessage', { message: { messageId: 'm-run-1b', taskId: id, role: 'ROLE_USER', parts: [{ text: 'x' }] } }),
+    };
+    // Each method reached the record; none was refused before it.
+    for (const name of ['push', 'get', 'list', 'subscribe', 'pushRead'] as const) {
+      expect(answers[name].error, name).toBeUndefined();
+    }
+    expect(answers.message.error?.code).toBe(-32004);
+    expect((answers.list.result as { tasks: unknown[] }).tasks).toHaveLength(1);
+    expect(interrupts).not.toHaveBeenCalled();
+    expect(JSON.stringify(answers)).not.toContain('connect.example.com');
+    const after = await getA2aTask(id);
+    expect(after?.state).toBe('working');
+    expect(after?.statusMessage).toBeUndefined();
+    expect(pushed).toEqual([]);
+  });
+
+  it('CancelTask on such a record is TASK_NOT_FOUND and does not move the run', async () => {
+    const runId = await alicesWaitingRun('m-run-2');
+    await upsertA2aTask({ taskId: 'mallory-task', runId, tenantId: MALLORY.tenantId, state: 'working' });
+    expect((await send(MALLORY, 'CancelTask', { id: 'mallory-task' })).error?.code).toBe(-32001);
+    expect((await storage.getRun(runId))?.status).toBe('waiting-input');
+  });
+
+  it('0.3 message/send with an id that names no readable task is -32001 and opens nothing', async () => {
+    const runId = await openTask(ALICE, 'm-run-3');
+    await __resetA2aTaskStore(); // the run is there, no task record names it
+    for (const id of [runId, 'run_no_such_thing']) {
+      const answer = await message03(MALLORY, { id });
+      expect(answer.result, id).toBeUndefined();
+      expect(answer.error, id).toEqual({ code: -32001, message: `task not found: ${id}` });
+      expect(await getA2aTask(id), id).toBeNull();
+    }
+    // Control: with no id a task opens, and its id then resumes it.
+    const opened = ((await message03(MALLORY)).result as { id?: string } | undefined)?.id;
+    expect(opened).toBe(derivedA2aTaskId('peer.agent', MALLORY.tenantId));
+    expect((await message03(MALLORY, { id: opened })).error).toBeUndefined();
+  });
+
+  it('0.3 message/send reads the task id in the message, and refuses two different ones', async () => {
+    const send = (principal: A2aPrincipal, taskId: string, extra: Record<string, unknown> = {}) =>
+      message03(principal, { message: { taskId, parts: [{ text: 'go' }] }, ...extra });
+    const id = derivedA2aTaskId('peer.agent', ALICE.tenantId);
+    // Opened here, under an id of its own, so that a send that ignores the id is seen.
+    await upsertA2aTask({ taskId: 'alice-task', runId: 'alice-task', tenantId: ALICE.tenantId, protocolVersion: '0.3', contextId: 'ctx-a', state: 'working' });
+    expect((await send(ALICE, 'alice-task')).result).toMatchObject({ id: 'alice-task' });
+    expect((await send(ALICE, 'alice-task', { id: 'alice-task' })).result, 'the same id twice').toMatchObject({ id: 'alice-task' });
+    expect(await getA2aTask(id), 'no other task was opened').toBeNull();
+
+    // The same check as for `params.id`: another tenant's task and an unknown one look alike.
+    for (const [who, taskId] of [[MALLORY, 'alice-task'], [ALICE, 'no-such-task']] as const) {
+      expect((await send(who, taskId)).error, taskId).toEqual({ code: -32001, message: `task not found: ${taskId}` });
+    }
+
+    const before = await getA2aTask('alice-task');
+    for (const other of ['no-such-task', id]) {
+      expect((await send(ALICE, 'alice-task', { id: other })).error?.code, other).toBe(-32602);
+      expect((await send(ALICE, other, { id: 'alice-task' })).error?.code, other).toBe(-32602);
+    }
+    expect(await getA2aTask('alice-task')).toEqual(before);
+    expect(await getA2aTask(id)).toBeNull();
+
+    // An empty id names nothing, as on the 1.0 interface: a new task opens.
+    expect((await send(ALICE, '')).result).toMatchObject({ id });
+  });
+
+  it('0.3 message/send into a task that a workflow run stands behind is -32004 and changes nothing', async () => {
+    const over10 = await openTask(ALICE, 'm-run-4');
+    expect((await send(ALICE, 'CreateTaskPushNotificationConfig', { taskId: over10, url: HOOK })).error).toBeUndefined();
+    // As `tasks/start` writes it: a tenant and a run, and no protocol version.
+    const started = 'run-started';
+    await upsertA2aTask({ taskId: started, runId: started, tenantId: ALICE.tenantId, state: 'input-required', interruptKind: 'approval' });
+    pushed.length = 0;
+    for (const taskId of [over10, started]) {
+      const before = await getA2aTask(taskId);
+      expect(before, taskId).not.toBeNull();
+      for (const extra of [{ id: taskId }, { message: { taskId, parts: [{ text: 'go' }] } }]) {
+        expect((await message03(ALICE, extra)).error?.code, taskId).toBe(-32004);
+        // Another tenant still learns nothing.
+        expect((await message03(MALLORY, extra)).error, taskId).toEqual({ code: -32001, message: `task not found: ${taskId}` });
+      }
+      expect(await getA2aTask(taskId), taskId).toEqual(before);
+    }
+    expect((await getA2aTask(over10))?.pushConfig?.url).toBe(HOOK);
+    expect(pushed).toEqual([]);
+  });
+
+  it('a tenant\'s derived 0.3 id cannot be opened by another tenant, and is replaced if one holds it', async () => {
+    const id = derivedA2aTaskId('peer.agent', ALICE.tenantId);
+    expect((await message03(MALLORY, { id })).error?.code).toBe(-32001);
+    expect(await getA2aTask(id)).toBeNull();
+
+    // A record already stored under Alice's id by another tenant.
+    await upsertA2aTask({ taskId: id, runId: id, tenantId: MALLORY.tenantId, contextId: 'ctx-m', state: 'working', pushConfig: { url: HOOK } });
+    const mine = await message03(ALICE);
+    expect(mine.error).toBeUndefined();
+    const rec = await getA2aTask(id);
+    expect(rec?.tenantId).toBe(ALICE.tenantId);
+    expect(rec?.pushConfig).toBeUndefined();
+    expect(rec?.contextId).toBeUndefined();
+    expect(pushed).toEqual([]);
+    expect((await send03(MALLORY, 'tasks/get', { id })).error?.code).toBe(-32001);
   });
 });

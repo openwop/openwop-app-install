@@ -54,7 +54,7 @@ const PRODUCT = /^(plan|bundle|pack):[A-Za-z0-9_.-]{1,64}$/;
 /** Where a lock was seen or followed (frontend), or which backend lane refused. */
 export const PAYWALL_SURFACES = [
   // frontend lock affordances
-  'locked-page', 'sidebar', 'palette', 'admin-rail', 'admin-overview', 'chat-picker',
+  'locked-page', 'sidebar', 'palette', 'admin-rail', 'admin-overview', 'chat-picker', 'page-card',
   // backend refusal lanes: an HTTP route's plan 403 / any other `resolveOne` lane
   'route', 'lane',
 ] as const;

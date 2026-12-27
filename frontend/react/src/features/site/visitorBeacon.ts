@@ -21,7 +21,7 @@
  * > lives in `visitorConsent.ts` and exists only once the visitor's decision
  * > allows it; the beacon sends the visitor's consent-lane token beside it.
  */
-import { visitorApiBase } from './visitorApi.js';
+import { visitorApiBase, visitorPath } from './visitorApi.js';
 import { consentTokenFor, repairConsentTokenFrom } from './visitorConsent.js';
 
 export { getVisitorKey } from './visitorConsent.js';
@@ -34,7 +34,7 @@ export function sendPageview(
   orgId: string,
   visitorKey: string,
   experiment?: { experimentId: string; variant: string },
-  source: { utm?: Record<string, string | undefined>; referrer?: string } = {},
+  source: { utm?: Record<string, string | undefined>; referrer?: string; clickIds?: Record<string, string | undefined> } = {},
 ): void {
   postEvent(orgId, visitorKey, { type: 'pageview', ...source }, experiment);
 }
@@ -47,7 +47,7 @@ export function sendCtaClick(orgId: string, visitorKey: string, experiment: { ex
 }
 
 /** The one POST to the collect route; `path`, key, token and stamp are always set here. */
-function postEvent(
+export function postEvent(
   orgId: string,
   visitorKey: string,
   event: Record<string, unknown>,
@@ -61,7 +61,7 @@ function postEvent(
       keepalive: true,
       body: JSON.stringify({
         ...event,
-        path: window.location.pathname,
+        path: visitorPath(),
         sessionKey: visitorKey,
         ...(consentTokenFor(orgId) ? { consentToken: consentTokenFor(orgId) } : {}),
         ...(experiment ? { experiment: { id: experiment.experimentId, variant: experiment.variant } } : {}),

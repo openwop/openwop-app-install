@@ -52,6 +52,9 @@ const KNOWN_FREE_FORM: Readonly<Record<string, readonly string[]>> = {
   'openwop:destination-sync.run': ['.properties.records.items'],
   'openwop:cms.translate-section': ['.properties.data'],
   'openwop:cms.update-section-draft': ['.properties.data'],
+  // ADR 1368 P2: a section `add` carries the same free-form section data as the two
+  // tools above. Growth, accepted to green main 2026-12-26; typing it is the owner's.
+  'openwop:cms.propose-page-changes': ['.properties.sections.items.properties.data'],
   'openwop:assistant.upsert-commitment': ['.properties.owner', '.properties.source'],
   'openwop:assistant.enqueue-action': ['.properties.payload'],
   'openwop:documents.generate-from-template': ['.properties.params'],

@@ -90,7 +90,8 @@ const KNOWN_UNEMITTED_FAMILIES: Readonly<Record<string, string>> = {
   fs: UNDISPOSITIONED,
   nosql: UNDISPOSITIONED,
   heartbeat: UNDISPOSITIONED,
-  toolHooks: UNDISPOSITIONED,
+  // toolHooks left the ledger 2026-12-22: emitted (turnReplay only) while turn
+  // recovery is on (RFC 0256 §D, ADR 1011 P2g).
   promptLibrary: UNDISPOSITIONED,
   agentRuntime: UNDISPOSITIONED,
   budget: UNDISPOSITIONED,

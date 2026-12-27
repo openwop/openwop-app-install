@@ -36,7 +36,7 @@ const stash = new DurableCollection<StashedAgentDraft>(
   (r) => r.tenantId,
 );
 declareCollection('agent-author:draft-stash', { // ADR 1169 P2
-  owner: 'agent-author', description: 'One user\'s stashed, validated Agent Author draft awaiting the manual wizard, keyed by tenant and user', tenantKey: 'indexed', pii: ['userId', 'draft'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per user, overwritten on re-stash and deleted on consume or dismiss; no age-out' },
+  owner: 'agent-author', description: 'One user\'s stashed, validated Agent Author draft awaiting the manual wizard, keyed by tenant and user', tenantKey: 'indexed', pii: ['userId', 'draft'], erasure: 'eraser', eraser: 'eraseAgentDraftStashForSubject', retention: { kind: 'permanent', reason: 'one row per user, overwritten on re-stash and deleted on consume or dismiss; no age-out' },
 });
 
 const keyOf = (tenantId: string, userId: string): string => `${tenantId}:${userId}`;

@@ -39,6 +39,31 @@ export function registerDraftPageDescriptionWriter(fn: Writer): void {
   writer = fn;
 }
 
+/** ADR 1369 D1 — a workflow step sets a draft's search title and description. A field that
+ *  already has a value is kept unless `replace` says otherwise, and what happened to each
+ *  field is returned. */
+export interface DraftPageSeoInput {
+  tenantId: string;
+  orgId: string;
+  pageId: string;
+  actor: string;
+  title?: string;
+  description?: string;
+  replace: boolean;
+}
+export type DraftPageSeoField = 'set' | 'kept' | 'none';
+export type DraftPageSeoResult = { title: DraftPageSeoField; description: DraftPageSeoField };
+type SeoWriter = (input: DraftPageSeoInput) => Promise<DraftPageSeoResult>;
+
+let seoWriter: SeoWriter | null = null;
+export function registerDraftPageSeoWriter(fn: SeoWriter): void {
+  seoWriter = fn;
+}
+/** Null when no writer is registered (the publishing feature is absent). */
+export async function writeDraftPageSeo(input: DraftPageSeoInput): Promise<DraftPageSeoResult | null> {
+  return seoWriter ? seoWriter(input) : null;
+}
+
 export async function writeDraftPageDescription(input: DraftPageDescriptionInput): Promise<DraftPageDescriptionResult> {
   if (!writer) return 'unavailable';
   return writer(input);

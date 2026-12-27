@@ -45,10 +45,12 @@ import { CONTACT_STAGES, type ContactStage } from '../crm/contactsService.js';
 import { submitForReview } from './sendApproval.js';
 import { runOrgScopeSubject } from '../../host/accessControlService.js';
 import { OpenwopError } from '../../types.js';
+import { buildEmailSurface } from './surface.js';
 
 export const EMAIL_GET_CAMPAIGN_TOOL_ID = 'openwop:email.get-campaign';
 export const EMAIL_SAVE_DRAFT_TOOL_ID = 'openwop:email.save-draft';
 export const EMAIL_SUBMIT_FOR_REVIEW_TOOL_ID = 'openwop:email.submit-for-review';
+export const EMAIL_SCHEDULE_TOOL_ID = 'openwop:email.schedule';
 
 type ToolResult = { content: string; isError?: boolean; hostMessage?: true };
 
@@ -107,7 +109,7 @@ export function registerEmailAgentTools(): void {
   // ── The app-state read path: the model READS a draft (+ its template) or the
   //    org's drafts/templates before authoring (read-before-write). ──────────
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: EMAIL_GET_CAMPAIGN_TOOL_ID,
@@ -157,7 +159,7 @@ export function registerEmailAgentTools(): void {
   //    real reference. NEVER sends (that is the consent-gated human/workflow
   //    path). ───────────────────────────────────────────────────────────────
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: EMAIL_SAVE_DRAFT_TOOL_ID,
@@ -276,7 +278,7 @@ export function registerEmailAgentTools(): void {
   //    approve (the decision is a human's, in the Approvals inbox) or send (there is
   //    no send tool). Pack-allowlisted only (never the ADR 0315 default baseline). ──
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: EMAIL_SUBMIT_FOR_REVIEW_TOOL_ID,
@@ -305,6 +307,74 @@ export function registerEmailAgentTools(): void {
       try {
         const { campaign, approval } = await submitForReview(scope.tenantId, gate.orgId, campaignId, gate.actingUserId, gate.actingUserId ? undefined : runOrgScopeSubject(scope));
         return { content: JSON.stringify({ campaignId: campaign.campaignId, status: campaign.status, approvalId: approval.approvalId, templateVersion: campaign.review?.pin.templateVersion ?? null, note: 'Submitted for review (NOT approved, NOT sent). Tell the user an approver will decide it in the Approvals inbox.' }) };
+      } catch (e) {
+        if (e instanceof OpenwopError) return untrustedToolError(String(e.details?.reason ?? e.code), 'The tool refused this call; the reason it gave is below.', e.message);
+        throw e;
+      }
+    },
+  });
+
+  // ── ADR 1257 (user decision 2026-12-20) — schedule an APPROVED campaign. The tool is
+  //    the run surface's `schedule` method (`ctx.features.email.schedule`), so every
+  //    guard of the Email page's schedule button applies: the sub-toggle, a live
+  //    approval pin, the person's own recent test send, the 10-minute to 30-day window,
+  //    sender + postal address. The scheduler is the acting person and nobody else
+  //    (the sweep sends on their own connection); no person ⇒ `acting_user_required`.
+  //    Org + RBAC is the route's predicate (`resolveActionOrgScope`, workspace:write).
+  //    It is HELD for the person's approval card on every call in safe mode
+  //    (`safeModeApproval`, grant bound to the exact arguments), and pack-allowlisted
+  //    for the copywriter only — never the ADR 0315 default-on baseline. ──
+  registerFeatureAgentTool({
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
+    effect: 'write',
+    safeModeApproval: { reason: 'Scheduling a campaign sends real email later. The person confirms each schedule on the approval card.' },
+    describeApproval: (input) => {
+      const campaignId = str(input.campaignId) ?? '(no campaign named)';
+      const local = input.kind === 'recipient-local';
+      const when = local
+        ? `on ${str(input.localDate) ?? '?'} at ${str(input.localTime) ?? '?'} in each recipient's own time zone`
+        : `at ${str(input.at) ?? '?'} (one moment for everyone)`;
+      return [
+        `Schedule email campaign ${campaignId} to send ${when}.`,
+        'It sends from your own email connection, to the audience the approval pinned. You can cancel it on the Email page until it starts.',
+      ];
+    },
+    def: {
+      name: EMAIL_SCHEDULE_TOOL_ID,
+      description:
+        'Schedule an APPROVED email campaign to send later. Pass `campaignId` and EITHER `at` (an ISO-8601 instant, '
+        + 'kind "at", the default) OR kind "recipient-local" with `localDate` (YYYY-MM-DD) and `localTime` (HH:MM), '
+        + 'sent at that wall time in each recipient\'s own time zone. The user confirms each call on an approval card '
+        + 'before it runs. It returns { campaignId, schedule } (or `existing:true` when the same schedule is already '
+        + 'set). It refuses, with a reason, when the campaign is not approved, the user has not sent themselves a test '
+        + 'of it in the last 24 hours, the time is under 10 minutes or over 30 days away, or no recipient\'s time zone '
+        + 'is known. You can NOT approve a campaign or send one now.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          campaignId: { type: 'string', description: 'The approved campaign to schedule.' },
+          kind: { type: 'string', enum: ['at', 'recipient-local'], description: '"at" (default): one instant for everyone. "recipient-local": a wall time in each recipient\'s zone.' },
+          at: { type: 'string', description: 'ISO-8601 instant with a zone or offset, for kind "at".' },
+          localDate: { type: 'string', description: 'YYYY-MM-DD, for kind "recipient-local".' },
+          localTime: { type: 'string', description: 'HH:MM (24-hour), for kind "recipient-local".' },
+          orgId: { type: 'string', description: 'Organization id — only needed when the workspace has more than one organization.' },
+        },
+        required: ['campaignId'],
+      },
+    },
+    async run(input, scope) {
+      if (!(await emailEnabled(scope.tenantId, scope.actingUserId))) {
+        return toolError('feature_disabled', 'Email Marketing is not enabled for this workspace — tell the user you cannot schedule campaigns here.');
+      }
+      const gate = await resolveOrgScope(scope, str(input.orgId), 'workspace:write');
+      if ('content' in gate) return gate;
+      const campaignId = str(input.campaignId);
+      if (!campaignId) return toolError('validation_error', 'Pass the `campaignId` of the approved campaign to schedule.', { defects: ['`campaignId` is required.'] });
+      const schedule = buildEmailSurface({ ...scope, actingUserId: gate.actingUserId }).schedule;
+      if (!schedule) return toolError('tool_failed', 'Scheduling is not available on this host.');
+      try {
+        const out = await schedule({ orgId: gate.orgId, campaignId, kind: input.kind, at: input.at, localDate: input.localDate, localTime: input.localTime });
+        return { content: JSON.stringify({ ...(typeof out === 'object' && out !== null ? out : {}), note: 'Scheduled (NOT sent yet). Tell the user when it will go out and that they can cancel it on the Email page until it starts.' }) };
       } catch (e) {
         if (e instanceof OpenwopError) return untrustedToolError(String(e.details?.reason ?? e.code), 'The tool refused this call; the reason it gave is below.', e.message);
         throw e;

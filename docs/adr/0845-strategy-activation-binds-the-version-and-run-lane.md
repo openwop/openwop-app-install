@@ -88,6 +88,13 @@ three writers forgot one or both. A fourth writer added tomorrow fails open by d
 - `syncMetrics` syncs only strategies the actor can write. It reports readable-but-unwritable
   sourced KRs as `skipped: not_writable`, so the run's output is still an honest sync-health view.
 
+> **Correction (2026-12-24): sub-workflows.** A sub-workflow has no acting user of its own.
+> It now asks as the person the run that started it acts for (`actingPersonBehind`,
+> `host/actingRun.ts`; ADR 1256 D2), and so does a run started by hand from a board card. A
+> run that acts for nobody (the cadence, a trigger, a webhook) keeps the shared view, and so
+> does its sub-workflow. The person only narrows: project links stay left out of a
+> sub-workflow, as before. Cases: `test/strategy-activation-binding.test.ts`.
+
 When `actingUserId` is absent, behaviour is unchanged: the tenant-trusted shared view. Only the
 strategy cadence fires are actorless (`cadence.ts` registers no metadata). A user-created schedule
 stamps its creator's `actingUserId` on every fire (`scheduleDaemon.ts:158-163`), so it now runs with

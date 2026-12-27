@@ -38,13 +38,14 @@ import {
   listStakeholders,
   logDecision,
   recordMeeting,
+  updateCommitment,
   upsertCommitmentBySource,
   upsertStakeholder,
   projectCommitmentToBoard,
   type SourceRef,
 } from '../src/features/assistant/assistantService.js';
 import { getPendingAction } from '../src/host/actionQueue/store.js';
-import { createBoard, deleteCard, getCard, __resetKanbanStore } from '../src/host/kanbanService.js';
+import { createBoard, createCard, deleteCard, getCard, __resetKanbanStore } from '../src/host/kanbanService.js';
 import { enqueueActionWithApproval, decideActionViaApproval, contentHashOf } from '../src/host/actionQueue/approval.js';
 import { eraseAssistantSubject, exportAssistantSubject, ERASED_VALUE } from '../src/features/assistant/erasure.js';
 import { getApproval } from '../src/host/approvalService.js';
@@ -294,6 +295,21 @@ describe('COS-1 — what erasure means, per store', () => {
     const projected = await projectCommitmentToBoard(TENANT, theirs.commitmentId, { boardId: board.id });
     await eraseAssistantSubject(TENANT, SUBJECT_EMAIL);
     expect((await getCard(projected!.card!.id))!.title).toBe('Draft the board deck');
+  });
+
+  it('commitment: a linked card on ANOTHER tenant\'s board is left alone, and the erasure still completes', async () => {
+    const board = await createBoard({ tenantId: OTHER, name: 'Theirs' });
+    const theirs = await createCard({ boardId: board.id, columnId: 'todo', title: 'Their card' });
+    const mine = await commit(TENANT, {
+      owner: { kind: 'email', address: SUBJECT_EMAIL },
+      description: 'Send Dana the Q3 numbers',
+      source: src('foreign-card'),
+      confidence: 0.9,
+    });
+    await updateCommitment(TENANT, mine.commitmentId, { kanbanCardId: theirs.id });
+    await expect(eraseAssistantSubject(TENANT, SUBJECT_EMAIL)).resolves.toBeUndefined();
+    expect((await getCard(theirs.id))!.title).toBe('Their card');
+    expect((await getCommitment(TENANT, mine.commitmentId))!.description).toBe(ERASED_VALUE);
   });
 
   it('commitment: the card hop is IDEMPOTENT and survives a human DELETING the card', async () => {

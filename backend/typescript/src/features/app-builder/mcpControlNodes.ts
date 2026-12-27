@@ -17,6 +17,7 @@
  * workflow's approvals — that would let an untrusted MCP client answer org
  * HITL gates.
  */
+import { actingDeciderIdentity } from '../featureRoute.js';
 import { getNodeRegistry } from '../../executor/nodeRegistry.js';
 import type { NodeContext, NodeOutcome } from '../../executor/types.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
@@ -31,6 +32,7 @@ import { renderDesign } from './renderCore.js';
 import { APP_BUILDER_DESIGN_WORKFLOW_ID, APP_BUILDER_REPAIR_WORKFLOW_ID } from './designWorkflow.js';
 import { assertTenantScope } from '../../host/accessControlService.js';
 import { isPersonalTenantId } from '../../host/requestSubject.js';
+import { runUserReader } from '../../host/runClientAccess.js';
 
 /**
  * ADR 0835 D4 — the gates `resolve-paused-task` may answer, per chain: the
@@ -191,6 +193,9 @@ export function registerAppBuilderMcpNodes(deps: { storage: Storage; hostSuite: 
     // Tenant + workflow allowlist, fail-closed: never resolve another
     // tenant's interrupt, never a non-app-builder workflow's HITL gate.
     if (!run || run.tenantId !== ctx.tenantId) return fail('not_found', `Interrupt '${interruptId}' not found.`);
+    // ADR 1121 / 1133 — nor the review of a run this person may not open: absent, before
+    // any other answer says something about it.
+    if (ctx.actingUserId && !(await runUserReader(run)(ctx.actingUserId))) return fail('not_found', `Interrupt '${interruptId}' not found.`);
     // Lazy: the dispatcher + launch resolver sit above the feature registry.
     const chainId = MCP_RESOLVABLE_GATES[run.workflowId] ? run.workflowId : await (async () => {
       const [{ resolveTenantWorkflow }, { chainIdOfDefinition }] = await Promise.all([import('../../host/resolveLaunchDefinition.js'), import('../../host/hostEventDispatcher.js')]);
@@ -209,15 +214,20 @@ export function registerAppBuilderMcpNodes(deps: { storage: Storage; hostSuite: 
     if (!reviewer) return fail('forbidden', 'Resolving a review needs an identified caller.');
     try {
       await assertTenantScope(run.tenantId, reviewer, 'approvals:respond', isPersonalTenantId(run.tenantId) ? { personalTenant: run.tenantId } : {});
+      // …and in the client the run is for, when it names one.
+      if (!(await runUserReader(run, 'approvals:respond')(reviewer))) throw new OpenwopError('forbidden_scope', 'approvals:respond is not held in this client.', 403);
     } catch {
       return fail('forbidden', 'Your role in this workspace cannot answer reviews (approvals:respond).');
     }
     if (inputs.value === undefined) return fail('validation_error', '`value` is required — the answer to the paused question or review (e.g. { action: "approve" }).');
     try {
-      await resolveAndResume(deps.storage, deps.hostSuite, interruptId, inputs.value, { subjectRef: reviewer });
+      // `sessionLane: false` — an MCP client is not a person in the app (ADR 1009).
+      await resolveAndResume(deps.storage, deps.hostSuite, interruptId, inputs.value, { decider: await actingDeciderIdentity(run.tenantId, reviewer), sessionLane: false });
     } catch (err) {
       // ADR 0778 C1 — lost to a concurrent resolve: a typed conflict, not a crash.
       if (err instanceof OpenwopError && err.httpStatus === 409) return fail('conflict', `Interrupt '${interruptId}' was already resolved.`);
+      // A refusal leaves the gate open; the client is told why.
+      if (err instanceof OpenwopError && (err.httpStatus === 400 || err.httpStatus === 403)) return fail(err.code, err.message);
       throw err;
     }
     return { status: 'success', outputs: { interruptId, runId: interrupt.runId, resolved: true } };

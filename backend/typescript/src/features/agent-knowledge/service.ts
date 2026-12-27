@@ -252,6 +252,38 @@ export async function createBoundCollection(
 }
 
 /**
+ * The demo seed's door: bind the oldest collection `actor` itself made under this
+ * name (in-process only; no HTTP route reaches it), else create one as
+ * `createBoundCollection` does. Returns the reused collection's document titles so
+ * the seed adds only what is missing.
+ *
+ * Why: deleting an agent drops its binding but keeps the collection (it may hold
+ * documents a person added, or be bound to other agents). So a seed after "clear
+ * agents" minted a SECOND collection of the same name, and each clear-and-reload
+ * added one more: four copies of every demo collection on a live workspace
+ * (2026-12-23). Only collections this same actor created, unmanaged and not bound
+ * to a project or person, are reused, so a person's collection of the same name is
+ * never taken over.
+ */
+export async function bindOrCreateOwnCollection(
+  tenantId: string,
+  orgId: string,
+  actor: string,
+  agentId: string,
+  input: { name: string; description?: string | undefined },
+): Promise<BoundCollection & { documentTitles: string[] }> {
+  const own = (await listAllTenantCollections(tenantId, PREAUTHORIZED_CALLER))
+    .filter((c) => c.orgId === orgId && c.createdBy === actor && c.name === input.name && !c.managed && !c.boundSubject)
+    .sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0))[0];
+  if (!own) return { ...(await createBoundCollection(tenantId, orgId, actor, agentId, input)), documentTitles: [] };
+  // The collection was minted by this same in-process actor, so there is no
+  // membership to resolve, as in `createBoundCollection`.
+  await bindCollection(tenantId, agentId, own.collectionId, PREAUTHORIZED_CALLER, 'preauthorized');
+  const docs = await listDocuments(tenantId, orgId, own.collectionId, PREAUTHORIZED_CALLER);
+  return { collectionId: own.collectionId, orgId, name: own.name, documentCount: own.documentCount, chunkCount: own.chunkCount, documentTitles: docs.map((d) => d.title) };
+}
+
+/**
  * Bind an EXISTING KB collection (owned by the caller's tenant) to the agent.
  * Idempotent; activates the `knowledge` capability.
  *
@@ -264,8 +296,9 @@ export async function createBoundCollection(
  *     ungated seventh door;
  *   - `kicktodo-core/kickbotService.ts` — unions ITS OWN managed collection id
  *     (`ensureKickbotKnowledge`, never subject-bound) into the agent's set;
- *   - `host/demoAgentDepthSeed.ts` — via `createBoundCollection` (a freshly minted,
- *     unbound org collection; `PREAUTHORIZED_CALLER` by name);
+ *   - `host/demoAgentDepthSeed.ts` — via `bindOrCreateOwnCollection` (a freshly
+ *     minted collection, or one the same seed actor minted earlier; unmanaged and
+ *     not subject-bound either way; `PREAUTHORIZED_CALLER` by name);
  *   - `host/exampleDataSeed.ts` / `features/advisory-board/advisoryBoardSeed.ts` / the portability
  *     import — write `knowledge` WITHOUT `collectionIds` (`upsertAgentProfile` now
  *     preserves the curator's array on such a write).

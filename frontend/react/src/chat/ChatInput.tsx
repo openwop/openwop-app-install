@@ -484,6 +484,9 @@ export function ChatInput({
     // a future popover forgets, the `defaultPrevented` check here is
     // a backstop that prevents submitting a half-typed command/mention.
     if (e.defaultPrevented) return;
+    // An input method (Chinese, Japanese, Korean...) is still composing: its Enter picks the
+    // candidate, it does not send. Safari reports the confirming keydown as keyCode 229.
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
       e.preventDefault();
       void submit();
@@ -616,16 +619,16 @@ export function ChatInput({
       <AgentHandoffHint text={text} hasAttachments={pendingFiles.length > 0 || pendingAudio !== null} inChannel={mentionEntries !== undefined} entries={agentEntries} />
       </>)}
       {pendingAudio && (
-        <div className="u-flex u-items-center u-gap-2 u-pad-6x10 u-mb-1-5 u-bg-surface-2 u-border u-radius u-fs-12">
-          <MicIcon size={14} />
-          <span className="u-flex-1">
+        <div className="chatinput-voice-attachment">
+          <MicIcon size={16} />
+          <span className="chatinput-voice-attachment-label">
             {t('voiceAttachmentLabel', {
               duration: formatDurationSeconds(pendingAudio.audio.durationSeconds),
               mimeType: pendingAudio.audio.mimeType.split(';')[0],
             })}
             {supportsAudioInput === false && (
               <span
-                className="u-text-warning u-ml-1-5"
+                className="chatinput-voice-attachment-warning"
                 title={t('voiceModelUnsupported')}
               >
                 {t('voiceModelUnsupportedShort')}
@@ -633,7 +636,7 @@ export function ChatInput({
             )}
           </span>
           <Button
-            variant="secondary" className="u-pad-2x8 u-fs-11 u-minh-0"
+            variant="secondary" size="sm" className="chatinput-voice-remove"
             onClick={() => setPendingAudio(null)}
             aria-label={t('removeVoiceAttachment')}
           >
@@ -695,7 +698,7 @@ export function ChatInput({
         </div>
       )}
       {attachError && (
-        <div role="alert" className="alert error u-mb-1-5 u-fs-11">{attachError}</div>
+        <div role="alert" className="alert error u-mb-1-5 chatinput-meta">{attachError}</div>
       )}
       {/* Voice-phase announcements (CHAT-7/A11Y-8): one polite status region;
           latest phase word wins, cleared after 3s. */}
@@ -713,7 +716,12 @@ export function ChatInput({
       {leadingControls && (
         <div className="chatinput-modifiers">{leadingControls}</div>
       )}
+      {/* M3 (ADR 1267): the bar is a row of two parts. The pill field holds the
+          text and its in-field actions (attach, `/`, `@`, mic); Send, or Stop
+          while a reply streams, is the filled circle after it. DOM order is the
+          tab order: text, in-field actions, then Send/Stop. */}
       <div className="chatinput-bar">
+        <div className="chatinput-field">
         <textarea
           ref={taRef}
           data-walkthrough="chat.composer"
@@ -912,7 +920,7 @@ export function ChatInput({
             label: (
               <span className="u-flex u-items-center u-gap-2">
                 <ActivityIcon size={16} />
-                <span className="u-grid"><span>{t('voiceMenuLive')}</span><span className="u-fs-11 u-text-muted">{t('voiceMenuLiveHint')}</span></span>
+                <span className="u-grid"><span>{t('voiceMenuLive')}</span><span className="chatinput-meta u-text-muted">{t('voiceMenuLiveHint')}</span></span>
               </span>
             ),
             onSelect: () => liveVoice?.onToggle(),
@@ -922,7 +930,7 @@ export function ChatInput({
             label: (
               <span className="u-flex u-items-center u-gap-2">
                 <MicIcon size={16} />
-                <span className="u-grid"><span>{t('voiceMenuAudio')}</span><span className="u-fs-11 u-text-muted">{t('voiceMenuAudioHint')}</span></span>
+                <span className="u-grid"><span>{t('voiceMenuAudio')}</span><span className="chatinput-meta u-text-muted">{t('voiceMenuAudioHint')}</span></span>
               </span>
             ),
             onSelect: () => { void toggleVoice(); },
@@ -952,6 +960,7 @@ export function ChatInput({
           }
           return null;
         })()}
+        </div>
         {disabled && onCancel ? (
           <button
             type="button"
@@ -976,7 +985,7 @@ export function ChatInput({
         )}
       </div>
       {recorder.error && (
-        <div role="alert" className="alert error u-mt-1-5 u-fs-11">{recorder.error}</div>
+        <div role="alert" className="alert error u-mt-1-5 chatinput-meta">{recorder.error}</div>
       )}
     </div>
   );

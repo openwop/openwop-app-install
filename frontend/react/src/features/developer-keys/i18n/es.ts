@@ -94,4 +94,5 @@ export const messages = {
   cliDeny: 'Denegar',
   cliApproved: '«{{label}}» ha iniciado sesión. Su clave está en la lista de arriba.',
   cliDenied: 'Se denegó el inicio de sesión de «{{label}}».',
+  workspaceOnlyNotice: 'Se inició esta sesión con el acceso propio de este espacio de trabajo, por lo que no permite crear una clave de API ni conectar un dispositivo. Pídeselo a un propietario o administrador que inicie sesión directamente.',
 };

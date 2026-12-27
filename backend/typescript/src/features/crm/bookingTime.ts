@@ -74,6 +74,21 @@ export function isValidTimeZone(timeZone: string): boolean {
   return formatterFor(timeZone) !== null;
 }
 
+/** The canonical id of a zone a visitor's browser reported, or undefined when it is not
+ *  one. Not cached: the text comes from a public form and has many spellings. */
+export function canonicalTimeZone(raw: unknown): string | undefined {
+  if (typeof raw !== 'string' || raw === '' || raw.length > 64) return undefined;
+  try { return new Intl.DateTimeFormat('en-US', { timeZone: raw }).resolvedOptions().timeZone; } catch { return undefined; }
+}
+
+/** An instant as a person reads it, in `timeZone` with the zone named, for an email. */
+export function formatInstantInZone(utcMs: number, timeZone: string, locale: string): string {
+  return new Intl.DateTimeFormat(locale, {
+    timeZone: canonicalTimeZone(timeZone) ?? 'UTC', weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',
+    hour: 'numeric', minute: '2-digit', timeZoneName: 'long',
+  }).format(new Date(utcMs)).replace(/[\u00a0\u202f]/g, ' ');
+}
+
 /** Render a UTC instant to its wall-clock fields in `timeZone`. */
 export function wallClockInZone(utcMs: number, timeZone: string): WallClockFields | null {
   const dtf = formatterFor(timeZone);

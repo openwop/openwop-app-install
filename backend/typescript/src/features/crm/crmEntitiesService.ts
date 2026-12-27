@@ -60,6 +60,7 @@ export {
   updateDeal,
   deleteDeal,
   dealExistsInTenant,
+  mergeDealCustomFields,
 } from './entities/deals.js';
 
 export {

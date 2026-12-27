@@ -82,6 +82,13 @@ export function registerHostSurface(ad: HostSurfaceAdvertisement): void {
   });
 }
 
+/** Test-only (ADR 1237 P2): back to the empty registry a fresh process starts with. Only
+ *  a boot fills it, and the seed below keeps an entry it finds, so a warm worker would
+ *  otherwise advertise the first boot's env and data dir. */
+export function __resetHostSurfaceRegistry(): void {
+  registry.clear();
+}
+
 /**
  * Idempotent seed for surfaces that this sample knows about but doesn't
  * yet implement. Lets the UI render the full surface list with

@@ -426,6 +426,12 @@ which must land first). Reads are unchanged: nothing reads `v_json` yet.
   > clause and was also written without running (the shared heavy slot was
   > held). Treat the trigger as hand-verified only until the live file runs on
   > `OPENWOP_PG_TEST_DSN`.
+  >
+  > > **CORRECTED 2026-12-25 (KVJ-5 closed): the live file has now run.**
+  > > `test/adr1180-kv-json-copy-postgres-live.test.ts` on Postgres 15 (a fresh
+  > > local database, `OPENWOP_PG_TEST_DSN`, `main` at `1d86a591c0`): **17/17
+  > > passed, 0 skipped**, the trigger's `pg_get_triggerdef` WHEN-clause
+  > > assertion included. "Pinned by the live test" is now true.
 
 Backfill `kv-json-copy` (`host/backfill/kvJsonCopyBackfill.ts`, ADR 1164
 runner, registered after `kv-namespace-stamp`), with three optional `Storage`
@@ -535,6 +541,28 @@ marker. A no-growth ratchet pins the set of collections still on the prefix
 scan, so the count can only fall; DOC-12 is that set reaching zero and the
 prefix path's removal.
 
+> **DECIDED 2026-12-26 (P8): not built. Measured on `main`, then recorded.**
+> The read half bought less than D6 assumed. `host_ext_kv`'s key index is
+> `text_pattern_ops`, so `LIKE 'hostext:<name>:%'` is already an index range read
+> on Postgres, and SQLite's `kvList` is a key range. A `WHERE ns = $1` read
+> serves no row the prefix read does not. What it would add is correctness for
+> NESTED names: `list()` on a collection named `a` also returns the rows of a
+> collection named `a:b`. The catalog on `main` has 644 namespaces and 11 such
+> pairs, under four parents. Each was read:
+> - `approval` (six children) has the row validator `isApprovalRow` (#7773),
+>   which every child row fails. It needs an approval id, a tenant and a status;
+>   delegation, SLA, Teams-preference and index rows each lack one of them.
+> - `assistant:commitment` (two index children) has `isCommitmentRow` (COS-1).
+> - `canvas` (`:idem`, `:version`): its validator needs `canvasTypeId` and a
+>   `state` object, and version rows carry `snapshot` and idem rows no `canvasId`.
+> - `proposals` (`:installed-packs`) is only read through `listByPrefix('<tenant>::')`.
+>
+> So the cure is per parent: a row validator, or tenant-shaped reads only. The
+> steward ratchet case 4 (`adr1182-data-catalog-ratchet.test.ts`) pins the 11
+> pairs, and a new nesting fails there until its parent is guarded. The
+> prefix-scan ratchet D6 describes (DOC-12) is NOT built. Reopen it only if a
+> measurement shows the prefix read costing more than an `ns` read would.
+
 ## Alternatives considered
 
 - **Parse `ns` from the key.** Impossible in general: collection names
@@ -578,7 +606,7 @@ prefix path's removal.
 | P5 | DOC-7/8 CAS checks version AND text (`expectedVersion` on storage CAS; `DurableCollection` passes the version it read) | `feat/data-w3-kv-version-cas` (builds on #6395) | implemented |
 | P6 | DOC-9 drop the text compare (Wave 4); needs a monotonic version first | — | planned |
 | P7 | DOC-10 JSONB dual column, written beside `v` on Postgres, `kv-json-copy` backfill; SQLite keeps `v` (mig 58 marker) | `feat/data-w3-kv-jsonb` (builds on #6398, after #6409) | implemented |
-| P8 | DOC-11/12 `list()` by `ns`, per collection, no-growth ratchet | — | planned |
+| P8 | DOC-11/12 `list()` by `ns`, per collection, no-growth ratchet | steward ratchet case 4 | **decided 2026-12-26: not built** (D6 note); the 11 nested names are pinned and each parent is guarded |
 
 > **CORRECTED 2026-12-03 (stale-text audit):** row P1: "in progress" is stale. The
 > row-and-byte half of P1 is built and merged: `measureStoreShape`

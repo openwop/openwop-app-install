@@ -18,9 +18,13 @@
  * as a control.
  */
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { PublicFormRenderer } from '../render/PublicFormRenderer.js';
 import { FormEmbedProvider } from '../render/embedContext.js';
+import { FormDisplays } from '../FormDisplays.js';
+import type { PageDisplay } from '../publicDisplaysClient.js';
+import { __resetDisplayMemoryForTests } from '../../site/displayMemory.js';
+import { __resetVisitorConsentForTests } from '../../site/visitorConsent.js';
 
 const SCHEMA = {
   formId: 'form:1',
@@ -291,5 +295,224 @@ describe('FRM-01: phone and date controls', () => {
     fireEvent.click(screen.getByRole('button', { name: /submit|send/i }));
     expect((await screen.findAllByText(/Enter a phone number, for example/)).length).toBeGreaterThan(0);
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
+  });
+});
+
+describe('ADR 1323 D1: multiple choice, the radio look, link-filled hidden fields and the author\'s error text', () => {
+  beforeEach(() => vi.restoreAllMocks());
+  afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); sessionStorage.clear(); window.history.replaceState(null, '', '/'); });
+  const KD = { ...SCHEMA, fields: [
+    { key: 'topics', label: 'Topics', type: 'multiselect', required: true, options: ['Pricing', 'Support', 'Demo'], errorMessage: 'Choose at least one topic.' },
+    { key: 'size', label: 'Size', type: 'select', required: false, options: ['S', 'M'], display: 'radio' },
+    { key: 'campaign', label: 'Campaign', type: 'hidden', required: false, hidden: { param: 'utm_campaign', value: 'direct' } },
+    { key: 'source', label: 'Source', type: 'hidden', required: false, hidden: { value: 'fair' } },
+  ] };
+
+  it('draws a named box group and a radio group, shows nothing for hidden fields, and posts the link\'s value with the options in order', async () => {
+    window.history.replaceState(null, '', '/f/form:1?utm_campaign=launch');
+    let posted: { values?: Record<string, unknown> } = {};
+    mockFetch({ get: () => ok(KD), post: (body) => { posted = body as typeof posted; return ok({ ok: true, submissionId: 'sub:1' }, 201); } });
+    render(<PublicFormRenderer formId="form:1" />);
+    await screen.findByText('Contact us');
+    const topics = screen.getByRole('group', { name: /Topics/ });
+    expect(Array.from(topics.querySelectorAll('input')).map((i) => [i.type, i.value])).toEqual([['checkbox', 'Pricing'], ['checkbox', 'Support'], ['checkbox', 'Demo']]);
+    expect(screen.getAllByRole('radio').map((r) => (r as HTMLInputElement).value)).toEqual(['S', 'M']);
+    expect(screen.queryByText('Campaign')).toBeNull();
+    expect(screen.queryByText('Source')).toBeNull();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Demo' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Pricing' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Support' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Support' })); // ticked, then unticked
+    fireEvent.click(screen.getByRole('radio', { name: 'M' }));
+    fireEvent.click(screen.getByRole('button', { name: /submit|send/i }));
+    await screen.findByText('We will be in touch.');
+    expect(posted.values).toMatchObject({ topics: ['Pricing', 'Demo'], size: 'M', campaign: 'launch' });
+    expect(posted.values).not.toHaveProperty('source'); // a fixed value is the server's to apply
+  });
+
+  it('an unticked required group is stopped before the request, in the author\'s words', async () => {
+    const fetchMock = mockFetch({ get: () => ok(KD), post: () => ok({ ok: true, submissionId: 'sub:1' }, 201) });
+    render(<PublicFormRenderer formId="form:1" />);
+    await screen.findByText('Contact us');
+    fireEvent.click(screen.getByRole('button', { name: /submit|send/i }));
+    expect((await screen.findAllByText('Choose at least one topic.')).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/This field is required/)).toBeNull();
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
+  });
+});
+
+/** The text a control's aria-describedby points at, as a screen reader reads it. */
+const describedText = (el: HTMLElement): string => (el.getAttribute('aria-describedby') ?? '').split(' ').filter(Boolean)
+  .map((id) => document.getElementById(id)?.textContent ?? '').join(' ');
+
+describe('ADR 1323 D2: consent words', () => {
+  beforeEach(() => vi.restoreAllMocks());
+  afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); sessionStorage.clear(); });
+  const words = (text: string, version: number) => ({ ...SCHEMA, fields: [
+    { key: 'name', label: 'Name', type: 'text', required: true },
+    { key: 'news', label: 'Email me news', type: 'checkbox', required: false, consent: { text, version }, errorMessage: 'Not this one.' },
+  ] });
+
+  it('shows the words under the box, sends the version it showed, and never restores a tick from a draft', async () => {
+    let posted: { values?: Record<string, unknown>; consentVersions?: unknown } = {};
+    mockFetch({ get: () => ok(words('We email about events.', 3)), post: (body) => { posted = body as typeof posted; return ok({ ok: true, submissionId: 'sub:1' }, 201); } });
+    const first = render(<PublicFormRenderer formId="form:1" />);
+    await screen.findByText('Contact us');
+    const box = screen.getByRole('checkbox', { name: /Email me news/ });
+    expect(describedText(box)).toBe('We email about events.');
+    fireEvent.change(screen.getByLabelText(/Name/), { target: { value: 'Ana' } });
+    fireEvent.click(box);
+    first.unmount();
+    render(<PublicFormRenderer formId="form:1" />);
+    await screen.findByText('Contact us');
+    expect((screen.getByLabelText(/Name/) as HTMLInputElement).value).toBe('Ana'); // the draft came back
+    expect((screen.getByRole('checkbox', { name: /Email me news/ }) as HTMLInputElement).checked).toBe(false); // the tick did not
+    fireEvent.click(screen.getByRole('checkbox', { name: /Email me news/ }));
+    fireEvent.click(screen.getByRole('button', { name: /submit|send/i }));
+    await screen.findByText('We will be in touch.');
+    expect(posted.values).toMatchObject({ name: 'Ana', news: true });
+    expect(posted.consentVersions).toEqual({ news: 3 });
+  });
+
+  it('when the words changed meanwhile, shows the new words with the box unticked and says why, keeping the other answers', async () => {
+    let reads = 0;
+    const posts: Array<{ consentVersions?: unknown }> = [];
+    mockFetch({
+      get: () => { reads += 1; return ok(reads === 1 ? words('Old words.', 1) : words('New words.', 2)); },
+      post: (body) => {
+        posts.push(body as { consentVersions?: unknown });
+        return posts.length === 1
+          ? ok({ error: { code: 'conflict' }, details: { reason: 'consent_text_changed', fields: ['news'] } }, 409)
+          : ok({ ok: true, submissionId: 'sub:2' }, 201);
+      },
+    });
+    render(<PublicFormRenderer formId="form:1" />);
+    await screen.findByText('Contact us');
+    fireEvent.change(screen.getByLabelText(/Name/), { target: { value: 'Bo' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: /Email me news/ }));
+    fireEvent.click(screen.getByRole('button', { name: /submit|send/i }));
+    expect((await screen.findAllByText('The wording of this consent has changed. Read it again, and tick the box if you agree.')).length).toBeGreaterThan(0);
+    expect(screen.queryByText('Not this one.')).toBeNull(); // the author's text is for a failed check, not this
+    const box = screen.getByRole('checkbox', { name: /Email me news/ }) as HTMLInputElement;
+    expect(box.checked).toBe(false);
+    expect(describedText(box)).toContain('New words.');
+    expect((screen.getByLabelText(/Name/) as HTMLInputElement).value).toBe('Bo');
+    fireEvent.click(box);
+    fireEvent.click(screen.getByRole('button', { name: /submit|send/i }));
+    await screen.findByText('We will be in touch.');
+    expect(posts.map((p) => p.consentVersions)).toEqual([{ news: 1 }, { news: 2 }]);
+  });
+});
+
+// FRM-10 (ADR-1324 P1) — the frame around the one renderer. Red when: a panel takes
+// focus by itself; Escape or Close does not close it; focus is not returned; it opens
+// beside the consent banner; a submission reaches the step the page belongs to.
+describe('FormDisplays', () => {
+  const display = (over: Partial<PageDisplay> = {}): PageDisplay => ({ formId: 'form:1', formTitle: 'Contact us', displayId: 'd1', as: 'slide-in', trigger: { kind: 'delay', seconds: 10 }, audience: 'everyone', everyDays: 30, ...over });
+  const posts: Array<{ values?: unknown; context?: Record<string, string> }> = [];
+  const asked: string[] = [];
+  function serve(displays: PageDisplay[]): void {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      asked.push(url);
+      if (url.endsWith('/posture')) return ok({ regime: 'opt-out' });
+      if (url.includes('/public-forms/displays?')) return ok({ displays });
+      if (init?.method === 'POST') { posts.push(JSON.parse(String(init.body)) as (typeof posts)[number]); return ok({ ok: true, submissionId: 's' }, 201); }
+      return ok(SCHEMA);
+    }));
+  }
+  /** Mounts it on a page and lets the first reads settle, before any time passes. */
+  async function arrive(displays: PageDisplay[], place = 'landing', wrap = (n: JSX.Element): JSX.Element => n): Promise<void> {
+    serve(displays);
+    render(wrap(<main tabIndex={-1}><a href="#x">A link</a><FormDisplays orgId="org-d" page="home" place={place} /></main>));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  }
+  const pass = (seconds: number): Promise<void> => act(async () => { await vi.advanceTimersByTimeAsync(seconds * 1000); });
+  const panel = (): HTMLElement | null => screen.queryByRole('region', { name: 'Contact us' });
+
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    posts.length = 0; asked.length = 0;
+    localStorage.clear(); sessionStorage.clear();
+    __resetDisplayMemoryForTests(); __resetVisitorConsentForTests();
+  });
+  afterEach(() => { vi.useRealTimers(); document.querySelectorAll('.visitor-consent').forEach((n) => n.remove()); });
+
+  it('a panel opens on time without taking focus, closes on Escape, and stays closed for the view', async () => {
+    await arrive([display()]);
+    const link = screen.getByRole('link', { name: 'A link' });
+    link.focus();
+    await pass(8);
+    expect(panel()).toBeNull();
+    await pass(4);
+    expect(panel()).toBeTruthy();
+    expect(document.activeElement).toBe(link);
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    expect(panel()).toBeNull();
+    expect(document.activeElement, 'they were on the page and stay there').toBe(link);
+    await pass(60);
+    expect(panel()).toBeNull();
+  });
+
+  it('closing from inside returns focus to where the visitor was', async () => {
+    await arrive([display({ as: 'bar' })]);
+    const link = screen.getByRole('link', { name: 'A link' });
+    link.focus();
+    await pass(12);
+    const close = screen.getByRole('button', { name: 'Close' });
+    act(() => close.focus());
+    fireEvent.click(close);
+    await pass(1);
+    expect(panel()).toBeNull();
+    expect(document.activeElement).toBe(link);
+  });
+
+  it('a pop-up is a modal dialog that holds focus and closes on Escape', async () => {
+    await arrive([display({ as: 'popup' })]);
+    await pass(12);
+    const dialog = screen.getByRole('dialog', { name: 'Contact us' });
+    expect(dialog.getAttribute('aria-modal')).toBe('true');
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('waits while the privacy choices are open, and gives way when they are reopened', async () => {
+    const banner = document.createElement('section');
+    banner.className = 'visitor-consent';
+    document.body.append(banner);
+    await arrive([display()]);
+    await pass(30);
+    expect(panel()).toBeNull();
+    banner.remove();
+    await pass(2);
+    expect(panel()).toBeTruthy();
+    document.body.append(banner);
+    await pass(2);
+    expect(panel()).toBeNull();
+  });
+
+  it('a button opens it at once and moves focus in; sending keeps the thanks and says which display it was', async () => {
+    const stepSubmitted = vi.fn();
+    await arrive([display({ trigger: { kind: 'button', label: 'Ask us' } })], 'landing', (n) => <FormEmbedProvider value={{ orgId: 'org-d', context: { funnelId: 'f' }, onSubmitted: stepSubmitted }}>{n}</FormEmbedProvider>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Ask us' }));
+    expect(panel()?.contains(document.activeElement)).toBe(true);
+    fireEvent.change(await screen.findByLabelText(/Name/), { target: { value: 'Ada' } });
+    fireEvent.change(screen.getByLabelText(/Email/), { target: { value: 'ada@example.com' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit' }));
+    expect(await screen.findByText('We will be in touch.')).toBeTruthy();
+    expect(posts[0]?.context).toEqual({ formDisplayId: 'd1' });
+    expect(stepSubmitted, 'a pop-up submission is not the step’s').not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    await pass(2);
+    expect(screen.queryByRole('button', { name: 'Ask us' }), 'done: not offered again').toBeNull();
+    await waitFor(() => expect(document.activeElement?.tagName).toBe('MAIN'));
+  });
+
+  it('does not even ask on a checkout step', async () => {
+    await arrive([display()], 'checkout');
+    await pass(30);
+    expect(panel()).toBeNull();
+    expect(asked.filter((u) => u.includes('/displays?'))).toEqual([]);
   });
 });

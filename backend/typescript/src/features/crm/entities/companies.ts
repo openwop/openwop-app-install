@@ -20,8 +20,9 @@ import { MAX, MAX_PER_ORG_ENTITIES, assertUnderCap, cleanStr, cleanTags, nowIso,
 // records (id-preserving: companyId=entityId). A DECLARED one-directional
 // dependency (crm → entities); the kernel never imports crm.
 import {
-  mintSystemType, listAllSystemRows, type EntityRecord,
+  mintSystemType, listAllSystemRows, systemEntityTargetResolver, type EntityRecord,
 } from '../../../host/contentKernel/entitiesService.js';
+import { registerReferenceTargetResolver } from '../../../host/referenceTargetResolvers.js';
 import { makeKernelAdapter } from '../../../host/contentKernel/kernelAdapter.js';
 import { changedFields, crmMutated, emitOptsOf, type CrmEmitOptions } from '../emit.js';
 
@@ -74,6 +75,8 @@ const legacyCompanies = new DurableCollection<Company>('crm:company', (c) => c.c
 declareCollection('crm:company', { // ADR 1169 P2
   owner: 'crm', description: 'A legacy company row kept read-dark after the move to the content kernel; read only by the migration', tenantKey: 'indexed', pii: ['name', 'createdBy'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'legacy rows are never deleted; the erasers act on the kernel copy, not on this store' },
 });
+// ADR 1222 D8 — the live rows are kernel `crm.company` records; the scan and the delete engine resolve ids there.
+registerReferenceTargetResolver('crm:company', systemEntityTargetResolver(CRM_COMPANY_TYPE));
 
 /** The kernel-backed store adapter the service functions use. Every method is
  *  tenant-aware (the kernel is tenant-namespaced; the tenant-less

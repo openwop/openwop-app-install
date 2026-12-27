@@ -44,6 +44,24 @@ export function utmFrom(search: string): VisitorUtm | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+/** ADR 1276 D2 (ANL-03) — the ad click ids the intake knows (`ClickIds`). */
+const CLICK_IDS = ['gclid', 'fbclid', 'ttclid', 'li_fat_id'] as const;
+export type VisitorClickIds = Partial<Record<(typeof CLICK_IDS)[number], '1'>>;
+
+/**
+ * ADR 1276 D2 — which ad platforms' click ids the address carries, as a marker only:
+ * the identifier itself is never sent. Analytics needs only that the visit came from an
+ * ad click (attribution reads the kind, `touchPaths.ts`); the value is an ad platform's
+ * identifier, which the conversion upload takes under MARKETING consent through its own
+ * pixel lane, never under analytics consent through this beacon.
+ */
+export function clickIdsFrom(search: string): VisitorClickIds | undefined {
+  const q = new URLSearchParams(search);
+  const out: VisitorClickIds = {};
+  for (const k of CLICK_IDS) if (q.get(k)?.trim()) out[k] = '1';
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /** The page that sent the visitor here, without its query. A page of this same site
  *  is not a source. */
 export function externalReferrer(): string | undefined {
@@ -137,6 +155,7 @@ export function utmParams(utm: VisitorUtm | undefined): Record<string, string> {
  */
 export function trackPageview(orgId: string, experiment?: { experimentId: string; variant: string }): () => void {
   noteLanding(orgId);
+  const openedWith = clickIdsFrom(window.location.search);
   let sent = false;
   const attempt = (): void => {
     if (sent) return;
@@ -147,7 +166,10 @@ export function trackPageview(orgId: string, experiment?: { experimentId: string
     arrived.add(orgId);
     const utm = utmFrom(window.location.search) ?? (first ? landings.get(orgId)?.utm : undefined);
     const referrer = first ? externalReferrer() : undefined;
-    sendPageview(orgId, vk, experiment, { ...(utm ? { utm } : {}), ...(referrer ? { referrer } : {}) });
+    // ADR 1276 D2 — an ad click is named on the arrival only, like the referrer, and
+    // read from the address the page opened at (a late consent answer sends later).
+    const clickIds = first ? openedWith : undefined;
+    sendPageview(orgId, vk, experiment, { ...(utm ? { utm } : {}), ...(referrer ? { referrer } : {}), ...(clickIds ? { clickIds } : {}) });
   };
   const stop = subscribeVisitorConsent(attempt);
   attempt();

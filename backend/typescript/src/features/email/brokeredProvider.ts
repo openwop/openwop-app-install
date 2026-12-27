@@ -24,8 +24,10 @@ import type { Storage } from '../../storage/storage.js';
 import { OpenwopError } from '../../types.js';
 import { makeEmailAdapter, emailSendProviders, resolveEmailProvider } from '../../host/emailAdapter.js';
 import type { EgressPurpose } from '../../host/recipientEgressGuard.js';
+import type { EmailAttachment } from '../../host/emailAttachments.js';
 import { getEmailSettings, type EmailProvider } from './emailService.js';
 import { linkBaseMissing, postalAddressMissing, unsubscribeLinkUnavailable } from './engagementService.js';
+import { readDomainAuth } from './domainAuth.js';
 
 export interface BrokeredProviderDeps {
   storage: Storage;
@@ -79,6 +81,8 @@ export async function makeBrokeredCampaignProvider(deps: BrokeredProviderDeps): 
   const chosen = provider;
   return {
     id: `${chosen}-brokered`,
+    // ADR 0955 D12 — the same read the Email page's domain panel shows (one-hour cache).
+    domainAuth: (domain) => readDomainAuth({ tenantId: deps.tenantId, orgId: deps.orgId, actingUserId: deps.actingUserId }, chosen, domain),
     async send(msg) {
       if (!msg.from) throw new Error('sender_address_missing');
       const out = await adapter.send({
@@ -131,6 +135,7 @@ export async function sendBrokeredTransactionalEmail(input: {
   fromName?: string;
   replyTo?: string;
   listUnsubscribe?: { url: string };
+  attachments?: EmailAttachment[];
 }): Promise<boolean> {
   try {
     const settings = await getEmailSettings(input.tenantId, input.orgId);
@@ -156,6 +161,7 @@ export async function sendBrokeredTransactionalEmail(input: {
       ...(input.fromName !== undefined ? { fromName: input.fromName } : {}),
       ...(input.replyTo !== undefined ? { replyTo: input.replyTo } : {}),
       ...(input.listUnsubscribe ? { listUnsubscribe: input.listUnsubscribe } : {}),
+      ...(input.attachments ? { attachments: input.attachments } : {}),
     });
     return out.sent;
   } catch {

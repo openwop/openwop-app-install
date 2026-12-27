@@ -46,7 +46,7 @@ export interface Quota {
 
 const quotas = new DurableCollection<Quota>('crm:territory-quota', (q) => q.quotaId, validateQuota, (q) => q.tenantId);
 declareCollection('crm:territory-quota', { // ADR 1169 P2
-  owner: 'territories', description: 'A territory quota for one period: amount, currency and per-rep splits', tenantKey: 'indexed', pii: ['repSplits'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept with its model; an erasure anonymizes the rep split' },
+  owner: 'territories', description: 'A territory quota for one period: amount, currency and per-rep splits', tenantKey: 'indexed', pii: ['repSplits'], erasure: 'eraser', eraser: 'eraseSubjectTerritories', retention: { kind: 'permanent', reason: 'kept with its model; an erasure anonymizes the rep split' },
   references: [{ field: 'modelId', target: 'crm:territory-model', onDelete: 'cascade' }],
 });
 const nowIso = (): string => new Date().toISOString();

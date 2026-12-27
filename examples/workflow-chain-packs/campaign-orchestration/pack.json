@@ -1,6 +1,6 @@
 {
   "name": "core.openwop.workflows.campaign-orchestration",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "kind": "workflow-chain",
   "description": "Campaign Studio orchestration spine (ADR 0158/RFC 0118), parallel channel fan-out shape — migrated from the deprecated builtin (ADR 0472 P4). chainId keeps the original id; the 5 channel children resolve by id at runtime via core.dispatch; each child's channelResult maps back for the consistency check (ADR 1020).",
   "keywords": [
@@ -12,9 +12,9 @@
   "chains": [
     {
       "chainId": "campaign-studio.campaign-orchestration",
-      "version": "1.4.0",
+      "version": "1.5.0",
       "label": "Campaign orchestration",
-      "description": "Validate the brief → messaging kernel → approve → save the approved kernel → generate all five channels in parallel → consistency check → finalize.",
+      "description": "Validate the brief → messaging kernel → approve → save the approved kernel → generate every channel the brief enables in parallel (six since v1.5.0: SMS added, ADR 1347 D9) → consistency check → finalize.",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
@@ -66,6 +66,12 @@
           "producedBy": "channel-dispatch",
           "type": "object",
           "description": "The social posts child's result ({channel, draft} or {channel, skipped, reason}), mapped out of the child's channelResult variable (ADR 1020 D2)."
+        },
+        {
+          "name": "channelResult_sms",
+          "producedBy": "channel-dispatch",
+          "type": "object",
+          "description": "The SMS texts child's result ({channel, draft} or {channel, skipped, reason}), mapped out of the child's channelResult variable (ADR 1020 D2)."
         }
       ],
       "dag": {
@@ -118,7 +124,8 @@
                     "campaign-studio.channel.ad-variants",
                     "campaign-studio.channel.email-sequence",
                     "campaign-studio.channel.creative-briefs",
-                    "campaign-studio.channel.social-posts"
+                    "campaign-studio.channel.social-posts",
+                    "campaign-studio.channel.sms"
                   ]
                 },
                 {
@@ -158,6 +165,9 @@
                 },
                 "campaign-studio.channel.social-posts": {
                   "channelResult_social_posts": "channelResult"
+                },
+                "campaign-studio.channel.sms": {
+                  "channelResult_sms": "channelResult"
                 }
               }
             }
@@ -185,7 +195,8 @@
                 "campaign-studio.channel.ad-variants": "channelResult_ad_variants",
                 "campaign-studio.channel.email-sequence": "channelResult_email_sequence",
                 "campaign-studio.channel.creative-briefs": "channelResult_creative_briefs",
-                "campaign-studio.channel.social-posts": "channelResult_social_posts"
+                "campaign-studio.channel.social-posts": "channelResult_social_posts",
+                "campaign-studio.channel.sms": "channelResult_sms"
               }
             }
           },

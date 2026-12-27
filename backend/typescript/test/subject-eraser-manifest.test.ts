@@ -172,7 +172,7 @@ describe('WF-CONS-2 — LAYER 2: a real boot registers every expected eraser', (
  * Red when: a declaration names an eraser that is not registered at boot, or
  * the count of `eraser` declarations with no name rises.
  */
-const UNNAMED_ERASER_CEILING = 292;
+const UNNAMED_ERASER_CEILING = 54;
 
 describe('ADR 1182 P4b — catalog declarations name a registered eraser', () => {
   it('every eraser a declaration names is registered at boot', () => {
@@ -182,6 +182,18 @@ describe('ADR 1182 P4b — catalog declarations name a registered eraser', () =>
     // NON-VACUITY: the 37 named in P4b's first step, among them the corrected toggle store.
     expect(named.length).toBeGreaterThanOrEqual(37);
     expect(named).toContainEqual(['feature-toggle', 'eraseFeatureToggleSubject']);
+    // Batch three (channel ingress, WhatsApp, KB, assistant, commerce): one per feature.
+    for (const pair of [['channel-ingress:reply', 'eraseChannelIngressSubject'], ['whatsapp:dispatch-sid', 'eraseWhatsAppSubject'], ['kb:veccache', 'eraseKbSubject'], ['assistant:meeting', 'eraseAssistantSubject'], ['commerce:saved-pm', 'eraseCommerce']] as const) expect(named).toContainEqual(pair);
+    // Batch four (campaign intel and playbooks, priority matrix, job search, campaign brief, email, team ledger): one per eraser.
+    for (const pair of [['campaign-intel:utm-alias', 'eraseCampaignIntelSubject'], ['campaign-playbooks:rollout', 'eraseCampaignPlaybooksSubject'], ['priority:score-change', 'eraseSubjectPriorityMatrix'], ['job-search:campaign-day', 'eraseSubjectCampaignDays'], ['campaign-brief:targeting-pack', 'eraseCampaignBriefSubject'], ['email:engagement-by-contact', 'emailEraser'], ['email:settings', 'eraseEmailSettingsSubject'], ['team-ledger:suggester-queue', 'eraseSuggesterQueueSubject']] as const) expect(named).toContainEqual([...pair]);
+    // Batch five (brand, creative briefs, strategy, podcasts, CMS, media, production, discovery, prompts): one per eraser.
+    for (const pair of [['brand:workspace-identity', 'eraseBrandSubject'], ['creative-briefs:grounding-settings', 'eraseCreativeBriefsSubject'], ['strategy:revision', 'eraseSubjectStrategy'], ['podcast-speaker-profile', 'erasePodcastsSubject'], ['cms:pageversion', 'eraseCmsSubject'], ['media:collection', 'eraseMediaSubject'], ['production:vendor', 'eraseProductionSubject'], ['discovery:merch-rule', 'eraseDiscoverySubject'], ['prompts:entry-version', 'eraseSubjectPromptEntries']] as const) expect(named).toContainEqual(pair);
+    // Batch eight (single-store features: UCP purchases, voice, notifications, proposals, comments, promotions, WhatsApp attestations, social posts, CMS experiments, scheduled chats, capability firewall, funnels, and 24 more).
+    for (const pair of [['commerce:ucp-purchase', 'eraseSubjectUcpPurchases'], ['voice:session', 'eraseSubjectVoiceSessions'], ['notifications:prefs', 'eraseNotificationPreferencesSubject'], ['proposals', 'eraseSubjectProposals'], ['comments:thread', 'commentsEraser'], ['promotions:promo', 'erasePromotions'], ['whatsapp:attestation', 'eraseWhatsAppAttestationSubject'], ['social:post', 'eraseSocialPublishingSubject'], ['cms:pageexperiment', 'eraseCmsSubject'], ['schedchat:config', 'eraseScheduledChatsSubject'], ['capability-firewall:rules', 'eraseCapabilityFirewallSubject'], ['funnels:funnel', 'eraseFunnelsSubject']] as const) expect(named).toContainEqual([...pair]);
+    // Batch seven (builder pair, commissions, campaign variant sets, dashboard, projects, ambient work graph, journeys, commerce connect, computer use, creative video, developer keys, profiles, settings, campaign connectors): one per feature.
+    for (const pair of [['builder-pair:room', 'eraseBuilderPairSubject'], ['commissions:deal-claim', 'eraseSalesCommissionsSubject'], ['campaign-orchestration:variantset', 'eraseCampaignVariantSetSubject'], ['dashboardnote', 'eraseDashboard'], ['projects:project', 'eraseSubjectProjects'], ['ambient-work-graph:pause', 'eraseAmbientWorkGraphSubject'], ['campaign-journeys:send-policy', 'eraseJourneySendPolicySubject'], ['commerce-connect:paid-listing', 'eraseCommerceConnectSubject'], ['computer-use:session', 'eraseComputerUseSubject'], ['creative-video:likeness-consent', 'eraseCreativeVideoSubject'], ['devkey:record', 'eraseDeveloperKeysForSubject'], ['devkey:policy', 'eraseDeveloperKeysForSubject'], ['profiles:ws-share', 'eraseWorkspaceShare'], ['settings:user-prefs', 'eraseSettingsSubject'], ['campaign-connectors:conversion', 'eraseCampaignConversions']] as const) expect(named).toContainEqual([...pair]);
+    // Batch six (analytics, CDP, Claude Code, connections, territories, consent, documents, forms, sharing): one per feature.
+    for (const pair of [['analytics:replay-subject', 'eraseSubjectReplays'], ['cdp:visitor-event-of', 'eraseCdpCollectedEvents'], ['claude-code:terminal', 'eraseClaudeCodeSubjectKey'], ['connections:pairing', 'eraseSubjectConnections'], ['crm:territory-rule', 'eraseSubjectTerritories'], ['consent:record', 'consentSubjectEraser'], ['documents:version', 'eraseDocumentSubject'], ['forms:submission', 'eraseFormsSubject'], ['sharing:verify-code', 'eraseSharingRecipientSubject']] as const) expect(named).toContainEqual([...pair]);
     expect(named.filter(([, id]) => !live.has(id)).map(([ns, id]) => `${ns}: ${id}`), 'a declaration names an eraser this boot never registered').toEqual([]);
   });
 

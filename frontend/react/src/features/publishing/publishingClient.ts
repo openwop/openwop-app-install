@@ -4,7 +4,7 @@
  * attach SEO + pick OG images) and surfaces the PUBLIC URLs.
  */
 import { authedHeaders, config, fetchOpts } from '../../client/config.js';
-import { CmsApiError } from '../cms/cmsClient.js';
+import { CmsApiError, type Section } from '../cms/cmsClient.js';
 
 export interface Org { orgId: string; name: string }
 export type PageStatus = 'draft' | 'in_review' | 'published' | 'archived';
@@ -19,6 +19,8 @@ export interface PageSeo {
   ogImageToken?: string;
   canonicalUrl?: string;
   noindex: boolean;
+  /** Content version; sent back with the next save so it cannot replace a newer one. */
+  etag?: string;
 }
 
 const root = `${config.baseUrl}/host/openwop-app`;
@@ -67,16 +69,44 @@ const seoPath = (orgId: string, pageId: string): string =>
   `${root}/publishing/orgs/${encodeURIComponent(orgId)}/pages/${encodeURIComponent(pageId)}/seo`;
 
 export async function getSeo(orgId: string, pageId: string): Promise<PageSeo | null> {
-  const res = await fetch(seoPath(orgId, pageId), fetchOpts({ headers: authedHeaders() }));
-  return (await asJson<{ seo: PageSeo | null }>(res, 'getSeo')).seo;
+  return (await getSeoEntry(orgId, pageId)).seo;
 }
 
-export async function putSeo(orgId: string, pageId: string, seo: PageSeo): Promise<PageSeo> {
-  const res = await fetch(seoPath(orgId, pageId), fetchOpts({ method: 'PUT', headers: jsonHeaders(), body: JSON.stringify(seo) }));
+/** The page's SEO plus, ADR 1349, the address a visitor can open for it: the
+ *  workspace's live custom domain, else the pages host, else null (no address
+ *  yet; connect a domain). Null too while the page is not published. */
+export async function getSeoEntry(orgId: string, pageId: string): Promise<{ seo: PageSeo | null; address: string | null }> {
+  const res = await fetch(seoPath(orgId, pageId), fetchOpts({ headers: authedHeaders() }));
+  const body = await asJson<{ seo: PageSeo | null; address?: string | null }>(res, 'getSeo');
+  return { seo: body.seo, address: typeof body.address === 'string' ? body.address : null };
+}
+
+/** Save a page's whole SEO record. `version` is the `etag` of the record this edit was
+ *  built from; `undefined` means there was none, and the save is refused if there is one now. */
+export async function putSeo(orgId: string, pageId: string, seo: PageSeo, version: string | undefined): Promise<PageSeo> {
+  const res = await fetch(seoPath(orgId, pageId), fetchOpts({
+    method: 'PUT',
+    headers: { ...jsonHeaders(), ...(version !== undefined ? { 'If-Match': `"${version}"` } : { 'If-None-Match': '*' }) },
+    body: JSON.stringify(seo),
+  }));
   return (await asJson<{ seo: PageSeo }>(res, 'putSeo')).seo;
 }
 
-// Public URLs (relative to the API base) — for display + copy.
-export const publicPageUrl = (orgId: string, slug: string): string => `${root}/public/${encodeURIComponent(orgId)}/pages/${encodeURIComponent(slug)}`;
+/** ADR 1362 D3 — the document a visitor would get for unsaved content, or null when
+ *  the organisation has no address of its own (no visitor gets that document). */
+export interface EditedPageHtml {
+  html: string;
+  /** ADR 1364 D7 — with `marked`: section id → field address → the value drawn there. */
+  fields?: Record<string, Record<string, string>>;
+}
+export async function renderEditedPage(orgId: string, pageId: string, edited: { title: string; sections: Section[]; locale: string; look?: object; marked?: true }, signal: AbortSignal): Promise<EditedPageHtml | null> {
+  const path = `${root}/publishing/orgs/${encodeURIComponent(orgId)}/pages/${encodeURIComponent(pageId)}/render`;
+  const res = await fetch(path, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(edited), signal }));
+  const body = await asJson<{ available: boolean } & Partial<EditedPageHtml>>(res, 'renderEditedPage');
+  return body.available && typeof body.html === 'string' ? { html: body.html, ...(body.fields ? { fields: body.fields } : {}) } : null;
+}
+
+// Public URLs (relative to the API base) — for display + copy. A page's own
+// address comes from `getSeoEntry` (ADR 1349): the JSON read is not a page.
 export const sitemapUrl = (orgId: string): string => `${root}/public/${encodeURIComponent(orgId)}/sitemap.xml`;
 export const feedUrl = (orgId: string): string => `${root}/public/${encodeURIComponent(orgId)}/feed.rss`;

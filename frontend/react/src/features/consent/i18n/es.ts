@@ -78,6 +78,8 @@ export const messages = {
   receiptStore_erased_one: "{{count}} fila eliminada o depurada.",
   receiptStore_erased_other: "{{count}} filas eliminadas o depuradas.",
   "receiptStore_nothing-found": "Revisado; no se encontró ningún dato de esta persona.",
+  receiptAskOperatorStripe: "Esta persona tiene una suscripción en una cuenta de Stripe a la que este host no puede acceder, así que es posible que se le siga cobrando. Pide al operador de este host que la revise en Stripe y confirme que ha terminado. Después, inténtalo de nuevo.",
+  receiptKeptAtStripe: "Stripe aún conserva el registro de cliente de esta persona, con su correo, y sus facturas anteriores. Elimina el cliente en Stripe para terminar. La suscripción que se conserva en tu tienda mantiene su ID de suscripción de Stripe, que lleva a ese cliente.",
   receiptStore_ran: "Se ejecutó sin errores. No informa cuántas filas cambió.",
   receiptStore_failed: "Falló. Los datos de esta persona pueden seguir ahí.",
   "receiptStore_timed-out": "No respondió a tiempo. Los datos de esta persona pueden seguir ahí.",

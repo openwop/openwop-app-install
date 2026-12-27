@@ -11,12 +11,13 @@
  * nav entries are gated by `superadminOnly` alone, exactly as before the move.
  */
 import { lazy } from 'react';
-import { DatabaseIcon, ListIcon } from '../../ui/icons/index.js';
+import { ClockIcon, DatabaseIcon, ListIcon } from '../../ui/icons/index.js';
 import type { FeatureRoute } from '../../chrome/featureTypes.js';
 import type { FrontendFeature } from '../registry.js';
 
 const DataHealthPage = lazy(() => import('../../settings/DataHealthPage.js').then((m) => ({ default: m.DataHealthPage })));
 const DataCatalogPage = lazy(() => import('../../settings/DataCatalogPage.js').then((m) => ({ default: m.DataCatalogPage })));
+const DataRetentionPage = lazy(() => import('../../settings/DataRetentionPage.js').then((m) => ({ default: m.DataRetentionPage })));
 
 const routes: FeatureRoute[] = [
   {
@@ -28,6 +29,11 @@ const routes: FeatureRoute[] = [
     // Read-only.
     path: '/data-catalog', element: <DataCatalogPage />, tier: 'admin', archetype: 'admin', chrome: 'default',
     nav: { group: 'Deployment & customization', labelKey: 'dataCatalogLabel', icon: ListIcon, hintKey: 'dataCatalogHint', order: 63, superadminOnly: true },
+  },
+  {
+    // ADR 1221 D6 / P5: confirm, revoke, pause and keep; each action is audited by the backend.
+    path: '/data-retention', element: <DataRetentionPage />, tier: 'admin', archetype: 'admin', chrome: 'default',
+    nav: { group: 'Deployment & customization', labelKey: 'dataRetentionLabel', icon: ClockIcon, hintKey: 'dataRetentionHint', order: 64, superadminOnly: true },
   },
 ];
 

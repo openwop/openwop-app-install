@@ -12,9 +12,14 @@
  * the button on a channel no run drafted reds 1; citations-only shown as compared
  * with sources reds 3; findings' items dropped reds 2; every "none" reason read as
  * no-run reds 4; missing content not said reds 3.
+ *
+ * KNO-06 (ADR 1286) — the claims check lists each claim with its verdict and its
+ * sources. A source the viewer may open links to the knowledge base AT the passage
+ * (org, collection, document, chunk, fingerprint); one they may not is its number
+ * alone, never a link. A miscited claim also names the source that does state it.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, cleanup, screen, fireEvent, within } from '@testing-library/react';
+import { render, cleanup, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import '../../../i18n/index.js';
 import { CreateBoard } from '../CampaignStepPanels.js';
@@ -30,8 +35,8 @@ const PROGRESS = {
   ] }],
   detail: { channelRuns: { status: 'ok', value: { ended: [] } } },
 } as unknown as CampaignProgress;
-const board = (withCampaign = true): void => {
-  render(<MemoryRouter><CreateBoard progress={PROGRESS} reviewPath="/review" {...(withCampaign ? { campaignId: 'camp 1' } : {})} /></MemoryRouter>);
+const board = (withCampaign = true, orgId?: string): void => {
+  render(<MemoryRouter><CreateBoard progress={PROGRESS} reviewPath="/review" {...(withCampaign ? { campaignId: 'camp 1' } : {})} {...(orgId ? { orgId } : {})} /></MemoryRouter>);
 };
 const OK = (checks: unknown[], over: Record<string, unknown> = {}) => ({ checks: { status: 'ok', channel: 'ad_variants', runId: 'run-ads', contentMissing: false, checks, ...over } });
 const FIVE = [
@@ -130,6 +135,110 @@ describe('GEN-05 — a channel draft\'s checks, by name', () => {
 // https landing page or with a bad budget; the address or budget not sent; a
 // mismatched answer saved; a refusal's reason or the server's warnings not shown;
 // the "not checked against a real import" warning missing.
+describe('KNO-06 — each claim and the passage behind it', () => {
+  const CLAIMS = {
+    name: 'claims', state: 'warn', detail: { basis: 'sources', supported: 1, unsupported: 0, uncited: 1 }, findings: [],
+    evidence: [
+      { claim: 'Acme serves 450 warehouses [src_1].', verdict: 'supported', cited: [1], matched: [1] },
+      { claim: 'Founded in 1998 [src_2].', verdict: 'miscited', cited: [2], matched: [1] },
+      { claim: 'Serving 300 sites.', verdict: 'uncited', cited: [], matched: [] },
+    ],
+    sources: [
+      { n: 1, collectionId: 'kc 1', documentId: 'd1', chunkIndex: 4, fingerprint: '0a1b2c3d', headingPath: ['About'], pageNumber: 2, title: 'Company facts' },
+      { n: 2, unavailable: true },
+    ],
+  };
+
+  it('lists every claim with its verdict; an openable source links to its passage, another is its number alone', async () => {
+    fetchMock.mockResolvedValueOnce(answer(200, OK([CLAIMS, ...FIVE.slice(1)])));
+    board(true, 'org 1');
+    open();
+    const box = await screen.findByTestId('claim-evidence');
+    expect(within(box).getByText('Each claim and its source (3 claims)')).toBeTruthy();
+    const rows = within(box).getAllByTestId('claim-row');
+    expect(rows.map((r) => r.querySelector('.chip')?.textContent)).toEqual(['Source states it', 'Wrong source cited', 'No source cited']);
+    // A wrong source is never drawn in the colour of a supported claim.
+    expect(rows.map((r) => r.querySelector('.chip')?.className)).toEqual(['chip chip--success', 'chip chip--warning', 'chip chip--warning']);
+    const link = within(rows[0]!).getByRole('link', { name: 'Source 1: Company facts' });
+    const href = new URL(link.getAttribute('href')!, 'http://x');
+    expect(href.pathname).toBe('/kb');
+    expect(Object.fromEntries(href.searchParams)).toEqual({ org: 'org 1', collection: 'kc 1', doc: 'd1', passage: '4', fp: '0a1b2c3d' });
+    expect(rows[0]!.textContent).toContain('About › page 2');
+    // The miscited claim names what it cites (not openable: no link) and what states it.
+    expect(rows[1]!.textContent).toContain("Cites: Source 2 (you can't open it)");
+    expect(within(rows[1]!).getAllByRole('link').map((a) => a.textContent)).toEqual(['Source 1: Company facts']);
+    expect(rows[1]!.textContent).toContain('Stated in:');
+    expect(within(rows[2]!).queryByRole('link')).toBeNull();
+  });
+
+  it('without the campaign org the sources are named but not linked; a run that recorded no evidence shows none', async () => {
+    fetchMock.mockResolvedValueOnce(answer(200, OK([CLAIMS, ...FIVE.slice(1)])));
+    board(true);
+    open();
+    const box = await screen.findByTestId('claim-evidence');
+    expect(within(box).queryAllByRole('link')).toHaveLength(0);
+    expect(box.textContent).toContain('Source 1: Company facts');
+    cleanup();
+    fetchMock.mockResolvedValueOnce(answer(200, OK(FIVE)));
+    board(true, 'org 1');
+    open();
+    await screen.findByTestId('check-claims');
+    expect(screen.queryByTestId('claim-evidence')).toBeNull();
+  });
+});
+
+describe('ADR-1347 — review each item before the gate', () => {
+  const items = [
+    { path: 'v0', text: 'Refills in a day\nShips today' },
+    { path: 'v1', text: 'World-class refills' },
+    { path: 'v2', text: 'Old line', leftOut: { reasonCode: 'legal_risk', note: 'Ask legal' } },
+    { path: 'v3', text: 'Has a bad line', leftOut: { reasonCode: 'off_brand', line: 'Bad line' } },
+  ];
+  const sent = (call: number): { url: string; body: unknown } => ({ url: String(fetchMock.mock.calls[call]![0]), body: JSON.parse(String(fetchMock.mock.calls[call]![1]!.body)) as unknown });
+
+  it('rejects the chosen items with one reason, then reads the draft again', async () => {
+    fetchMock.mockResolvedValueOnce(answer(200, OK(FIVE, { items })));
+    board(true, 'org 1');
+    open();
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'Refills in a day Ships today' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'World-class refills' }));
+    const go = screen.getByRole('button', { name: 'Reject 2 items' });
+    expect(go).toHaveProperty('disabled', true); // a reason is required
+    fireEvent.change(screen.getByLabelText(/^Reason/), { target: { value: 'sounds_generic' } });
+    fireEvent.change(screen.getByLabelText('Note (optional)'), { target: { value: ' Say what it does ' } });
+    fetchMock.mockResolvedValueOnce(answer(200, { results: [{ ok: true }, { ok: true }] }));
+    fetchMock.mockResolvedValueOnce(answer(200, OK(FIVE, { items: items.map((i) => ({ ...i, leftOut: i.leftOut ?? { reasonCode: 'sounds_generic' } })) })));
+    fireEvent.click(go);
+    expect(await screen.findByText('Saved.')).toBeTruthy();
+    const post = sent(1);
+    expect(post.url).toMatch(/\/campaign-brief\/orgs\/org%201\/hooks\/verdicts$/);
+    const why = { format: 'ad_variants', verdict: 'reject', reasonCode: 'sounds_generic', note: 'Say what it does' };
+    expect(post.body).toEqual({ items: [{ text: items[0]!.text, ...why }, { text: items[1]!.text, ...why }] });
+    await waitFor(() => expect(screen.queryAllByRole('checkbox')).toHaveLength(0));
+  });
+
+  it('a rejected item says why; only an item rejected itself can be reconsidered; a failure is never shown as saved', async () => {
+    fetchMock.mockResolvedValueOnce(answer(200, OK(FIVE, { items })));
+    board(true, 'org-1');
+    open();
+    const own = within(await screen.findByTestId('item-v2'));
+    expect(own.getByText('Rejected')).toBeTruthy();
+    expect(own.getByText(/Legal risk · Ask legal/)).toBeTruthy();
+    const byLine = within(screen.getByTestId('item-v3'));
+    expect(byLine.getByText('It contains a rejected line: “Bad line”')).toBeTruthy();
+    expect(byLine.queryByRole('button')).toBeNull();
+    fetchMock.mockResolvedValueOnce(answer(403, {}));
+    fireEvent.click(own.getByRole('button', { name: 'Reconsider: Old line' }));
+    expect((await screen.findByRole('alert')).textContent).toBe('Nothing was saved. Try again.');
+    expect(sent(1).body).toEqual({ items: [{ text: 'Old line', format: 'ad_variants', verdict: 'reconsider' }] });
+    fetchMock.mockResolvedValueOnce(answer(200, { results: [{ ok: false, reason: 'conflict' }] }));
+    fetchMock.mockResolvedValueOnce(answer(200, OK(FIVE, { items })));
+    fireEvent.click(own.getByRole('button', { name: 'Reconsider: Old line' }));
+    expect(await screen.findByText('1 item was not saved. Try it again.')).toBeTruthy();
+    expect(screen.queryByText('Saved.')).toBeNull();
+  });
+});
+
 describe('ADS-14 — files to upload by hand, from approved ad copy', () => {
   const APPROVED = {
     steps: [{ step: 'create', state: 'done', channels: [
@@ -138,7 +247,7 @@ describe('ADS-14 — files to upload by hand, from approved ad copy', () => {
     ] }],
     detail: { channelRuns: { status: 'ok', value: { ended: [] } } },
   } as unknown as CampaignProgress;
-  const FILE = (platform: string, over: Record<string, unknown> = {}) => ({ file: { platform, filename: `Spring_${platform}.csv`, csv: '\uFEFFCampaign\r\nSpring\r\n', rows: 2, warnings: [], verified: false, ...over } });
+  const FILE = (platform: string, over: Record<string, unknown> = {}) => ({ file: { platform, kind: platform === 'tiktok' || platform === 'linkedin' ? 'copy-sheet' : 'import', filename: `Spring_${platform}.csv`, csv: '\uFEFFCampaign\r\nSpring\r\n', rows: 2, groups: 1, images: [], warnings: [], verified: false, ...over } });
   const saved: string[] = [];
   beforeEach(() => {
     saved.length = 0;
@@ -210,6 +319,74 @@ describe('ADS-14 — files to upload by hand, from approved ad copy', () => {
     fireEvent.click(google());
     expect(await screen.findByText('The file could not be read. Try again.')).toBeTruthy();
     expect(saved).toEqual([]);
+  });
+
+  it('ADR 1310 D8: TikTok and LinkedIn are sheets to paste, said so; picked images are sent, never for Google, and zipped', async () => {
+    openUpload();
+    fireEvent.change(url(), { target: { value: 'https://shop.example/' } });
+    // Images are read only when asked for.
+    expect(fetchMock).not.toHaveBeenCalled();
+    fetchMock.mockResolvedValueOnce(answer(200, { source: 'campaign', images: [{ assetId: 'a1', name: 'hero.png', contentType: 'image/png', sizeBytes: 5 }, { assetId: 'a2', name: 'team.jpg', contentType: 'image/jpeg', sizeBytes: 6 }] }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add images' }));
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'team.jpg' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'hero.png' }));
+    expect(new URL(String(fetchMock.mock.calls[0]![0]), 'http://h').pathname).toMatch(/\/campaigns\/camp%201\/ad-upload-images$/);
+
+    const IMGS = [{ assetId: 'a2', filename: 'ad_set_1_1.jpg', contentType: 'image/jpeg', sizeBytes: 6 }, { assetId: 'a1', filename: 'ad_set_1_2.png', contentType: 'image/png', sizeBytes: 5 }];
+    fetchMock.mockResolvedValueOnce(answer(200, FILE('tiktok', { images: IMGS, warnings: [{ code: 'cta_not_mapped', detail: 'Buy it' }] })));
+    fireEvent.click(screen.getByRole('button', { name: 'TikTok sheet to paste' }));
+    expect(await screen.findByText(/paste these columns into it/)).toBeTruthy();
+    expect(new URL(String(fetchMock.mock.calls[1]![0]), 'http://h').searchParams.get('images')).toBe('a2,a1');
+    expect(within(screen.getByTestId('ad-upload-warnings')).getByText(/not one of TikTok’s call-to-action buttons/)).toBeTruthy();
+    // A sheet is not an import, so there is nothing to report.
+    expect(screen.queryByRole('button', { name: 'It imported correctly' })).toBeNull();
+
+    fetchMock.mockResolvedValueOnce(new Response(new Blob(['zip']), { status: 200, headers: { 'content-type': 'application/zip' } }));
+    fireEvent.click(screen.getByRole('button', { name: 'Download with its 2 images (.zip)' }));
+    await waitFor(() => expect(saved).toContain('Spring_tiktok.zip'));
+    const z = new URL(String(fetchMock.mock.calls[2]![0]), 'http://h');
+    expect([z.pathname.endsWith('/ad-upload/tiktok/zip'), z.searchParams.get('images')]).toEqual([true, 'a2,a1']);
+
+    // Google takes no images: the pick is not sent.
+    fetchMock.mockResolvedValueOnce(answer(200, FILE('google', { rows: 1 })));
+    fireEvent.click(google());
+    expect(await screen.findByText('Saved Spring_google.csv with 1 ad.')).toBeTruthy();
+    expect(new URL(String(fetchMock.mock.calls[3]![0]), 'http://h').searchParams.has('images')).toBe(false);
+    expect(screen.queryByRole('button', { name: /\(\.zip\)/ })).toBeNull();
+  });
+
+  it('ADR 1310 D8: an import file asks whether it imported; the answer is recorded and shown; a verified file says so', async () => {
+    openUpload();
+    fireEvent.change(url(), { target: { value: 'https://shop.example/' } });
+    fetchMock.mockResolvedValueOnce(answer(200, FILE('meta')));
+    fireEvent.click(meta());
+    expect(await screen.findByText('Did this file import cleanly in Meta?')).toBeTruthy();
+    fetchMock.mockResolvedValueOnce(answer(201, { platform: 'meta', verified: true, verifiedAt: '2026-12-20T10:00:00.000Z' }));
+    fireEvent.click(screen.getByRole('button', { name: 'It imported correctly' }));
+    expect((await screen.findByTestId('ad-upload-verified')).textContent).toMatch(/reported the Meta file as imported correctly/);
+    const call = fetchMock.mock.calls[1]!;
+    expect([new URL(String(call[0]), 'http://h').pathname.endsWith('/ad-upload/meta/import-report'), (call[1] as RequestInit).method]).toEqual([true, 'POST']);
+    // A refusal is said in words and nothing is marked.
+    fetchMock.mockResolvedValueOnce(answer(200, FILE('google', { rows: 1 })));
+    fireEvent.click(google());
+    await screen.findByText('Saved Spring_google.csv with 1 ad.');
+    fetchMock.mockResolvedValueOnce(answer(403, { message: 'no' }));
+    fireEvent.click(screen.getByRole('button', { name: 'It imported correctly' }));
+    expect(await screen.findByText('The report could not be saved. Try again.')).toBeTruthy();
+    expect(screen.queryByTestId('ad-upload-verified')).toBeNull();
+    // Already verified for the workspace: said, not asked.
+    fetchMock.mockResolvedValueOnce(answer(200, FILE('meta', { verified: true, verifiedAt: '2026-12-21T10:00:00.000Z' })));
+    fireEvent.click(meta());
+    expect(await screen.findByTestId('ad-upload-verified')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'It imported correctly' })).toBeNull();
+  });
+
+  it('ADR 1310 D8: with an approved variant set there is nothing to pick', async () => {
+    openUpload();
+    fetchMock.mockResolvedValueOnce(answer(200, { source: 'variant-set', images: [] }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add images' }));
+    expect(await screen.findByText(/approved variant set: one ad group per concept/)).toBeTruthy();
+    expect(screen.queryByRole('checkbox')).toBeNull();
   });
 });
 

@@ -25,11 +25,12 @@ import { DataTable, type DataColumn } from '../../ui/DataTable.js';
 import { ViewToggle, useViewMode } from '../../ui/ViewToggle.js';
 import { AnalyticsEventCard, EventTypeBadge, EventDetail, TYPE_LABEL } from './AnalyticsViews.js';
 import { LiveVisitorsCard } from './LiveVisitorsCard.js';
+import { PageBreakdownPanel } from './PageBreakdownPanel.js';
 // StatusBadge/TYPE_STATUS now live in AnalyticsViews (shared by the card + column).
 import { useFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
 import { useOrgEffectiveAccess } from '../../client/useEffectiveAccess.js';
 import { ActivityIcon, GlobeIcon, LockIcon } from '../../ui/icons/index.js';
-import { getEvents, getSummary, listOrgs, type AnalyticsComparison, type AnalyticsEvent, type AnalyticsSummary, type AnalyticsWindow, type Org , getNavReport, type NavReport , getTrend, type TrendPoint, getBehaviorSettings, type BehaviorSettings, setReplayEligibility } from './analyticsClient.js';
+import { getEvents, getSummary, listOrgs, type AnalyticsComparison, type AnalyticsEvent, type AnalyticsSummary, type AnalyticsWindow, type Org , getNavReport, type NavReport , getTrend, type TrendPoint, getBehaviorSettings, type BehaviorSettings, setReplayEligibility, type PageVitals } from './analyticsClient.js';
 
 /** Figure key → event-type filter. 'events'/'sessions' are non-filtering totals. */
 const FIGURE_FILTER: Record<string, AnalyticsEvent['type'] | undefined> = {
@@ -78,6 +79,8 @@ export function AnalyticsPage(): JSX.Element {
   // lifetime total. Default to 30 days (what an analytics view is normally
   // asked); "All time" stays available and is exactly the old behaviour.
   const [days, setDays] = useState<AnalyticsWindow>(30);
+  // ADR 1276 D5 — the top-pages row whose breakdown is open.
+  const [breakdownPath, setBreakdownPath] = useState<string | null>(null);
 
   // List/grid collection view for the Recent-events stream (§4.5 canon),
   // persisted per-user. `list` keeps the sortable table (the default).
@@ -130,6 +133,9 @@ export function AnalyticsPage(): JSX.Element {
   const pathColumns: DataColumn<{ path: string; count: number }>[] = useMemo(() => [
     { key: 'path', header: t('colPath'), width: '1fr', sortValue: (r) => r.path, render: (r) => <code>{r.path}</code> },
     { key: 'count', header: t('colViews'), align: 'right', width: '100px', cellClassName: 'u-tabular', sortValue: (r) => r.count, render: (r) => f.number(r.count) },
+    // ADR 1276 D5 (ANL-03) — this page's views by source, device, location, variant and visitor.
+    { key: 'breakdown', header: <span className="visually-hidden">{t('breakdownOpen')}</span>, width: '120px',
+      render: (r) => <Button variant="quiet" onClick={() => setBreakdownPath(r.path)} aria-label={t('breakdownOpenLabel', { path: r.path })}>{t('breakdownOpen')}</Button> },
   ], [t, f]);
 
   const sourceColumns: DataColumn<{ source: string; count: number }>[] = useMemo(() => [
@@ -149,6 +155,20 @@ export function AnalyticsPage(): JSX.Element {
     { key: 'p75', header: t('vitalP75'), align: 'right', width: '120px', cellClassName: 'u-tabular', sortValue: (r) => r.p75, render: (r) => (r.metric === 'CLS' ? f.number(r.p75) : t('vitalMs', { n: f.number(r.p75) })) },
     { key: 'rating', header: t('vitalRating'), width: '160px', sortValue: (r) => r.rating, render: (r) => <span className={`chip ${r.rating === 'good' ? 'chip--success' : r.rating === 'poor' ? 'chip--danger' : 'chip--warning'}`}>{t(`rating_${r.rating}`)}</span> },
     { key: 'count', header: t('vitalSamples'), align: 'right', width: '100px', cellClassName: 'u-tabular', sortValue: (r) => r.count, render: (r) => f.number(r.count) },
+  ], [t, f]);
+
+  // ADR 1370 D4 — the same readings by page and device.
+  const pageVitalColumns: DataColumn<PageVitals>[] = useMemo(() => [
+    { key: 'path', header: t('colPath'), width: '1fr', sortValue: (r) => r.path, render: (r) => <code>{r.path}</code> },
+    { key: 'device', header: t('vitalDevice'), width: '110px', sortValue: (r) => r.device, render: (r) => t(`vitalDevice_${r.device}`, { defaultValue: t('vitalDevice_unknown') }) },
+    ...(['LCP', 'INP', 'CLS'] as const).map((m): DataColumn<PageVitals> => ({
+      key: m, header: t(`vitalName_${m}`), width: '190px', sortValue: (r) => r.metrics[m]?.p75 ?? -1,
+      render: (r) => {
+        const v = r.metrics[m];
+        if (!v) return <span className="muted">{t('vitalTooFew')}</span>;
+        return <span className={`chip ${v.rating === 'good' ? 'chip--success' : v.rating === 'poor' ? 'chip--danger' : 'chip--warning'}`}>{m === 'CLS' ? f.number(v.p75) : t('vitalMs', { n: f.number(v.p75) })} · {t(`rating_${v.rating}`)}</span>;
+      },
+    })),
   ], [t, f]);
 
   if (access.loading) return <Skeleton />;
@@ -399,6 +419,7 @@ export function AnalyticsPage(): JSX.Element {
               empty={<InlineState kind="empty" message={t('emptyTopPaths')} />}
             />
           </section>
+          {breakdownPath && orgId ? <PageBreakdownPanel orgId={orgId} path={breakdownPath} days={days} onClose={() => setBreakdownPath(null)} /> : null}
 
           <section className="surface-card u-flex u-flex-col u-gap-2">
             <h2 className="u-label-sm">{t('acquisitionHeading')}</h2>
@@ -443,6 +464,9 @@ export function AnalyticsPage(): JSX.Element {
                 caption={t('captionVitals')}
                 initialSort={{ key: 'metric', dir: 'asc' }}
               />
+              {summary.pageVitals && summary.pageVitals.length > 0 ? (
+                <DataTable stack rows={summary.pageVitals} rowKey={(v) => `${v.device} ${v.path}`} columns={pageVitalColumns} caption={t('captionPageVitals')} />
+              ) : null}
             </section>
           ) : null}
 
@@ -453,6 +477,7 @@ export function AnalyticsPage(): JSX.Element {
       <NavTelemetrySection />
       {orgId ? <BehaviorCaptureSection orgId={orgId} /> : null}
       {orgId ? <TrackingCheck orgId={orgId} /> : null}
+      {orgId ? <Suspense fallback={null}><EventDefinitions orgId={orgId} /></Suspense> : null}
       {orgId ? <HeatmapSection orgId={orgId} /> : null}
       {orgId ? <ReplaySection orgId={orgId} /> : null}
       {/* ADR 0768 D5 — the feature's assistant in a Pocket. Honest scope: the agent's
@@ -466,6 +491,9 @@ export function AnalyticsPage(): JSX.Element {
     </div>
   );
 }
+
+// ADR 1282 (ANL-01) — the event list, its own chunk.
+const EventDefinitions = lazy(() => import('./EventDefinitions.js').then((m) => ({ default: m.EventDefinitions })));
 
 // ADR 0951 P1 — lazy: the heat-map view loads only for a workspace that has it on.
 const HeatmapPanel = lazy(() => import('./HeatmapPanel.js').then((m) => ({ default: m.HeatmapPanel })));

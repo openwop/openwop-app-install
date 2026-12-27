@@ -48,6 +48,7 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { createOrg, createMember } from '../src/host/accessControlService.js';
 import { createBrief, setKernel, updateBrief, validateBrief } from '../src/features/campaign-brief/briefService.js';
+import { buildCampaignBriefSurface } from '../src/features/campaign-brief/surface.js';
 
 /** ADR 1020 — research.run argues an APPROVED, current kernel, so its fixtures carry one. */
 const KERNEL = { headline: 'Pick faster', supportingStatement: 'Save hours', proofPoints: ['40%'], primaryCta: 'Demo', secondaryCta: '', tone: 'direct', channelTones: {}, sourceDocIds: [], generatedAt: '2026-10-31T00:00:00Z' };
@@ -124,6 +125,26 @@ describe('CFP-1 — reads: toggle honesty + empty-without-acting-user', () => {
     expect(parsed.brief?.messaging).toBeTruthy();
     expect(parsed.brief?.status).toBeTruthy();
     expect(parsed.brief).toHaveProperty('objective');
+  });
+
+  // CMP-06 (ADR 1274 D4) — what a model reads of a hand-written kernel: its objections,
+  // and that a person wrote it, never that person's user id.
+  it('CMP-06: get-brief and the channel context carry the objections and writtenByHand, never the editor id', async () => {
+    await setToggle('on');
+    const b = await createBrief(TENANT, orgId, 'u-1', { name: 'Hand kernel', productName: 'Acme' });
+    await setKernel(TENANT, b.id, { ...KERNEL, editedBy: 'u-editor-secret', objections: [{ objection: 'Too slow', response: 'Ships in a day.' }] });
+    const out = await provider({ actingUserId: 'u-1' }).executeTool({ name: CAMPAIGN_BRIEF_GET_TOOL_ID, input: { briefId: b.id } });
+    expect(out.isError).toBeFalsy();
+    expect(out.content).not.toContain('u-editor-secret');
+    const k = (JSON.parse(out.content) as { brief: { kernel: Record<string, unknown> } }).brief.kernel;
+    expect(k).toMatchObject({ writtenByHand: true, objections: [{ objection: 'Too slow', response: 'Ships in a day.' }] });
+    expect(k).not.toHaveProperty('editedBy');
+    const asm = await buildCampaignBriefSurface({ tenantId: TENANT }).assembleContext({ briefId: b.id }) as { kernel: Record<string, unknown> };
+    expect(JSON.stringify(asm)).not.toContain('u-editor-secret');
+    expect(asm.kernel).toMatchObject({ writtenByHand: true, objections: [{ objection: 'Too slow', response: 'Ships in a day.' }] });
+    // A generated kernel says nothing about a hand.
+    const gen = await buildCampaignBriefSurface({ tenantId: TENANT }).assembleContext({ briefId }) as { kernel: Record<string, unknown> };
+    expect(gen.kernel).not.toHaveProperty('writtenByHand');
   });
 
   it('get-brief fails closed (typed) when the toggle is OFF', async () => {

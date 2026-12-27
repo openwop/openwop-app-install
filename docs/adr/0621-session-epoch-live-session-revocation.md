@@ -291,6 +291,16 @@ to the last owner.
   `POST /orgs/:orgId/members`) or a host group. README § "Who administers the
   SAML tenant" is the operator-facing statement; ADR 0617 D2 carries the
   run-lane confirmation (`features/users/surface.ts:89`).
+  > **CORRECTED 2026-12-22:** "authority there is now membership-derived" was true,
+  > but every SAML user was also GIVEN an owner membership: `GET /me/workspaces` called
+  > `ensurePersonalWorkspace` for the shared tenant. USERS-19 removed the implied owner
+  > and left this written one. The listing no longer provisions a tenant without a
+  > personal shape, the helper refuses one, the first-org bootstrap in
+  > `requireOrgCreate` no longer applies to the SAML tenant, and the first owner is
+  > seated by the operator (`routes/ssoTenantOwners.ts`). `isSinglePrincipalTenant`
+  > also counted `default`, the fallback of `OPENWOP_SAML_TENANT`, as one person's, so a
+  > SAML user with no role held owner scopes there; it no longer does while SAML uses it. Existing rows are listed for
+  > review, never demoted. The seating recipe above is replaced by the README's.
 - **Erase-family decision (rev. 2):** the smallest honest fix was a TOMBSTONE,
   and the `users:canonical` pointer already was one — `deleteUser` never
   removed it, the fold merely treated a dangling pointer as "re-pick". Making

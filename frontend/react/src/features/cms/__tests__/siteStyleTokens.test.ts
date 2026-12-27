@@ -11,7 +11,7 @@ import { describe, expect, it } from 'vitest';
 
 const read = (...p: string[]): string => readFileSync(join(__dirname, '..', '..', '..', ...p), 'utf8');
 const css = read('styles', 'global.css') + '\n' + read('features', 'cms', 'designSections.css');
-const TOKENS = ['shell-max', 'section-pad', 'section-rule', 'card-bg', 'card-border', 'card-radius', 'card-shadow', 'card-raise-shadow', 'card-raise-lift', 'media-radius', 'hero-image-opacity', 'hero-image-mask'].map((t) => `--site-${t}`);
+const TOKENS = ['shell-max', 'section-pad', 'section-rule', 'card-bg', 'card-border', 'card-radius', 'card-shadow', 'card-raise-shadow', 'card-raise-lift', 'media-radius', 'hero-image-opacity', 'hero-image-mask', 'button-radius', 'type-scale'].map((t) => `--site-${t}`);
 
 describe('ADR 1096 site style tokens', () => {
   it('declares every token as initial, so the stock look is unchanged', () => {

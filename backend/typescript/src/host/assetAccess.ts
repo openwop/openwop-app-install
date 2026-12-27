@@ -23,6 +23,7 @@
  */
 import { ASSET_SIGNATURE_PARAM, assetSignatureRemaining } from './assetSigning.js';
 import { createLogger } from '../observability/logger.js';
+import { OpenwopError } from '../types.js';
 import type { Request } from 'express';
 import { DurableCollection } from './hostExtPersistence.js';
 import { declareCollection } from './dataCatalog.js';
@@ -31,14 +32,14 @@ import { callerSubject, isPersonalTenantId, personalTenantOf } from './requestSu
 import { isSuperadmin } from './superadmin.js';
 import { levelSatisfies, resolveSubjectAccess } from './subjectAccess.js';
 import { privateProjectIds } from './runProjectAccess.js';
-import type { MediaOwnerSubject, MediaScopedBy } from './inMemorySurfaces.js';
+import type { MediaOwner, MediaOwnerSubject, MediaScopedBy } from './inMemorySurfaces.js';
 
 const log = createLogger('host.assetAccess');
 
 export type AssetAccessMode = 'off' | 'report' | 'enforce';
 export type AssetAccessArm = 'operator' | 'session' | 'public' | 'signed';
 /** `remaining` (seconds) is set for a signed read, so its cache lifetime never outlives the signature. */
-export type AssetAccessDecision = { allowed: true; arm: AssetAccessArm; remaining?: number } | { allowed: false; arm: null };
+export type AssetAccessDecision = { allowed: true; arm: AssetAccessArm; remaining?: number; onPage?: boolean } | { allowed: false; arm: null };
 
 export function assetAccessMode(): AssetAccessMode {
   const v = process.env.OPENWOP_ASSET_ACCESS?.trim().toLowerCase();
@@ -133,9 +134,12 @@ export async function purgeLegacyGrantRows(storage: { kvListPage?: (p: string, o
   return legacy.length;
 }
 
+/** The public surfaces that show `token` now; empty when none does. */
+async function publicGrantorsOf(token: string, tenantId: string): Promise<readonly string[]> {
+  return (await grants.get(grantKey(tenantId, token)))?.grantors ?? [];
+}
 async function hasPublicGrant(token: string, tenantId: string): Promise<boolean> {
-  const g = await grants.get(grantKey(tenantId, token));
-  return g !== null && g.grantors.length > 0;
+  return (await publicGrantorsOf(token, tenantId)).length > 0;
 }
 
 function isOperatorFor(req: Request, tenantId: string): boolean {
@@ -228,7 +232,8 @@ export async function decideAssetRead(req: Request, token: string, tenantId: str
     }
     // enforce: the session arm fails; public may still admit below.
   }
-  if (await hasPublicGrant(token, tenantId)) return { allowed: true, arm: 'public' };
+  const grantors = await publicGrantorsOf(token, tenantId);
+  if (grantors.length > 0) return { allowed: true, arm: 'public', onPage: grantors.some((g) => g.startsWith('cms-page:')) };
   return { allowed: false, arm: null };
 }
 
@@ -256,8 +261,10 @@ async function retryOnce<T>(tenantId: string, step: 'org' | 'subject', fn: () =>
  * root itself (`orgId === tenantId`) is the tenant floor, already passed.
  */
 export async function callerReadsOrg(req: Request, tenantId: string, orgId: string): Promise<boolean> {
+  return subjectReadsOrg(callerSubject(req), tenantId, orgId);
+}
+async function subjectReadsOrg(subject: string | undefined, tenantId: string, orgId: string): Promise<boolean> {
   if (orgId === tenantId) return true;
-  const subject = callerSubject(req);
   if (!subject) return false;
   if (isMembershipRootedWorkspace(tenantId) && (await resolveTenantLevelScopes(tenantId, subject)).scopes.includes('host:members:manage')) return true;
   return (await resolveEffectiveAccess(tenantId, { subject, orgId })).scopes.includes('workspace:read');
@@ -298,6 +305,22 @@ export async function passesOwnerScope(req: Request, entry: AssetOwnerFields): P
 }
 
 /**
+ * ADR 1211 D5.1 — may `subject` pick this file for something others will see? For a store
+ * with no organization of its own (a collection record). The serve route's rules, without
+ * a request. `causedBy` is who set up a run nobody started: it limits the organization and
+ * opens no private project. With neither, only a file the workspace owns passes.
+ */
+export async function subjectReadsAsset(tenantId: string, token: string, entry: AssetOwnerFields, subject: string | undefined, causedBy?: string): Promise<boolean> {
+  if (entry.tenantId === HOST_BRAND_TENANT) return true;
+  if (entry.tenantId !== tenantId) return false;
+  if (isPersonalTenantId(tenantId)) return true;
+  const owner = entry.orgId ? entry : await orgResolver?.ownerOf?.(tenantId, token);
+  if (!owner?.orgId) return true;
+  if (!(await subjectReadsOrg(subject ?? causedBy, tenantId, owner.orgId))) return false;
+  return !owner.ownerSubject || assetProjectReader(tenantId, subject)(owner.ownerSubject.id);
+}
+
+/**
  * ADR 1211 D2 rule 4 / D5.1 — may `subject` read assets owned by a project of
  * `tenantId`? The ONE copy of the asset project rule, shared by the serve route
  * and the library's read filters (P1), so the two cannot disagree about a row:
@@ -332,6 +355,55 @@ export function assetProjectReader(tenantId: string, subject: string | undefined
     }
     return p;
   };
+}
+
+/** ADR 0511 — the one tenant that holds the app's own published logos (`brandAssets.ts`).
+ *  They are shown to everyone, signed in or not, so any export may embed them. Compared
+ *  as an exact id: no other tenant passes. */
+export const HOST_BRAND_TENANT = 'host:brand';
+
+/**
+ * ADR 1211 D4 — may this request's caller have the bytes of `entry` copied into a file it is
+ * making (a slide deck export)? The session arm's own rule, with the tenant compared here: the
+ * same tenant, the D2.1 org floor, then the owner scope. It does NOT consult the two switches:
+ * they stage who may open a URL, and a copy made for someone else's tenant is never right.
+ * Bytes stored before ADR 1211 name no owner: the library's own record of the token decides,
+ * as in `readTokenAs`. Answers who owns the file, for `ownerOfExport`, or `null` for no.
+ */
+export async function ownerIfCopyable(req: Request, tenantId: string, token: string, entry: AssetOwnerFields): Promise<AssetOwnerFields | null> {
+  if (entry.tenantId === HOST_BRAND_TENANT) return entry;
+  if (entry.tenantId !== tenantId || !(await passesOrgFloor(req, tenantId, token))) return null;
+  let owned = entry;
+  if (!entry.orgId) {
+    const recorded = await retryOnce(tenantId, 'org', async () => orgResolver?.ownerOf?.(tenantId, token));
+    if (!recorded) return null; // the library could not be read
+    owned = { ...entry, ...recorded.value };
+  }
+  return (await passesOwnerScope(req, owned)).ok ? owned : null;
+}
+
+/**
+ * ADR 1211 D4 — who owns an exported file (a deck, a document) that holds copies of
+ * `embedded`. Its source's own owner, unless a copy comes from a private project the source
+ * is not in: then that project, because a link to the export must not show more people the
+ * picture. Two private projects are refused, as `ownerOfDerived` does: one owner cannot keep
+ * both promises.
+ */
+export async function ownerOfExport(tenantId: string, source: MediaOwner, embedded: ReadonlyArray<AssetOwnerFields>): Promise<MediaOwner> {
+  const own = source.orgId === null ? undefined : source.ownerSubject?.id;
+  const others = new Map<string, { orgId: string; ownerSubject: MediaOwnerSubject }>();
+  for (const { orgId, ownerSubject } of embedded) {
+    if (orgId && ownerSubject && ownerSubject.id !== own) others.set(ownerSubject.id, { orgId, ownerSubject });
+  }
+  if (others.size === 0) return source;
+  const privates = await privateProjectIds(tenantId);
+  const isPrivate = (id: string): boolean => privates === null || privates.has(id); // unknown counts as private
+  const [first, second] = [...others.values()].filter((o) => isPrivate(o.ownerSubject.id));
+  if (!first) return source;
+  if (second || (own !== undefined && isPrivate(own))) {
+    throw new OpenwopError('validation_error', 'This file would combine images of different private projects. Use images from one project.', 422, { reason: 'mixed_private_projects' });
+  }
+  return first;
 }
 
 // ── ADR 1211 D7 — unscoped reads, counted per instance and per tenant ────────
@@ -372,9 +444,21 @@ export function assetReadConsumer(req: Request): { referrerOrigin?: string; dest
   return out;
 }
 
+/** ADR 1370 D3 — how long a browser may keep a published page's image, in seconds. Also
+ *  the longest a withdrawn image can still show. `OPENWOP_PAGE_IMAGE_TTL_S` shortens it;
+ *  a value that is not a number of seconds keeps the default, and an hour is the most. */
+function pageImageTtlSeconds(): number {
+  const raw = process.env.OPENWOP_PAGE_IMAGE_TTL_S?.trim();
+  const n = raw ? Number(raw) : Number.NaN;
+  return Number.isInteger(n) && n >= 0 ? Math.min(n, 3600) : 3600;
+}
+
 /** D4 — the Cache-Control a served read carries, by the arm that admitted it. */
-export function assetCacheControl(decision: AssetAccessDecision): string {
-  if (decision.allowed && decision.arm === 'public') return 'public, max-age=60';
+export function assetCacheControl(decision: AssetAccessDecision, contentType = ''): string {
+  if (decision.allowed && decision.arm === 'public') {
+    // A token's bytes never change, so only a withdrawal limits how long to keep them.
+    return `public, max-age=${decision.onPage && contentType.startsWith('image/') ? pageImageTtlSeconds() : 60}`;
+  }
   // A signed read is cached no longer than its signature lives.
   if (decision.allowed && decision.arm === 'signed') return `private, max-age=${Math.min(300, decision.remaining ?? 0)}`;
   return 'private, max-age=300';

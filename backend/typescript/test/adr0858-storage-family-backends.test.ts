@@ -28,7 +28,7 @@ import addFormats from 'ajv-formats';
 import { createApp } from '../src/index.js';
 import type { AppConfig } from '../src/index.js';
 import { buildV2Advertisement } from '../src/routes/discovery.js';
-import { registeredBackendIds } from '../src/host/surfaceBackends.js';
+import { registeredBackendIds, surfaceProfile, MEMORY_BACKEND } from '../src/host/surfaceBackends.js';
 import { STORAGE_FAMILIES, v2AdvertisedStorageFamilies, storageFamilyFacets } from '../src/host/storageFamilyAdvert.js';
 
 type Rec = Record<string, unknown>;
@@ -168,6 +168,24 @@ describe('ADR 0858 P3 — storage families: backend facets are derived per selec
     expect(rec(doc, 'blobStorage')['presignSupported']).toBe(true);
   });
 
+  it('azure blob (ADR 1219 D8): presignSupported is true and the document validates', () => {
+    const doc = withEnv({ OPENWOP_SURFACE_BACKEND: 'durable', OPENWOP_SURFACE_BLOB: 'azure' });
+    expectValid(doc, 'durable+azure');
+    expect(rec(doc, 'blobStorage')['presignSupported']).toBe(true);
+  });
+
+  it('ADR 1225 D4 — every vector and search backend declares its query cost (an unlabelled adapter reds)', () => {
+    for (const key of ['vector', 'search'] as const) {
+      for (const id of [MEMORY_BACKEND, ...registeredBackendIds(key)]) {
+        expect(surfaceProfile(key, id), `${key}:${id} has no profile`).toBeDefined();
+      }
+    }
+    expect(surfaceProfile('vector', 'memory')).toEqual({ queryCost: 'scan', sharedAcrossInstances: false });
+    expect(surfaceProfile('vector', 'durable')).toEqual({ queryCost: 'scan', sharedAcrossInstances: true });
+    expect(surfaceProfile('vector', 'pgvector')).toEqual({ queryCost: 'indexed', sharedAcrossInstances: true });
+    expect(surfaceProfile('search', 'durable')).toEqual({ queryCost: 'scan', sharedAcrossInstances: true });
+  });
+
   it('every registered backend for these surfaces is mapped — a new adapter reds until it is dispositioned', () => {
     // MEASURED 2026-10-07 (`grep registerSurfaceAdapter`). Adding an id here is the
     // decision: give it a v2 enum value in storageFamilyAdvert.ts, or confirm omission.
@@ -176,7 +194,8 @@ describe('ADR 0858 P3 — storage families: backend facets are derived per selec
     expect(registeredBackendIds('queueBus')).toEqual(['durable']);
     // ADR 0867 2b: `gcs` (keyless) — dispositioned as presignSupported:true (it signs
     // a real V4 URL via signBlob), pinned in the leg below.
-    expect(registeredBackendIds('blob')).toEqual(['gcs', 's3']);
+    // ADR 1219 D8: `azure` (SharedKey) — presignSupported:true (a service SAS), pinned below.
+    expect(registeredBackendIds('blob')).toEqual(['azure', 'gcs', 's3']);
     expect(registeredBackendIds('kv')).toEqual(['durable']);
     expect(registeredBackendIds('table')).toEqual(['durable']);
     expect(registeredBackendIds('cache')).toEqual(['durable']);

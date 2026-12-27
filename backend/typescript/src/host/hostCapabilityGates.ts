@@ -181,7 +181,7 @@ export const EXECUTOR_CTX_POLICY: Readonly<Record<string, CtxKeyPolicy>> = {
   // ── core capabilities ──
   emit: { kind: 'core', why: 'run event log' },
   pinServedAgent: { kind: 'core', why: 'ADR 1014 M6 — records which version of an unpinned agent this run is served (OPENWOP_AGENT_VERSIONS); runs and grants nothing' },
-  markUntrustedContext: { kind: 'core', why: 'ADR 1009 write-once taint bit on this run, nothing else' },
+  markUntrustedContext: { kind: 'core', why: 'ADR 1009 sticky taint bit on this run, nothing else' },
   callAI: { kind: 'core', why: 'BYOK/managed text AI is the platform; metered by ADR 0821, not a feature' },
   callAIWithTools: { kind: 'core', why: 'as callAI' },
   callSpeechSynthesizer: { kind: 'core', why: 'generic TTS seam, metered; podcasts gate their own surface' },

@@ -89,9 +89,10 @@
       },
       "commerce": {
         "via": {
-          "backend": "host"
+          "backend": "host",
+          "frontend": "core-feature"
         },
-        "why": "re-measured 2026-12-16: backend: host (backend/typescript/src/host/commerceShowcaseSeed.ts, backend/typescript/src/host/demoCommerceDepthSeed.ts, backend/typescript/src/host/demoContentMarketingSeed.ts, backend/typescript/src/host/demoMerchandisingSeed.ts, backend/typescript/src/host/ucpReferenceMerchantSeed.ts, backend/typescript/src/routes/ucpRefMerchant.ts)"
+        "why": "re-measured 2026-12-16: backend: host (backend/typescript/src/host/commerceShowcaseSeed.ts, backend/typescript/src/host/demoCommerceDepthSeed.ts, backend/typescript/src/host/demoContentMarketingSeed.ts, backend/typescript/src/host/demoMerchandisingSeed.ts, backend/typescript/src/host/ucpReferenceMerchantSeed.ts, backend/typescript/src/routes/ucpRefMerchant.ts) · re-measured 2026-12-23 (#7506, ADR 0352 D7): frontend: core-feature (frontend/react/src/features/media/AssetDetailsDialog.tsx, the product picker, toggle-guarded and listed in the import-closure allowlist)"
       },
       "consent": {
         "via": {

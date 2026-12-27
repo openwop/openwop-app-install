@@ -22,21 +22,31 @@ import { OpenwopError } from '../../types.js';
 import { createLogger } from '../../observability/logger.js';
 import { pendingSinkRetry, runSubmissionSinks, SINK_ATTEMPT_LEASE_MS, trackSinkRetry, type SinkRetryState, type SubmissionCapture } from './submissionSinks.js';
 import { formSubmissionCreated } from './emit.js';
+import { sanitizeDisplays, type FormDisplay } from './formDisplays.js';
 import { fieldVisibility, firstMatchingRule, sanitizeAnswerCondition, sanitizeWhen, PAGE_BREAK_TYPE, type FieldWhen } from '../../host/formFieldConditions.js';
 import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
 import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
-import { reattributeSubjectActors, exportRowsNamingSubject } from '../../host/subjectActorReattribution.js';
+import { reattributeSubjectActors, exportRowsNamingSubject, rewriteRowsWithCas } from '../../host/subjectActorReattribution.js';
 
 const log = createLogger('forms.capture');
 
-export type FieldType = 'text' | 'email' | 'number' | 'textarea' | 'select' | 'checkbox' | 'tel' | 'date' | 'pageBreak';
+export type FieldType = 'text' | 'email' | 'number' | 'textarea' | 'select' | 'checkbox' | 'tel' | 'date' | 'pageBreak' | 'multiselect' | 'hidden';
 /** `number` was added when ADR 0516 adopted the wire's portable field kinds
  *  (`chat-card-packs.md:81`, RFC 0071 Phase 2). It was a REAL gap, not a
  *  completeness exercise: the shipped RSVP starter declared `type:"number"`,
  *  which did not exist, and the loader silently coerced it to `text` — the
  *  workaround was to force a guest COUNT into a bounded select. */
-export const FIELD_TYPES: readonly FieldType[] = ['text', 'email', 'number', 'textarea', 'select', 'checkbox', 'tel', 'date', 'pageBreak'];
+export const FIELD_TYPES: readonly FieldType[] = ['text', 'email', 'number', 'textarea', 'select', 'multiselect', 'checkbox', 'tel', 'date', 'hidden', 'pageBreak'];
+/** ADR 1323 D1 — one submitted answer. `string[]` is a `multiselect`: declared options
+ *  only, no duplicates, in option order. Every reader of `Submission.values` handles it. */
+export type SubmissionValue = string | number | boolean | string[];
+/** ADR 1323 D1 — the address parameters a `hidden` field may NOT be filled from, so a
+ *  link never carries a person's address or number into a form by our design. Compared
+ *  case-folded with `-` and `_` removed. */
+const REFUSED_HIDDEN_PARAMS: ReadonlySet<string> = new Set(['email', 'mail', 'emailaddress', 'phone', 'tel', 'telephone', 'mobile', 'phonenumber']);
+/** ADR 1323 D1 — the most characters an author's own error text may have. */
+export const MAX_ERROR_MESSAGE = 200;
 /** ADR 0558 — `pageBreak` is the deliberate ADR 0516 catalog change of the
  *  multi-page floor. It is a MARKER row, not a question: its `label` names the
  *  step it opens, its optional `when` (the ADR 0808 grammar, one condition)
@@ -93,7 +103,20 @@ export interface FormField {
   label: string;
   type: FieldType;
   required: boolean;
-  options?: string[]; // `select` only
+  options?: string[]; // `select` and `multiselect` only
+  /** ADR 1323 D1 — radio buttons instead of a drop-down. A look, not a kind: valid on
+   *  `select` only, and storage, conditions and erasure are unchanged. */
+  display?: 'radio';
+  /** ADR 1323 D1 — a `hidden` field's source: the page address parameter `param`, else the
+   *  fixed `value`. Visitor-supplied text: never required, conditional or sensitive. */
+  hidden?: { param?: string; value?: string };
+  /** ADR 1323 D1 — the author's own words for a failed check of this field, shown by both
+   *  renderers instead of the default. The machine `reason` is unchanged. */
+  errorMessage?: string;
+  /** ADR 1323 D2 — the consent wording shown under a checkbox. `version` and `textHash`
+   *  are stamped by the server at save (a caller cannot set either); the version rises
+   *  only when the text changes. Each submission keeps the words the visitor was shown. */
+  consent?: FieldConsent;
   /** UX_UPGRADE-forms F-G1 — optional help text shown under the control on the
    *  public fill surface (wired through `ui/Field`'s `help` → `aria-describedby`).
    *  "Microcopy where users hesitate" is 2026 form practice and every comparable
@@ -153,6 +176,20 @@ export interface IntakeBinding {
   notesField?: string;
 }
 
+/** ADR 1323 D2 — a consent wording as stored on a checkbox. */
+export interface FieldConsent { text: string; version: number; textHash: string }
+/** ADR 1323 D2 — what one submission recorded about one consent box: the words shown,
+ *  their version and hash, and whether the box was ticked. Evidence only: the email
+ *  grant stays with the opt-in rule (`optIn`, ADR 0850 D2). */
+export interface ConsentRecord {
+  field: string;
+  /** The words shown. Absent once the row is erased: the hash and version still say which. */
+  text?: string;
+  textHash: string; version: number; given: boolean; at: string;
+}
+/** ADR 1323 D2 — at most this many characters of consent wording per box. */
+export const MAX_CONSENT_TEXT = 2000;
+
 export interface FormDef {
   formId: string;
   tenantId: string;
@@ -168,17 +205,34 @@ export interface FormDef {
   /** FRM-11 — send the form's creator an in-app notification for each clean
    *  submission (`submissionAlert.ts`). Off by default; absent ⇒ false. */
   alertOnSubmission?: boolean;
+  /** ADR 0330 addition A1 (FRM-11) — the members told when `alertOnSubmission` is on
+   *  (at most 10). Absent: the creator, as before. Each is checked for read access on
+   *  the form's workspace when the alert is sent, so someone who left is skipped. */
+  alertUserIds?: string[];
+  /** A1 — also email each person told, through the opt-in email lane (their own saved
+   *  address, only while their email preference is on). Off by default. */
+  alertEmail?: true;
   /** ADR 0338 §D1 — the key of a `checkbox` field that is an EXPLICIT email
    *  marketing opt-in; the email feature's consent sink acts only on `true`. */
   emailOptInField?: string;
+  /** ADR 1323 D2 — the highest consent version this form has issued. Versions come from
+   *  this one counter, so a version number is never reused for other words, even after a
+   *  consent box is removed and added again. Internal; never sent to a browser. */
+  consentSeq?: number;
   submitMessage?: string;
   /** FRM-03 — endings chosen by answer; absent ⇒ every visitor gets `submitMessage`. */
   endings?: FormEnding[];
+  /** FRM-10 (ADR-1324 D1) — where this form also opens over a page. Absent ⇒ nowhere. */
+  displays?: FormDisplay[];
   /** FRM-06 — also hold a public submission that carries no valid, fresh timing
    *  token (`submitTiming.ts`). Off by default: an absent token is what a cached
    *  page or an older open tab sends. Absent ⇒ false. */
   strictSpamCheck?: boolean;
   intakeBinding?: IntakeBinding;
+  /** ADR 1323 D5 (FRM-05) — which answer goes where on a NEW contact. Absent keeps the
+   *  old rule (the first email field, the `name` and `company` keys). Never applied to an
+   *  existing contact: a person accepts those values from its page. */
+  contactMap?: ContactMapEntry[];
   /** ADR 0516 §Provenance — set ONLY when the form was instantiated from a
    *  `form-content` pack template. Absent means hand-authored: the two are
    *  otherwise indistinguishable, since instantiation COPIES the fields.
@@ -205,7 +259,7 @@ export interface Submission {
   tenantId: string;
   orgId: string;
   formId: string;
-  values: Record<string, string | number | boolean>;
+  values: Record<string, SubmissionValue>;
   contactId?: string;
   /** ADR 0860 D7 — set only when the sink that supplied `contactId` CREATED that
    *  contact (never on the ADR 0627 D6 attach to an existing one). The form
@@ -234,6 +288,18 @@ export interface Submission {
    *  tick meant. Absent when the form designated no opt-in, and on rows written
    *  before this ADR (which then record no consent on release). */
   optIn?: { field: string; label: string; required: boolean };
+  /** ADR 1323 D2 — each consent box the visitor was shown, from the STORED form (never the
+   *  request): its words, version, hash, and whether it was ticked. An erasure keeps the
+   *  version, hash, answer and time, and drops nothing else of the person (there is none). */
+  consents?: ConsentRecord[];
+  /** ADR 1323 D5 — a person dismissed this submission's new details on the contact's
+   *  page. Only the suggestion goes away; the submission is unchanged. */
+  suggestionDismissedAt?: string;
+  /** ADR 1323 D5 — what this submission's map named but the new contact could not take:
+   *  custom field keys (the definition was deleted or no longer takes the answer), and
+   *  `phone` for a phone that is not a phone number. Names only, never the value. The
+   *  contact is still created with everything else. */
+  contactMapDropped?: string[];
   /** ADR 0850 D3 — a human released this row from quarantine. */
   releasedAt?: string;
   /** The releasing user's id (`User.userId`, opaque). */
@@ -303,11 +369,11 @@ const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 
 const forms = new DurableCollection<FormDef>('forms:def', (f) => f.formId, undefined, (f) => f.tenantId);
 declareCollection('forms:def', { // ADR 1169 P2
-  owner: 'forms', description: 'A form definition of an org: title, status, fields, endings, routing flags, opt-in field, intake binding, template origin and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the form' }, references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }, { field: 'intakeBinding.listId', target: 'priority-matrix:list', onDelete: 'keep' }],
+  owner: 'forms', description: 'A form definition of an org: title, status, fields, endings, page displays, routing flags, opt-in field, intake binding, template origin, the creating user and the members told about new responses', tenantKey: 'indexed', pii: ['createdBy', 'alertUserIds'], erasure: 'eraser', eraser: 'eraseFormDefinitionsSubject', retention: { kind: 'permanent', reason: 'kept until a user deletes the form' }, references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }, { field: 'intakeBinding.listId', target: 'priority-matrix:list', onDelete: 'keep' }, { field: 'displays.pages.pageIds', target: 'cms:page', onDelete: 'keep' }],
 });
 const submissions = new DurableCollection<Submission>('forms:submission', (s) => s.submissionId, undefined, (s) => s.tenantId);
 declareCollection('forms:submission', { // ADR 1169 P2
-  owner: 'forms', description: 'One captured form submission: the visitor answers, visitor meta, the CRM contact it created or attached, quarantine flag, opt-in snapshot and the releasing user', tenantKey: 'indexed', pii: ['values', 'meta', 'releasedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it' }, references: [{ field: 'formId', target: 'forms:def', onDelete: 'cascade' }, { field: 'contactId', target: 'crm:contact', onDelete: 'unlink' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
+  owner: 'forms', description: 'One captured form submission: the visitor answers, visitor meta, the CRM contact it created or attached, quarantine flag, opt-in snapshot and the releasing user', tenantKey: 'indexed', pii: ['values', 'meta', 'releasedBy'], erasure: 'eraser', eraser: 'eraseFormsSubject', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it' }, references: [{ field: 'formId', target: 'forms:def', onDelete: 'cascade' }, { field: 'contactId', target: 'crm:contact', onDelete: 'unlink' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
 });
 
 // Grade-data FRMD-1 — submissions are captured third-party PII (a visitor's
@@ -554,17 +620,46 @@ function sanitizeFields(input: unknown): FormField[] {
       breakKeys.add(key);
       return brk;
     }
+    // ADR 1323 D1 — a hidden field carries visitor-supplied text from the link (or a
+    // fixed value). It is never required, conditional or sensitive: each is refused by
+    // name, because silently dropping it would save a form that does not do what its
+    // author asked.
+    if (type === 'hidden') return sanitizeHiddenField(f, i, key, label, earlier);
     const field: FormField = { key, label, type, required: f.required === true };
     // Options are authored strings on a public page too — bound the COUNT and each
     // entry. A select with 100k options is a render-time denial of service that no
     // amount of field-count capping catches.
-    if (type === 'select') {
+    if (type === 'select' || type === 'multiselect') {
+      const seenOption = new Set<string>();
       field.options = Array.isArray(f.options)
         ? f.options
             .filter((o): o is string => typeof o === 'string')
             .slice(0, MAX_OPTIONS)
             .map((o) => o.slice(0, MAX_OPTION_LEN))
+            // ADR 1323 D1 — a multiselect answer is a set of options, so two equal options
+            // would be one answer under two boxes. Kept for `select` as authored.
+            .filter((o) => type !== 'multiselect' || (!seenOption.has(o) && (seenOption.add(o), true)))
         : [];
+      if (type === 'multiselect' && field.options.length === 0) {
+        throw new OpenwopError('validation_error', `fields[${i}] is a multiple-choice question with no options.`, 400, { field: key, reason: 'no_options' });
+      }
+    }
+    // ADR 1323 D1 — radio is a look of `select`; on any other kind it is an authoring error.
+    if (f.display !== undefined && f.display !== null && f.display !== '') {
+      if (f.display !== 'radio' || type !== 'select') {
+        throw new OpenwopError('validation_error', `fields[${i}].display MUST be "radio", and only on a select.`, 400, { field: key, reason: 'display' });
+      }
+      field.display = 'radio';
+    }
+    const errorMessage = errorMessageOf(f.errorMessage, i, key);
+    if (errorMessage) field.errorMessage = errorMessage;
+    // ADR 1323 D2 — consent wording, on a checkbox only. The version and hash a caller
+    // sends are ignored: `stampConsentVersions` sets them from the stored form.
+    if (f.consent !== undefined && f.consent !== null) {
+      const text = typeof (f.consent as { text?: unknown }).text === 'string' ? ((f.consent as { text: string }).text).trim() : '';
+      if (type !== 'checkbox') throw new OpenwopError('validation_error', `fields[${i}].consent is allowed only on a checkbox.`, 400, { field: key, reason: 'consent_kind' });
+      if (text.length > MAX_CONSENT_TEXT) throw new OpenwopError('validation_error', `fields[${i}].consent.text is longer than ${MAX_CONSENT_TEXT} characters.`, 400, { field: key, reason: 'too_long' });
+      if (text) field.consent = { text, version: 0, textHash: '' };
     }
     // F9 — number-only constraints; every other type DROPS them (the same
     // closed-world posture as `options`: an authored constraint on a text field
@@ -617,6 +712,58 @@ function sanitizeFields(input: unknown): FormField[] {
   return out;
 }
 
+/** ADR 1323 D2 — give each consent wording its version and hash. Unchanged words keep the
+ *  version they had on the same field; new or changed words take the next number from
+ *  the form's counter, so no number is ever used for two different texts. */
+function stampConsentVersions(prev: FormField[] | undefined, next: FormField[], seq: number): { fields: FormField[]; seq: number } {
+  let counter = seq;
+  const fields = next.map((f) => {
+    if (!f.consent) return f;
+    const textHash = createHash('sha256').update(f.consent.text).digest('hex');
+    const before = prev?.find((x) => x.key === f.key && x.type === 'checkbox')?.consent;
+    const version = before && before.textHash === textHash ? before.version : ++counter;
+    return { ...f, consent: { text: f.consent.text, version, textHash } };
+  });
+  return { fields, seq: counter };
+}
+
+/** ADR 1323 D2 — the counter of a form stored before it existed: its highest version. */
+const consentSeqOf = (form: Pick<FormDef, 'fields' | 'consentSeq'>): number =>
+  Math.max(form.consentSeq ?? 0, ...form.fields.map((f) => f.consent?.version ?? 0));
+
+/** ADR 1323 D1 — an author's own error text: trimmed, at most `MAX_ERROR_MESSAGE`. */
+function errorMessageOf(raw: unknown, i: number, key: string): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') throw new OpenwopError('validation_error', `fields[${i}].errorMessage MUST be text.`, 400, { field: key });
+  const text = raw.trim();
+  if (text.length > MAX_ERROR_MESSAGE) throw new OpenwopError('validation_error', `fields[${i}].errorMessage may have at most ${MAX_ERROR_MESSAGE} characters.`, 400, { field: key, reason: 'too_long' });
+  return text || undefined;
+}
+
+/** ADR 1323 D1 — a `hidden` field: a source and a label, nothing that would make
+ *  visitor-supplied text an obligation, a condition or a protected answer. */
+function sanitizeHiddenField(f: Record<string, unknown>, i: number, key: string, label: string, earlier: string[]): FormField {
+  const refuse = (what: string, reason: string): never => {
+    throw new OpenwopError('validation_error', `fields[${i}] is filled from the link, so it cannot be ${what}.`, 400, { field: key, reason });
+  };
+  if (f.required === true) refuse('required', 'hidden_required');
+  if (f.when !== undefined && f.when !== null) refuse('conditional', 'hidden_conditional');
+  if (f.sensitivity !== undefined && f.sensitivity !== null && f.sensitivity !== '') refuse('marked sensitive', 'hidden_sensitive');
+  const src = (f.hidden ?? {}) as Record<string, unknown>;
+  if (typeof src !== 'object' || Array.isArray(src)) throw new OpenwopError('validation_error', `fields[${i}].hidden MUST be { param?, value? }.`, 400, { field: key });
+  const param = typeof src.param === 'string' ? src.param.trim() : '';
+  const value = typeof src.value === 'string' ? src.value.slice(0, MAX_FIELD_LEN) : '';
+  if (param && !/^[A-Za-z0-9_.-]{1,64}$/.test(param)) {
+    throw new OpenwopError('validation_error', `fields[${i}].hidden.param MUST be a link parameter name (letters, digits, _ . -).`, 400, { field: key, reason: 'hidden_param' });
+  }
+  if (param && REFUSED_HIDDEN_PARAMS.has(param.toLowerCase().replace(/[-_]/g, ''))) {
+    throw new OpenwopError('validation_error', `fields[${i}].hidden.param "${param}" would carry a person's address or number in a link; use another name.`, 400, { field: key, reason: 'hidden_param_personal' });
+  }
+  if (!param && !value) throw new OpenwopError('validation_error', `fields[${i}] is filled from the link: give it a parameter name or a fixed value.`, 400, { field: key, reason: 'hidden_source' });
+  earlier.push(key);
+  return { key, label, type: 'hidden', required: false, hidden: { ...(param ? { param } : {}), ...(value ? { value } : {}) } };
+}
+
 /** ADR 0558 — a condition on a page break collects no answer, so naming one is
  *  refused with its own reason instead of the generic "not an earlier field". */
 function refuseBreakRef(when: unknown, i: number, key: string, breakKeys: ReadonlySet<string>): unknown {
@@ -645,12 +792,133 @@ function sanitizeIntakeBinding(raw: unknown, fields: FormField[]): IntakeBinding
       return undefined;
     }
     if (!keys.has(v)) throw new OpenwopError('validation_error', `\`intakeBinding.${name}\` must name a form field.`, 400, { field: `intakeBinding.${name}`, value: v });
+    // ADR 1323 D1 — anyone can change a link, so a link-filled field never names who asked.
+    if (name === 'requesterField' && fields.some((f) => f.key === v && f.type === 'hidden')) {
+      throw new OpenwopError('validation_error', '`intakeBinding.requesterField` cannot be a field filled from the link.', 400, { field: 'intakeBinding.requesterField', reason: 'hidden_requester' });
+    }
     return v;
   };
   const titleField = field('titleField', true) as string;
   const requesterField = field('requesterField', false);
   const notesField = field('notesField', false);
   return { listId, titleField, ...(requesterField ? { requesterField } : {}), ...(notesField ? { notesField } : {}) };
+}
+
+// ── ADR 1323 D5 (FRM-05) — the contact map ─────────────────────────────────
+
+/** Where one answer goes on a NEW contact. `custom:<key>` names a contact custom field. */
+export type ContactMapTarget = 'name' | 'email' | 'phone' | 'company' | `custom:${string}`;
+export interface ContactMapEntry { field: string; to: ContactMapTarget }
+export const MAX_CONTACT_MAP = 20;
+/** The same key shape `host/customFields` normalises a field definition's key to. */
+const CONTACT_CUSTOM_KEY = /^[a-z0-9_]{1,60}$/;
+/** The form kinds each contact attribute takes. A link-filled (`hidden`) field is never
+ *  one of them: anyone can change a link, so it never says who a person is (D1). */
+const CONTACT_ATTRIBUTE_KINDS: Record<'name' | 'email' | 'phone' | 'company', readonly FieldType[]> = {
+  name: ['text', 'select'],
+  email: ['email', 'text'],
+  phone: ['tel', 'text'],
+  company: ['text', 'select'],
+};
+/** The form kinds a contact custom field of each definition type takes. `reference` and
+ *  `media` take none: a visitor cannot name a record or a stored file. */
+export const CONTACT_CUSTOM_KINDS: Readonly<Record<string, readonly FieldType[]>> = {
+  string: ['text', 'email', 'tel', 'textarea', 'select', 'multiselect', 'date', 'hidden'],
+  number: ['number'],
+  boolean: ['checkbox'],
+  date: ['date'],
+  enum: ['select'],
+};
+
+/** The custom key a target names, or null for a contact attribute. */
+export function customKeyOf(to: ContactMapTarget): string | null {
+  return to.startsWith('custom:') ? to.slice('custom:'.length) : null;
+}
+
+const contactMapError = (message: string, reason: string, extra: Record<string, unknown> = {}): OpenwopError =>
+  new OpenwopError('validation_error', message, 400, { field: 'contactMap', reason, ...extra });
+
+/** ADR 1323 D5 — validate a contact map against the form's own fields. `null` or `[]`
+ *  clears it. Custom keys are checked against the contact field definitions separately
+ *  (`requireContactMapCustomFields`), because that needs the CRM. */
+function sanitizeContactMap(raw: unknown, fields: FormField[]): ContactMapEntry[] | undefined {
+  if (raw === null || raw === undefined) return undefined;
+  if (!Array.isArray(raw)) throw contactMapError('`contactMap` must be a list.', 'malformed');
+  if (raw.length === 0) return undefined;
+  if (raw.length > MAX_CONTACT_MAP) throw contactMapError(`\`contactMap\` takes at most ${MAX_CONTACT_MAP} rows.`, 'too_many');
+  const byKey = new Map(fields.filter((f) => !isPageBreak(f)).map((f) => [f.key, f]));
+  const seen = new Set<string>();
+  return raw.map((row, index) => {
+    const r = (row ?? {}) as Record<string, unknown>;
+    const fieldKey = typeof r.field === 'string' ? r.field.trim() : '';
+    const to = typeof r.to === 'string' ? r.to.trim() : '';
+    if (!fieldKey || !to) throw contactMapError(`contactMap[${index}] needs a field and a target.`, 'malformed', { index });
+    const field = byKey.get(fieldKey);
+    if (!field) throw contactMapError(`contactMap[${index}] names "${fieldKey}", which is not a question on this form.`, 'unknown_field', { index, value: fieldKey });
+    if (seen.has(to)) throw contactMapError(`contactMap[${index}]: "${to}" is filled by more than one question.`, 'duplicate_target', { index, value: to });
+    seen.add(to);
+    const key = to.startsWith('custom:') ? to.slice('custom:'.length) : null;
+    if (key !== null) {
+      if (!CONTACT_CUSTOM_KEY.test(key)) throw contactMapError(`contactMap[${index}]: "${key}" is not a contact field key.`, 'custom_key', { index, value: to });
+      return { field: fieldKey, to: to as ContactMapTarget };
+    }
+    if (!(to in CONTACT_ATTRIBUTE_KINDS)) throw contactMapError(`contactMap[${index}]: "${to}" is not a contact field.`, 'unknown_target', { index, value: to });
+    const target = to as keyof typeof CONTACT_ATTRIBUTE_KINDS;
+    if (field.type === 'hidden') throw contactMapError(`contactMap[${index}]: a field filled from the link cannot set a contact's ${target}.`, 'hidden_identity', { index, value: fieldKey });
+    if (!CONTACT_ATTRIBUTE_KINDS[target].includes(field.type)) {
+      throw contactMapError(`contactMap[${index}]: a ${field.type} question cannot fill a contact's ${target}.`, 'kind', { index, value: fieldKey });
+    }
+    return { field: fieldKey, to: target };
+  });
+}
+
+/** The contact custom field definitions of a workspace: key → definition type. The CRM
+ *  registers the reader; with no CRM, a map that names a custom field is refused. */
+export type ContactFieldTypesReader = (tenantId: string) => Promise<Map<string, string>>;
+let contactFieldTypesReader: ContactFieldTypesReader | null = null;
+export function registerContactFieldTypesReader(reader: ContactFieldTypesReader | null): void {
+  contactFieldTypesReader = reader;
+}
+export async function readContactFieldTypes(tenantId: string): Promise<Map<string, string> | null> {
+  return contactFieldTypesReader ? contactFieldTypesReader(tenantId) : null;
+}
+
+/** Whether a form question of this kind can fill a contact custom field of this type. */
+export function customFieldTakes(defType: string | undefined, kind: FieldType): boolean {
+  return defType !== undefined && (CONTACT_CUSTOM_KINDS[defType] ?? []).includes(kind);
+}
+
+/** ADR 1323 D5 — at save, each `custom:` row must name a live contact field definition
+ *  that takes the question's kind. Checked again at delivery, where a miss drops only
+ *  that value (`Submission.contactMapDropped`). */
+async function requireContactMapCustomFields(tenantId: string, map: ContactMapEntry[] | undefined, fields: FormField[]): Promise<void> {
+  const custom = (map ?? []).map((m, index) => ({ m, index, key: customKeyOf(m.to) })).filter((r) => r.key !== null);
+  if (custom.length === 0) return;
+  const types = await readContactFieldTypes(tenantId);
+  if (!types) throw contactMapError('Contact fields need the CRM, which is off for this workspace.', 'custom_unavailable');
+  for (const { m, index, key } of custom) {
+    const defType = types.get(key!);
+    if (defType === undefined) throw contactMapError(`contactMap[${index}]: there is no contact field "${key}".`, 'custom_unknown', { index, value: m.to });
+    const kind = fields.find((f) => f.key === m.field)!.type;
+    if (!customFieldTakes(defType, kind)) {
+      throw contactMapError(`contactMap[${index}]: the contact field "${key}" cannot take a ${kind} answer.`, 'custom_kind', { index, value: m.to });
+    }
+  }
+}
+
+/** ADR 0330 addition A1 — the most members one form tells. */
+export const MAX_ALERT_USERS = 10;
+const MAX_USER_ID = 200;
+
+/** A1 — the alert list as sent by the builder: user ids, once each, at most ten.
+ *  `null` or `[]` clears it (back to the creator). Access is checked at send time. */
+function sanitizeAlertUserIds(raw: unknown): string[] | undefined {
+  if (raw === null || raw === undefined) return undefined;
+  if (!Array.isArray(raw)) throw new OpenwopError('validation_error', '`alertUserIds` must be a list.', 400, { field: 'alertUserIds', reason: 'malformed' });
+  const ids = [...new Set(raw.map((v) => (typeof v === 'string' ? v.trim() : '')))];
+  if (ids.some((v) => !v || v.length > MAX_USER_ID)) throw new OpenwopError('validation_error', '`alertUserIds` must list member ids.', 400, { field: 'alertUserIds', reason: 'malformed' });
+  if (ids.length > MAX_ALERT_USERS) throw new OpenwopError('validation_error', `A form tells at most ${MAX_ALERT_USERS} people.`, 400, { field: 'alertUserIds', reason: 'too_many' });
+  return ids.length ? ids : undefined;
 }
 
 export async function listForms(tenantId: string, orgId: string): Promise<FormDef[]> {
@@ -769,18 +1037,22 @@ async function requireOwnDomainRedirects(tenantId: string, orgId: string, ending
 
 export async function createForm(input: {
   tenantId: string; orgId: string; title: string; fields: unknown;
-  createToContact?: boolean; createTicket?: boolean; alertOnSubmission?: boolean; strictSpamCheck?: boolean; emailOptInField?: unknown; submitMessage?: string; endings?: unknown; intakeBinding?: unknown; createdBy: string;
+  createToContact?: boolean; createTicket?: boolean; alertOnSubmission?: boolean; alertUserIds?: unknown; alertEmail?: boolean; strictSpamCheck?: boolean; emailOptInField?: unknown; submitMessage?: string; endings?: unknown; displays?: unknown; intakeBinding?: unknown; contactMap?: unknown; createdBy: string;
   /** Server-supplied only — see `FormDef.originTemplate`. Routes that create a
    *  form from a request body MUST NOT forward a client-provided value here. */
   originTemplate?: { templateId: string; packName: string; packVersion: string; templateVersion?: string };
 }): Promise<FormDef> {
   const now = new Date().toISOString();
-  const fields = sanitizeFields(input.fields ?? []);
+  const { fields, seq: consentSeq } = stampConsentVersions(undefined, sanitizeFields(input.fields ?? []), 0);
   const intakeBinding = sanitizeIntakeBinding(input.intakeBinding, fields);
+  const contactMap = sanitizeContactMap(input.contactMap, fields);
+  const alertUserIds = sanitizeAlertUserIds(input.alertUserIds);
+  await requireContactMapCustomFields(input.tenantId, contactMap, fields);
   const emailOptInField = sanitizeEmailOptInField(input.emailOptInField, fields);
   if (optInIsRequired(emailOptInField, fields)) throw optInRequiredError(emailOptInField!);
   const endings = sanitizeEndings(input.endings, fields);
   await requireOwnDomainRedirects(input.tenantId, input.orgId, endings);
+  const displays = await sanitizeDisplays(input.displays, { tenantId: input.tenantId, orgId: input.orgId });
   const form: FormDef = {
     formId: `form:${randomUUID()}`,
     tenantId: input.tenantId,
@@ -793,11 +1065,16 @@ export async function createForm(input: {
     createToContact: input.createToContact === true,
     ...(input.createTicket === true ? { createTicket: true } : {}),
     ...(input.alertOnSubmission === true ? { alertOnSubmission: true } : {}),
+    ...(alertUserIds ? { alertUserIds } : {}),
+    ...(input.alertEmail === true ? { alertEmail: true as const } : {}),
     ...(input.strictSpamCheck === true ? { strictSpamCheck: true } : {}),
     ...(emailOptInField ? { emailOptInField } : {}),
+    ...(consentSeq > 0 ? { consentSeq } : {}),
     ...(input.submitMessage ? { submitMessage: input.submitMessage.slice(0, MAX_SUBMIT_MESSAGE) } : {}),
     ...(endings ? { endings } : {}),
+    ...(displays ? { displays } : {}),
     ...(intakeBinding ? { intakeBinding } : {}),
+    ...(contactMap ? { contactMap } : {}),
     ...(input.originTemplate ? { originTemplate: input.originTemplate } : {}),
     createdBy: input.createdBy,
     createdAt: now,
@@ -808,7 +1085,7 @@ export async function createForm(input: {
 }
 
 export async function updateForm(tenantId: string, orgId: string, formId: string, patch: {
-  title?: string; fields?: unknown; createToContact?: boolean; createTicket?: boolean; alertOnSubmission?: boolean; strictSpamCheck?: boolean; emailOptInField?: unknown; submitMessage?: string; endings?: unknown; intakeBinding?: unknown;
+  title?: string; fields?: unknown; createToContact?: boolean; createTicket?: boolean; alertOnSubmission?: boolean; alertUserIds?: unknown; alertEmail?: boolean; strictSpamCheck?: boolean; emailOptInField?: unknown; submitMessage?: string; endings?: unknown; displays?: unknown; intakeBinding?: unknown; contactMap?: unknown;
 }): Promise<FormDef | null> {
   const existing = await getForm(tenantId, orgId, formId);
   if (!existing) return null;
@@ -816,13 +1093,25 @@ export async function updateForm(tenantId: string, orgId: string, formId: string
   // Same bound on the UPDATE path — a cap enforced only at create is a cap a
   // rename walks straight past.
   if (patch.title !== undefined) next.title = patch.title.trim().slice(0, MAX_TITLE);
-  if (patch.fields !== undefined) next.fields = sanitizeFields(patch.fields);
+  if (patch.fields !== undefined) {
+    // ADR 1323 D2 — versions come from the stored form, never from the patch.
+    const stamped = stampConsentVersions(existing.fields, sanitizeFields(patch.fields), consentSeqOf(existing));
+    next.fields = stamped.fields;
+    if (stamped.seq > 0) next.consentSeq = stamped.seq;
+  }
   if (patch.createToContact !== undefined) next.createToContact = patch.createToContact === true;
   if (patch.createTicket !== undefined) {
     if (patch.createTicket === true) next.createTicket = true; else delete next.createTicket;
   }
   if (patch.alertOnSubmission !== undefined) {
     if (patch.alertOnSubmission === true) next.alertOnSubmission = true; else delete next.alertOnSubmission;
+  }
+  if (patch.alertUserIds !== undefined) {
+    const ids = sanitizeAlertUserIds(patch.alertUserIds);
+    if (ids) next.alertUserIds = ids; else delete next.alertUserIds;
+  }
+  if (patch.alertEmail !== undefined) {
+    if (patch.alertEmail === true) next.alertEmail = true; else delete next.alertEmail;
   }
   if (patch.strictSpamCheck !== undefined) {
     if (patch.strictSpamCheck === true) next.strictSpamCheck = true; else delete next.strictSpamCheck;
@@ -857,6 +1146,11 @@ export async function updateForm(tenantId: string, orgId: string, formId: string
     if (patch.endings !== undefined) await requireOwnDomainRedirects(tenantId, orgId, endings);
     if (endings) next.endings = endings; else delete next.endings;
   }
+  // FRM-10 — `null` or `[]` clears; a patch that does not name displays keeps them.
+  if (patch.displays !== undefined) {
+    const displays = await sanitizeDisplays(patch.displays, { tenantId, orgId, stored: existing.displays });
+    if (displays) next.displays = displays; else delete next.displays;
+  }
   // Validate the binding against the NEXT fields (a same-patch field rename must
   // not orphan a mapping). `null` clears it.
   if (patch.intakeBinding !== undefined) {
@@ -871,6 +1165,18 @@ export async function updateForm(tenantId: string, orgId: string, formId: string
     // on a broken mapping; it only returns undefined for a null/absent input.)
     const revalidated = sanitizeIntakeBinding(next.intakeBinding, next.fields);
     if (revalidated) next.intakeBinding = revalidated;
+  }
+  // ADR 1323 D5 — like the binding: judged against the NEXT fields, so a field-only
+  // patch that removes or changes a mapped question is refused, never left to fail at
+  // delivery. The custom fields are looked up only when the map itself is sent, so a
+  // definition deleted later never blocks an unrelated save (delivery drops that value).
+  if (patch.contactMap !== undefined) {
+    const map = sanitizeContactMap(patch.contactMap, next.fields);
+    await requireContactMapCustomFields(tenantId, map, next.fields);
+    if (map) next.contactMap = map; else delete next.contactMap;
+  } else if (patch.fields !== undefined && next.contactMap) {
+    const map = sanitizeContactMap(next.contactMap, next.fields);
+    if (map) next.contactMap = map; else delete next.contactMap;
   }
   await forms.put(next);
   return next;
@@ -963,9 +1269,9 @@ function hasAnswer(v: unknown): boolean {
 }
 
 /** Validate raw submit values against the form's fields; returns the cleaned map. */
-export function validateValues(form: FormDef, values: Record<string, unknown>): Record<string, string | number | boolean> {
+export function validateValues(form: FormDef, values: Record<string, unknown>): Record<string, SubmissionValue> {
   if (JSON.stringify(values).length > MAX_VALUES_CHARS) throw new OpenwopError('validation_error', 'Submission too large.', 413, {});
-  const out: Record<string, string | number | boolean> = {};
+  const out: Record<string, SubmissionValue> = {};
   // ADR 0808 — a field the visitor could not see is neither required nor kept.
   const { visible, skipped } = fieldVisibility(form.fields, values);
   for (const f of form.fields) {
@@ -979,10 +1285,42 @@ export function validateValues(form: FormDef, values: Record<string, unknown>): 
       throw new OpenwopError('validation_error', `Field \`${f.key}\` belongs to the step "${stepLabel}", which these answers skip; remove its value.`, 400, { field: f.key, reason: 'step_skipped', step });
     }
     if (!visible.has(f.key)) continue;
+    // ADR 1323 D1 — a hidden field. With no link parameter its value is the author's fixed
+    // value, whatever was posted (the browser cannot change it). With one, the posted text is
+    // the link's, capped like any answer, and the fixed value fills in when the link had none.
+    if (f.type === 'hidden') {
+      const fixed = f.hidden?.value ?? '';
+      const posted = values[f.key];
+      if (!f.hidden?.param) { if (fixed) out[f.key] = fixed; continue; }
+      if (posted !== undefined && posted !== null && typeof posted !== 'string') throw new OpenwopError('validation_error', `Field \`${f.key}\` MUST be a string.`, 400, { field: f.key });
+      const text = typeof posted === 'string' ? posted.trim() : '';
+      if (text.length > MAX_FIELD_LEN) throw new OpenwopError('validation_error', `Field \`${f.key}\` is too long.`, 400, { field: f.key });
+      if (text) out[f.key] = text; else if (fixed) out[f.key] = fixed;
+      continue;
+    }
     const v = values[f.key];
     const empty = v === undefined || v === null || (typeof v === 'string' && v.trim() === '');
-    if (f.required && empty) throw new OpenwopError('validation_error', `Field \`${f.key}\` is required.`, 400, { field: f.key });
+    if (f.required && (empty || (Array.isArray(v) && v.length === 0))) throw new OpenwopError('validation_error', `Field \`${f.key}\` is required.`, 400, { field: f.key });
     if (empty) continue;
+    // ADR 1323 D1 — a multiple-choice answer: declared options only, each once, kept in
+    // option order (so two posts of the same choice store the same value). Required means
+    // at least one. An empty list is no answer, like a blank string.
+    if (f.type === 'multiselect') {
+      const picked = typeof v === 'string' ? [v] : v;
+      if (!Array.isArray(picked) || picked.some((x) => typeof x !== 'string')) {
+        throw new OpenwopError('validation_error', `Field \`${f.key}\` MUST be a list of options.`, 400, { field: f.key });
+      }
+      const options = f.options ?? [];
+      const bad = (picked as string[]).find((x) => !options.includes(x));
+      if (bad !== undefined) throw new OpenwopError('validation_error', `Field \`${f.key}\` is not an allowed option.`, 400, { field: f.key });
+      const chosen = options.filter((o) => (picked as string[]).includes(o));
+      if (chosen.length === 0) {
+        if (f.required) throw new OpenwopError('validation_error', `Field \`${f.key}\` is required.`, 400, { field: f.key });
+        continue;
+      }
+      out[f.key] = chosen;
+      continue;
+    }
     if (f.type === 'checkbox') {
       const checked = v === true || v === 'true';
       // R2 F4 — a REQUIRED checkbox must be TRUE: check-then-uncheck used to
@@ -1039,7 +1377,7 @@ export function validateValues(form: FormDef, values: Record<string, unknown>): 
  */
 export async function recordSubmission(
   form: FormDef,
-  values: Record<string, string | number | boolean>,
+  values: Record<string, SubmissionValue>,
   meta: Submission['meta'],
   clientKey?: string,
   flagged?: Submission['flagged'],
@@ -1081,6 +1419,7 @@ export async function recordSubmission(
     throw new OpenwopError('rate_limited', 'This form has reached its submission capacity.', 429);
   }
   const pending = pendingSinkRetry(form);
+  const at = new Date().toISOString();
   const submission: Submission = {
     submissionId,
     tenantId: form.tenantId,
@@ -1090,8 +1429,9 @@ export async function recordSubmission(
     meta,
     ...(flagged ? { flagged } : {}),
     ...optInSnapshot(form),
+    ...consentSnapshot(form, values, at),
     ...(!flagged && pending ? { sinkRetry: pending } : {}),
-    createdAt: new Date().toISOString(),
+    createdAt: at,
   };
   // ADR 0584 (FORM-3) — the at-most-once guard is a CLAIM, not a read-then-write.
   // The old shape read `null` on both racing submits, fell through the cap and
@@ -1141,6 +1481,37 @@ export async function recordSubmission(
   return deliver(form, submission, capture);
 }
 
+/** ADR 1323 D2 — every consent box the visitor was shown, with the STORED words. A box a
+ *  condition hid was not shown and is not recorded. */
+function consentSnapshot(form: FormDef, values: Record<string, SubmissionValue>, at: string): Pick<Submission, 'consents'> {
+  const boxes = form.fields.filter((f) => f.type === 'checkbox' && f.consent);
+  if (boxes.length === 0) return {};
+  const { visible } = fieldVisibility(form.fields, values);
+  const consents = boxes.filter((f) => visible.has(f.key)).map((f): ConsentRecord => ({
+    field: f.key, text: f.consent!.text, textHash: f.consent!.textHash, version: f.consent!.version, given: values[f.key] === true, at,
+  }));
+  return consents.length > 0 ? { consents } : {};
+}
+
+/**
+ * ADR 1323 D2 — a person never consents to words they did not see. For every consent box
+ * that is shown and ticked, the post must name the version the visitor's form displayed
+ * (`shown[field]`). A missing or different version is a 409 `conflict` with
+ * `reason: 'consent_text_changed'` and the boxes it names; the renderer shows the new words
+ * unticked. An unticked box needs no version: no consent was given.
+ */
+export function requireShownConsentVersions(form: FormDef, values: Record<string, SubmissionValue>, shown: unknown): void {
+  const seen = shown !== null && typeof shown === 'object' && !Array.isArray(shown) ? shown as Record<string, unknown> : {};
+  const { visible } = fieldVisibility(form.fields, values);
+  const stale = form.fields
+    .filter((f) => f.type === 'checkbox' && f.consent && visible.has(f.key) && values[f.key] === true)
+    .filter((f) => seen[f.key] !== f.consent!.version)
+    .map((f) => f.key);
+  if (stale.length > 0) {
+    throw new OpenwopError('conflict', 'The wording of a consent on this form has changed. Read it again before agreeing.', 409, { reason: 'consent_text_changed', fields: stale });
+  }
+}
+
 /** ADR 0850 D2 — the opt-in as the visitor sees it, for the capture snapshot. */
 function optInSnapshot(form: FormDef): Pick<Submission, 'optIn'> {
   const f = form.emailOptInField ? form.fields.find((x) => x.key === form.emailOptInField && x.type === 'checkbox') : undefined;
@@ -1169,10 +1540,11 @@ async function deliver(form: FormDef, submission: Submission, capture?: Submissi
           if (submission.contactCreated) next.contactCreated = true;
         }
         if (submission.error && !cur.error) next.error = submission.error;
+        if (submission.contactMapDropped && !cur.contactMapDropped) next.contactMapDropped = submission.contactMapDropped;
         // An erased row is never delivered, so it has nothing left to retry.
         if (submission.sinkRetry && !isErasedSubmission(cur)) next.sinkRetry = submission.sinkRetry;
         else delete next.sinkRetry;
-        return next.contactId === cur.contactId && next.contactCreated === cur.contactCreated && next.error === cur.error && next.sinkRetry === cur.sinkRetry ? null : next;
+        return next.contactId === cur.contactId && next.contactCreated === cur.contactCreated && next.error === cur.error && next.sinkRetry === cur.sinkRetry && next.contactMapDropped === cur.contactMapDropped ? null : next;
       });
     } catch (err) {
       // The row still carries its capture-time `sinkRetry`, due once that lease ends.
@@ -1208,6 +1580,45 @@ export async function getSubmission(tenantId: string, orgId: string, formId: str
  * anti-oracle property). Telling the client "you were flagged" would hand a
  * bot the decoy's name, which is the whole thing the honeypot buys.
  */
+/** ADR 1323 D5 — how many submissions the contact page looks at for new details. */
+export const CONTACT_SUGGESTION_SUBMISSIONS = 20;
+
+/**
+ * ADR 1323 D5 — the submissions linked to one contact that may carry new details for
+ * it, newest first, with each one's form: delivered (not held as spam unless a person
+ * released it, not erased, not being removed), not dismissed, and not the submission
+ * that created the contact (its values were applied then; once someone changes one,
+ * offering it back would undo their edit). A tenant-slice scan
+ * through the same index `listForms` and the eraser use; the caller decides which
+ * clients' forms its reader may see.
+ */
+export async function listContactSubmissions(tenantId: string, contactId: string): Promise<Array<{ submission: Submission; form: FormDef }>> {
+  if (!tenantId || !contactId) return [];
+  const rows = (await submissions.listForTenantIndexed(tenantId))
+    .filter((s) => s.tenantId === tenantId && s.contactId === contactId && !s.removing && !isErasedSubmission(s)
+      && !s.suggestionDismissedAt && !s.contactCreated && (!s.flagged || !!s.releasedAt))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, CONTACT_SUGGESTION_SUBMISSIONS);
+  const out: Array<{ submission: Submission; form: FormDef }> = [];
+  for (const submission of rows) {
+    const form = await getForm(tenantId, submission.orgId, submission.formId);
+    if (form) out.push({ submission, form });
+  }
+  return out;
+}
+
+/** ADR 1323 D5 — "Dismiss" on the contact page. Only a submission linked to that contact
+ *  in that tenant; returns whether it was found. The submission is otherwise unchanged. */
+export async function dismissContactSuggestion(tenantId: string, contactId: string, submissionId: string): Promise<boolean> {
+  let found = false;
+  await patchSubmission(submissionId, (cur) => {
+    if (cur.tenantId !== tenantId || cur.contactId !== contactId || cur.removing || isErasedSubmission(cur)) return null;
+    found = true;
+    return cur.suggestionDismissedAt ? null : { ...cur, suggestionDismissedAt: new Date().toISOString() };
+  });
+  return found;
+}
+
 export async function isSubmissionHeld(tenantId: string, submissionId: string): Promise<boolean> {
   if (!tenantId || !submissionId) return false;
   const s = await submissions.get(submissionId);
@@ -1308,7 +1719,20 @@ const FORM_DEF_ACTOR_FIELDS = ['createdBy'] as const;
 export async function eraseFormDefinitionsSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
   if (!tenantId || !subjectKey) return { rowsTouched: 0 };
   const rows = (await forms.listForTenantIndexed(tenantId)).filter((f) => f.tenantId === tenantId);
-  return { rowsTouched: await reattributeSubjectActors(forms, (f) => f.formId, rows, FORM_DEF_ACTOR_FIELDS, subjectKeyForms(subjectKey).forms, 'forms:def') };
+  const spellings = subjectKeyForms(subjectKey).forms;
+  let touched = await reattributeSubjectActors(forms, (f) => f.formId, rows, FORM_DEF_ACTOR_FIELDS, spellings, 'forms:def');
+  // ADR 0330 addition A1 — the person is also taken off every alert list. Each
+  // form is rewritten by compare-and-swap (re-read on a lost race), so an edit
+  // saved at the same moment is kept rather than overwritten by the erasure.
+  const alerted = rows.filter((row) => row.alertUserIds?.some((id) => spellings.has(id)));
+  touched += await rewriteRowsWithCas(forms, (f) => f.formId, alerted, (cur) => {
+    if (cur.tenantId !== tenantId || !cur.alertUserIds?.some((id) => spellings.has(id))) return null;
+    const kept = cur.alertUserIds.filter((id) => !spellings.has(id));
+    const next: FormDef = { ...cur };
+    if (kept.length) next.alertUserIds = kept; else delete next.alertUserIds;
+    return next;
+  }, 'forms:def alert lists');
+  return { rowsTouched: touched };
 }
 registerSubjectEraser(eraseFormDefinitionsSubject);
 
@@ -1317,8 +1741,12 @@ registerSubjectEraser(eraseFormDefinitionsSubject);
 export async function exportFormDefinitionsSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
   if (!tenantId || !subjectKey) return {};
   const rows = (await forms.listForTenantIndexed(tenantId)).filter((f) => f.tenantId === tenantId);
-  const out = exportRowsNamingSubject(rows, FORM_DEF_ACTOR_FIELDS, subjectKeyForms(subjectKey).forms,
+  const spellings = subjectKeyForms(subjectKey).forms;
+  const out = exportRowsNamingSubject(rows, FORM_DEF_ACTOR_FIELDS, spellings,
     (f) => ({ formId: f.formId, orgId: f.orgId, title: f.title, status: f.status, createdBy: f.createdBy, createdAt: f.createdAt, updatedAt: f.updatedAt }));
-  return out.length ? { formDefinitions: out } : {};
+  // ADR 0330 addition A1 — the forms that tell this person about new responses.
+  const alerted = rows.filter((f) => f.alertUserIds?.some((id) => spellings.has(id)))
+    .map((f) => ({ formId: f.formId, orgId: f.orgId, title: f.title, alertEmail: f.alertEmail === true }));
+  return { ...(out.length ? { formDefinitions: out } : {}), ...(alerted.length ? { formAlerts: alerted } : {}) };
 }
 registerSubjectExporter(exportFormDefinitionsSubject, { mirrors: ['eraseFormDefinitionsSubject'] });

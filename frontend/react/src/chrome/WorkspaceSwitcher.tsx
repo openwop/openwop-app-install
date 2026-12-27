@@ -17,7 +17,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { getCurrentAuthChangeEvent, onAuthChange } from '../client/config.js';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
-import { BuildingIcon, SettingsIcon } from '../ui/icons/index.js';
+import { BuildingIcon, ChevronDownIcon, SettingsIcon } from '../ui/icons/index.js';
 import { listMyWorkspaces, switchWorkspace, createAndEnterWorkspace, completeWorkspaceTransition, reloadIfTransitionStranded, getWorkspaceTransitionSnapshot, WorkspaceLifecycleError, type WorkspaceSummary, type WorkspaceMutationResult } from '../client/workspaceClient.js';
 import { Notice } from '../ui/Notice.js';
 import { WorkspaceSwitcherLink } from './WorkspaceSwitcherLink.js';
@@ -155,7 +155,11 @@ export function WorkspaceSwitcher(): JSX.Element {
   }
 
   // The drawer ellipsizes a long name; the full one stays on hover (the select's
-  // value already gives it to assistive tech).
+  // value already gives it to assistive tech). The name and its caret are drawn
+  // as their own boxes, so the name ellipsizes BEFORE the caret, and the native
+  // select sits invisibly over both (it still takes the click, the keyboard and
+  // the accessible name). An arrow drawn inside the select (global.css #5883, or
+  // an adopter's own select rule) cannot then land on the text.
   const activeName = workspaces.find((w) => w.workspaceId === active)?.name;
 
   return (
@@ -166,21 +170,25 @@ export function WorkspaceSwitcher(): JSX.Element {
         <span className="app-workspace-icon" aria-hidden><BuildingIcon size={16} /></span>
         <span className="app-workspace-meta">
           <span className="app-workspace-eyebrow">{t('workspace')}</span>
-          <select
-            className="app-workspace-select"
-            aria-label={t('activeWorkspace')}
-            title={activeName}
-            value={active}
-            disabled={busy}
-            onChange={(e) => onChange(e.target.value)}
-          >
-            {workspaces.map((w) => (
-              <option key={w.workspaceId} value={w.workspaceId}>
-                {w.name}
-              </option>
-            ))}
-            <option value={NEW}>{t('newWorkspaceOption')}</option>
-          </select>
+          <span className="app-workspace-picker" title={activeName}>
+            <span className="app-workspace-name" aria-hidden="true">{activeName}</span>
+            <span className="app-workspace-picker-caret" aria-hidden="true"><ChevronDownIcon size={14} /></span>
+            <select
+              className="app-workspace-select"
+              aria-label={t('activeWorkspace')}
+              title={activeName}
+              value={active}
+              disabled={busy}
+              onChange={(e) => onChange(e.target.value)}
+            >
+              {workspaces.map((w) => (
+                <option key={w.workspaceId} value={w.workspaceId}>
+                  {w.name}
+                </option>
+              ))}
+              <option value={NEW}>{t('newWorkspaceOption')}</option>
+            </select>
+          </span>
         </span>
         <Link
           to="/orgs"

@@ -85,6 +85,27 @@ export type BoundFactory<S> = (scope: BundleScope) => S;
  *  to `resolveSurface` so the demo path carries zero registry overhead. */
 const adapters = new Map<string, BoundFactory<unknown>>();
 
+/**
+ * ADR 1225 D4 (VEC-9) — what a query costs on a backend, and whether its data is
+ * shared across instances. `scan` reads every row of a namespace or index per query;
+ * `indexed` does not. Declared at registration; a vector or search adapter without
+ * one fails the coverage ratchet, so no backend is silently unlabelled.
+ */
+export type QueryCost = 'scan' | 'indexed';
+export interface SurfaceProfile { queryCost: QueryCost; sharedAcrossInstances: boolean }
+const profiles = new Map<string, SurfaceProfile>();
+/** The built-in `memory` tier's profiles (it is never registered). */
+const MEMORY_PROFILES: Partial<Record<SurfaceKey, SurfaceProfile>> = {
+  vector: { queryCost: 'scan', sharedAcrossInstances: false },
+  search: { queryCost: 'scan', sharedAcrossInstances: false },
+};
+
+/** The declared profile of `(key, backendId)`, or undefined when none was declared. */
+export function surfaceProfile(key: SurfaceKey, backendId: string): SurfaceProfile | undefined {
+  if (backendId === MEMORY_BACKEND) return MEMORY_PROFILES[key];
+  return profiles.get(adapterKey(key, backendId));
+}
+
 const adapterKey = (key: SurfaceKey, backendId: string): string => `${key}:${backendId}`;
 
 /** Resolve which backend a surface should use (env-driven, see file header). */
@@ -103,6 +124,7 @@ export function registerSurfaceAdapter<S>(
   key: SurfaceKey,
   backendId: string,
   factory: BoundFactory<S>,
+  profile?: SurfaceProfile,
 ): void {
   if (backendId === MEMORY_BACKEND) {
     throw new Error(
@@ -111,6 +133,7 @@ export function registerSurfaceAdapter<S>(
     );
   }
   adapters.set(adapterKey(key, backendId), factory as BoundFactory<unknown>);
+  if (profile) profiles.set(adapterKey(key, backendId), profile);
 }
 
 /** True when a real adapter is registered for the surface's selected backend. */
@@ -317,4 +340,5 @@ export function effectiveImplementation(key: SurfaceKey, demoTag: string): strin
 /** Test affordance — drop all registered adapters. */
 export function _resetSurfaceAdaptersForTesting(): void {
   adapters.clear();
+  profiles.clear();
 }

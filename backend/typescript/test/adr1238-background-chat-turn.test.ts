@@ -65,6 +65,18 @@ describe('runBackgroundTurn — logging', () => {
     expect(JSON.stringify(lines)).not.toContain(SECRET_TEXT);
   });
 
+  it('the settle and failure lines name the models that were really called; the start line names the chosen one', async () => {
+    const io = { writeErrorEvent: async () => {}, release: async () => {}, deadlineMs: 5_000 };
+    const modelsCalled: string[] = [];
+    await runBackgroundTurn({ ...ctx, modelsCalled }, io, async () => { modelsCalled.push('google/a', 'google/b'); });
+    await runBackgroundTurn({ ...ctx, modelsCalled }, io, async () => { throw new Error('google_503: busy'); });
+    await runBackgroundTurn(ctx, io, async () => {});
+    expect(byMsg('chat_turn_started')[0]).not.toHaveProperty('modelsCalled');
+    expect(byMsg('chat_turn_settled')[0]).toMatchObject({ model: ctx.model, modelsCalled: ['google/a', 'google/b'] });
+    expect(byMsg('chat_turn_failed')[0]).toMatchObject({ modelsCalled: ['google/a', 'google/b'] });
+    expect(byMsg('chat_turn_settled')[1], 'nothing called, nothing named').not.toHaveProperty('modelsCalled');
+  });
+
   it('a failed write of the error event is itself logged (it used to be swallowed)', async () => {
     const release = vi.fn(async () => {});
     await runBackgroundTurn(ctx, {
@@ -80,14 +92,14 @@ describe('runBackgroundTurn — the deadline', () => {
     vi.useFakeTimers();
     const writeErrorEvent = vi.fn(async () => {});
     const release = vi.fn(async () => {});
-    const done = runBackgroundTurn(ctx, { writeErrorEvent, release, deadlineMs: 1_000 }, () => new Promise(() => {}));
+    const done = runBackgroundTurn({ ...ctx, modelsCalled: ['google/a'] }, { writeErrorEvent, release, deadlineMs: 1_000 }, () => new Promise(() => {}));
     await vi.advanceTimersByTimeAsync(999);
     expect(writeErrorEvent).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     await done;
     expect(writeErrorEvent).toHaveBeenCalledWith({ code: 'internal_error', message: expect.any(String), reason: TURN_DEADLINE_REASON });
     expect(release).toHaveBeenCalledTimes(1);
-    expect(byMsg('chat_turn_deadline_exceeded')[0]).toMatchObject({ runId: 'run_1', reasonCode: 'turn_deadline_exceeded', deadlineMs: 1_000 });
+    expect(byMsg('chat_turn_deadline_exceeded')[0]).toMatchObject({ runId: 'run_1', reasonCode: 'turn_deadline_exceeded', deadlineMs: 1_000, modelsCalled: ['google/a'] });
   });
 
   it('a reply that arrives after the deadline cannot commit, and its late failure releases nothing', async () => {

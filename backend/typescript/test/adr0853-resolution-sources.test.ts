@@ -33,6 +33,7 @@ import { getLedger, listDeltas } from '../src/features/team-intent-ledger/ledger
 import { listSuggestions } from '../src/features/team-intent-ledger/suggestions.js';
 import type { WorkflowDefinition } from '../src/executor/types.js';
 import type { RunRecord } from '../src/types.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 let BASE: string;
 let server: http.Server;
@@ -106,7 +107,7 @@ describe('ADR 0853 D5 — resolutions as ledger sources', () => {
   it('a resolved approval ⇒ one suggestion linked to the run; the ledger does not move', async () => {
     const s = await setup();
     const { runId, interrupt } = await suspendedOnProject(s, 'wf.d5.approval');
-    await resolveAndResume(storage, hostSuite, interrupt.interruptId, { action: 'approve' }, { subjectRef: `user:${s.ownerId}` });
+    await resolveAndResume(storage, hostSuite, interrupt.interruptId, { action: 'approve' }, { decider: actor(`user:${s.ownerId}`) });
     await __awaitRunResumeChainForTests(runId);
     const sug = await listSuggestions(s.tenantId, s.projectId);
     expect(sug).toHaveLength(1);
@@ -120,7 +121,7 @@ describe('ADR 0853 D5 — resolutions as ledger sources', () => {
   it('a rejected approval ⇒ one "Rejected:" suggestion; the ledger does not move', async () => {
     const s = await setup();
     const { runId, interrupt } = await suspendedOnProject(s, 'wf.d5.approval');
-    await resolveAndResume(storage, hostSuite, interrupt.interruptId, { action: 'reject' }, { subjectRef: `user:${s.ownerId}` });
+    await resolveAndResume(storage, hostSuite, interrupt.interruptId, { action: 'reject' }, { decider: actor(`user:${s.ownerId}`) });
     await __awaitRunResumeChainForTests(runId);
     const sug = await listSuggestions(s.tenantId, s.projectId);
     expect(sug).toHaveLength(1);
@@ -131,7 +132,7 @@ describe('ADR 0853 D5 — resolutions as ledger sources', () => {
   it('an answered clarification that matches an open question ⇒ one proposal closing it', async () => {
     const s = await setup();
     const { runId, interrupt } = await suspendedOnProject(s, 'wf.d5.clarify-held');
-    await resolveAndResume(storage, hostSuite, interrupt.interruptId, 'March 3rd', { subjectRef: `user:${s.ownerId}` });
+    await resolveAndResume(storage, hostSuite, interrupt.interruptId, 'March 3rd', { decider: actor(`user:${s.ownerId}`) });
     await __awaitRunResumeChainForTests(runId);
     const ledger = (await getLedger(s.tenantId, s.projectId))!;
     const proposals = (await listDeltas(s.tenantId, ledger.ledgerId)).filter((d) => d.source?.kind === 'run');
@@ -145,12 +146,12 @@ describe('ADR 0853 D5 — resolutions as ledger sources', () => {
   it('a clarification about anything else, or a run on no project ⇒ nothing', async () => {
     const s = await setup();
     const other = await suspendedOnProject(s, 'wf.d5.clarify-other');
-    await resolveAndResume(storage, hostSuite, other.interrupt.interruptId, 'Blue', { subjectRef: `user:${s.ownerId}` });
+    await resolveAndResume(storage, hostSuite, other.interrupt.interruptId, 'Blue', { decider: actor(`user:${s.ownerId}`) });
     await __awaitRunResumeChainForTests(other.runId);
     // Same tenant, no board: the run is not stamped (a ceiling — see the header).
     const loose = await suspendedOnProject(s, 'wf.d5.approval', false);
     expect((await storage.getRun(loose.runId))!.metadata?.teamLedger).toBeUndefined();
-    await resolveAndResume(storage, hostSuite, loose.interrupt.interruptId, { action: 'approve' }, { subjectRef: `user:${s.ownerId}` });
+    await resolveAndResume(storage, hostSuite, loose.interrupt.interruptId, { action: 'approve' }, { decider: actor(`user:${s.ownerId}`) });
     await __awaitRunResumeChainForTests(loose.runId);
     const ledger = (await getLedger(s.tenantId, s.projectId))!;
     expect((await listDeltas(s.tenantId, ledger.ledgerId)).filter((d) => d.source?.kind === 'run')).toHaveLength(0);

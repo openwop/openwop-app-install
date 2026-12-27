@@ -7,6 +7,7 @@
  * new-realm remote settlement, or backend authority.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { renderHook, waitFor } from '@testing-library/react';
 import type { MyWorkspaces, WorkspaceSummary } from '../workspaceClient.js';
 
 const seam = vi.hoisted(() => ({
@@ -110,6 +111,37 @@ describe('workspaceClient transition foundation — real exports', () => {
     expect(client.isCurrentWorkspaceRead(proof)).toBe(true);
     expect(client.getWorkspaceTransitionSnapshot()).toMatchObject({ phase: 'ready', pendingCount: 0 });
     expect(seam.remembered.mock.calls).toEqual([['A']]);
+  });
+
+  it('accepts a person with no personal workspace (ADR-1345), but not a malformed one', async () => {
+    const { personal: _none, ...withoutPersonal } = workspaces();
+    fetchMock.mockResolvedValueOnce(json(withoutPersonal));
+    const proof = await client.revalidateWorkspace();
+    expect(client.isCurrentWorkspaceRead(proof)).toBe(true);
+    expect(Reflect.has(proof.result, 'personal')).toBe(false);
+    for (const personal of ['', null, 7]) {
+      fetchMock.mockResolvedValueOnce(json({ ...withoutPersonal, personal }));
+      expect(await observe(client.revalidateWorkspace()), String(personal)).toMatchObject({ kind: 'rejected' });
+    }
+  });
+
+  it('useWorkspaceOnlySession: true only when the server says so, and never moves the remembered tenant (ADR-1345)', async () => {
+    const { useWorkspaceOnlySession } = await import('../useWorkspaceOnlySession.js');
+    fetchMock.mockResolvedValueOnce(json({ ...workspaces(), workspaceOnly: true }));
+    const own = renderHook(() => useWorkspaceOnlySession());
+    await waitFor(() => expect(own.result.current).toBe(true));
+    for (const answer of [json(workspaces()), json({ message: 'down' }, 500)]) {
+      const read = vi.spyOn(answer, 'json');
+      fetchMock.mockResolvedValueOnce(answer);
+      const other = renderHook(() => useWorkspaceOnlySession());
+      await waitFor(() => expect(read).toHaveBeenCalled());
+      await new Promise<void>((r) => setTimeout(r, 0));
+      expect(other.result.current).toBe(false);
+    }
+    const asked = fetchMock.mock.calls.length;
+    renderHook(() => useWorkspaceOnlySession(false));
+    expect(fetchMock).toHaveBeenCalledTimes(asked);
+    expect(seam.remembered).not.toHaveBeenCalled();
   });
 
   it('copies decoded aliases and makes returned proof, root, array, rows and roles immutable', async () => {

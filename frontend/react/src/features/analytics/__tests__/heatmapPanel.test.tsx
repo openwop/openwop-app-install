@@ -16,7 +16,7 @@
  * nothing, or disclose any arm; show zeros instead of the empty state; let attention-only
  * data fall into it.
  */
-import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
+import { describe, it, expect, vi, afterEach, beforeAll, beforeEach } from 'vitest';
 import { render, screen, cleanup, fireEvent, within } from '@testing-library/react';
 import type * as Client from '../analyticsClient.js';
 import type { HeatmapView } from '../analyticsClient.js';
@@ -32,6 +32,12 @@ vi.mock('../analyticsClient.js', async (importOriginal) => ({
   getHeatPages: (...a: Parameters<typeof Client.getHeatPages>) => getHeatPages(...a),
   getHeatmap: (...a: Parameters<typeof Client.getHeatmap>) => getHeatmap(...a),
 }));
+// ADR 1279 — the layout view reads a stored page version through the CMS client.
+const getVersion = vi.fn();
+vi.mock('../../cms/cmsClient.js', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  getVersion: (...a: unknown[]) => getVersion(...a),
+}));
 const { HeatmapPanel } = await import('../HeatmapPanel.js');
 
 const view = (over: Partial<HeatmapView> = {}): HeatmapView => ({
@@ -42,7 +48,7 @@ const view = (over: Partial<HeatmapView> = {}): HeatmapView => ({
   arms: [], ...over,
 });
 
-beforeEach(() => { getHeatPages.mockReset(); getHeatmap.mockReset(); });
+beforeEach(() => { getHeatPages.mockReset(); getHeatmap.mockReset(); getVersion.mockReset(); });
 afterEach(() => cleanup());
 
 describe('ADR 0951 P1 — HeatmapPanel', () => {
@@ -416,3 +422,130 @@ describe('BEH-08 — heat maps side by side', () => {
   });
 });
 
+
+// Campaign Studio BEH-01 (ADR 1288) — the map by where visits came from.
+// Red when: the source filter is not offered for a measured source, is offered for a
+// suppressed one, is not sent with the read, or is dropped by the comparison; the
+// comparison does not offer a source, or labels the sides without it; a suppressed
+// source is not disclosed.
+describe('BEH-01 — heat maps by source', () => {
+  const PAGES = [{ pageKey: 'pricing', firstSeen: '2026-10-01', lastSeen: '2026-10-20' }];
+  const SOURCES = [{ source: 'search' as const, views: 50, suppressed: false }, { source: 'email' as const, views: 40, suppressed: false }, { source: 'ai' as const, views: 3, suppressed: true }];
+  const pick = (label: string, value: string): void => { fireEvent.change(screen.getByRole('combobox', { name: tx(label) }), { target: { value } }); };
+  const rows = (table: HTMLElement): string[][] => within(table).getAllByRole('row').slice(1).map((r) => [...r.querySelectorAll('th,td')].map((c) => c.textContent ?? ''));
+
+  it('offers each measured source, reads one, and discloses the suppressed ones', async () => {
+    getHeatPages.mockResolvedValue(PAGES);
+    getHeatmap.mockImplementation(async (_org, q) => view({ sources: SOURCES, views: q.source === 'email' ? 40 : 93 }));
+    render(<HeatmapPanel orgId="org:1" />);
+    await screen.findByRole('img', { name: /12 clicks/ });
+    const options = within(screen.getByRole('combobox', { name: tx('heatSourceLabel') })).getAllByRole('option').map((o) => (o as HTMLOptionElement).value);
+    expect(options).toEqual(['', 'search', 'email']);
+    expect(screen.getByText(tx('heatSourcesSuppressed', { n: 30 }))).toBeTruthy();
+    pick('heatSourceLabel', 'email');
+    await vi.waitFor(() => expect(getHeatmap.mock.calls.at(-1)).toEqual(['org:1', { page: 'pricing', device: 'all', days: 30, source: 'email' }]));
+  });
+
+  it('compares one source with another, both sides named by source', async () => {
+    expect(compareChoices({ device: 'all', days: 30, source: 'email' }, [], ['search', 'email'])).toEqual(['device:desktop', 'device:tablet', 'device:mobile', 'days:7', 'days:90', 'source:search']);
+    expect(compareSelection({ device: 'all', days: 30 }, 'source:search')).toEqual({ device: 'all', days: 30, source: 'search' });
+    getHeatPages.mockResolvedValue(PAGES);
+    getHeatmap.mockImplementation(async (_org, q) => view({ sources: SOURCES, views: q.source === 'search' ? 50 : 93 }));
+    render(<HeatmapPanel orgId="org:1" />);
+    await screen.findByRole('img', { name: /12 clicks/ });
+    pick('heatCompareLabel', 'source:search');
+    expect(rows(await screen.findByTestId('heat-compare-sample'))).toEqual([
+      ['All devices, Last 30 days, All versions, Every source', '93', '12'],
+      ['All devices, Last 30 days, All versions, Search engines', '50', '12'],
+    ]);
+    expect(getHeatmap.mock.calls.at(-1)).toEqual(['org:1', { page: 'pricing', device: 'all', days: 30, source: 'search' }]);
+  });
+
+  it('a view from an older host (no sources) offers no source filter', async () => {
+    getHeatPages.mockResolvedValue(PAGES);
+    getHeatmap.mockResolvedValue(view());
+    render(<HeatmapPanel orgId="org:1" />);
+    await screen.findByRole('img', { name: /12 clicks/ });
+    expect(screen.queryByRole('combobox', { name: tx('heatSourceLabel') })).toBeNull();
+  });
+});
+
+// ADR 1279 (BEH-09) — the map tied to the page layout (version) visitors saw.
+describe('ADR 1279 — the page layout visitors saw', () => {
+  const PAGES = [{ pageKey: 'pricing', firstSeen: '2026-10-01', lastSeen: '2026-10-20' }, { pageKey: 'home', firstSeen: '2026-10-01', lastSeen: '2026-10-20' }];
+  const LAYOUTS = [
+    { version: 9, views: 40, versionId: 'pver:9', publishedAt: '2026-12-18T10:00:00.000Z' },
+    { version: 8, views: 35, versionId: 'pver:8' }, // a test variant's: never live on its own
+    { version: 3, views: 31 }, // no longer kept
+  ];
+  const pick = (label: string, value: string): void => { fireEvent.change(screen.getByRole('combobox', { name: tx(label) }), { target: { value } }); };
+  const options = (label: string): string[] => within(screen.getByRole('combobox', { name: tx(label) })).getAllByRole('option').map((o) => o.textContent ?? '');
+  // HeatLayout is React.lazy (HeatmapPanel.tsx). Load its module once here, so the
+  // first lazy render resolves from the module cache instead of racing a cold
+  // transform against findByTestId's 1 s default under a loaded gate.
+  beforeAll(async () => { await import('../HeatLayout.js'); }, 30_000);
+  const SNAPSHOT = { versionId: 'pver:9', version: 9, publishedAt: '', publishedBy: '', snapshot: { title: 'Pricing', slug: 'pricing', sections: [{ sectionId: 'sec:h', type: 'richText', data: { heading: 'Old pricing headline', text: 'Body' } }] } };
+
+  it('lists the layouts by name, reads one on its own, and draws its map over that layout', async () => {
+    getHeatPages.mockResolvedValue(PAGES);
+    getHeatmap.mockImplementation(async (_o, q) => view({ versions: LAYOUTS, cmsPageId: 'page-1', ...(q.version !== undefined ? { version: q.version, views: 40 } : {}) }));
+    getVersion.mockResolvedValue(SNAPSHOT);
+    render(<HeatmapPanel orgId="org:1" />);
+    await screen.findByRole('img', { name: /12 clicks/ });
+    expect(screen.queryByTestId('heat-layout')).toBeNull(); // all layouts: the plain grid
+    const names = options('heatLayoutLabel');
+    expect(names[0]).toBe(tx('heatLayoutAll'));
+    expect(names[1]).toMatch(/^Layout 9, live /);
+    expect(names.slice(2)).toEqual([tx('heatLayoutTestOption', { n: '8' }), tx('heatLayoutGoneOption', { n: '3' })]);
+    pick('heatLayoutLabel', '9');
+    await vi.waitFor(() => expect(getHeatmap.mock.calls.at(-1)).toEqual(['org:1', { page: 'pricing', device: 'all', days: 30, version: 9 }]));
+    const drawn = await screen.findByTestId('heat-layout');
+    expect(getVersion).toHaveBeenCalledWith('org:1', 'page-1', 'pver:9');
+    // That version's own sections, as a picture under the click grid.
+    expect(within(drawn).getByText('Old pricing headline')).toBeTruthy();
+    const pageEl = drawn.querySelector('.heatmap-layout-page')!;
+    expect(pageEl.getAttribute('aria-hidden')).toBe('true');
+    expect(pageEl.hasAttribute('inert')).toBe(true);
+    expect(pageEl.getAttribute('data-width')).toBe('1280');
+    expect(within(drawn).getByRole('img', { name: /12 clicks/ })).toBeTruthy();
+    // The picker keeps every layout while one is chosen.
+    expect(options('heatLayoutLabel')).toHaveLength(4);
+    // Mobile draws the layout at a phone's width.
+    pick('heatDeviceLabel', 'mobile');
+    await vi.waitFor(() => expect(getHeatmap.mock.calls.at(-1)).toEqual(['org:1', { page: 'pricing', device: 'mobile', days: 30, version: 9 }]));
+    await vi.waitFor(() => expect(screen.getByTestId('heat-layout').querySelector('.heatmap-layout-page')!.getAttribute('data-width')).toBe('390'));
+  });
+
+  it('a layout no longer kept, or one that cannot be read, is the plain grid with a note', async () => {
+    getHeatPages.mockResolvedValue(PAGES);
+    getHeatmap.mockImplementation(async (_o, q) => view({ versions: LAYOUTS, cmsPageId: 'page-1', ...(q.version !== undefined ? { version: q.version } : {}) }));
+    getVersion.mockRejectedValue(new Error('gone'));
+    render(<HeatmapPanel orgId="org:1" />);
+    await screen.findByRole('img', { name: /12 clicks/ });
+    pick('heatLayoutLabel', '3');
+    expect(await screen.findByTestId('heat-layout-gone')).toBeTruthy();
+    expect(getVersion).not.toHaveBeenCalled();
+    expect(screen.getByRole('img', { name: /12 clicks/ })).toBeTruthy();
+    pick('heatLayoutLabel', '8');
+    expect(await screen.findByTestId('heat-layout-failed')).toBeTruthy();
+    expect(screen.getByText(tx('heatLayoutUnreadable'))).toBeTruthy();
+    expect(screen.getByRole('img', { name: /12 clicks/ })).toBeTruthy();
+  });
+
+  it('a comparison keeps the chosen layout on both sides; a new page starts from all layouts', async () => {
+    getHeatPages.mockResolvedValue(PAGES);
+    getHeatmap.mockImplementation(async (_o, q) => view({ versions: q.page === 'pricing' ? LAYOUTS : [], cmsPageId: 'page-1' }));
+    getVersion.mockResolvedValue(SNAPSHOT);
+    render(<HeatmapPanel orgId="org:1" />);
+    await screen.findByRole('img', { name: /12 clicks/ });
+    pick('heatLayoutLabel', '9');
+    await screen.findByTestId('heat-layout');
+    pick('heatCompareLabel', 'days:7');
+    await screen.findByTestId('heat-compare-sample');
+    expect(getHeatmap.mock.calls.at(-1)).toEqual(['org:1', { page: 'pricing', device: 'all', days: 7, version: 9 }]);
+    pick('heatPageLabel', 'home');
+    await vi.waitFor(() => expect(getHeatmap.mock.calls.at(-1)).toEqual(['org:1', { page: 'home', device: 'all', days: 30 }]));
+    await screen.findByRole('img', { name: /12 clicks/ });
+    expect(screen.queryByRole('combobox', { name: tx('heatLayoutLabel') })).toBeNull();
+  });
+});

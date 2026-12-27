@@ -21,19 +21,28 @@
  */
 
 import type { BackendFeature } from '../types.js';
-import { registerBrandRoutes } from './routes.js';
+import { registerBrandRoutes, requireGovernanceAuthority } from './routes.js';
+import { registerReleaseBrands } from '../../host/siteLookRelease.js';
 import { registerBrandAgentTools } from './agentTools.js';
 import { setAdsComplianceChecker } from '../../host/adsAdapter.js';
 import { buildAdsComplianceChecker } from './brandService.js';
 import { buildBrandSurface } from './surface.js';
 import { registerBrandErasure } from './erasure.js';
 import { registerBrandPlaybookContent } from './playbookContent.js';
+import { registerBrandClientSetupCheck } from './clientSetupCheck.js';
+import { registerOrgBrandDirectory } from '../../host/orgBrandDirectory.js';
+import { createBrand, getBrand, listBrands } from './brandService.js';
 
 export const brandFeature: BackendFeature = {
   id: 'brand',
   registerRoutes: (deps) => {
     registerBrandPlaybookContent(); // ADR 0959 D5 — this feature owns its playbook content kind
     registerBrandRoutes(deps);
+    registerReleaseBrands({ get: getBrand, create: createBrand, mayEdit: requireGovernanceAuthority }); // ADR 1366 — a release that restyles a site obeys the brand's lock
+    // ADR 1278 (PLT-01) — this feature's area of the client guided setup.
+    registerBrandClientSetupCheck();
+    // ADR 1285 — the org's brands for the knowledge base's brand tags, without kb importing brand.
+    registerOrgBrandDirectory(async (tenantId, orgId) => (await listBrands(tenantId, orgId)).map((b) => ({ brandId: b.id, name: b.name, archived: b.status === 'archived' })));
     // CFP-1 — the Brand Steward's three READ chat tools (list-brands,
     // resolve-voice, compliance-check), sharing the brand routes' org-scope
     // predicate. Before this the pack allowlisted raw node typeIds that project

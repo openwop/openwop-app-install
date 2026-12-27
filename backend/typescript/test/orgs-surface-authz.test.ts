@@ -11,6 +11,8 @@
  * delivery through the acting user's brokered connection.
  *
  *   SYSTEM-RUN lane      → 403 `forbidden_scope` / `no_acting_user`; no row, no event;
+ *   OWN-SIGN-ON lane     → 403 `workspace_only_session` (ADR-1345); the MANAGER lane
+ *                          is its positive control;
  *   DISABLED-ACTOR lane  → 403 `acting_user_disabled`;
  *   ERASED-ACTOR lane    → 403 `acting_user_erased`;
  *   NON-MANAGER lane     → 403 (a seated editor without `host:members:manage`);
@@ -73,7 +75,7 @@ import { join } from 'node:path';
 import { usersSessionAuthority } from '../src/features/users/feature.js';
 import type { Storage } from '../src/storage/storage.js';
 import type { StartRunDeps } from '../src/host/runStarter.js';
-import { createMember, createOrg, ensurePersonalWorkspace } from '../src/host/accessControlService.js';
+import { createMember, createOrg, ensurePersonalWorkspace, ensureWorkspaceRootWithOwner } from '../src/host/accessControlService.js';
 import { __resetConnectionsStore, createSecretConnection } from '../src/features/connections/connectionsService.js';
 import { setSenderAddress } from '../src/features/email/emailService.js';
 import {
@@ -150,8 +152,8 @@ beforeAll(async () => {
   // the tenant's shape (only the personal-owner lane does, and it is separate).
   WS = 'org:u622-ws'; // fixed: one app per file, nothing collides
   OTHER = 'org:u622-other';
-  await ensurePersonalWorkspace({ tenantId: WS, ownerSubject: 'oidc:u622-founder', name: 'ADR 0622 workspace' });
-  await ensurePersonalWorkspace({ tenantId: OTHER, ownerSubject: 'oidc:u622-other-founder', name: 'Elsewhere' });
+  await ensureWorkspaceRootWithOwner({ tenantId: WS, ownerSubject: 'oidc:u622-founder', name: 'ADR 0622 workspace' });
+  await ensureWorkspaceRootWithOwner({ tenantId: OTHER, ownerSubject: 'oidc:u622-other-founder', name: 'Elsewhere' });
   ORG_B = (await createOrg({ tenantId: WS, createdBy: 'oidc:u622-founder', name: 'Org B (no admin seat)' })).orgId;
 
   admin = await createUser({ tenantId: WS, principalId: 'oidc:u622-admin', source: 'oidc', email: 'admin@acme.test', displayName: 'Ana Admin' }, { silent: true });
@@ -251,6 +253,18 @@ describe('NON-MANAGER / DISABLED / ERASED actor lanes', () => {
       expect((err.details as { reason?: string }).reason, principal).toBe('acting_user_not_durable');
     }
     expect(await listInvitations(WS, WS)).toHaveLength(0);
+  });
+});
+
+describe('ADR-1345 — an actor who came through a workspace\'s own sign-on', () => {
+  it('an admin of the connection cannot invite from a workflow; reading the list stays allowed', async () => {
+    const own = await createUser({ tenantId: WS, principalId: 'saml:wsc-00000000-0000-4000-8000-000000000622:ana', source: 'saml' }, { silent: true });
+    await createMember({ orgId: WS, tenantId: WS, displayName: 'Own sign-on', subject: own.userId, roles: ['admin'] });
+    const err = await refuse(asUser(own.userId).invite({ email: uniqEmail('own') }));
+    expect([err.httpStatus, err.code, (err.details as { code?: string }).code]).toEqual([403, 'forbidden', 'workspace_only_session']);
+    expect(await listInvitations(WS, WS)).toHaveLength(0);
+    expect(requests).toHaveLength(0);
+    await expect(asUser(own.userId).listInvitations({})).resolves.toMatchObject({ count: 0 });
   });
 });
 

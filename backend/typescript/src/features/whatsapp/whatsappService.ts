@@ -120,7 +120,7 @@ const conversations = new DurableCollection<WaConversation>(
   (c) => c.tenantId,
 );
 declareCollection('whatsapp:conversation', { // ADR 1169 P2
-  owner: 'whatsapp', description: 'The 24-hour reply window of one WhatsApp recipient on one connection: the number and the time of the last inbound message', tenantKey: 'indexed', pii: ['id', 'recipient'], erasure: 'eraser', retention: { kind: 'operational', days: 30 }, references: [{ field: 'connectionId', target: 'connections:connection', onDelete: 'cascade' }],
+  owner: 'whatsapp', description: 'The 24-hour reply window of one WhatsApp recipient on one connection: the number and the time of the last inbound message', tenantKey: 'indexed', pii: ['id', 'recipient'], erasure: 'eraser', eraser: 'eraseWhatsAppSubject', retention: { kind: 'operational', days: 30 }, references: [{ field: 'connectionId', target: 'connections:connection', onDelete: 'cascade' }],
 });
 const convKey = (tenantId: string, connectionId: string, recipient: string): string => `${tenantId}:${connectionId}:${recipient}`;
 
@@ -214,7 +214,7 @@ const dispatched = new DurableCollection<WaDispatchRecord>(
   (r) => r.tenantId,
 );
 declareCollection('whatsapp:dispatch', { // ADR 1169 P2
-  owner: 'whatsapp', description: 'The idempotent ledger row of one outbound WhatsApp send: connection, recipient number, kind, state, provider message id and delivery status', tenantKey: 'indexed', pii: ['recipient', 'idemKey', 'providerSid'], erasure: 'eraser', retention: { kind: 'operational', days: 400 }, references: [{ field: 'connectionId', target: 'connections:connection', onDelete: 'keep' }],
+  owner: 'whatsapp', description: 'The idempotent ledger row of one outbound WhatsApp send: connection, recipient number, kind, state, provider message id and delivery status', tenantKey: 'indexed', pii: ['recipient', 'idemKey', 'providerSid'], erasure: 'eraser', eraser: 'eraseWhatsAppSubject', retention: { kind: 'operational', days: 400 }, references: [{ field: 'connectionId', target: 'connections:connection', onDelete: 'keep' }],
 });
 // Census wave E (ADR 0464 §9): the conversation row is keyed by and holds the person's
 // number; the dispatch row holds it, its `idemKey` hashes it, and `providerSid` may
@@ -227,7 +227,7 @@ declarePiiFields('whatsapp:dispatch', ['recipient', 'idemKey', 'providerSid'], {
 interface WaSidIndex { id: string; tenantId: string; connectionId: string; idemKey: string; at: string }
 const sidIndex = new DurableCollection<WaSidIndex>('whatsapp:dispatch-sid', (r) => r.id);
 declareCollection('whatsapp:dispatch-sid', { // ADR 1169 P2
-  owner: 'whatsapp', description: 'The lookup from a hashed provider message id to its dispatch row, with the sending connection', tenantKey: 'field', pii: ['idemKey'], erasure: 'eraser', retention: { kind: 'operational', days: 400 }, references: [{ field: 'idemKey', target: 'whatsapp:dispatch', onDelete: 'cascade' }],
+  owner: 'whatsapp', description: 'The lookup from a hashed provider message id to its dispatch row, with the sending connection', tenantKey: 'field', pii: ['idemKey'], erasure: 'eraser', eraser: 'eraseWhatsAppSubject', retention: { kind: 'operational', days: 400 }, references: [{ field: 'idemKey', target: 'whatsapp:dispatch', onDelete: 'cascade' }],
 });
 // `idemKey` is sha256 over the recipient, content and day: a pseudonymous link to a
 // number. Declared, and deleted with its dispatch row by eraseWhatsAppSubject.
@@ -262,7 +262,7 @@ export interface WaDeliveryFailure {
 }
 const failures = new DurableCollection<WaDeliveryFailure>('whatsapp:delivery-failure', (r) => r.id);
 declareCollection('whatsapp:delivery-failure', { // ADR 1169 P2
-  owner: 'whatsapp', description: 'One failed WhatsApp delivery for the admin view: provider message id, status, error code, kind and the last four digits of the number', tenantKey: 'id-prefix', pii: ['providerSid', 'recipientLast4'], erasure: 'eraser', retention: { kind: 'operational', days: 30 }, references: [{ field: 'providerSid', target: 'whatsapp:dispatch', onDelete: 'cascade' }],
+  owner: 'whatsapp', description: 'One failed WhatsApp delivery for the admin view: provider message id, status, error code, kind and the last four digits of the number', tenantKey: 'id-prefix', pii: ['providerSid', 'recipientLast4'], erasure: 'eraser', eraser: 'eraseWhatsAppSubject', retention: { kind: 'operational', days: 30 }, references: [{ field: 'providerSid', target: 'whatsapp:dispatch', onDelete: 'cascade' }],
 });
 // The failures view keeps the provider id and the LAST FOUR digits of the number:
 // subject data, erased with the dispatch row it came from (eraseWhatsAppSubject).

@@ -19,10 +19,6 @@ import { buildFieldSpec, validateFieldValues } from '../../../host/customFields/
 import { MAX, nowIso } from './shared.js';
 import { companyExistsInTenant } from './companies.js';
 import { dealExistsInTenant } from './deals.js';
-// fieldDefs.ts never imported back from contactsService.ts, so this one-way
-// edge is cycle-free — needed for `resolveContactCustomFields`'s `contact`
-// reference resolver (ADR 0213 §2).
-import { getContact as ctGetContact } from '../contactsService.js';
 import { crmMutated, emitOptsOf, type CrmEmitOptions } from '../emit.js';
 
 export type FieldType = 'string' | 'number' | 'boolean' | 'date' | 'enum' | 'reference';
@@ -202,9 +198,14 @@ export async function validateCustomFields(
      *  the per-row `listFieldDefs`/`listContactFieldDefs` re-read. Single-record
      *  callers omit this — the defs are fetched fresh (correct for their scale). */
     defs?: FieldDef[];
+    /** On a patch, the row's own values: a contact already in one of its
+     *  contact-reference fields is not a new link, so it is not asked again. */
+    current?: Record<string, unknown> | undefined;
   },
 ): Promise<Record<string, string | number | boolean>> {
   const defs = opts.defs ?? (entityType === 'contact' ? await listContactFieldDefs(tenantId) : await listFieldDefs(tenantId, orgId, entityType));
+  // Only fields that point at a contact count: a text field holds anything the caller typed.
+  const keptContacts = new Set(defs.filter((d) => d.type === 'reference' && (d.refEntityType ?? 'contact') === 'contact').map((d) => opts.current?.[d.key]));
   // ADR 0257 — the per-value loop is the shared seam. CRM keeps the defs fetch + scoping (above)
   // and the 3-key resolver, adapted to the seam's single `resolveReference`. `FieldDef[]` is
   // structurally a `FieldSpec[]`. The one behavior delta vs the former inline loop: the seam's
@@ -216,7 +217,11 @@ export async function validateCustomFields(
     // Route the seam's single (refEntityType, id) resolver to CRM's per-type resolver — a
     // non-company/deal refType uses the contact resolver, matching the former `?? 'contact'`
     // default; dangling-ref ⇒ reject is preserved inside the injected resolvers.
-    resolveReference: (refType, id) => (refType === 'company' ? opts.refResolvers.company : refType === 'deal' ? opts.refResolvers.deal : opts.refResolvers.contact)(id),
+    resolveReference: async (refType, id) => {
+      if (refType === 'company') return opts.refResolvers.company(id);
+      if (refType === 'deal') return opts.refResolvers.deal(id);
+      return keptContacts.has(id) || opts.refResolvers.contact(id);
+    },
   });
 }
 
@@ -228,30 +233,29 @@ function isFieldMap(v: unknown): v is Record<string, string | number | boolean> 
 /** Validate a contact's `customFields` against the tenant's `contact` field
  *  defs (ADR 0213 §2) — the ONE place both the tenant contacts routes and the
  *  org import route (`entityType: 'contact'`) call, so validation can't drift
- *  between entry points. Reference resolution is tenant-wide (contacts have no
- *  org). Imports `contactsService.getContact` — safe (contactsService never
- *  imports this file back). */
+ *  between entry points. Company and deal references resolve tenant-wide; the
+ *  caller supplies the contact check. */
 export async function resolveContactCustomFields(
   tenantId: string,
   raw: unknown,
   requireAll: boolean,
-  /** CRMGAP-6: precomputed defs (see `validateCustomFields`'s `opts.defs` doc) —
-   *  the import route's per-row contact path passes its ONE pre-loop
-   *  `listContactFieldDefs` fetch here instead of paying it again per row. */
-  defs?: FieldDef[],
+  /** Which contacts a contact-reference field may name (ADR 1256 D2, `contactRefCheck`). */
+  contact: (id: string) => Promise<boolean>,
+  /** `defs` (CRMGAP-6): the import route's per-row contact path passes its ONE pre-loop
+   *  `listContactFieldDefs` fetch here instead of paying it again per row.
+   *  `current`: the contact's own values, on a patch (see `validateCustomFields`). */
+  opts: { defs?: FieldDef[] | undefined; current?: Record<string, unknown> | undefined } = {},
 ): Promise<Record<string, string | number | boolean> | undefined> {
   if (raw === undefined && !requireAll) return undefined;
   const provided = isFieldMap(raw) ? raw : {};
   return validateCustomFields(tenantId, CONTACT_FIELD_DEF_ORG, 'contact', provided, {
     requireAll,
-    ...(defs ? { defs } : {}),
+    ...(opts.defs ? { defs: opts.defs } : {}),
+    current: opts.current,
     refResolvers: {
       company: (id) => companyExistsInTenant(tenantId, id),
       deal: (id) => dealExistsInTenant(tenantId, id),
-      contact: async (id) => {
-        const contact = await ctGetContact(id);
-        return contact !== null && contact.tenantId === tenantId && !contact.mergedInto;
-      },
+      contact,
     },
   });
 }

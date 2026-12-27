@@ -120,7 +120,7 @@ async function appendWorkflowRunTurn(
 export function registerPodcastsAgentTools(deps: StartRunDeps): void {
   // ── READ: ground on the org's cast/format profiles, shows, and episodes. ────
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: PODCASTS_LIST_TOOL_ID,
@@ -164,7 +164,7 @@ export function registerPodcastsAgentTools(deps: StartRunDeps): void {
 
   // ── ACTION: ignite the real generation run for a notebook + episode profile. ─
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: PODCASTS_PRODUCE_TOOL_ID,
@@ -280,7 +280,7 @@ export function registerPodcastsAgentTools(deps: StartRunDeps): void {
   });
   // ── ACTION: bring a recorded episode in from UPLOADED audio (ADR 0562 P3b). ──
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: PODCASTS_INGEST_TOOL_ID,

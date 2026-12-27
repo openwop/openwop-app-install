@@ -46,7 +46,7 @@ import { subjectEraserRowGuard } from '../../host/subjectErasure.js';
 
 const brands = new DurableCollection<Brand>('brand:brand', (b) => `${b.tenantId}::${b.id}`);
 declareCollection('brand:brand', { // ADR 1169 P2
-  owner: 'brand', description: 'One brand of an org: identity, voice profile, positioning, key phrases, channel voice rules, governance (with the allowed editors), creative locks and an optional parent brand', tenantKey: 'id-prefix', pii: ['createdBy', 'governance.allowedEditors'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'org configuration, kept until the brand is deleted' }, references: [{ field: 'parentBrandId', target: 'brand:brand', onDelete: 'unlink' }],
+  owner: 'brand', description: 'One brand of an org: identity, voice profile, positioning, key phrases, channel voice rules, governance (with the allowed editors), creative locks and an optional parent brand', tenantKey: 'id-prefix', rowKey: { kind: 'tenant-id', separator: '::' }, pii: ['createdBy', 'governance.allowedEditors'], erasure: 'eraser', eraser: 'eraseBrandSubject', retention: { kind: 'permanent', reason: 'org configuration, kept until the brand is deleted' }, references: [{ field: 'parentBrandId', target: 'brand:brand', onDelete: 'unlink' }],
 });
 
 const log = createLogger('brand.service');
@@ -305,7 +305,7 @@ function sanitizeOverrideMap(raw: unknown): Record<string, string> | undefined {
 
 /** Sanitize the generative theme inputs (ADR 0171): seeds via the CSS-grammar color
  *  guard, scalars enum-clamped, the override map allowlisted + value-validated. */
-function sanitizeTheme(raw: unknown): BrandTheme | undefined {
+export function sanitizeTheme(raw: unknown): BrandTheme | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const t = raw as Record<string, unknown>;
   const ov = (t.override && typeof t.override === 'object' ? t.override : {}) as Record<string, unknown>;
@@ -426,13 +426,14 @@ export async function createBrand(
   orgId: string,
   createdBy: string,
   input: BrandInput,
+  /** From a caller that may repeat itself, so that the repeat finds the brand it made. */
+  id: string = randomUUID(),
 ): Promise<Brand> {
   const name = cleanString(input.name, NAME_MAX);
   if (!name) throw new OpenwopError('validation_error', 'A brand name is required.', 400, { field: 'name' });
   const now = new Date().toISOString();
   const identity = sanitizeIdentity(input.identity);
   const creativeLocks = sanitizeCreativeLocks(input.creativeLocks);
-  const id = randomUUID();
   const parentBrandId = optionalCleanString(input.parentBrandId, NAME_MAX);
   if (parentBrandId) await assertParentInOrg(tenantId, orgId, id, parentBrandId);
   const brand: Brand = {
@@ -584,6 +585,9 @@ export async function deleteBrand(tenantId: string, brandId: string): Promise<bo
   } catch (e) {
     log.warn('brand audit purge on delete failed — orphaned audit rows may remain', { brandId, error: e instanceof Error ? e.message : String(e) });
   }
+  // ADR 1291 — the brand's imported rule proposals go with it. Lazy: that module imports this one.
+  try { await (await import('./ruleImport.js')).deleteBrandRuleProposals(tenantId, brandId); }
+  catch (e) { log.warn('brand rule proposal purge on delete failed — orphaned proposal rows may remain', { brandId, error: e instanceof Error ? e.message : String(e) }); }
   // ADR 0399 OQ-1 (C1) — the brand's custom fonts die with it (no orphan rows).
   try { await purgeBrandFonts(tenantId, brandId); }
   catch (e) { log.warn('brand font purge on delete failed — orphaned font rows may remain', { brandId, error: e instanceof Error ? e.message : String(e) }); }
@@ -672,7 +676,7 @@ export interface BrandAuditRow {
 }
 const brandAudit = new DurableCollection<BrandAuditRow>('brand:audit', (r) => `${r.tenantId}:${r.brandId}:${r.auditId}`);
 declareCollection('brand:audit', { // ADR 1169 P2
-  owner: 'brand', description: 'One guardrail-relevant change to a brand: who changed it, when, and the field-level before and after', tenantKey: 'id-prefix', pii: ['actor', 'changes'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'append-only audit trail, capped at the newest 500 rows per brand' }, references: [{ field: 'brandId', target: 'brand:brand', onDelete: 'cascade' }],
+  owner: 'brand', description: 'One guardrail-relevant change to a brand: who changed it, when, and the field-level before and after', tenantKey: 'id-prefix', pii: ['actor', 'changes'], erasure: 'eraser', eraser: 'eraseBrandSubject', retention: { kind: 'permanent', reason: 'append-only audit trail, capped at the newest 500 rows per brand' }, references: [{ field: 'brandId', target: 'brand:brand', onDelete: 'cascade' }],
 });
 const AUDIT_CAP = 500;
 // ADR 0891 (grade BR2CD-2): `name` and `identity` too — the app brand's super-admin

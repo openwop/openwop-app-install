@@ -121,4 +121,9 @@ export const messages = {
   unsavedLeaveTitle: 'Quitter sans enregistrer ?',
   unsavedLeaveBody: 'Les modifications non enregistrées de cette page seront abandonnées. Enregistrez d’abord pour les conserver.',
   unsavedLeaveConfirm: 'Abandonner les modifications',
+  // ADR-1346: a plan limit was reached (Refusal)
+  planLimitClients: 'Limite de clients atteinte : cet espace de travail en utilise {{used}} sur les {{limit}} de votre forfait. Changez de forfait pour en ajouter un.',
+  planLimitCampaigns: 'Limite de campagnes actives atteinte : cet espace de travail en utilise {{used}} sur les {{limit}} de votre forfait. Terminez ou archivez une campagne, ou changez de forfait.',
+  planLimitOther: 'Limite du forfait atteinte : cet espace de travail utilise {{used}} sur {{limit}}. Changez de forfait pour en ajouter.',
+  planLimitLink: 'Voir votre forfait',
 } as const;

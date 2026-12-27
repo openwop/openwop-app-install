@@ -202,7 +202,9 @@ describe('runChatToolLoop — per-turn budget (Phase 3)', () => {
       .mockImplementation(async () => ({ content: 'still working', toolCalls: [{ id: `c${round}`, name: 'search', input: { page: round++ } }] }));
     const executeTool = vi.fn().mockResolvedValue({ content: 'r' });
     const res = await runChatToolLoop(
-      { provider: 'anthropic', model: 'm', credentialRef: 'r', systemPrompt: 'sp', messages: [], tools: [tool('search')], agentId: 'a', persona: 'P', maxRounds: 2 },
+      // ADR 1009 P2b — `search` is a read: labelled so, the untrusted-write hold
+      // (which holds an unlabelled tool after outside content) does not apply.
+      { provider: 'anthropic', model: 'm', credentialRef: 'r', systemPrompt: 'sp', messages: [], tools: [tool('search')], agentId: 'a', persona: 'P', maxRounds: 2, toolEffect: (): 'read' => 'read' },
       { callAIWithTools, executeTool },
     );
     expect(callAIWithTools).toHaveBeenCalledTimes(2);

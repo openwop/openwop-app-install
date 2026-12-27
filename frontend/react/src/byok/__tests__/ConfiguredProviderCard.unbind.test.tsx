@@ -57,3 +57,28 @@ describe('ConfiguredProviderCard — remove key', () => {
     expect(deleteKey.mock.calls).toEqual([['byok:google']]);
   });
 });
+
+describe('ConfiguredProviderCard — which model is saved', () => {
+  const card = (model: string, compact: boolean) => render(
+    <ConfiguredProviderCard config={{ ...config, model }} stored compact={compact} onChange={vi.fn()} onRemoved={vi.fn()} />,
+  );
+
+  it('a model that left the catalog is named and marked as not in our list (it used to show no model at all)', () => {
+    card('gemini-3.5-flash', true);
+    expect(document.body.textContent).toContain('Gemini 3.5 Flash');
+    expect(screen.getByText('(no longer listed)')).toBeTruthy();
+    cleanup();
+    card('gemini-3.5-flash', false);
+    expect(document.body.textContent).toContain('Gemini 3.5 Flash');
+    expect(screen.getByText(/This model is no longer in our list/)).toBeTruthy();
+  });
+
+  it('an id the user typed is shown as typed, and never marked', () => {
+    card('my-tuned-model', true);
+    expect(document.body.textContent).toContain('my-tuned-model');
+    expect(screen.queryByText('(no longer listed)')).toBeNull();
+    cleanup();
+    card('my-tuned-model', false);
+    expect(screen.queryByText(/This model is no longer in our list/)).toBeNull();
+  });
+});

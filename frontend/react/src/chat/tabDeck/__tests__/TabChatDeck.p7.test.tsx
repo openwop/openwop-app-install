@@ -1,3 +1,4 @@
+import '@testing-library/jest-dom/vitest';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, screen, fireEvent, act, cleanup } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
@@ -5,6 +6,7 @@ import { saveTabDeck } from '../tabDeckPersistence.js';
 import type { UseChatSessionsResult } from '../../hooks/useChatSessions.js';
 import type { ChatSessionHeader } from '../../../client/chatSessionsClient.js';
 import type { BYOKActiveConfig } from '../../../byok/lib/useBYOKConfig.js';
+import type { CompactDeckControls } from '../compactTabSwitcher.js';
 
 /**
  * ADR 0140 P7 (+ G3, amend) + ADR 0896 IL2UX-2 — deep links (`?conversation=` opens or
@@ -26,20 +28,39 @@ vi.mock('../../../client/workspaceClient.js', async (importOriginal) => ({
 }));
 vi.mock('../TabSession.js', async () => {
   const { useEffect } = await import('react');
+  // ADR 1284 P2 (the compact-deck cases below): on a phone the deck hands the visible
+  // session its switcher controls, which the real TabSession renders in its CompactChatBar.
+  const { CompactChatBar } = await import('../../CompactChatBar.js');
   return {
-    TabSession: ({ sessionId, scopeAgentId, onSessionIdChange }: { sessionId: string; scopeAgentId?: string; onSessionIdChange?: (oldId: string, newId: string) => void }) => {
+    TabSession: ({ sessionId, scopeAgentId, onSessionIdChange, compactDeck }: { sessionId: string; scopeAgentId?: string; onSessionIdChange?: (oldId: string, newId: string) => void; compactDeck?: CompactDeckControls }) => {
       useEffect(() => {
         if (!rekey.on || rekey.done.has(sessionId) || sessionId.startsWith('rekeyed-')) return;
         rekey.done.add(sessionId);
         onSessionIdChange?.(sessionId, `rekeyed-${sessionId}`);
       }, [sessionId, onSessionIdChange]);
-      return <div data-testid="tabsession" data-sid={sessionId} data-scope={scopeAgentId ?? ''} />;
+      return (
+        <div data-testid="tabsession" data-sid={sessionId} data-scope={scopeAgentId ?? ''}>
+          {compactDeck ? (
+            <CompactChatBar
+              title={`Agent of ${sessionId}`}
+              menuItems={compactDeck.menuItems}
+              leading={compactDeck.leading}
+              switcher={{ label: `Switch tab (${compactDeck.tabCount})`, items: compactDeck.switcherItems }}
+            />
+          ) : null}
+        </div>
+      );
     },
   };
 });
 // messageCount > 0 — the rail hides empty conversations that aren't open as tabs.
 const listed = (): ChatSessionHeader[] => [row({ sessionId: 'a', title: 'Alpha', messageCount: 2 }), row({ sessionId: 'b', title: 'Beta', messageCount: 5 })];
 let sessionsState: Pick<UseChatSessionsResult, 'sessions' | 'isLoading' | 'error'> = { sessions: [], isLoading: false, error: null };
+// Closing a deck-minted tab asks whether it is still empty (the reap check; the compact cases close one).
+vi.mock('../../../client/chatSessionsClient.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../client/chatSessionsClient.js')>()),
+  listChatSessionMessagesPage: async () => ({ messages: [], nextCursor: null }),
+}));
 vi.mock('../../hooks/useChatSessions.js', () => ({ useChatSessions: () => sessionsStub(sessionsState) }));
 vi.mock('../../../auth/useAuth.js', () => ({ useAuth: () => ({ user: { uid: 'u1' } }) }));
 vi.mock('../../conversations/useRunningConversations.js', () => ({ useRunningConversations: () => new Set<string>() }));
@@ -173,5 +194,143 @@ describe('TabChatDeck — persistent Conversations rail (ADR 0140 amend)', () =>
     const betaRow = screen.getByRole('button', { name: /Beta/ });
     await act(async () => { fireEvent.click(betaRow); });
     expect(tabSids()).toContain('b');
+  });
+});
+
+/**
+ * ADR 1267 CHAT-7 amendment (2026-12-23) — 840–1199px: the rail overlays the thread
+ * instead of docking (at 840 the docked 320px rail left the thread ~250px), starts
+ * closed, and steps aside once a conversation is picked. 1200 and up keeps it docked
+ * and open. Breaks if the rail docks or opens by default under 1200, or stays over
+ * the thread after a pick. Sabotage: `overlay={false}` on the deck's LeftRail.
+ */
+describe('TabChatDeck — the rail overlays the thread under 1200 (CHAT-7 amendment)', () => {
+  function setExpanded(): void {
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true, writable: true,
+      value: (query: string) => ({ matches: query === '(max-width: 1199px)', media: query, addEventListener: () => undefined, removeEventListener: () => undefined }),
+    });
+  }
+  afterEach(() => { Reflect.deleteProperty(window, 'matchMedia'); });
+  const rail = (): HTMLElement | null => document.querySelector<HTMLElement>('aside.leftrail-aside');
+
+  it('starts closed, opens as an overlay, and closes after a pick', async () => {
+    setExpanded();
+    await act(async () => { renderDeck(); });
+    expect(rail()).toBeNull();
+    await act(async () => { fireEvent.click(screen.getAllByRole('button', { name: /chat tools/i })[0]!); });
+    expect(rail()).toHaveClass('leftrail-aside--overlay');
+    expect(rail()).not.toHaveClass('leftrail-aside--mobile');
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Beta/ })); });
+    expect(tabSids()).toContain('b');
+    expect(rail()).toBeNull();
+  });
+
+  it('known positive: at 1200 and up the rail is docked and open', async () => {
+    await act(async () => { renderDeck(); });
+    expect(rail()).not.toBeNull();
+    expect(rail()).not.toHaveClass('leftrail-aside--overlay');
+  });
+});
+
+// Folded from TabChatDeck.compactTabs.test.tsx (test-file cap). Its own sessions
+// stub had no rows, so the rail starts empty here too.
+describe('TabChatDeck on a phone (ADR 1284 P2)', () => {
+  function setWindow(compact: boolean): void {
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true, writable: true,
+      value: (query: string) => ({ matches: compact && query === '(max-width: 599px)', media: query, addEventListener: () => undefined, removeEventListener: () => undefined }),
+    });
+  }
+
+  async function mount(): Promise<void> {
+    await act(async () => { render(<MemoryRouter><TabChatDeck config={CONFIG} byokStored onReconfigureBYOK={vi.fn()} /></MemoryRouter>); });
+  }
+  /** The visible tab's id (inactive panels are display:none, so not in the a11y tree). */
+  const visibleSid = (): string | null => screen.getAllByTestId('tabsession')
+    .find((el) => el.closest<HTMLElement>('[id^="tabpanel-"]')?.style.display !== 'none')?.getAttribute('data-sid') ?? null;
+  const switcher = (): HTMLElement => screen.getByRole('button', { name: /^Switch tab/ });
+  async function openSwitcher(): Promise<void> { await act(async () => { fireEvent.click(switcher()); }); }
+  async function select(name: string | RegExp): Promise<void> {
+    await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name })); });
+  }
+
+  beforeEach(() => { sessionsState = { sessions: [], isLoading: false, error: null }; });
+  afterEach(() => { Reflect.deleteProperty(window, 'matchMedia'); });
+
+  describe('cases', () => {
+    it('hides the tab strip and leads the bar with the rail toggle', async () => {
+      setWindow(true);
+      await mount();
+      expect(screen.queryByRole('tablist', { name: 'Open chat tabs' })).toBeNull();
+      expect(document.querySelector('[id^="tabpanel-"][role="tabpanel"]')).toBeNull();
+      expect(screen.getByRole('button', { name: /chat tools/i })).toHaveAttribute('aria-pressed');
+      expect(switcher()).toHaveAttribute('aria-haspopup', 'menu');
+      expect(switcher()).toHaveAttribute('aria-expanded', 'false');
+    });
+
+    it('lists the open tabs with the current one checked, and switches tab on select', async () => {
+      setWindow(true);
+      await mount();
+      const first = visibleSid();
+      await openSwitcher();
+      await select('New chat');
+      const second = visibleSid();
+      expect(second).not.toBe(first);
+
+      await openSwitcher();
+      expect(switcher()).toHaveAttribute('aria-expanded', 'true');
+      const tabs = screen.getAllByRole('menuitemradio');
+      expect(tabs).toHaveLength(2);
+      expect(tabs.map((el) => el.getAttribute('aria-checked'))).toEqual(['false', 'true']);
+
+      await act(async () => { fireEvent.click(tabs[0]!); });
+      expect(visibleSid()).toBe(first);
+    });
+
+    it('moves with the arrow keys; Escape closes and returns focus to the title', async () => {
+      setWindow(true);
+      await mount();
+      await openSwitcher();
+      await select('New chat');
+      const trigger = switcher();
+      trigger.focus();
+      await act(async () => { fireEvent.keyDown(trigger, { key: 'ArrowDown' }); });
+      const [tabA, tabB] = screen.getAllByRole('menuitemradio');
+      expect(document.activeElement).toBe(tabA);
+      await act(async () => { fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' }); });
+      expect(document.activeElement).toBe(tabB);
+      await act(async () => { fireEvent.keyDown(document, { key: 'Escape' }); });
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(document.activeElement).toBe(switcher());
+    });
+
+    it('keeps the strip’s tab actions reachable: move down and close the current tab', async () => {
+      setWindow(true);
+      await mount();
+      const first = visibleSid()!;
+      await openSwitcher();
+      await select('New chat');
+      const second = visibleSid()!;
+
+      // Current tab is the last one: Move down is disabled, Move up moves it first.
+      await openSwitcher();
+      expect(screen.getByRole('menuitem', { name: 'Move this tab down' })).toBeDisabled();
+      await select('Move this tab up');
+      await openSwitcher();
+      expect(screen.getAllByRole('menuitemradio').map((el) => el.getAttribute('aria-checked'))).toEqual(['true', 'false']);
+
+      await select(/^Close /);
+      expect(screen.getAllByTestId('tabsession').map((el) => el.getAttribute('data-sid'))).toEqual([first]);
+      expect(second).not.toBe(first);
+    });
+
+    it('keeps the wide deck unchanged: the strip, tabpanels, no switcher', async () => {
+      setWindow(false);
+      await mount();
+      expect(screen.getByRole('tablist', { name: 'Open chat tabs' })).toBeInTheDocument();
+      expect(document.querySelector('[id^="tabpanel-"][role="tabpanel"]')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /^Switch tab/ })).toBeNull();
+    });
   });
 });

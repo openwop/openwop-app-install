@@ -46,6 +46,37 @@ export interface ClarificationCheckpoint {
   askedBy?: string;
   /** D4 — the ask was written from untrusted context (sticky across rounds). */
   untrusted?: boolean;
+  /** ADR 1009 P2b — this node's pause count at this ask (asks and holds share
+   *  it), so the newest pause of either kind is the one to resume. Absent on a
+   *  checkpoint written before holds existed: there, `round` is the count. */
+  pause?: number;
+  createdAt: string;
+}
+
+/**
+ * ADR 1009 P2b — the continuation checkpoint of a run-lane turn paused on a call
+ * held for the run's creator (the untrusted-write hold). Same row rules as an
+ * ask's: server-only, under the same run-deleted prefix, written BEFORE the
+ * suspend so a crash between the two re-raises the same key.
+ */
+export interface TrustHoldCheckpoint {
+  v: 1;
+  kind: 'trust-hold';
+  tenantId: string;
+  runId: string;
+  nodeId: string;
+  /** 1-based pause count of this node (shared with asks). */
+  pause: number;
+  /** The clarification rounds spent before this hold. */
+  asksUsed: number;
+  /** D4 — the turn's asks were restricted to the acting person. */
+  restricted: boolean;
+  call: { id: string; name: string; input: Record<string, unknown> };
+  digest: string;
+  approver: string;
+  transcriptTail: AiCallMessage[];
+  ordinalCursor: number;
+  askedBy?: string;
   createdAt: string;
 }
 
@@ -56,6 +87,37 @@ function nodeSegment(nodeId: string): string {
 /** Zero-padded so a key-ordered list is round-ordered. */
 export function clarificationCheckpointKey(runId: string, nodeId: string, round: number): string {
   return `${CLARIFICATION_CHECKPOINT_PREFIX}${runId}:${nodeSegment(nodeId)}:${String(round).padStart(3, '0')}`;
+}
+
+/** `h` keeps hold rows out of the ask reader's parse (no `questions`) while the
+ *  same run-delete prefix still covers them. */
+export function trustHoldCheckpointKey(runId: string, nodeId: string, pause: number): string {
+  return `${CLARIFICATION_CHECKPOINT_PREFIX}${runId}:${nodeSegment(nodeId)}:h${String(pause).padStart(3, '0')}`;
+}
+
+export async function saveTrustHoldCheckpoint(storage: Storage, cp: TrustHoldCheckpoint): Promise<SaveCheckpointResult> {
+  const body = JSON.stringify(cp);
+  if (Buffer.byteLength(body, 'utf8') > CLARIFICATION_CHECKPOINT_MAX_BYTES) return { ok: false, reason: 'too_large' };
+  await storage.kvSet(trustHoldCheckpointKey(cp.runId, cp.nodeId, cp.pause), body);
+  return { ok: true };
+}
+
+/** The newest hold checkpoint this run wrote for this node, or null. */
+export async function latestTrustHoldCheckpoint(
+  storage: Storage,
+  scope: { tenantId: string; runId: string; nodeId: string },
+): Promise<TrustHoldCheckpoint | null> {
+  const prefix = `${CLARIFICATION_CHECKPOINT_PREFIX}${scope.runId}:${nodeSegment(scope.nodeId)}:h`;
+  const rows = [...await storage.kvList(prefix)].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    try {
+      const cp = JSON.parse(rows[i]!.value) as TrustHoldCheckpoint;
+      if (cp?.v !== 1 || cp.kind !== 'trust-hold' || cp.tenantId !== scope.tenantId || cp.runId !== scope.runId || cp.nodeId !== scope.nodeId) continue;
+      if (!Number.isInteger(cp.pause) || cp.pause < 1 || !Array.isArray(cp.transcriptTail) || !cp.call || typeof cp.call.name !== 'string') continue;
+      return cp;
+    } catch { /* a malformed row is absent */ }
+  }
+  return null;
 }
 
 export type SaveCheckpointResult = { ok: true } | { ok: false; reason: 'too_large' };

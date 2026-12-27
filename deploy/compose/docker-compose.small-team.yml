@@ -1,0 +1,66 @@
+# Small-team override (ADR 1217 D2) — for NEW installs, used with the backup file:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.backup.yml \
+#                  -f docker-compose.small-team.yml up -d --build
+#
+# What it changes from the base file:
+#   - db: pgvector/pgvector:pg16 (same major version), so vector search runs in
+#     Postgres instead of the in-memory fallback;
+#   - MinIO always runs (no profile), on a dated tag, and the backend stores
+#     uploaded files in it (OPENWOP_SURFACE_BLOB=s3) instead of in the database;
+#   - it declares the small-team recovery tier.
+#
+# It NEVER declares production. Production on Compose means an external managed
+# Postgres with point-in-time recovery (README § "Going to production").
+#
+# NOT for an existing install. The base file's data directory was written by the
+# Alpine postgres image; starting the Debian-based pgvector image on it changes
+# the C library under every text index (musl and glibc sort text differently).
+# Move an existing install by dump and restore: README § "Moving an existing
+# install to the small-team override".
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+
+  backend:
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      OPENWOP_RECOVERY_TIER: ${OPENWOP_RECOVERY_TIER:-small-team}
+      OPENWOP_SURFACE_BLOB: s3
+      OPENWOP_BLOB_S3_BUCKET: ${OPENWOP_BLOB_S3_BUCKET:-openwop}
+      OPENWOP_BLOB_S3_ENDPOINT: http://minio:9000
+      OPENWOP_BLOB_S3_ACCESS_KEY_ID: ${OPENWOP_BLOB_S3_ACCESS_KEY_ID:?set OPENWOP_BLOB_S3_ACCESS_KEY_ID in .env}
+      OPENWOP_BLOB_S3_SECRET_ACCESS_KEY: ${OPENWOP_BLOB_S3_SECRET_ACCESS_KEY:?set OPENWOP_BLOB_S3_SECRET_ACCESS_KEY in .env (openssl rand -hex 24)}
+      OPENWOP_BLOB_S3_FORCE_PATH_STYLE: 'true'
+
+  minio:
+    # A dated tag, never latest: an upgrade must not swap the operator's image.
+    image: minio/minio:RELEASE.2025-04-22T22-12-26Z
+    profiles: !reset []
+    environment:
+      MINIO_ROOT_USER: ${OPENWOP_BLOB_S3_ACCESS_KEY_ID:?set OPENWOP_BLOB_S3_ACCESS_KEY_ID in .env}
+      MINIO_ROOT_PASSWORD: ${OPENWOP_BLOB_S3_SECRET_ACCESS_KEY:?set OPENWOP_BLOB_S3_SECRET_ACCESS_KEY in .env}
+    # The console and API stay on the internal network; publish them yourself
+    # if you need them from the host.
+    ports: !reset []
+    healthcheck:
+      test: ['CMD', 'mc', 'ready', 'local']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Creates the bucket once; the app does not create it.
+  minio-init:
+    image: minio/mc:RELEASE.2025-04-16T18-13-26Z
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MC_HOST_local: http://${OPENWOP_BLOB_S3_ACCESS_KEY_ID}:${OPENWOP_BLOB_S3_SECRET_ACCESS_KEY}@minio:9000
+      BUCKET: ${OPENWOP_BLOB_S3_BUCKET:-openwop}
+    entrypoint: ['/bin/sh', '-c']
+    command: ['mc mb --ignore-existing "local/$${BUCKET}"']
+    networks: [internal]

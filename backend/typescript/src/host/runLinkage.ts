@@ -30,3 +30,10 @@ export const CALLER_LINKAGE_KEYS = ['parentRunId', 'delegatedBy'] as const;
  */
 export const RUN_AI_DEFAULT_KEY = 'aiDefault';
 export const CALLER_AI_DEFAULT_KEYS = [RUN_AI_DEFAULT_KEY] as const;
+
+/**
+ * ADR 1011 — which execution of the parent run's step started a sub-workflow child
+ * (`executor/childInDoubt.ts`). Host-written by the dispatcher and reserved, so no caller
+ * can set it. Never projected onto the API.
+ */
+export const PARENT_STEP_KEY = 'openwop-app.parentStep';

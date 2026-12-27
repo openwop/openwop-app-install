@@ -40,7 +40,7 @@ export function registerDealerAgentTools(): void {
   const orgProp = { orgId: { type: 'string', description: 'Organization id — only needed when the workspace has more than one organization.' } };
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: DEALERS_LIST_DEALERS_TOOL_ID,
@@ -57,7 +57,7 @@ export function registerDealerAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: DEALERS_LIST_OUTLETS_TOOL_ID,
@@ -74,7 +74,9 @@ export function registerDealerAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    // ADR 1009 P2 — OUTSIDE: external partners submit registrations through the
+    // token portal, like public form submissions.
+    contentTrust: 'untrusted', contentOrigin: 'outside',
     effect: 'read',
     def: {
       name: DEALERS_LIST_REGISTRATIONS_TOOL_ID,

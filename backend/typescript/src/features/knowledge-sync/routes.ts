@@ -2,6 +2,9 @@
  * Knowledge-sync REST (ADR 0107 Phase 2) — `/v1/host/openwop-app/knowledge-sync/*`.
  * Toggle-gated (`knowledge-sync`, OFF) + org-scoped RBAC (workspace:read/write on
  * the source's org) + a uniform 404 CROSS-TENANT (no existence leak across tenants).
+ * One exception to the toggle: a source that already exists can still be listed and
+ * removed while the feature is off or not in the plan (ADR 1101 D5), so people can
+ * always get rid of what it added.
  *
  * ADR 1101 D9 (`KS2CD-4`) correction — this used to say "a uniform 404 on
  * cross-tenant/no-access". Inside ONE tenant a source in an org the caller cannot
@@ -51,6 +54,16 @@ const nowIso = (): string => new Date().toISOString();
 async function requireOrgScopeFor(req: Request, orgId: string, scope: Scope): Promise<void> {
   if (!(await holdsOrgScope(tenantOf(req), [actingUserOf(req)], orgId, scope))) {
     throw new OpenwopError('forbidden_scope', `Missing required scope: ${scope}`, 403, { requiredScope: scope, orgId });
+  }
+}
+
+/** The refusal every other route gives while the feature is off for this workspace, or not
+ *  in its plan; null while it is on. */
+async function refusalWhileOff(req: Request): Promise<OpenwopError | null> {
+  try { await requireFeatureEnabled(req, TOGGLE.toggleId, TOGGLE.label); return null; }
+  catch (err) {
+    if (err instanceof OpenwopError && (err.httpStatus === 404 || err.httpStatus === 403)) return err;
+    throw err;
   }
 }
 
@@ -181,13 +194,16 @@ export function registerKnowledgeSyncRoutes(deps: RouteDeps): void {
     } catch (err) { next(err); }
   });
 
-  // GET /?orgId= — list the org's sync sources.
+  // GET /?orgId= — list the org's sync sources. While the feature is off, only those that
+  // exist, each marked `removeOnly`; with none, the refusal, as on every other route.
   app.get(BASE, async (req, res, next) => {
     try {
-      await requireFeatureEnabled(req, TOGGLE.toggleId, TOGGLE.label);
+      const refusal = await refusalWhileOff(req);
       const orgId = reqString(req.query.orgId, 'orgId');
       await requireOrgScopeFor(req, orgId, 'workspace:read');
-      res.json({ sources: await withSyncedCounts(await listSyncSources(tenantOf(req), orgId)) });
+      const sources = await withSyncedCounts(await listSyncSources(tenantOf(req), orgId));
+      if (refusal && sources.length === 0) throw refusal;
+      res.json({ sources: refusal ? sources.map((s) => ({ ...s, removeOnly: true })) : sources });
     } catch (err) { next(err); }
   });
 
@@ -239,17 +255,23 @@ export function registerKnowledgeSyncRoutes(deps: RouteDeps): void {
   // its copies (they used to stay, frozen, untrusted and citable: `KSC-10`). Resumable
   // in bounded batches: 202 `{ removing, remaining }` means call again; 200
   // `{ deleted, documentsRemoved }` means done. Each document is deleted as THIS
-  // member, who holds `workspace:write` on the org (checked just above).
+  // member, who holds `workspace:write` on the org (checked just above). 202 with
+  // `documentsKept` means the rest are documents this member may not open: a count only,
+  // and calling again as them changes nothing.
   app.delete(`${BASE}/:id`, async (req, res, next) => {
     try {
-      await requireFeatureEnabled(req, TOGGLE.toggleId, TOGGLE.label);
+      // Not gated on the feature: a source that exists can be removed while it is off.
       const source = await getSyncSource(tenantOf(req), req.params.id);
-      if (!source) throw new OpenwopError('not_found', 'Sync source not found.', 404, { id: req.params.id });
+      if (!source) throw (await refusalWhileOff(req)) ?? new OpenwopError('not_found', 'Sync source not found.', 404, { id: req.params.id });
       await requireOrgScopeFor(req, source.orgId, 'workspace:write');
       const out = await removeSyncSource(tenantOf(req), req.params.id, { subject: callerSubject(req) }, nowIso());
       if (out.status === 'gone') throw new OpenwopError('not_found', 'Sync source not found.', 404, { id: req.params.id });
       if (out.status === 'removing') {
         res.status(202).json({ deleted: false, removing: true, documentsRemoved: out.removed, remaining: out.remaining });
+        return;
+      }
+      if (out.status === 'kept') {
+        res.status(202).json({ deleted: false, removing: true, documentsRemoved: out.removed, remaining: 0, documentsKept: out.kept });
         return;
       }
       log.info('knowledge_sync_source_deleted', { tenantId: tenantOf(req), id: req.params.id, documentsRemoved: out.removed });

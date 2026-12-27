@@ -22,7 +22,8 @@
  *
  * Sabotage witnesses (grade-tests 8f w2): sr-patch-empty, sr-patch-tz,
  * sr-unbound-lastrun, sr-bound-skip, sr-skip-record, sr-horizon,
- * sr-cron-required, sr-jobid-mint, sr-delete, sr-tick-once.
+ * sr-cron-required, sr-jobid-mint, sr-delete, sr-tick-once. Derived ids: dropping
+ * any one reservation, the route's derived-id refusal, or a gate's `null` answer.
  *
  * @see RFCS/0052-scheduling-and-time-based-triggers.md §B
  */
@@ -31,7 +32,8 @@ import { describe, expect, it, beforeAll, afterAll, beforeEach } from 'vitest';
 import type { AddressInfo } from 'node:net';
 import http from 'node:http';
 import { createApp } from '../src/index.js';
-import { resetScheduling, MAX_FUTURE_HORIZON_MS, currentTick } from '../src/host/schedulingService.js';
+import { getJob, registerJob, resetScheduling, MAX_FUTURE_HORIZON_MS, currentTick, type ScheduledJob } from '../src/host/schedulingService.js';
+import { scheduledJobFireRefusal } from '../src/host/scheduledJobFireGates.js';
 
 let server: http.Server;
 let BASE: string;
@@ -260,5 +262,70 @@ describe('scheduler CRUD route (C-6 / RFC 0052)', () => {
     );
     expect(second.status).toBe(404);
     expect(second.body.error).toBe('not_found');
+  });
+});
+
+/** Ids whose feature manages the job: the route may only disable it. */
+const FEATURE_IDS: ReadonlyArray<readonly [string, string]> = [
+  ['strategy-cadence:weeklyCheckin:0123456789', 'strategy'],
+  ['kbreindex:some-tenant:some-org:some-collection', 'kb-reindex'],
+  ['autonomy-digest:some-tenant', 'autonomy-digest'],
+];
+/** Ids a service derives for a job its owner still edits here. */
+const DERIVED_IDS = [
+  'assistant:morning-briefing:some-tenant',
+  'import:some-tenant:sched:abc',
+  'job-personal-0123456789abcdef01234567',
+  'followup:0123456789abcdef',
+  'recurring:0123456789abcdef',
+  'some-tenant:host:priya:weekly-review',
+];
+interface Refusal { error: string; message: string; details?: { managedBy?: string; field?: string } }
+
+describe('derived schedule ids are not the caller\'s to choose', () => {
+  const create = (jobId: string) => jsonFetch<Refusal>('/host/openwop-app/scheduler/jobs', {
+    method: 'POST',
+    body: JSON.stringify({ jobId, cronExpr: '0 9 * * *', workflowId: 'wf-a' }),
+  });
+
+  it.each(FEATURE_IDS)('refuses %s and names its feature', async (jobId, managedBy) => {
+    const res = await create(jobId);
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details?.managedBy).toBe(managedBy);
+    expect(await getJob(jobId)).toBeNull();
+  });
+
+  it.each(FEATURE_IDS)('the reservation of %s lets a due fire through', async (jobId) => {
+    const job: ScheduledJob = { jobId, tenantId: 'some-tenant', cronExpr: '0 9 * * *', lastFiredTick: null, enabled: true };
+    expect(await scheduledJobFireRefusal(job, Date.now())).toBeNull();
+  });
+
+  it.each(DERIVED_IDS)('refuses %s, with the same answer when another workspace has it', async (jobId) => {
+    const free = await create(jobId);
+    expect(free.status, JSON.stringify(free.body)).toBe(409);
+    expect(free.body.details).toEqual({ field: 'jobId' });
+    expect(await getJob(jobId)).toBeNull();
+
+    expect((await registerJob({ jobId, tenantId: 'some-other-tenant', cronExpr: '0 3 * * *' })).ok).toBe(true);
+    const taken = await create(jobId);
+    expect(taken.status).toBe(409);
+    expect(taken.body).toEqual(free.body);
+    expect(await getJob(jobId)).toMatchObject({ tenantId: 'some-other-tenant', cronExpr: '0 3 * * *' });
+  });
+
+  it('a job already in this workspace under a derived id is still edited and replaced here', async () => {
+    const mine = await jsonFetch<{ tenantId: string }>('/host/openwop-app/scheduler/jobs', {
+      method: 'POST', body: JSON.stringify({ jobId: 'plain-id', cronExpr: '0 9 * * *' }),
+    });
+    expect(mine.status).toBe(201);
+    const jobId = 'import:mine:sched:abc';
+    expect((await registerJob({ jobId, tenantId: mine.body.tenantId, cronExpr: '0 3 * * *', enabled: false })).ok).toBe(true);
+    const on = await jsonFetch(`/host/openwop-app/scheduler/jobs/${encodeURIComponent(jobId)}`, {
+      method: 'PATCH', body: JSON.stringify({ enabled: true, cronExpr: '0 4 * * *' }),
+    });
+    expect(on.status, JSON.stringify(on.body)).toBe(200);
+    expect(await getJob(jobId)).toMatchObject({ enabled: true, cronExpr: '0 4 * * *' });
+    expect((await create(jobId)).status).toBe(201);
+    expect((await getJob(jobId))?.cronExpr).toBe('0 9 * * *');
   });
 });

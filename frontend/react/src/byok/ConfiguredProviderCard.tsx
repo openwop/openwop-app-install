@@ -8,7 +8,7 @@ import { Button } from '../ui/Button.js';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { confirm } from '../ui/confirm.js';
-import { getProvider } from './lib/providers.js';
+import { getProvider, retiredModelOf } from './lib/providers.js';
 import type { BYOKActiveConfig } from './lib/useBYOKConfig.js';
 import { clearActiveConfig, deleteKey } from './lib/byokClient.js';
 import { byokErrorMessage, deleteConflictOf, useByokWriteAccess } from './lib/byokWriteAccess.js';
@@ -35,6 +35,10 @@ export function ConfiguredProviderCard({ config, onChange, onRemoved, compact, s
   const { t } = useTranslation('byok');
   const provider = getProvider(config.provider);
   const model = provider.models.find((m) => m.id === config.model);
+  // A saved id that is not in the catalog used to show NO model here. Name it: by its
+  // label when it was ours (retired), else as the user typed it.
+  const retired = retiredModelOf(config.provider, config.model);
+  const modelLabel = model?.label ?? retired?.label ?? config.model;
   const [removing, setRemoving] = useState(false);
   // ADR 0779 D7 — unbinding/deleting is a workspace-admin write; a member is not
   // offered a button the server refuses.
@@ -95,7 +99,7 @@ export function ConfiguredProviderCard({ config, onChange, onRemoved, compact, s
         {badge}
         <span>
           <strong>{provider.label}</strong>
-          {!isManaged && model && <> · {model.label ?? config.model}</>}
+          {!isManaged && modelLabel && <> · {modelLabel}</>}
         </span>
         {/* ADR 0711 OQ1 — its OWN slot, NOT inside the span above. That span carries
             `max-width: 22ch; text-overflow: ellipsis` (added to stop a model name
@@ -106,6 +110,12 @@ export function ConfiguredProviderCard({ config, onChange, onRemoved, compact, s
         {!stored && (
           <span className="configprov-default u-fs-10 u-text-muted" title={t('chat:byokManagedDefaultHint')}>
             {t('chat:byokManagedDefault')}
+          </span>
+        )}
+        {/* Its own slot, for the same reason as the marker above. */}
+        {retired && (
+          <span className="configprov-default u-fs-10 u-text-warning" title={t('retiredModelHint')}>
+            {t('retiredModelTag')}
           </span>
         )}
         {/* ADR 0779 D7 (grade-ux H2) — "Change" re-binds the WORKSPACE's chat and
@@ -131,9 +141,10 @@ export function ConfiguredProviderCard({ config, onChange, onRemoved, compact, s
           {isManaged
             ? t('serverManagedLimit')
             : isSubscription
-              ? t('subscriptionModelLabel', { model: model?.label ?? config.model })
-              : <>{t('modelKeyLabel', { model: model?.label ?? config.model })} <code>{config.credentialRef}</code></>}
+              ? t('subscriptionModelLabel', { model: modelLabel })
+              : <>{t('modelKeyLabel', { model: modelLabel })} <code>{config.credentialRef}</code></>}
         </div>
+        {retired ? <div className="u-text-warning u-fs-11">{t('retiredModelHint')}</div> : null}
       </div>
       <div className="button-row u-m-0">
         <Button variant="secondary" onClick={onChange} aria-label={t('change')}>{t('change')}</Button>

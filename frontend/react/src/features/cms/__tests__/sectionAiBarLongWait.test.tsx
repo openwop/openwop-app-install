@@ -29,6 +29,16 @@ describe('SectionAiBar — the long-wait hint (ADR 1112 P6)', () => {
     pending.resolve({});
     await waitFor(() => expect(screen.queryByText(/can take up to a minute/)).toBeNull());
   });
+  it('never offers to put back what the person typed since they asked', async () => {
+    const onApply = vi.fn();
+    const at = (data: Record<string, unknown>) => <SectionAiBar orgId="o1" section={{ sectionId: 's3', type: 'hero', data } as Section} onApply={onApply} errorMessage={() => 'failed'} />;
+    const view = render(at({ heading: 'Hi', subheading: 'Old' }));
+    fireEvent.click(screen.getByRole('button', { name: /improve/i }));
+    view.rerender(at({ heading: 'Typed meanwhile', subheading: 'Old' }));
+    pending.resolve({ heading: 'Hi there', subheading: 'New' });
+    fireEvent.click(await screen.findByRole('button', { name: /^accept 1 change/i }));
+    expect(onApply).toHaveBeenCalledWith({ heading: 'Typed meanwhile', subheading: 'New' });
+  });
   it('does not show for other section types', async () => {
     bar({ sectionId: 's2', type: 'hero', data: { heading: 'Hi' } } as Section);
     fireEvent.click(screen.getByRole('button', { name: /improve/i }));

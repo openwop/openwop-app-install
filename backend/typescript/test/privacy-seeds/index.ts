@@ -8,6 +8,12 @@ import { SEEDS_A } from './batch-a.js';
 import { SEEDS_B, SUPERADMIN_SEEDS_B } from './batch-b.js';
 import { SEEDS_C } from './batch-c.js';
 import { emailScheduleSeed } from './email-schedule.js';
+import { adUploadReportSeed } from './ad-upload-report.js';
+import { brandRuleProposalSeed } from './brand-rule-proposal.js';
+import { campaignIntelPredictionSeed } from './campaign-intel-prediction.js';
+import { funnelVisitSeed } from './funnel-visit.js';
+import { cmsSiteSeed } from './cms-site.js';
+import { priorityMatrixIdeaSeed, priorityMatrixSeed } from './priority-matrix.js';
 
 export const PRIVACY_SEEDS: readonly PrivacySeed[] = [
   usersSeed,
@@ -22,6 +28,13 @@ export const PRIVACY_SEEDS: readonly PrivacySeed[] = [
   ...SEEDS_B,
   ...SEEDS_C,
   emailScheduleSeed,
+  adUploadReportSeed,
+  brandRuleProposalSeed,
+  campaignIntelPredictionSeed,
+  funnelVisitSeed,
+  cmsSiteSeed,
+  priorityMatrixSeed,
+  priorityMatrixIdeaSeed,
 ];
 
 /** Seeds for host-global stores, run from a superadmin workspace (D1 step 7b). */

@@ -17,7 +17,11 @@
  *      distribution shows the same tiles in the same order.
  *   2. No host tile names a non-core owner (read from distributions/bundles.json),
  *      except the shrink-only list below whose owner has no FrontendFeature yet.
- *   3. Excluding a feature drops its tiles: every registry entry names a composed
+ *   3. The default arrangement is the 55 first-party tiles in defaultOrder, plus
+ *      exactly the tiles an adopter's own features declare (ADR 1031: KickTodo adds
+ *      two). The first-party count stays exact, so an adopter fork neither reds it
+ *      nor hides a first-party tile lost or added.
+ *   4. Excluding a feature drops its tiles: every registry entry names a composed
  *      feature and follows the `<camelId>DashboardTiles` convention gen-distribution
  *      filters by, and the registry stays out of the entry chunk (only the dashboard
  *      imports it).
@@ -27,8 +31,10 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ALL_DASHBOARD_TILES, HOST_DASHBOARD_TILES, composeDashboardTiles } from '../allTiles.js';
 import { resolveTiles } from '../resolveTiles.js';
-import { FRONTEND_FEATURES } from '../../registry.js';
+import { FRONTEND_FEATURES, type FrontendFeature } from '../../registry.js';
+import { ADOPTER_FRONTEND_FEATURES } from '../../adopterFeatures.js';
 import { loadFeatureExtensions } from '../../featureExtensions.js';
+import type { DashboardTileDef } from '../tileTypes.js';
 import { FEATURE_DASHBOARD_TILES } from '../../dashboardTiles.registry.js';
 
 const REPO_ROOT = join(import.meta.dirname, '../../../../../..');
@@ -80,6 +86,19 @@ const contributions: Array<{ featureId: string; tiles: readonly { id: string; ow
   ...FEATURE_DASHBOARD_TILES,
   ...loaded.map(({ feature, ext }) => ({ featureId: feature.id, tiles: [...(feature.dashboardTiles ?? []), ...(ext.dashboardTiles ?? [])] })),
 ];
+/** Tile ids an adopter's own features (`src/adopter/features/*`) declare, through either seam. */
+const adopterTileIdsOf = (list: Awaited<ReturnType<typeof loadFeatureExtensions>>, adopter: readonly FrontendFeature[]): Set<string> =>
+  new Set(list.filter(({ feature }) => adopter.includes(feature)).flatMap(({ feature, ext }) => [...(feature.dashboardTiles ?? []), ...(ext.dashboardTiles ?? [])].map((t) => t.id)));
+const ADOPTER_TILE_IDS = adopterTileIdsOf(loaded, ADOPTER_FRONTEND_FEATURES);
+
+/** First-party tiles in the default arrangement (everything visible, admin). */
+const FIRST_PARTY_DEFAULT_TILES = 55;
+/** The default arrangement (everything visible, admin), split into first-party and adopter tiles. */
+function defaultArrangement(registry: readonly DashboardTileDef[], adopterIds: ReadonlySet<string>): { ids: string[]; firstParty: string[]; adopter: string[] } {
+  const ids = resolveTiles({ registry: [...registry], saved: null, toggleEnabled: () => true, isAdmin: true }).map((r) => r.def.id);
+  return { ids, firstParty: ids.filter((id) => !adopterIds.has(id)), adopter: ids.filter((id) => adopterIds.has(id)) };
+}
+
 const contributedBy = new Map<string, string[]>();
 for (const { featureId, tiles } of contributions) {
   for (const t of tiles) contributedBy.set(t.id, [...(contributedBy.get(t.id) ?? []), featureId]);
@@ -129,11 +148,27 @@ describe('feature-owned dashboard tiles (core-shrink S8)', () => {
     expect(offenders.sort()).toEqual(Object.keys(HOST_NON_CORE_PENDING).sort());
   });
 
-  it('the default arrangement (everything visible, admin) is the 55 tiles in defaultOrder', () => {
-    const ids = resolveTiles({ registry: ALL_DASHBOARD_TILES, saved: null, toggleEnabled: () => true, isAdmin: true }).map((r) => r.def.id);
-    expect(ids).toHaveLength(55);
+  it(`the default arrangement (everything visible, admin) is the ${FIRST_PARTY_DEFAULT_TILES} first-party tiles plus the adopter's, in defaultOrder`, () => {
+    const { ids, firstParty, adopter } = defaultArrangement(ALL_DASHBOARD_TILES, ADOPTER_TILE_IDS);
+    expect(firstParty).toHaveLength(FIRST_PARTY_DEFAULT_TILES);
+    expect(adopter.sort()).toEqual([...ADOPTER_TILE_IDS].sort()); // every adopter tile shows, and nothing else is added
     const orders = ids.map((id) => ALL_DASHBOARD_TILES.find((t) => t.id === id)!.defaultOrder);
     expect([...orders].sort((a, b) => a - b)).toEqual(orders);
+  });
+
+  it('an adopter tile adds to the default arrangement without moving the first-party count', async () => {
+    const tile: DashboardTileDef = { ...HOST_DASHBOARD_TILES[0]!, id: 'acme-widgets-today', owningFeatureToggle: 'acme-widgets', defaultOrder: 5 };
+    const acme: FrontendFeature = { id: 'acme-widgets', routes: [], dashboardTiles: [tile] };
+    const ids = adopterTileIdsOf(await loadFeatureExtensions([acme]), [acme]);
+    expect([...ids]).toEqual(['acme-widgets-today']);
+    const firstPartyTiles = ALL_DASHBOARD_TILES.filter((t) => !ADOPTER_TILE_IDS.has(t.id));
+    const forked = defaultArrangement(composeDashboardTiles(firstPartyTiles, [tile]), ids);
+    expect(forked.firstParty).toHaveLength(FIRST_PARTY_DEFAULT_TILES);
+    expect(forked.adopter).toEqual(['acme-widgets-today']);
+    expect(forked.ids).toHaveLength(FIRST_PARTY_DEFAULT_TILES + 1);
+    // Still strict for first-party tiles: losing one reds the count even with the adopter's tile present.
+    const lost = defaultArrangement(composeDashboardTiles(firstPartyTiles.slice(1), [tile]), ids);
+    expect(lost.firstParty).toHaveLength(FIRST_PARTY_DEFAULT_TILES - 1);
   });
 
   it('a distribution without a feature has none of its tiles', () => {

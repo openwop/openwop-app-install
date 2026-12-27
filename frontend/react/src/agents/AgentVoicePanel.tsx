@@ -20,9 +20,11 @@ import { listStoredRefs } from '../byok/lib/byokClient.js';
 import { refNamesProvider } from '../byok/lib/credentialRef.js';
 import { listSpeechProviders, type SpeechProviderDescriptor } from '../byok/lib/speechProvidersClient.js';
 import { Notice } from '../ui/Notice.js';
+import { StateCard } from '../ui/StateCard.js';
 import { SelectField, TextField } from '../ui/Field.js';
 import { MicIcon } from '../ui/icons/index.js';
 import { writeErrorMessage, useAgentWriteAccess } from './agentWriteAccess.js';
+import { announceProfileSaved, useProfileSaves } from './sharedAgentProfile.js';
 
 /** ADR 1212 A3 — the providers come from the host's ONE speech-provider list
  *  (`GET /host/openwop-app/speech/providers`), not a copy kept here. Brand labels
@@ -63,6 +65,11 @@ export function AgentVoicePanel({ rosterId }: { rosterId: string }): JSX.Element
   const canWrite = useAgentWriteAccess();
   const { t, i18n } = useTranslation('agents');
   const [profile, setProfile] = useState<AgentProfile | null>(null);
+  useProfileSaves(rosterId, setProfile);
+  // A failed read is not "no profile": saving from it would replace settings this panel never saw.
+  // Until the read lands the form is shown but disabled.
+  const [read, setRead] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const [attempt, setAttempt] = useState(0);
   const [provider, setProvider] = useState('');
   const [voiceId, setVoiceId] = useState('');
   const [credentialRef, setCredentialRef] = useState('');
@@ -102,6 +109,7 @@ export function AgentVoicePanel({ rosterId }: { rosterId: string }): JSX.Element
 
   useEffect(() => {
     let live = true;
+    setRead('loading');
     void (async () => {
       try {
         const [p, refs] = await Promise.all([
@@ -115,12 +123,13 @@ export function AgentVoicePanel({ rosterId }: { rosterId: string }): JSX.Element
         setProvider(v?.provider ?? '');
         setVoiceId(v?.voiceId ?? '');
         setCredentialRef(v?.credentialRef ?? '');
-      } catch (err) {
-        if (live) setError(err instanceof Error ? err.message : String(err));
+        setRead('ready');
+      } catch {
+        if (live) setRead('failed');
       }
     })();
     return () => { live = false; };
-  }, [rosterId]);
+  }, [rosterId, attempt]);
 
   const save = async (): Promise<void> => {
     setBusy(true); setError(null); setNotice(null);
@@ -131,8 +140,9 @@ export function AgentVoicePanel({ rosterId }: { rosterId: string }): JSX.Element
         ...(voiceId.trim() ? { voiceId: voiceId.trim() } : {}),
         ...(needsCred && credentialRef ? { credentialRef } : {}),
       };
-      const saved = await putAgentProfile(rosterId, buildInput(profile, voice), { ifMatch: profile?.etag });
+      const saved = await putAgentProfile(rosterId, buildInput(profile, voice), profile ? { ifMatch: profile.etag } : { createOnly: true });
       setProfile(saved);
+      announceProfileSaved(rosterId, profile, saved);
       setNotice(t('voiceSaved'));
     } catch (err) {
       setError(writeErrorMessage(err, t('common:error_forbidden'), t('agentChangedReload')));
@@ -155,8 +165,21 @@ export function AgentVoicePanel({ rosterId }: { rosterId: string }): JSX.Element
   const providerRefs = storedRefs.filter((ref) => refNamesProvider(ref, provider));
   const refOptions = credentialRef && !providerRefs.includes(credentialRef) ? [...providerRefs, credentialRef] : providerRefs;
 
+  const editable = canWrite && read === 'ready';
+
+  if (read === 'failed') {
+    return (
+      <StateCard
+        announce
+        icon={<MicIcon size={20} />}
+        title={t('voiceLoadFailed')}
+        action={<Button variant="secondary" onClick={() => setAttempt((n) => n + 1)}>{t('common:retry')}</Button>}
+      />
+    );
+  }
+
   return (
-    <section className="surface-card u-flex u-flex-col u-gap-3" aria-labelledby="agent-voice-h">
+    <section className="surface-card u-flex u-flex-col u-gap-3" aria-labelledby="agent-voice-h" aria-busy={read === 'loading' || undefined}>
       <h3 id="agent-voice-h" className="u-fs-14 u-fw-600 u-m-0 u-flex u-items-center u-gap-2">
         <MicIcon size={15} aria-hidden /> {t('voiceTitle')}
       </h3>
@@ -165,7 +188,7 @@ export function AgentVoicePanel({ rosterId }: { rosterId: string }): JSX.Element
       {notice ? <Notice variant="success" announce={notice}>{notice}</Notice> : null}
       {!canWrite ? <p className="muted u-fs-13 u-m-0">{t('viewerPanelReadOnly')}</p> : null}
       <div className="u-flex u-gap-3 u-flex-wrap u-items-end">
-        <SelectField label={t('voiceProvider')} value={provider} onChange={(e) => setProvider(e.target.value)} disabled={!canWrite} className="u-flex-1">
+        <SelectField label={t('voiceProvider')} value={provider} onChange={(e) => setProvider(e.target.value)} disabled={!editable} className="u-flex-1">
           <option value="">{t('voiceProviderDefault')}</option>
           {options.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
         </SelectField>
@@ -174,7 +197,7 @@ export function AgentVoicePanel({ rosterId }: { rosterId: string }): JSX.Element
           value={voiceId}
           onChange={(e) => setVoiceId(e.target.value)}
           placeholder={example ? t('voiceIdExample', { example }) : t('voiceIdPlaceholder')}
-          disabled={!provider || !canWrite}
+          disabled={!provider || !editable}
           className="u-flex-2"
         />
       </div>
@@ -186,7 +209,7 @@ export function AgentVoicePanel({ rosterId }: { rosterId: string }): JSX.Element
       ) : null}
       {needsUserKey(provider, known) ? (
         <div className="u-flex u-flex-col u-gap-1">
-          <SelectField label={t('voiceKey')} value={credentialRef} onChange={(e) => setCredentialRef(e.target.value)} disabled={!canWrite}>
+          <SelectField label={t('voiceKey')} value={credentialRef} onChange={(e) => setCredentialRef(e.target.value)} disabled={!editable}>
             <option value="">{t('voiceKeySelect')}</option>
             {refOptions.map((ref) => <option key={ref} value={ref}>{ref}</option>)}
           </SelectField>
@@ -209,7 +232,7 @@ export function AgentVoicePanel({ rosterId }: { rosterId: string }): JSX.Element
       {i18n.exists(hintKey, { ns: 'agents' }) ? <p className="muted u-fs-12 u-m-0">{t(hintKey)}</p> : null}
       {canWrite ? (
         <div className="action-bar">
-          <Button variant="primary" size="sm" disabled={busy} onClick={() => void save()}>
+          <Button variant="primary" size="sm" disabled={busy || !editable} onClick={() => void save()}>
             {busy ? t('voiceSaving') : t('voiceSave')}
           </Button>
         </div>

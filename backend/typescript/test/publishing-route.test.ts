@@ -26,6 +26,15 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
+import { readFileSync } from 'node:fs';
+import { pageCheckResults, type CheckedPage, type PageCheckInputs } from '../src/features/publishing/pageChecks.js';
+import { createSharedSection, getPage, PAGE_SECTIONS_MAX_BYTES, recordPageChecks, transitionPage, updatePage } from '../src/features/cms/cmsService.js';
+import { buildCmsSurface } from '../src/features/cms/surface.js';
+import { createForm, setFormStatus } from '../src/features/forms/formsService.js';
+import type { FormPublishState } from '../src/host/publicFormPort.js';
+import type { PageCheckResult, PageChecks } from '../src/host/pageCheckPort.js';
+import { getOrg } from '../src/host/accessControlService.js';
+import { getSeo, pageSeoEtag, putSeo } from '../src/features/publishing/publishingService.js';
 
 let BASE: string;
 let server: http.Server;
@@ -48,16 +57,17 @@ interface Res<T> { status: number; body: T; text: string; contentType: string }
 interface Client {
   get: <T>(p: string) => Promise<Res<T>>;
   post: <T>(p: string, b?: unknown) => Promise<Res<T>>;
-  put: <T>(p: string, b?: unknown) => Promise<Res<T>>;
+  put: <T>(p: string, b?: unknown, h?: Record<string, string>) => Promise<Res<T>>;
+  patch: <T>(p: string, b?: unknown) => Promise<Res<T>>;
   snapshot: () => string;
 }
-interface SeoBody { seo: { metaTitle?: string; ogImageToken?: string; noindex?: boolean } | null }
+interface SeoBody { seo: { etag?: string; metaTitle?: string; ogImageToken?: string; noindex?: boolean } | null }
 interface ErrBody { error: string; message: string; details?: Record<string, unknown> }
 interface PublicPageBody { title: string; seo: { title: string; description: string; canonicalUrl: string } }
 function client(initialCookie = ''): Client {
   let cookie = initialCookie;
-  const call = async <T>(method: string, path: string, body?: unknown): Promise<Res<T>> => {
-    const res = await fetch(`${BASE}${path}`, { method, headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+  const call = async <T>(method: string, path: string, body?: unknown, extra: Record<string, string> = {}): Promise<Res<T>> => {
+    const res = await fetch(`${BASE}${path}`, { method, headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}), ...extra }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
     const sc = getSetCookies(res.headers);
     for (const ck of sc as string[]) { const m = /(__session=[^;]+)/.exec(ck); if (m) cookie = m[1]; }
     const contentType = res.headers.get('content-type') ?? '';
@@ -69,7 +79,8 @@ function client(initialCookie = ''): Client {
   return {
     get: <T>(p: string) => call<T>('GET', p),
     post: <T>(p: string, b?: unknown) => call<T>('POST', p, b),
-    put: <T>(p: string, b?: unknown) => call<T>('PUT', p, b),
+    put: <T>(p: string, b?: unknown, h?: Record<string, string>) => call<T>('PUT', p, b, h),
+    patch: <T>(p: string, b?: unknown) => call<T>('PATCH', p, b),
     snapshot: () => cookie,
   };
 }
@@ -137,6 +148,45 @@ describe('publishing — authed SEO CRUD (RBAC)', () => {
     expect(draftDenied.status, draftDenied.text).toBe(403);
     expect(draftDenied.body.error).toBe('forbidden_scope');
     expect((await owner.get<SeoBody>(seoUrl(orgId, draft.body.pageId))).body.seo?.metaTitle).toBeUndefined();
+  });
+
+  it('refuses a save built on an older SEO record, and a first save over an existing one', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const { pageId } = await publishedPage(owner, orgId, 'Versioned');
+    const url = seoUrl(orgId, pageId);
+    const title = async (): Promise<string | undefined> => (await owner.get<SeoBody>(url)).body.seo?.metaTitle;
+
+    const first = await owner.put<SeoBody>(url, { metaTitle: 'One', noindex: true }, { 'If-None-Match': '*' });
+    expect(first.status, first.text).toBe(200);
+    const v1 = first.body.seo?.etag;
+    expect(v1).toBeTruthy();
+    expect((await owner.get<SeoBody>(url)).body.seo?.etag).toBe(v1);
+
+    const again = await owner.put<ErrBody>(url, { metaTitle: 'Blind first save' }, { 'If-None-Match': '*' });
+    expect([again.status, again.body.error, again.body.details?.reason]).toEqual([409, 'conflict', 'stale_write']);
+    expect(await title()).toBe('One');
+
+    expect((await owner.put(url, { metaTitle: 'Two' }, { 'If-Match': `"${v1}"` })).status).toBe(200);
+    const stale = await owner.put<ErrBody>(url, { metaTitle: 'From the old copy' }, { 'If-Match': `"${v1}"` });
+    expect([stale.status, stale.body.details?.reason]).toEqual([409, 'stale_write']);
+    expect(await title()).toBe('Two');
+
+    // A caller that names no version saves as before.
+    expect((await owner.put(url, { metaTitle: 'Three' })).status).toBe(200);
+    expect(await title()).toBe('Three');
+  });
+
+  it('refuses a save when another one lands between its read and its write', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const { pageId } = await publishedPage(owner, orgId, 'Raced');
+    const tenantId = (await getOrg(orgId))!.tenantId;
+    const read = await putSeo(tenantId, orgId, pageId, 'u:a', { metaTitle: 'Read by both' });
+    const raced = putSeo(tenantId, orgId, pageId, 'u:a', { metaTitle: 'Loser' }, {
+      ifMatch: pageSeoEtag(read),
+      authorize: async () => { await putSeo(tenantId, orgId, pageId, 'u:b', { metaTitle: 'Winner' }); },
+    });
+    await expect(raced).rejects.toMatchObject({ httpStatus: 409, details: { reason: 'stale_write' } });
+    expect((await getSeo(tenantId, orgId, pageId))?.metaTitle).toBe('Winner');
   });
 
   it('rejects a dangerous canonical URL and a page not in the org', async () => {
@@ -225,6 +275,38 @@ describe('publishing — public surface (unauthenticated)', () => {
     expect(feed.text).toContain('Blog Post One');
   });
 
+  it('a visible change is served at the next request, not an hour later (ADR 1370)', async () => {
+    // The page cache is on only when the public address is configured.
+    process.env.OPENWOP_PUBLIC_BASE_URL = BASE;
+    try {
+      const { owner, orgId } = await ownerWithMember('viewer');
+      const anon = client();
+      const { pageId, slug } = await publishedPage(owner, orgId, 'Fresh');
+      const page = `/host/openwop-app/cms/orgs/${encodeURIComponent(orgId)}/pages/${pageId}`;
+      const html = async (): Promise<string> => (await anon.get(pub(orgId, `/prerender/${slug}`))).text;
+      const titles = async (): Promise<string[]> => (await anon.get<{ pages: Array<{ title: string }> }>(pub(orgId, '/pages'))).body.pages.map((p) => p.title);
+      expect(await html()).toContain('Hello');
+      expect(await titles()).toEqual(['Fresh']);
+      // A live edit, which is a page write.
+      expect((await owner.patch(page, { title: 'Fresher', sections: [{ type: 'hero', data: { heading: 'Edited live' } }] })).status).toBe(200);
+      expect(await html()).toContain('Edited live');
+      expect(await titles()).toEqual(['Fresher']);
+      // Search settings, which are not.
+      expect((await owner.put(seoUrl(orgId, pageId), { metaTitle: 'A new search title' })).status).toBe(200);
+      expect(await html()).toContain('A new search title');
+      // The organisation's name, which is not in the CMS at all.
+      expect((await owner.patch(`/host/openwop-app/orgs/${encodeURIComponent(orgId)}`, { name: 'Renamed Co' })).status).toBe(200);
+      expect(await html()).toContain('Renamed Co');
+      const cached = await fetch(`${BASE}${pub(orgId, `/prerender/${slug}`)}`);
+      expect(cached.headers.get('cache-control')).toBe('public, max-age=60, stale-while-revalidate=60');
+      // Gone is gone.
+      expect((await owner.post(`${page}/unpublish`)).status).toBe(200);
+      expect((await anon.get(pub(orgId, `/prerender/${slug}`))).status).toBe(404);
+    } finally {
+      delete process.env.OPENWOP_PUBLIC_BASE_URL;
+    }
+  });
+
   it('nav list (ADR 0486): lists published pages (slug + title), EXCLUDES noindex pages', async () => {
     const { owner, orgId } = await ownerWithMember('viewer');
     const anon = client();
@@ -286,5 +368,205 @@ describe('publishing — public surface (unauthenticated)', () => {
     const cms = `/host/openwop-app/cms/orgs/${encodeURIComponent(orgId)}/pages/${pageId}/unpublish`;
     expect((await owner.post(cms)).status).toBe(200);
     expect((await anon.get(pub(orgId, `/pages/${slug}`))).status).toBe(404);
+  });
+});
+
+// ── ADR-1316 P1 (Campaign Studio PAG-12) — the pre-publish checks on the server ──
+interface PageCheckCase extends Omit<PageCheckInputs, 'formStates'> { name: string; page: CheckedPage; formStates: Record<string, FormPublishState>; expected: PageCheckResult[] }
+const PAGE_CHECK_CASES = (JSON.parse(readFileSync(new URL('./fixtures/page-check-cases.json', import.meta.url), 'utf8')) as { cases: PageCheckCase[] }).cases;
+
+describe('publishing — page checks (ADR-1316 P1)', () => {
+  it.each(PAGE_CHECK_CASES.map((c) => [c.name, c] as const))('answers like the editor: %s', (_name, c) => {
+    expect(pageCheckResults(c.page, { ...c, formStates: new Map(Object.entries(c.formStates)) })).toEqual(c.expected);
+  });
+
+  it('every rule on the server has a case in the shared table, except the two that are the server\'s alone', () => {
+    const src = readFileSync(new URL('../src/features/publishing/pageChecks.ts', import.meta.url), 'utf8');
+    const keys = new Set([...src.matchAll(/'(check[A-Z]\w+)'/g)].map((m) => m[1]));
+    for (const own of ['checkTooLarge', 'checkSharedMissing']) expect(keys.delete(own), own).toBe(true); // their cases are below
+    expect(keys.size).toBeGreaterThan(20);
+    expect([...keys].sort()).toEqual([...new Set(PAGE_CHECK_CASES.flatMap((c) => c.expected.map((r) => r.key)))].sort());
+  });
+
+  it('a page over the size limit with its shared sections is a `fix`, by the rule publishing refuses on', () => {
+    const c = PAGE_CHECK_CASES[0]!;
+    const size = (ref: boolean, length: number): PageCheckResult | undefined => {
+      const section = { sectionId: 'big', type: 'richText' as const, data: { text: 'x'.repeat(length) } };
+      const page: CheckedPage = { ...c.page, sections: [ref ? { ...section, data: {}, ref: { sharedSectionId: 'shsec:1' } } : section] };
+      return pageCheckResults(page, { ...c, resolvedSections: [section], formStates: new Map() }).find((r) => r.key === 'checkTooLarge');
+    };
+    expect(size(true, PAGE_SECTIONS_MAX_BYTES)).toEqual({ id: 'size', level: 'fix', key: 'checkTooLarge', values: { kb: 976, limit: 975 } });
+    expect(size(true, PAGE_SECTIONS_MAX_BYTES - 1_000), 'under the limit').toBeUndefined();
+    expect(size(false, PAGE_SECTIONS_MAX_BYTES), 'publishing does not refuse a page with no shared section').toBeUndefined();
+  });
+
+  const checksUrl = (orgId: string, pageId: string): string => seoUrl(orgId, pageId).replace(/seo$/, 'checks');
+  type ChecksBody = { checks: PageChecks | null };
+  const draft = async (owner: Client, orgId: string, sections: unknown[]): Promise<string> => {
+    const r = await owner.post<{ pageId: string }>(`/host/openwop-app/cms/orgs/${encodeURIComponent(orgId)}/pages`, { title: 'Checked', sections });
+    expect(r.status, r.text).toBe(201);
+    return r.body.pageId;
+  };
+  const byId = (c: PageChecks | null, id: string): PageCheckResult | undefined => c?.results.find((r) => r.id === id);
+
+  it('runs on the stored page, keeps the result, and reads "not run" once the page or its search settings change', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const pageId = await draft(owner, orgId, [{ type: 'cta', data: { label: 'Start', url: '' } }]);
+    const url = checksUrl(orgId, pageId);
+    expect((await owner.get<ChecksBody>(url)).body.checks, 'never run').toBeNull();
+
+    const ran = await owner.post<ChecksBody>(url);
+    expect(ran.status, ran.text).toBe(200);
+    expect(ran.body.checks?.results.find((r) => r.id.startsWith('deadbutton:'))).toMatchObject({ level: 'warn', key: 'checkDeadButton', values: { count: 1 } });
+    expect(byId(ran.body.checks, 'description')?.key).toBe('checkNoDescription');
+    expect((await owner.get<ChecksBody>(url)).body.checks).toEqual(ran.body.checks);
+
+    // Search settings do not move the page version.
+    expect((await owner.put(seoUrl(orgId, pageId), { metaDescription: 'What this page is about.' })).status).toBe(200);
+    expect((await owner.get<ChecksBody>(url)).body.checks, 'search settings changed').toBeNull();
+    const again = await owner.post<ChecksBody>(url);
+    expect(byId(again.body.checks, 'description')?.key).toBe('checkDescriptionOk');
+    expect(again.body.checks?.version, 'a check is not an edit').toBe(ran.body.checks?.version);
+
+    const patched = await fetch(`${BASE}/host/openwop-app/cms/orgs/${encodeURIComponent(orgId)}/pages/${encodeURIComponent(pageId)}`, {
+      method: 'PATCH', headers: { 'content-type': 'application/json', cookie: owner.snapshot() }, body: JSON.stringify({ title: 'Changed' }),
+    });
+    expect(patched.status).toBe(200);
+    expect((await owner.get<ChecksBody>(url)).body.checks, 'page changed').toBeNull();
+  });
+
+  it('a result for a page that changed while the checks ran is dropped', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const pageId = await draft(owner, orgId, []);
+    const tenantId = (await owner.get<{ tenantId: string }>(`/host/openwop-app/cms/orgs/${encodeURIComponent(orgId)}/pages/${encodeURIComponent(pageId)}`)).body.tenantId;
+    const page = await getPage(tenantId, orgId, pageId);
+    const result = { version: page!.version, at: new Date().toISOString(), results: [] };
+    expect(await recordPageChecks({ ...page!, title: 'As it was before the edit' }, result)).toBe(false);
+    expect((await getPage(tenantId, orgId, pageId))?.checks).toBeUndefined();
+    expect(await recordPageChecks(page!, result)).toBe(true);
+  });
+
+  it('a result kept while a change is being saved does not refuse that change; a real edit still does', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const pageId = await draft(owner, orgId, []);
+    const tenantId = (await owner.get<{ tenantId: string }>(`/host/openwop-app/cms/orgs/${encodeURIComponent(orgId)}/pages/${encodeURIComponent(pageId)}`)).body.tenantId;
+    const kept = { version: 1, at: new Date().toISOString(), results: [] };
+    // `authorize` runs after the page is read and before it is written: the race, on demand.
+    const saved = await updatePage(tenantId, orgId, pageId, { title: 'Saved' }, 'test', { authorize: async (p) => { expect(await recordPageChecks(p, kept)).toBe(true); } });
+    expect(saved?.title).toBe('Saved');
+    expect(await getPage(tenantId, orgId, pageId)).toMatchObject({ title: 'Saved', version: saved!.version, checks: kept });
+
+    await expect(updatePage(tenantId, orgId, pageId, { title: 'Late' }, 'test', {
+      authorize: async () => { await updatePage(tenantId, orgId, pageId, { title: 'First' }, 'test'); },
+    })).rejects.toMatchObject({ code: 'conflict', httpStatus: 409 });
+    expect((await getPage(tenantId, orgId, pageId))?.title).toBe('First');
+  });
+
+  it('a kept result is not served once a form or a linked page changes', async () => {
+    const forms = getToggleDefault('forms')!;
+    await saveConfig({ ...forms, status: 'on' }, 'test');
+    try {
+      const { owner, orgId } = await ownerWithMember('viewer');
+      const { pageId: target, slug } = await publishedPage(owner, orgId, 'Linked');
+      const tenantId = (await owner.get<{ tenantId: string }>(`/host/openwop-app/cms/orgs/${encodeURIComponent(orgId)}/pages/${encodeURIComponent(target)}`)).body.tenantId;
+      const { formId } = await createForm({ tenantId, orgId, title: 'Lead', fields: [{ key: 'email', label: 'Email', type: 'email', required: true }], createdBy: 'test' });
+      await setFormStatus(tenantId, orgId, formId, 'published');
+      const url = checksUrl(orgId, await draft(owner, orgId, [{ type: 'form', data: { formId } }, { type: 'cta', data: { label: 'See it', url: `/p/${slug}` } }]));
+      const kept = async (): Promise<PageChecks | null> => (await owner.get<ChecksBody>(url)).body.checks;
+
+      expect(byId((await owner.post<ChecksBody>(url)).body.checks, 'forms')?.level).toBe('ok');
+      expect(await kept(), 'nothing changed').not.toBeNull();
+      await setFormStatus(tenantId, orgId, formId, 'draft');
+      expect(await kept(), 'form unpublished').toBeNull();
+
+      const again = await owner.post<ChecksBody>(url);
+      expect(again.body.checks?.results.some((r) => r.key === 'checkFormDraft')).toBe(true);
+      expect(await kept()).toEqual(again.body.checks);
+      await transitionPage(tenantId, orgId, target, 'unpublish', 'test');
+      expect(await kept(), 'linked page unpublished').toBeNull();
+    } finally {
+      await saveConfig({ ...forms, status: 'off' }, 'test');
+    }
+  });
+
+  it('reads the text of a shared section, and reports one that no longer exists', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const probe = await draft(owner, orgId, []);
+    const tenantId = (await owner.get<{ tenantId: string }>(`/host/openwop-app/cms/orgs/${encodeURIComponent(orgId)}/pages/${encodeURIComponent(probe)}`)).body.tenantId;
+    const shared = await createSharedSection(tenantId, orgId, { name: 'Offer', type: 'richText', data: { text: '[TODO: the offer]' } }, 'test');
+    const pageId = await draft(owner, orgId, [
+      { type: 'richText', data: {}, ref: { sharedSectionId: shared.sharedSectionId } },
+      { type: 'richText', data: {}, ref: { sharedSectionId: 'shsec:gone' } },
+    ]);
+    const [todo, gone] = (await getPage(tenantId, orgId, pageId))!.sections.map((s) => s.sectionId);
+    const { checks } = (await owner.post<ChecksBody>(checksUrl(orgId, pageId))).body;
+    expect(byId(checks, `todo:${todo}`)).toEqual({ id: `todo:${todo}`, level: 'fix', key: 'checkTodo', sectionId: todo, fixOn: 'section' });
+    expect(byId(checks, 'todo'), 'no "nothing left to do"').toBeUndefined();
+    expect(checks?.results.filter((r) => r.key === 'checkSharedMissing')).toEqual([{ id: `shared:${gone}`, level: 'warn', key: 'checkSharedMissing', sectionId: gone, fixOn: 'section' }]);
+  });
+
+  it('a viewer reads the result and cannot run the checks', async () => {
+    const { owner, member, orgId } = await ownerWithMember('viewer');
+    const url = checksUrl(orgId, await draft(owner, orgId, []));
+    expect((await member.post<ErrBody>(url)).status).toBe(403);
+    expect((await owner.post(url)).status).toBe(200);
+    const read = await member.get<ChecksBody>(url);
+    expect(read.status).toBe(200);
+    expect(byId(read.body.checks, 'nosections')?.level).toBe('warn');
+  });
+
+  it('looks up each form; another org\'s form only for someone who may read that org; the submit route reports the same', async () => {
+    const forms = getToggleDefault('forms')!;
+    await saveConfig({ ...forms, status: 'on' }, 'test');
+    try {
+      const { owner, member, orgId } = await ownerWithMember('editor');
+      const other = (await owner.post<{ orgId: string }>('/host/openwop-app/orgs', { name: 'Other client' })).body.orgId;
+      const pageId = await draft(owner, orgId, []);
+      const pageUrl = `/host/openwop-app/cms/orgs/${encodeURIComponent(orgId)}/pages/${encodeURIComponent(pageId)}`;
+      const tenantId = (await owner.get<{ tenantId: string }>(pageUrl)).body.tenantId;
+      const form = async (org: string, live: boolean): Promise<string> => {
+        const f = await createForm({ tenantId, orgId: org, title: 'Lead', fields: [{ key: 'email', label: 'Email', type: 'email', required: true }], createdBy: 'test' });
+        if (live) await setFormStatus(tenantId, org, f.formId, 'published');
+        return f.formId;
+      };
+      const sections = [
+        { type: 'form', data: { formId: await form(orgId, true) } }, { type: 'form', data: { formId: await form(orgId, false) } },
+        { type: 'form', data: { formId: 'form:gone' } }, { type: 'form', data: { formId: await form(other, false), orgId: other } },
+      ];
+      const checked = await draft(owner, orgId, sections);
+      const states = (c: PageChecks | null): string[] => (c?.results ?? []).filter((r) => r.id.startsWith('form')).map((r) => `${r.level} ${r.key}`);
+      expect(states((await owner.post<ChecksBody>(checksUrl(orgId, checked))).body.checks)).toEqual(['warn checkFormDraft', 'warn checkFormMissing', 'warn checkFormDraft']);
+      // The page keeps what every reader of it may see, whoever ran the checks.
+      const keptStates = ['warn checkFormDraft', 'warn checkFormMissing', 'unknown checkFormUnchecked'];
+      expect(states((await member.get<ChecksBody>(checksUrl(orgId, checked))).body.checks), 'run by someone who may read the other org').toEqual(keptStates);
+      expect(states((await getPage(tenantId, orgId, checked))?.checks ?? null), 'nor on the page row').toEqual(keptStates);
+      // A run records its output, so the workflow lane does not say it either, even for
+      // the owner, who was just told `draft` above.
+      const inRun = await draft(owner, orgId, sections);
+      const actingUserId = (await getPage(tenantId, orgId, inRun))!.createdBy;
+      const out = await buildCmsSurface({ tenantId, runId: 'run:checks', actingUserId }).submitPage!({ orgId, pageId: inRun });
+      expect(out.submitted).toBe(true);
+      expect(states(out.checks as PageChecks | null), 'recorded in a run').toEqual(keptStates);
+      const asMember = await member.post<ChecksBody>(checksUrl(orgId, checked));
+      expect(states(asMember.body.checks), 'not a member of the other org').toEqual(['warn checkFormDraft', 'warn checkFormMissing', 'unknown checkFormUnchecked']);
+
+      const submitted = await member.post<ChecksBody & { status: string }>(`/host/openwop-app/cms/orgs/${encodeURIComponent(orgId)}/pages/${encodeURIComponent(checked)}/submit`);
+      expect(submitted.body.status, submitted.text).toBe('in_review');
+      expect(submitted.body.checks?.results).toEqual(asMember.body.checks?.results);
+
+      await saveConfig({ ...forms, status: 'off' }, 'test');
+      expect(states((await owner.post<ChecksBody>(checksUrl(orgId, checked))).body.checks), 'forms off: nothing can be looked up').toEqual(Array(4).fill('unknown checkFormUnchecked'));
+    } finally {
+      await saveConfig({ ...forms, status: 'off' }, 'test');
+    }
+  });
+
+  it('a page nobody else can see: its result is not on the public page', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const { pageId, slug } = await publishedPage(owner, orgId, 'Public checked');
+    expect((await owner.post(checksUrl(orgId, pageId))).status).toBe(200);
+    const anon = await client().get<Record<string, unknown>>(pub(orgId, `/pages/${slug}`));
+    expect(anon.status).toBe(200);
+    expect(anon.text).not.toContain('checkTodoOk');
   });
 });

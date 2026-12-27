@@ -15,6 +15,7 @@
  * instead of each re-deriving "who is the caller".
  */
 import type { Request } from 'express';
+import { OpenwopError } from '../types.js';
 import {
   ACT_AS_HEADER,
   resolveEffectiveAccess,
@@ -22,6 +23,7 @@ import {
   type EffectiveAccess,
 } from './accessControlService.js';
 import { callerSubject, isOwnPersonalWorkspace, tenantOf } from './requestSubject.js';
+import { isSuperadmin } from './superadmin.js';
 
 const NONE: EffectiveAccess = { roles: [], scopes: [], basis: 'none' };
 
@@ -81,4 +83,19 @@ export async function actingAccess(req: Request, own: EffectiveAccess, orgId?: s
   if (memberId === undefined) return own;
   const acted = await resolveEffectiveAccess(tenantOf(req), { memberId, ...(orgId !== undefined ? { orgId } : {}) });
   return narrowToCaller(own, acted);
+}
+
+/**
+ * ADR 0797 (CE-8) — only an OWNER grants, changes or removes ownership.
+ * `host:members:manage` and `host:groups:manage` are an admin's too, and with
+ * them alone an admin could make itself (or anyone) an owner, demote the owner,
+ * or delete them: the top role was reachable from the rung below it. A
+ * superadmin keeps the break-glass.
+ *
+ * Shared with the workspace's own sign-on (ADR-1345): whoever chooses the
+ * certificates can sign in as the owner, so that choice is the owner's too.
+ */
+export function requireOwner(req: Request, access: EffectiveAccess, what: string): void {
+  if (access.roles.includes('owner') || isSuperadmin(req)) return;
+  throw new OpenwopError('forbidden', `Only an owner can ${what}.`, 403, { code: 'owner_required' });
 }

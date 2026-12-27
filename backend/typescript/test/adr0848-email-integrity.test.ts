@@ -218,6 +218,16 @@ describe('ADR 0848 D2 — a run creates email drafts only if its starter could w
     const ok = await asEditor.createDraftCampaign!(args) as { steps: number };
     expect(ok.steps).toBe(1);
   });
+
+  it('ADR 1347 D9 — saving a campaign\'s SMS templates takes the same floor; checking a text does not', async () => {
+    const w = await workspace();
+    const args = { orgId: w.orgId, name: 'T', idemBase: `d9-${n++}`, messages: [{ body: 'Hi. Reply STOP to opt out.' }] };
+    const asViewer = buildFeatureSurfaces({ tenantId: w.tenantId, actingUserId: w.viewerId })['email']!;
+    await expect(asViewer.createDraftSmsTemplates!(args)).rejects.toMatchObject({ httpStatus: 403 });
+    expect(await asViewer.checkSms!({ bodies: ['Hi. Reply STOP to opt out.'] })).toEqual({ results: [{ problem: null, segments: 1 }] });
+    const asEditor = buildFeatureSurfaces({ tenantId: w.tenantId, actingUserId: w.editorId })['email']!;
+    expect(await asEditor.createDraftSmsTemplates!(args)).toMatchObject({ count: 1 });
+  });
 });
 
 describe('ADR 0848 D3 — a bounce webhook belongs to one org, and only an admin (re)keys it', () => {
@@ -243,6 +253,15 @@ describe('ADR 0848 D3 — a bounce webhook belongs to one org, and only an admin
     const ok = await w.owner.post<{ webhookId: string }>(`${EM(w.orgId)}/webhook-configs`, { provider: 'postmark', verificationSecret: 's' });
     expect(ok.status, JSON.stringify(ok.body)).toBe(201);
     expect((await listWebhookConfigs(w.tenantId, w.orgId)).map((c) => c.webhookId)).toEqual([ok.body.webhookId]);
+    // The list names each ingest address, so reading it takes the same scope.
+    for (const c of [w.editor, w.viewer]) {
+      const read = await c.get(`${EM(w.orgId)}/webhook-configs`);
+      expect(read.status).toBe(403);
+      expect(JSON.stringify(read.body)).not.toContain(ok.body.webhookId);
+    }
+    const mine = await w.owner.get(`${EM(w.orgId)}/webhook-configs`);
+    expect(mine.status).toBe(200);
+    expect(JSON.stringify(mine.body)).toContain(ok.body.webhookId);
   });
 });
 

@@ -26,7 +26,26 @@ describe('issue 5911 — useWorkflowNames', () => {
     await waitFor(() => expect(result.current.own).toBe('Weekly client email'));
     expect(result.current.name(builtin.workflowId)).toBe(builtin.name);
     expect(result.current.name('wf.unknown.1'), 'absent from the caller\'s client-scoped list: unnamed, not the raw id').toBe('Unnamed workflow');
-    expect(list, 'archived workflows are named too').toHaveBeenCalledWith({ includeArchived: true });
+    expect(list, 'archived workflows are named too').toHaveBeenCalledWith({ includeArchived: true, includeManaged: true });
+  });
+
+  it('both name lookups ask for host-run workflows, and a plain list does not', async () => {
+    list.mockResolvedValue([]);
+    const { readWorkflowSummaries } = await import('../../features/dashboard/sharedReads.js');
+    await readWorkflowSummaries();
+    expect(list).toHaveBeenCalledWith({ includeManaged: true });
+
+    const real = await vi.importActual<typeof import('../../workflows/workflowsClient.js')>('../../workflows/workflowsClient.js');
+    const urls: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => { urls.push(String(url)); return new Response(JSON.stringify({ workflows: [] }), { status: 200 }); });
+    try {
+      await real.listWorkflowSummaries();
+      await real.listWorkflowSummaries({ includeArchived: true, includeManaged: true });
+    } finally { fetchSpy.mockRestore(); }
+    expect(urls.map((u) => u.slice(u.indexOf('/host/')))).toEqual([
+      '/host/openwop-app/workflows',
+      '/host/openwop-app/workflows?includeArchived=true&includeManaged=true',
+    ]);
   });
 
   it('shares one read across surfaces mounted together', async () => {

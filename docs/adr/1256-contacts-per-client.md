@@ -1,6 +1,6 @@
 # ADR 1256 — Contacts per client
 
-Status: implemented (P1–P5)
+Status: implemented (P1–P5). Q2 holds for every audience; on single-contact sends Q4 is decided (keep for now, assign at capture first, then apply Q2; see Open questions)
 
 Date: 2026-12-19
 
@@ -52,6 +52,59 @@ tool both call it" rule):
 
 A by-id read of a contact the caller cannot see is the same 404 as a missing
 one (ADR 0921 D3). Every by-id contact route gains an ISO-10 case.
+
+> **Linking a contact (2026-12-24).** Putting a contact on a deal, a task, an activity, an
+> order, a quote or a subscription asks the same question as reading it, plus one: the
+> contact must be not assigned or belong to the client the row is in, for an admin too. Any
+> other id gets the answer a missing contact gets on that route. The workspace root is not a
+> client, so a row there takes any contact the caller can see. One check,
+> `canLinkContact` (`crm/contactVisibility.ts`), serves the routes, the workflow steps that
+> take a contact (the create-task step takes none) and the chat tool. Saving a deal with the contact it already has is not a new link. The Gmail sync
+> names no client, so it checks only that its person can see the contact. Lanes that resolve
+> the contact themselves (a booking, a form, a webinar, a storefront checkout, a paid order)
+> are unchanged, and so are existing links. Cases: `test/crm-org-route.test.ts`,
+> `test/commerce-route.test.ts`.
+>
+> The same check covers three more places that name a contact: a support ticket a person files
+> (the inbound lanes resolve the contact in the ticket's own client, as before), the buyers
+> of a price list, and a custom field that points at a contact, on a deal, a company, a contact
+> or an imported row. A contact the record already has in such a field, or a price list already
+> names, is not asked again, even if it was deleted since. A quote's company and
+> deal, and a price list's companies, must be ones of the store's own org. Cases also in
+> `test/adr0878-service-desk-security.test.ts`. The service desk asks through
+> `host/contactLinkCheck.ts`, which `crm` fills at boot; in a build without the CRM a ticket
+> can name no contact.
+
+> **An id already in use (2026-12-24).** The create-contact step returns the contact already
+> at the id it was given only when its person can see that contact, or when the same run made
+> it. Any other is "Contact not found.", as an id of another workspace is. The row records the
+> run that made it (`createdByRun`), so a repeated step still gets its own contact, until someone
+> gives it a client: then that client's rule decides. Reads,
+> contact answers and the access export leave that field out. A fork is another run: a
+> replay is served the recorded contact, and a branch that runs the step again gets the
+> contact at a named id (when its person can see it) or the "email already in use" answer. With neither a
+> named id nor an email, a branch makes a new contact, as it did before.
+
+> **Sub-workflows (2026-12-24).** Contacts in a sub-workflow follow the same client
+> rules as in the run that started it. `contactViewerForRun` resolves the person the
+> nearest run in the parent chain acts for (`host/actingRun.ts`), in the same tenant and
+> for the same person; the owner of a personal workspace is read off that run's own
+> stamp, never copied onto the child. A run that acts for nobody (a trigger, a webhook,
+> a schedule with no person on it) sees every contact, as before, and so does a
+> sub-workflow it starts. A schedule a person created acts for that person. A run started
+> with a server-configured key acts for the key, which no membership names, so neither it
+> nor its sub-workflow reaches a contact. Cases: `test/crm-org-route.test.ts`.
+>
+> **Correction (2026-12-24): Run on a board card.** Pressing Run is a person acting, so the
+> run and its sub-workflows follow that person's client rules. The run still has no
+> `actingUserId`: `actingPersonBehind` reads the cause the host stamped, the
+> `orgScopeSubjectStartedRun` flag and the `kanbanWorkItem` block together. The owner of a
+> personal workspace is recorded as `kanbanWorkItem.startedByOwner`, which only this rule
+> reads; it is not the `personalTenant` stamp and passes no gate. A card the board starts by
+> itself, and one moved into a column that starts a workflow, act for nobody, as before. So
+> does an approved proposal, pending a product decision; `STARTED_BY_HAND` in
+> `host/actingRun.ts` lists the starts that count. Cases: `test/crm-org-route.test.ts`,
+> `test/adr0832-kanban-delivery-subject.test.ts`.
 
 ### D3. One person, one contact per client
 
@@ -289,6 +342,34 @@ same release.
   keep sending as before. A client's campaign never reaches a not-assigned contact,
   which may be another client's. The review and the send confirmation say how many
   not-assigned contacts were left out and where to assign them. See the P4 record.
+
+  > **CORRECTED 2026-12-21 (P4 remaining lanes, #7266): Q2 is enforced on every
+  > segment-based lane, not yet on the per-contact send check.** Campaign sends, their
+  > review estimate, journey segment fan-out, ad audiences, the segment-entry daemon and
+  > storefront promotion and recommendation targeting all apply Q2 through `orgAudience`.
+  > The per-contact check every single-contact send passes (`crm/channelEligibility.ts`:
+  > a client's welcome or re-engagement journey for one contact) refuses another
+  > client's contact, but a client's sender still reaches a NOT-ASSIGNED contact there.
+  > Applying Q2 on that lane would silence a client's welcome journey for a fresh lead
+  > that no capture path has assigned yet (the ADR 0955 P5 blueprints create such a
+  > contact and went red when it was tried). So "a client's campaign never reaches a
+  > not-assigned contact" holds for audiences, not for single-contact sends. That half
+  > is open as Q4.
+- **Q4 — OPEN (product decision): should a client's single-contact send reach a
+  not-assigned contact?** Today it does (per-contact eligibility refuses only another
+  client's contact). Options: (a) keep it, and rely on capture paths assigning new
+  contacts (D4) so the case shrinks; (b) apply Q2 here too, after every capture path a
+  client's journey can start from assigns the contact to that client. Also note: the
+  legacy journey `eligibility` node checks as the workspace sender, so it now refuses
+  any client-assigned contact (the safe direction).
+  > **DECIDED 2026-12-22 (user): (a) now, then (b).** A client's single-contact send keeps
+  > reaching a not-assigned contact. Applying Q2 here today would silence the ADR 0955 P5
+  > welcome journeys for a new lead that no capture path has assigned yet, which is
+  > worse than the gap it closes. The gap is narrow: it never covers another client's
+  > contacts. Next, every capture path a client's journey can start from assigns the new
+  > contact to that client (D4), each with a witness. Then Q2 applies in
+  > `crm/channelEligibility.ts` too, with the P5 blueprint tests kept green. Tracked in
+  > issue 7278.
 - **Q3.** Custom field definitions are tenant-wide (ADR 0213 §2). Per-client
   definitions are left out of this ADR.
 
@@ -313,5 +394,6 @@ same release.
 | P2 | `captureClient` and `orgId` on `ensureContact` / `ensureContactWithOutcome` (`contactsService.ts`). Stamped by the forms sink (`formsSubmissionSink.ts`), booking (`bookingService.ts`), webinars (`webinarProcessor.ts`) and guest checkout (`commerce/routes.ts`). The org CSV import was done in P1. | `crm-lifecycle-one-site.test.ts`: each lane's new contact carries its client, and a root-level form's does not. |
 | P3 | `contactIdentityService.ts` (client namespace in the index key and row; `resolveContactIdByIdentifier(…, { orgId })`; `resolveContactIdsByIdentifier`). `contactsService.ts` (the claim key and row per client; `claimAddressOf`; `findContactByEmail(…, { orgId })`; `ensureContact` per client; `assignContacts` moves claim and index, `conflict`). `erasure.ts` (`contactIdsByAddress` every client; `addressHolders`; `mergedAddressOwners`; the unmerge loop over every client; claim parse). `email/egressGuard.ts`, `email/marketingUnsubscribeMinter.ts`, `crm/smsInbound.ts` (every contact). `cdp/identityService.ts` (`identityCandidates`, `orgId`, the 409), its route, tool and surface; `service-desk/intake.ts`. `crm/routes.ts` (`requireMergeable`). `crm/surface.ts` (the email match). `crm/orgRoutes.ts` (import preview per client). Frontend: `AssignContactsBar.tsx` and four locales (`assignConflicts`). | `crm-org-route.test.ts` (one contact per address per client; assign moves keys and reports a conflict; the admin's not-assigned→client merge and its refusals; the CDP 409 and `orgId`). `adr1245-crm-erasure-unmerge-first.test.ts` (two clients each with a merge: the export reaches both spouses and neither client; an erasure unmerges both and erases both spouses). `email-egress-guard.test.ts` (consent from every holder). `marketing-unsubscribe-every-send.test.ts` (no preferences page, suppression for all). `adr0955-p1-sms-stop.test.ts` (STOPALL reaches the client's contact). `crm-lifecycle-one-site.test.ts` (the import preview's clash is per client). `contactEmail.test.tsx` (the conflict message). `crm-node-through-surface.test.ts` (the surface email match). `funnel-d-adjacent.test.ts` (the lead is the store's client's contact). 70 test calls now name the not-assigned namespace (`{}`). |
 | P4 | **The one rule:** `features/crm/contactAudience.ts` (`orgAudience`, `applyOrgAudience`). A client's audience is its own contacts. Any other org's is its own plus the not-assigned (contacts carry only client org ids, so in practice the not-assigned). It counts the not-assigned contacts it leaves out. **Email:** `emailService.ts` `campaignAudienceDetail` behind `resolveCampaignAudience`, so the send pass and the scheduled sweep's `pendingCampaignRecipients` use it. `sendApproval.ts` uses it for the review's estimate, and its label names the left-out count; the label is in the review digest, so the approver approves what they read. New route `GET …/email/orgs/:orgId/campaigns/:campaignId/audience` (`workspace:read`, counts only). The email page's send confirmation reads it for stage and segment audiences alike: before, a stage audience had no count; now the confirmation says how many were left out (four locales). **Journeys:** `journeyService.ts` `resolveSegment(…, orgId)` and the `ctx.features` verb, bound to the run's client like every other org-scoped verb. Once the workspace has clients an unnamed fan-out is refused (`client_required`); the root is narrowed as a non-client. Pack `feature.campaign-journeys.nodes` 1.12.0 (`segment-members` 1.1.0 takes `orgId`). **Ad audiences:** `campaign-connectors/audienceService.ts` `buildAudienceUpload(…, orgId)`. The route passes its org; the node passes `orgId` when given (pack `feature.campaign-connectors.nodes` 1.8.0, `audience-sync` 1.2.0). With no org it stays the tenant-wide build that already requires workspace-wide write. `excluded.notAssigned` counts what the rule left out. **Reports:** segment estimate, insights and overlap already read through the viewer's visibility (P1); the pipeline funnel moved in P1. | `crm-org-route.test.ts` "who a send reaches (ADR 1256 P4)": the rule for a client and a non-client, the route, the real send pass (only the client's two contacts get mail), the review's estimate and label, journey fan-out (client, root, unnamed refused), ad upload counts. `emailRound2.test.tsx`: the confirmation's count and left-out note. Updated: `campaign-journeys.test.ts` (shape), `campaign-ops-email-adapter.test.ts` (its client campaign's recipient is now that client's contact). Deliberate breaks: see the PR. |
+| P4 (remaining lanes, 2026-12-21) | Four lanes that read contacts with no client named, found when #7201 (a second implementation of P4, superseded by #7186) was reconciled. **Segment-entry daemon** (`cdp/segmentEntryDaemon.ts`): `crm.segment.entered` binds only a journey with no client, so its members go through `orgAudience` for the workspace; a client's contact entering a segment no longer fires it. **Storefront promotions and recommendations** (`promotionsService.ts`, `recommendationsService.ts`): segment targeting reads the store's org's audience through `orgAudience`. **Send eligibility** (`crm/channelEligibility.ts`): a contact assigned to a Campaign Studio client is `contact_not_found` to every sender but that client. Not-assigned contacts are unchanged on this per-contact lane: applying Q2 here would silence a client's welcome journey for a fresh, not-yet-assigned lead (the ADR 0955 P5 blueprints), so that half of Q2 is a product decision for this lane. | `adr0955-p0-channel-eligibility.test.ts` "another client's contact is answered as not found…"; `cdp-segment-entry-fleet-claim.test.ts` "the workspace lane never fires for a client contact"; `recommendationsHonesty.test.ts` "ADR 1256 P4: another org's contact…". Each was run red with its guard removed. |
 | P5 | **Unsubscribe** (`email/engagementService.ts`): `unsubscribeClientOf(token)` is the client the link can stop on its own: the token names a client org and a contact of that client, else null (the safe direction). `recordUnsubscribe(token, { scope })` with scope `client` (the default) writes the contact's opt-out plus a suppression row scoped to that client's sender. `all`, or a link with no client, writes the workspace-wide row as before. **Page** (`email/routes.ts` `/public-email/u/:token`): names the client, offers "Unsubscribe from <client>" and "Unsubscribe from all senders on this account" (`scope=all`), and the done page says which (four locales, `publicPageStrings.ts`). **Send floor** (`email/egressGuard.ts`, `host/recipientEgressGuard.ts`, `host/marketingGroupSend.ts`, `host/emailAdapter.ts`): the guard receives the sending org. Suppression reads rows scoped to that org as well as workspace-wide ones. A client's marketing send is judged on that client's own contact for the address: another client's yes does not permit it, another client's no does not stop it, and a client with no contact for the address is refused. A send naming no org, or the workspace's own, still needs every holder's yes. | `crm-org-route.test.ts` "email consent per client (ADR 1256 P5, D7)": a real send's link; the page names the client and offers both; a one-click POST stops only Alpha (scoped row, Bravo clear, guard per org); "all" suppresses workspace-wide; a client with no contact is refused; the workspace's own email offers one button. |
 

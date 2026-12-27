@@ -257,6 +257,7 @@ export const messages = {
   confirmUnpublishShowBody: "Le flux cesse d'être servi. Les applications et annuaires de podcasts qui y sont abonnés le signaleront comme indisponible.",
   failure_podcast_run_not_claimed: "Cette exécution n'était pas la génération en cours de l'épisode (lancée hors du Studio, remplacée par une relance plus récente, ou dupliquée d'une ancienne exécution) : elle n'a rien modifié.",
   failure_podcast_episode_published: "L'épisode est publié : une génération ne remplace jamais son audio public. Dépubliez-le, puis régénérez-le.",
+  failure_podcast_audio_projects: "L'audio de cet épisode provient de deux projets privés différents, ou d'un projet auquel vous ne pouvez pas ajouter de fichiers ; il ne peut donc pas être réuni en un seul fichier. Utilisez l'audio d'un seul projet.",
   refusal_notebook_unavailable: "Le carnet de cet épisode a été supprimé : il ne peut plus être généré. Vous pouvez toujours l'écouter, le publier ou le supprimer.",
   notebookGoneNoRegenerate: "Son carnet a été supprimé : il ne peut plus être généré.",
   noSpeakerProfilesReadOnly: "Aucune distribution pour le moment.",

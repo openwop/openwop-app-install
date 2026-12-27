@@ -93,7 +93,7 @@ export function registerAppBuilderAgentTools(): void {
     // TRUSTED: returns projectComponentCatalog() — the host-authored CLOSED component
     // catalog. Same reasoning as slides.catalog; get-design/render stay untrusted
     // because they carry the USER's design.
-    contentTrust: 'trusted',
+    contentTrust: 'trusted', contentOrigin: 'workspace',
     effect: 'read',
     // ADR 0604 (TOCC-2) — closed world: an elided enum/id list here makes the
     // model author against a catalog that is not this host's.
@@ -116,7 +116,7 @@ export function registerAppBuilderAgentTools(): void {
 
   // ── The app-state read path: the model READS the current design. ─────────
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     // ADR 0604 (TOCC-2) — closed world: an elided enum/id list here makes the
     // model author against a catalog that is not this host's.
@@ -161,7 +161,7 @@ export function registerAppBuilderAgentTools(): void {
 
   // ── The deliverable path: validate → persist → return a real reference. ──
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: APP_BUILDER_RENDER_TOOL_ID,

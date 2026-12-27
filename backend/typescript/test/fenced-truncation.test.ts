@@ -408,6 +408,29 @@ describe('CALL-SITE RATCHET — every handler of fenced text is classified', () 
         + '`createCampaignSpendApproval`. The file\'s other `slice`s bound campaign, run and event '
         + 'LISTS, never fenced text.',
     },
+    'features/campaign-brief/briefContext.ts': {
+      kind: 'PRODUCES',
+      why: 'AGT-14: `campaignFacts` defangs and fences the brief\'s campaign and product fields. It never '
+        + 'shortens them: the fields are capped when the brief is saved, before any fence exists.',
+    },
+    'features/campaign-brief/draftVerdicts.ts': {
+      kind: 'PRODUCES',
+      why:
+        'ADR-1347 P1 — the rejected-lines block of a draft prompt: each line is cut to '
+        + 'PROMPT_LINE_CHARS while it is RAW, then the joined list is wrapped in ONE '
+        + '`fenceUntrustedBlock`. The other `slice` bounds how many lines, not text. The pack '
+        + 'nodes cut the brief context at 16,000 chars: the block (PROMPT_BLOCK_CHARS, 5,000) '
+        + 'follows only the campaign facts (each capped on save, under 5,000 together), so the '
+        + 'closing fence stays. Pinned by `test/campaign-brief-angles.test.ts`.',
+    },
+    'features/cms/pageImportMap.ts': {
+      kind: 'PRODUCES',
+      why:
+        'ADR-1320 D3 — `importPrompt` wraps the numbered blocks of an imported page in ONE '
+        + '`fenceUntrustedBlock`. A page over IMPORT_AI_LIMITS is never cut to fit: it skips the '
+        + 'model and is arranged in order. The file\'s `slice`s bound the model\'s reply, '
+        + 'findings and section lists, never fenced text.',
+    },
     'features/chat-autotitle/titleGenerator.ts': {
       kind: 'PRODUCES',
       why:

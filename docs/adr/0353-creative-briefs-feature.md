@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| **Status** | implemented (Phases 1–4, 2026-07-12 — see corrections) |
+| **Status** | implemented (Phases 1–4, 2026-07-12 — see corrections) · **Additions 2026-12-22: accepted, phases open** (brief terms and send; brief comments and board) |
 | **Date** | 2026-07-12 |
 | **Feature** | **NEW feature package `creative-briefs`** — toggle `creative-briefs`, OFF, bucket `tenant`, category `Marketing` |
 | **Closes** | `CSG-CB-1..4` ([gap register](../CAMPAIGN-STUDIO-GAP-FINDINGS.md)) |
@@ -150,3 +150,140 @@ copy, so refusing would only hide the warning. The public share page
 Not built: rights, deadlines and deliverable lists (the brief has no such
 fields), and a send step.
 
+---
+
+## Addition 2026-12-22 — a brief carries its terms and can be sent (PRO-05)
+
+> Status: Accepted (2026-12-22, user direction: build all planned work).
+> Requirement: PRO-05 (R2). The three reader formats shipped 2026-12-19 (`creative-briefs/routes.ts:118`).
+
+### Context and boundaries audit
+
+The earlier addition lists what was not built: rights, deadlines, deliverables and a send step.
+
+| Need | Reuse |
+|---|---|
+| Brief body, versions, approval | `creative-briefs` entity; an edit already returns an approved brief to draft and ends its links |
+| Reader formats | `briefToMarkdown` with `audience` |
+| A link for one person | `creative_brief` share resolver, approved only; `sharingService.ts` `createLink` with a recipient and a one-time code |
+| The email | `host/transactionalEmail.ts` `sendTransactional`, a registered kind in four languages |
+| A signed-in outsider | grant kind `creative-brief` (`creative-briefs/feature.ts:40`) |
+| Who to send to | `production:vendor` `contactEmail` |
+
+### Decision
+
+**D1 — Terms on the brief.** An optional block, versioned with the brief and part of what is approved:
+
+```ts
+terms?: { deliverables: Array<{ name: string; format?: string; quantity?: number }>;
+          dueOn?: string; rights?: 'work-for-hire' | 'licensed-perpetual' | 'licensed-term' | 'client-owned';
+          rightsNote?: string; budget?: { amount: number; currency: string } }
+```
+
+The rights words are the ones intake already uses (`INTAKE_LICENSES` in
+`campaign-ops/collaboration/intake.ts`, minus `stock`), so what was asked and what was delivered compare.
+The app states what the team typed. It is not a contract, and the PDF says so.
+
+| Section | internal | agency | contractor | public share |
+|---|---|---|---|---|
+| Deliverables, due date | yes | yes | yes | yes |
+| Rights | yes | yes | yes | no |
+| Budget | yes | only if ticked at send | only if ticked at send | no |
+
+**D2 — Send.** `POST …/briefs/:briefId/send { audience, to: { vendorId } | { email, name }, includeBudget }`.
+
+- Approved briefs only, else 409 `brief_not_approved`. The PDF export keeps its warning line.
+- A person presses Send after seeing the exact text and the address. No agent tool and no workflow node can
+  send. This is an email to a real person.
+- It mints one recipient-bound share link that carries `audience` and `includeBudget`, so the page shows the
+  same text as the PDF. The email holds the title and the link only.
+- With no email connection, nothing is sent; the answer is `emailed: false` and the page offers "Copy link".
+- Editing the brief ends the link, because `purgeLinksForResource` already runs on demotion.
+- Limit: `takeShared`, 20 sends an hour per brief, fail closed.
+
+**D3 — Record.** The link row is the record. `BriefSharePanel.tsx` lists who, when, which format, views and
+revoke. No new store.
+
+### Matrix
+
+| # | Item | Answer |
+|---|---|---|
+| 1, 2 | Package, toggle | `creative-briefs`, unchanged |
+| 3, 4 | Surface, node pack | `terms` readable; no send in either |
+| 5, 6 | Chat, agent pack | the brief agent may draft `terms`; it cannot send |
+| 7 | Public surface | the existing `/shared/:token` |
+| 8 | Access | `workspace:write` to send; `vendorId` resolved in the same org |
+| 9 | Replay | no send from a run, so a fork cannot repeat one |
+| 10 | Frontend | `CreativeBriefsPage.tsx`, `BriefSharePanel.tsx` |
+
+**RFC verdict:** none.
+
+**Erasure and export.** The recipient's address lives on the share link, which `eraseSharingRecipient` and
+`exportSharingSubject` already cover.
+
+### Alternatives
+
+- *Attach the PDF.* Rejected: a sent file cannot be withdrawn or corrected.
+- *A contract with a signature.* Out of scope. `sign_request` exists for that.
+
+### Phases (each one PR)
+
+| Phase | Files | Accept when | Tests and sabotage |
+|---|---|---|---|
+| P1 terms | `creative-briefs` service, `routes.ts`, `CreativeBriefsPage.tsx` | terms version, diff and re-open approval; the table above holds in each format | `creative-briefs-route.test.ts`. Sabotage: print the budget for a contractor by default |
+| P2 send | `routes.ts`, `shareResolver.ts`, a mail template, `BriefSharePanel.tsx` | only an approved brief sends; the page matches the format chosen; no connection gives a copyable link | `creative-briefs-route.test.ts`, `creative-briefs-rbac-purge.test.ts`. Sabotage: drop the approved check; ignore the link's audience |
+
+P1 first. Vendor rows come from ADR 0172; nothing here writes them.
+
+### Open questions, with the default taken
+
+- Must the reader confirm with a code? **Yes**, the existing one-time code.
+- Send one brief to several vendors at once? **No.** One person per send, so no one sees another bidder.
+
+---
+
+## Addition: comments on the brief (CRV-04) — 2026-12-22
+
+Status: Accepted (2026-12-22, user direction: build all planned work). Requirement: CRV-04 (R1).
+
+### State on `origin/main` `f3d6e28813`
+
+Review states, approval that returns to draft on an edit, reader formats and the approved-only share link are
+built. The comments **server** already accepts a brief (`creative_brief` in
+`backend/typescript/src/features/comments/commentsService.ts:52`), with tenant and org checks and delete
+cleanup. No brief screen shows them: `CommentsPanel`
+(`frontend/react/src/features/comments/CommentsPanel.tsx:307`) is used by documents and slides, and a search of
+`features/creative-briefs` for it finds nothing.
+
+### D — Use the panel that exists
+
+- `CreativeBriefsPage.tsx` gets a Comments tab that renders `CommentsPanel` with `resourceType="creative_brief"`.
+  It is absent when the `comments` toggle is off. The tab shows the open count.
+- A comment can point at one part of the brief (headline, visual, one mood board item). The comments anchor
+  takes the text already used for documents. An anchor whose part has gone shows "This part was changed".
+- **Ask for changes** moves an `in-review` brief back to `draft` through the existing `transitionBrief` and
+  needs a comment. Both happen in one request, comment first. If the transition is refused, the comment stays.
+- Approving with open change requests asks once, "2 change requests are open". It does not block, because the
+  approver decides.
+- A shared link shows no comments. Client comments belong to ADR 0958 and the GOV-04 addition.
+- Notices, mentions and the inbox row come from the comments feature. The deep link opens the tab.
+
+The mood board's visual similarity and licence status (CRV-03) are in the ADR 0352 addition and in
+ADR 1312. Drag to arrange is built.
+
+### Matrix and RFC changes
+
+Frontend of `creative-briefs`, and one optional `comment` field on the existing transition route. No store,
+toggle, node, agent, envelope or public surface. Access: comments use `host:comments:write` and the brief's
+org; the transition keeps `workspace:write`. Replay: none. Erasure and export: comment authors are covered by
+the comments eraser. **Host extension, no RFC.**
+
+### Phase (one PR)
+
+| P | Scope | Acceptance | Tests to extend | Sabotage |
+|---|---|---|---|---|
+| P3 | The above, 4 locales | Another org's brief thread is a 404; ask for changes returns it to draft with the comment; the tab is absent when comments are off; keyboard works | `creative-briefs-route.test.ts`, `comments-adr0881.test.ts`, FE `BriefLifecycle` | Drop the comment requirement; hide the count |
+
+**Overlap:** PRO-05 edits `CreativeBriefsPage.tsx`; GOV-04 adds comment targets in `commentsService.ts`. This
+phase changes neither the target list nor the share panel. Alternative refused: a note field on the brief, a
+second comment system. Open questions: none.

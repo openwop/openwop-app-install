@@ -24,15 +24,21 @@ import type { DataHealthReport } from '../../client/dataHealthClient.js';
 
 type DhClient = typeof import('../../client/dataHealthClient.js');
 type AccessHooks = typeof import('../../client/useEffectiveAccess.js');
-const { getDataHealth, setConversionsPaused, useEffectiveAccessState } = vi.hoisted(() => ({
+const { getDataHealth, setConversionsPaused, useEffectiveAccessState, getRetention, confirmRetentionClass } = vi.hoisted(() => ({
+  getRetention: vi.fn<DhClient['getRetention']>(),
+  confirmRetentionClass: vi.fn<DhClient['confirmRetentionClass']>(),
   getDataHealth: vi.fn<DhClient['getDataHealth']>(),
   setConversionsPaused: vi.fn<DhClient['setConversionsPaused']>(),
   useEffectiveAccessState: vi.fn<AccessHooks['useEffectiveAccessState']>(),
 }));
 vi.mock('../../client/useEffectiveAccess.js', async (orig) => ({ ...(await orig<AccessHooks>()), useEffectiveAccessState }));
-vi.mock('../../client/dataHealthClient.js', async (orig) => ({ ...(await orig<DhClient>()), getDataHealth, setConversionsPaused }));
+vi.mock('../../client/dataHealthClient.js', async (orig) => ({ ...(await orig<DhClient>()), getDataHealth, setConversionsPaused, getRetention, confirmRetentionClass }));
 
 import { DataHealthPage } from '../DataHealthPage.js';
+import { DataRetentionPage, confirmBlockedReason } from '../DataRetentionPage.js';
+import type { RetentionView } from '../../client/dataHealthClient.js';
+import { DataHealthBanner } from '../../chrome/DataHealthBanner.js';
+import { MemoryRouter } from 'react-router-dom';
 import { DataHealthRequestError } from '../../client/dataHealthClient.js';
 import { currentAnnouncements } from '../../ui/announce.js';
 
@@ -80,11 +86,23 @@ describe('data health page', () => {
     expect(getDataHealth).not.toHaveBeenCalled();
   });
 
+  it('an in-memory database says nothing survives a restart (RT-10)', async () => {
+    getDataHealth.mockResolvedValue({
+      ...REPORT,
+      checks: [{ id: 'database', label: 'Database', status: 'attention', code: 'sqlite', params: { memory: 1 }, detail: 'BACKEND ENGLISH', action: 'BACKEND ENGLISH' }],
+      summary: { ok: 0, attention: 1, unknown: 0, info: 0 },
+    });
+    await mount();
+    expect(screen.getByText('Running on an in-memory SQLite database: everything is lost when the process stops.')).toBeTruthy();
+    expect(document.body.textContent).not.toContain('BACKEND ENGLISH');
+  });
+
   it('renders each check localized from its code, never the backend English', async () => {
     getDataHealth.mockResolvedValue(REPORT);
     await mount();
     expect(getDataHealth).toHaveBeenCalledWith(false);
     expect(screen.getByText('Running on SQLite, which is for evaluation only.')).toBeTruthy();
+    expect(document.body.textContent).not.toContain('in-memory');
     expect(screen.getByText('Finished runs are removed after 180 days.')).toBeTruthy();
     expect(document.body.textContent).not.toContain('BACKEND ENGLISH');
     // A check this UI does not know falls back to the backend's own words, not a raw key.
@@ -522,6 +540,49 @@ describe('data health page', () => {
     for (const name of ['missing', 'missing-unreadable', 'unreadable']) expect(seen[name]!.chip, name).toContain('chip--warning');
   });
 
+  it('the undeclared-collections check is localized, lists the names, and is never a warning (ADR 1217 D3, WL-11)', async () => {
+    const checks: DataHealthReport['checks'] = [
+      { id: 'undeclared-collections', label: 'BACKEND ENGLISH label', status: 'ok', code: 'none', params: { count: 0 }, detail: 'BACKEND ENGLISH none' },
+      { id: 'undeclared-collections', label: 'BACKEND ENGLISH label', status: 'info', code: 'found', params: { count: 21, shown: 2, ns0: 'acme:widgets', ns1: 'acme:gadgets' }, detail: 'BACKEND ENGLISH found', action: 'BACKEND ENGLISH action' },
+    ];
+    const seen: Record<string, { text: string; chip: string }> = {};
+    for (const check of checks) {
+      getDataHealth.mockResolvedValue({ ...REPORT, checks: [check], summary: { ok: 0, attention: 0, unknown: 0, info: 0, [check.status]: 1 } });
+      await mount();
+      seen[check.code] = { text: document.body.textContent ?? '', chip: chipFor('Undeclared collections').className };
+      cleanup();
+    }
+    for (const { text } of Object.values(seen)) expect(text).not.toContain('BACKEND ENGLISH');
+    expect(seen.none!.text).toContain('Every collection has a declaration.');
+    expect(seen.found!.text).toContain('Collections with no declaration: 21 (acme:widgets, acme:gadgets, …).');
+    expect(seen.found!.text).toContain('Declare each one with declareCollection');
+    expect(seen.found!.chip).not.toContain('chip--warning');
+  });
+
+  it('the tenant-index-agreement check is localized in every code and is never a warning (ADR 1220 P10)', async () => {
+    const base = { at: '2026-12-25T03:00:00.000Z', collections: 12, tenantsDiffering: 0, missingMarkers: 0, extraMarkers: 0, strayMarkers: 0, unstampedRows: 0, truncatedCollections: 0, failedCollections: 0, zeroSince: '2026-12-10T03:00:00.000Z', gateDays: 30, cleanDays: 15 };
+    const checks: DataHealthReport['checks'] = [
+      { id: 'tenant-index-agreement', label: 'BACKEND ENGLISH label', status: 'info', code: 'not-run', detail: 'BACKEND ENGLISH not-run' },
+      { id: 'tenant-index-agreement', label: 'BACKEND ENGLISH label', status: 'info', code: 'unsupported', params: { at: base.at }, detail: 'BACKEND ENGLISH unsupported' },
+      { id: 'tenant-index-agreement', label: 'BACKEND ENGLISH label', status: 'ok', code: 'agree', params: base, detail: 'BACKEND ENGLISH agree' },
+      { id: 'tenant-index-agreement', label: 'BACKEND ENGLISH label', status: 'info', code: 'differ', params: { ...base, tenantsDiffering: 2, missingMarkers: 1, extraMarkers: 1, strayMarkers: 1200, zeroSince: '', cleanDays: 0 }, detail: 'BACKEND ENGLISH differ' },
+    ];
+    const seen: Record<string, { text: string; chip: string }> = {};
+    for (const check of checks) {
+      getDataHealth.mockResolvedValue({ ...REPORT, checks: [check], summary: { ok: 0, attention: 0, unknown: 0, info: 0, [check.status]: 1 } });
+      await mount();
+      seen[check.code] = { text: document.body.textContent ?? '', chip: chipFor('Tenant index agreement').className };
+      cleanup();
+    }
+    for (const { text, chip } of Object.values(seen)) { expect(text).not.toContain('BACKEND ENGLISH'); expect(chip).not.toContain('chip--warning'); }
+    expect(seen['not-run']!.text).toContain('The nightly tenant index check has not run on this install yet.');
+    expect(seen.unsupported!.text).toContain('cannot count rows per tenant');
+    expect(seen.agree!.text).toContain("in 12 indexed collections");
+    expect(seen.agree!.text).toContain('15 of the 30 days');
+    expect(seen.differ!.text).toContain('tenants whose index entries and rows differ: 2 (entries missing: 1, extra: 1). Entries of tenants with no rows: 1,200.');
+    expect(seen.differ!.text).toContain('the hourly reconcile adds missing entries but does not remove these');
+  });
+
   it('the collection-schemas check is localized in every code, and an invalid count is a warning only under enforce (ADR 1182 P5, CS-3)', async () => {
     const base = { since: '2026-11-30T10:00:00.000Z', mode: 'warn', declared: 2, writesChecked: 1200, writesInvalid: 0, readsInvalid: 0, namespaces: '' };
     const checks: DataHealthReport['checks'] = [
@@ -567,6 +628,32 @@ describe('data health page', () => {
     cleanup();
   });
 
+
+  it('the value-cap check is localized in every code, and only a refusal is a warning (ADR 1220 P1)', async () => {
+    const base = { since: '2026-12-25T10:00:00.000Z', mode: 'warn', cap: 262144, overCap: 0, refused: 0, topCount: 0 };
+    const listed = { topCount: 2, ns0: 'cms:page', nsCount0: 1200, nsExempt0: 1, ns1: 'crm:note', nsCount1: 3, nsExempt1: 0 };
+    const checks: DataHealthReport['checks'] = [
+      { id: 'value-cap', label: 'BACKEND ENGLISH label', status: 'info', code: 'off', params: { cap: 262144 }, detail: 'BACKEND ENGLISH off' },
+      { id: 'value-cap', label: 'BACKEND ENGLISH label', status: 'ok', code: 'clean', params: base, detail: 'BACKEND ENGLISH clean' },
+      { id: 'value-cap', label: 'BACKEND ENGLISH label', status: 'info', code: 'over-cap', params: { ...base, ...listed, overCap: 1203 }, detail: 'BACKEND ENGLISH over' },
+      { id: 'value-cap', label: 'BACKEND ENGLISH label', status: 'attention', code: 'refused', params: { ...base, ...listed, mode: 'enforce', overCap: 1203, refused: 3 }, detail: 'BACKEND ENGLISH refused', action: 'BACKEND ENGLISH action' },
+    ];
+    const seen: Record<string, { text: string; chip: string }> = {};
+    for (const check of checks) {
+      getDataHealth.mockResolvedValue({ ...REPORT, checks: [check], summary: { ok: 0, attention: 0, unknown: 0, info: 0, [check.status]: 1 } });
+      await mount();
+      seen[check.code] = { text: document.body.textContent ?? '', chip: chipFor('Value size cap').className };
+      cleanup();
+    }
+    for (const { text } of Object.values(seen)) expect(text).not.toContain('BACKEND ENGLISH');
+    expect(seen.off!.text).toContain('Value sizes are not checked (OPENWOP_HOSTEXT_VALUE_CAP_MODE=off).');
+    expect(seen.clean!.text).toContain('no write was over the 262,144-byte cap.');
+    expect(seen['over-cap']!.text).toContain('writes over the 262,144-byte cap: 1,203, all stored. Collections: cms:page (1,200, exempt), crm:note (3).');
+    expect(seen['over-cap']!.chip).not.toContain('chip--warning');
+    expect(seen.refused!.text).toContain('that were refused: 3.');
+    expect(seen.refused!.text).toContain('That data was not saved.');
+    expect(seen.refused!.chip).toContain('chip--warning');
+  });
   it('the db-isolation-posture check is localized in every code (ADR 1185 ISO-12)', async () => {
     const counts = { role: 'openwop', tables: 42, owned: 42, rls: 0, force: 0, inherit: 1, missing: 0, unmapped: 0 };
     const checks: Array<DataHealthReport['checks'][number] & { key?: string }> = [
@@ -1025,6 +1112,46 @@ describe('data health page', () => {
     expect(text).toContain('OPENWOP_ANALYTICS_DIR');
   });
 
+  it('vector search: a missing extension and a large full-scan collection are localized from code and params (ADR 1225 D5)', async () => {
+    getDataHealth.mockResolvedValue({
+      ...REPORT,
+      checks: [
+        { id: 'vector-search', label: 'Vector search', status: 'attention', code: 'extension-missing', detail: 'BACKEND ENGLISH ext', action: 'BACKEND ENGLISH ext action' },
+        {
+          id: 'vector-search', label: 'Vector search', status: 'attention', code: 'scan-large',
+          params: { backend: 'durable', rows: 12000, warnRows: 10000, maxRows: 25000, limit: 'enforce' },
+          detail: 'BACKEND ENGLISH scan', action: 'BACKEND ENGLISH scan action',
+        },
+      ],
+      summary: { ok: 0, attention: 2, unknown: 0, info: 0 },
+    });
+    await mount();
+    const text = document.body.textContent ?? '';
+    expect(text).not.toContain('BACKEND ENGLISH');
+    expect(text).toContain('The vector extension is missing, so search matches keywords only.');
+    expect(text).toContain('CREATE EXTENSION vector;');
+    expect(text).toContain('one has 12,000 vectors (warning at 10,000). Writes past 25,000 are refused.');
+    expect(text).toContain('OPENWOP_SURFACE_VECTOR=pgvector');
+  });
+
+  it('the retention-class report is localized from its code and params, and says nothing was deleted (ADR 1221 P2b)', async () => {
+    getDataHealth.mockResolvedValue({
+      ...REPORT,
+      checks: [
+        {
+          id: 'class-retention', label: 'Retention classes', status: 'info', code: 'reported',
+          params: { at: '2026-12-23T04:00:00.000Z', namespaces: 85, withExpired: 4, expired: 1234, heldKept: 2, unresolved: 7 },
+          detail: 'BACKEND ENGLISH class',
+        },
+      ],
+      summary: { ok: 0, attention: 0, unknown: 0, info: 1 },
+    });
+    await mount();
+    const text = document.body.textContent ?? '';
+    expect(text).not.toContain('BACKEND ENGLISH');
+    expect(text).toContain('85 collections have a retention class. 1,234 rows in 4 of them are past their class’s window; 2 are kept by a legal hold and 7 need their tenant resolved first. Nothing has been deleted.');
+  });
+
   it('dead-lettered analytics rows are their own localized code (ADR 1192 review M2)', async () => {
     getDataHealth.mockResolvedValue({
       ...REPORT,
@@ -1287,6 +1414,36 @@ describe('data health page', () => {
     getDataHealth.mockResolvedValue(counting(0));
     await mount();
     expect(document.body.textContent).not.toContain('aborted requests');
+    expect(document.body.textContent).not.toContain('Counted on revision');
+    cleanup();
+    // TXC-5 — the revision these per-instance counters belong to, when the server names one.
+    const onRun = counting(0);
+    onRun.checks[0]!.params = { ...onRun.checks[0]!.params, revision: 'openwop-app-backend-00999-abc' };
+    getDataHealth.mockResolvedValue(onRun);
+    await mount();
+    expect(document.body.textContent).toContain('Counted on revision openwop-app-backend-00999-abc, on this instance only.');
+  });
+
+  it('tenant keys: rows no conversion can fill are named apart from rows still being tagged (TK-W3-2)', async () => {
+    const report = (code: string, params: Record<string, string | number>): DataHealthReport => ({
+      ...REPORT,
+      checks: [{ id: 'tenant-keys', label: 'x', status: 'info', code, params, detail: 'BACKEND ENGLISH' }],
+      summary: { ok: 0, attention: 0, unknown: 0, info: 1 },
+    });
+    getDataHealth.mockResolvedValue(report('unfillable', { unfillable: 3, tables: 'events, run_budget' }));
+    await mount();
+    let text = document.body.textContent ?? '';
+    expect(text).not.toContain('BACKEND ENGLISH');
+    expect(text).toContain('3 records have no tenant and nothing left to read one from, because their run, chat session or relay device is gone (events, run_budget).');
+    cleanup();
+    getDataHealth.mockResolvedValue(report('filling', { total: 4, unfillable: 1 }));
+    await mount();
+    text = document.body.textContent ?? '';
+    expect(text).toContain('4 older records are still being tagged with their tenant. 1 more has no tenant and nothing left to read one from.');
+    cleanup();
+    getDataHealth.mockResolvedValue(report('filling', { total: 4, unfillable: 0 }));
+    await mount();
+    expect(document.body.textContent).not.toContain('nothing left to read one from');
   });
 
   it('delete compares with unverified references say the orphan scan must verify them (ADR 1188 grade fixes)', async () => {
@@ -1587,5 +1744,191 @@ describe('ADR 1201 — the recovery tier', () => {
     text = document.body.textContent ?? '';
     expect(text).toContain('The namespace measurement on 2026-12-01 did not finish, so that day has no counts.');
     expect(text).not.toContain('BACKEND ENGLISH');
+  });
+  it('ADR 1226 D6 — run-cost renders localized: mismatch with its amount, clean with its count', async () => {
+    getDataHealth.mockResolvedValue({
+      ...REPORT,
+      checks: [{ id: 'run-cost', label: 'x', status: 'attention', code: 'mismatch', params: { day: '2026-12-22', compared: 40, mismatches: 3, maxDiffUsd: 0.25 }, detail: 'BACKEND ENGLISH', action: 'BACKEND ENGLISH' }],
+      summary: { ok: 0, attention: 1, unknown: 0, info: 0 },
+    });
+    await mount();
+    let text = document.body.textContent ?? '';
+    expect(text).toContain('On 2026-12-22, 3 of 40 run costs checked differ from the spend recorded in their events, by up to $0.250000.');
+    expect(text).toContain('Nothing was changed.');
+    expect(text).not.toContain('BACKEND ENGLISH');
+    cleanup();
+    getDataHealth.mockResolvedValue({
+      ...REPORT,
+      checks: [{ id: 'run-cost', label: 'x', status: 'ok', code: 'clean', params: { day: '2026-12-22', compared: 1 }, detail: 'BACKEND ENGLISH' }],
+      summary: { ok: 1, attention: 0, unknown: 0, info: 0 },
+    });
+    await mount();
+    text = document.body.textContent ?? '';
+    expect(text).toContain('On 2026-12-22, the 1 run cost checked matches the spend recorded in its events.');
+    expect(text).not.toContain('BACKEND ENGLISH');
+  });
+  it('ADR 1223 P5 — lock-fence renders localized: none, and refused with its count', async () => {
+    getDataHealth.mockResolvedValue({
+      ...REPORT,
+      checks: [{ id: 'lock-fence', label: 'x', status: 'ok', code: 'none', detail: 'BACKEND ENGLISH' }],
+      summary: { ok: 1, attention: 0, unknown: 0, info: 0 },
+    });
+    await mount();
+    let text = document.body.textContent ?? '';
+    expect(text).toContain('No write has been refused by the tenant operation lock on this server since it started.');
+    expect(text).not.toContain('BACKEND ENGLISH');
+    cleanup();
+    getDataHealth.mockResolvedValue({
+      ...REPORT,
+      checks: [{ id: 'lock-fence', label: 'x', status: 'info', code: 'refused', params: { refused: 2 }, detail: 'BACKEND ENGLISH', action: 'BACKEND ENGLISH' }],
+      summary: { ok: 0, attention: 0, unknown: 0, info: 1 },
+    });
+    await mount();
+    text = document.body.textContent ?? '';
+    expect(text).toContain('2 writes on this server were refused because their tenant operation lock had passed to another holder.');
+    expect(text).toContain('Run again the operation that failed with merge_lock_lost.');
+    expect(text).not.toContain('BACKEND ENGLISH');
+  });
+});
+
+describe('ADR 1227 D7 — the subject-rights check', () => {
+  it('renders every code localized from its params, never the backend English', async () => {
+    const cases: Array<[string, 'ok' | 'attention' | 'info' | 'unknown', Record<string, number>, string[]]> = [
+      ['clean', 'ok', { uncovered: 0, overdue: 0, dueSoon: 0, tenantOnly: 0 }, ['Every eraser has an exporter, and no data subject request is past day 20.']],
+      ['tenant-only', 'info', { uncovered: 0, overdue: 0, dueSoon: 0, tenantOnly: 39 }, ['39 stores hold personal data that is removed only when the workspace is deleted.']],
+      ['uncovered', 'attention', { uncovered: 1, overdue: 0, dueSoon: 0, tenantOnly: 39 }, ['1 eraser has no exporter', 'data subject-rights uncovered']],
+      ['requests-due', 'attention', { uncovered: 0, overdue: 2, dueSoon: 1, tenantOnly: 39 }, ['2 data subject requests are past their due date.', '1 is past day 20.', 'data subject-rights requests-due']],
+      ['unreadable', 'unknown', {}, ['The eraser and exporter registries or the request log could not be read.']],
+    ];
+    for (const [code, status, params, expected] of cases) {
+      cleanup();
+      getDataHealth.mockResolvedValue({
+        ...REPORT,
+        checks: [{ id: 'subject-rights', label: 'x', status, code, params, detail: 'BACKEND ENGLISH', action: 'BACKEND ENGLISH' }],
+        summary: { ok: 0, attention: 0, unknown: 0, info: 0 },
+      });
+      await mount();
+      const text = document.body.textContent ?? '';
+      for (const e of expected) expect(text, code).toContain(e);
+      expect(text, code).not.toContain('BACKEND ENGLISH');
+    }
+  });
+});
+
+describe('ADR 1217 D6 — the shell banner (P9)', () => {
+  const NON_SUPER: EffectiveAccess = { roles: ['owner'], scopes: ['workspace:write'], basis: 'tenant-owner', superadmin: false };
+  const mountBanner = async (): Promise<void> => {
+    render(<MemoryRouter><DataHealthBanner /></MemoryRouter>);
+    await act(async () => {});
+  };
+  const banner = (): HTMLElement | null => document.querySelector('[data-testid="data-health-banner"]');
+  beforeEach(() => { try { sessionStorage.clear(); } catch { /* jsdom always has it */ } });
+
+  it('shows on one attention check, with the count, linking to /data-health', async () => {
+    getDataHealth.mockResolvedValue(REPORT);
+    await mountBanner();
+    expect(getDataHealth).toHaveBeenCalledWith(false);
+    expect(banner()?.textContent).toContain('1 thing on this install needs an operator.');
+    expect(banner()?.querySelector('a')?.getAttribute('href')).toBe('/data-health');
+  });
+
+  it('stays hidden when only info and unknown checks remain', async () => {
+    getDataHealth.mockResolvedValue({ ...REPORT, checks: REPORT.checks.filter((c) => c.status !== 'attention') });
+    await mountBanner();
+    expect(banner()).toBeNull();
+  });
+
+  it('makes no request for a non-superadmin, and none before access resolves', async () => {
+    useEffectiveAccessState.mockReturnValue({ access: NON_SUPER, resolved: true, failed: false, retry: vi.fn() });
+    await mountBanner();
+    cleanup();
+    useEffectiveAccessState.mockReturnValue({ access: SUPERADMIN, resolved: false, failed: false, retry: vi.fn() });
+    await mountBanner();
+    expect(getDataHealth).not.toHaveBeenCalled();
+    expect(banner()).toBeNull();
+  });
+
+  it('stays hidden when the operator turned it off (banner: false)', async () => {
+    getDataHealth.mockResolvedValue({ ...REPORT, banner: false });
+    await mountBanner();
+    expect(banner()).toBeNull();
+  });
+
+  it('a dismissal holds for the same codes and shows again when the code set changes', async () => {
+    getDataHealth.mockResolvedValue(REPORT);
+    await mountBanner();
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(banner()).toBeNull();
+    cleanup();
+    await mountBanner();
+    expect(banner()).toBeNull();
+    cleanup();
+    getDataHealth.mockResolvedValue({
+      ...REPORT,
+      checks: [...REPORT.checks, { id: 'object-store', label: 'Media', status: 'attention', code: 'missing', detail: 'x' }],
+    });
+    await mountBanner();
+    expect(banner()?.textContent).toContain('2 things on this install need an operator.');
+  });
+});
+
+/* ── ADR 1221 D6 / P5 — the Data retention page ─────────────────────────────── */
+describe('data retention page (ADR 1221 P5)', () => {
+  const HOUR = 3600_000;
+  const view = (reportAgeHours: number | null, over: Partial<RetentionView> = {}): RetentionView => ({
+    paused: false,
+    report: reportAgeHours === null ? null : { generatedAt: new Date(Date.now() - reportAgeHours * HOUR).toISOString(), holdsUnreadable: false },
+    firstReportAt: null,
+    minReportDays: 14,
+    wouldDelete: reportAgeHours === null ? {} : { scratch: 1200, event: 0, operational: 3 },
+    confirmations: {},
+    namespaces: [
+      { namespace: 'chat:draft', class: 'scratch', windowMs: 24 * HOUR, expired: 1200, heldKept: 2, total: 1500, confirmed: false, newSinceConfirmed: false, auto: null, keep: false },
+      { namespace: 'crm:note-log', class: 'operational', windowMs: 90 * 24 * HOUR, expired: 3, heldKept: 0, total: 40, confirmed: false, newSinceConfirmed: false, auto: null, keep: false },
+    ],
+    ...over,
+  });
+  const mountRetention = async (): Promise<void> => {
+    render(<MemoryRouter><DataRetentionPage /></MemoryRouter>);
+    await act(async () => {});
+  };
+  const confirmButtons = (): HTMLButtonElement[] => screen.getAllByRole('button', { name: 'Confirm' }) as HTMLButtonElement[];
+
+  it('confirm is disabled without a fresh report, and the reason is shown', async () => {
+    getRetention.mockResolvedValue(view(30));
+    await mountRetention();
+    expect(confirmButtons().every((b) => b.disabled)).toBe(true);
+    expect(document.body.textContent).toContain('The report is more than 24 hours old.');
+    cleanup();
+    getRetention.mockResolvedValue(view(null));
+    await mountRetention();
+    expect(confirmButtons().every((b) => b.disabled)).toBe(true);
+    expect(document.body.textContent).toContain('No report yet');
+    expect(confirmBlockedReason(view(2, { report: { generatedAt: new Date().toISOString(), holdsUnreadable: true } }), 'scratch', Date.now())).toBe('holds');
+    expect(confirmBlockedReason(view(2, { namespaces: [{ ...view(2).namespaces[0]!, expired: null }] }), 'scratch', Date.now())).toBe('uncounted');
+  });
+
+  it('a fresh report enables confirm; the dialog names the count and sends exactly it; a 409 stays in the dialog', async () => {
+    getRetention.mockResolvedValue(view(2));
+    confirmRetentionClass.mockRejectedValueOnce(new DataHealthRequestError('The report has changed since you read it.', 409));
+    await mountRetention();
+    const scratch = confirmButtons()[0]!;
+    expect(scratch.disabled).toBe(false);
+    fireEvent.click(scratch);
+    await act(async () => {});
+    expect(document.body.textContent).toContain('Confirm the Scratch class?');
+    expect(document.body.textContent).toContain('delete 1,200 rows past their window');
+    const dialogConfirm = screen.getAllByRole('button', { name: 'Confirm' }).at(-1)!;
+    fireEvent.click(dialogConfirm);
+    await act(async () => {});
+    expect(confirmRetentionClass).toHaveBeenCalledWith('scratch', 1200);
+    expect(document.body.textContent).toContain('The report has changed since you read it.');
+  });
+
+  it('a non-superadmin gets the denied card, not the tables', async () => {
+    getRetention.mockRejectedValue(new DataHealthRequestError('superadmin only', 403));
+    await mountRetention();
+    expect(document.body.textContent).toContain('Superadmins only');
+    expect(screen.queryAllByRole('button', { name: 'Confirm' })).toHaveLength(0);
   });
 });

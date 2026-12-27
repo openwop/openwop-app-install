@@ -22,6 +22,7 @@ import {
   sanitizeCostAttributes,
 } from '@openwop/openwop';
 import { createLogger } from './logger.js';
+import { analyticsOutboxEnabled, noteAnalyticsOutboxInsertFailed, runCostOutboxRows, type AnalyticsOutboxRow } from '../storage/analyticsOutbox.js';
 
 const costLog = createLogger('observability.costEmitter');
 
@@ -142,6 +143,10 @@ export function applyCostRollup(runId: string, sanitized: Record<string, number 
 export function snapshotCostRollup(runId: string): CostRollup | null {
   return runCostRollups.get(runId) ?? null;
 }
+
+/** Test seam (ADR 1237 P2, warmReset.ts class 15): the rollups are keyed by run id for
+ *  the life of the process, so two test files that both use `r1` add up. */
+export function __resetCostRollupsForTests(): void { runCostRollups.clear(); }
 
 /**
  * ADR 0476 §1 (+ grade-trio correction) — stamp DURABLE run cost at the run's
@@ -275,67 +280,117 @@ export function aggregateCostByNode(
   return Object.keys(out).length > 0 ? out : null;
 }
 
+/** ADR 1226 D5 — the run-row fields the `run.cost` rows read. */
+export interface RunCostRowSource { tenantId?: string; workflowId?: string; completedAt?: string; updatedAt?: string }
+
+async function offerRunCostRows(
+  storage: { appendAnalyticsOutbox?(rows: readonly AnalyticsOutboxRow[]): Promise<{ inserted: number }> },
+  runId: string,
+  run: (CostForkProvenance & RunCostRowSource) | null | undefined,
+  costByModel: Record<string, ModelCost>,
+): Promise<void> {
+  if (!storage.appendAnalyticsOutbox || !run?.tenantId || !run.workflowId) return;
+  // The run row read before the fold may predate the terminal patch: fall back
+  // to its last update, then to now. The dedupe key does not depend on it.
+  const terminalAt = run.completedAt ?? run.updatedAt ?? new Date().toISOString();
+  const rows = runCostOutboxRows({ runId, tenantId: run.tenantId, workflowId: run.workflowId, forkMode: run.forkMode ?? null, terminalAt }, costByModel, COST_STAMP_VERSION);
+  if (rows.length === 0) return;
+  try {
+    await storage.appendAnalyticsOutbox(rows);
+  } catch (err) {
+    noteAnalyticsOutboxInsertFailed(rows.length, err);
+  }
+}
+
+/** ADR 1226 D4/D6 — what one pass over a run's `provider.usage` events adds up
+ *  to: own spend (per node and per model) and inherited spend. The stamp and the
+ *  daily reconcile both call this, so they cannot fold differently. `usageEvents`
+ *  counts every `provider.usage` event seen, own or inherited. */
+export interface RunUsageFold {
+  usd: number; inheritedUsd: number; tokensIn: number; tokensOut: number; sawTokens: boolean;
+  perNode: Map<string, number>; unattributedUsd: number;
+  perModel: Map<string, ModelCost>; unattributedModel: ModelCost;
+  usageEvents: number;
+}
+
+export async function foldRunUsageEvents(
+  storage: { listEvents(runId: string, opts?: { fromSeq?: number; limit?: number }): Promise<readonly { type: string; sequence?: number; nodeId?: string; payload?: unknown }[]> },
+  runId: string,
+  fork: CostForkProvenance | null | undefined,
+): Promise<RunUsageFold> {
+  let usd = 0;
+  let inheritedUsd = 0;
+  let tokensIn = 0;
+  let tokensOut = 0;
+  let sawTokens = false;
+  let usageEvents = 0;
+  // ADR 0482 §1 — per-node attribution rides the same single event scan.
+  const perNode = new Map<string, number>();
+  let unattributedUsd = 0;
+  // ADR 1226 D4 — per-model attribution, own spend only.
+  const perModel = new Map<string, ModelCost>();
+  const unattributedModel: ModelCost = { usd: 0, in: 0, out: 0 };
+  // The WHOLE log, a page at a time (ADR 1226 D4: a single 5,000-event read
+  // under-stamped a longer run and nothing reported it). The cursor is exclusive.
+  let cursor = -1;
+  for (;;) {
+    const page = await storage.listEvents(runId, { fromSeq: cursor, limit: COST_FOLD_PAGE_SIZE });
+    for (const ev of page) {
+      if (ev.type !== 'provider.usage') continue;
+      usageEvents += 1;
+      const p = (ev.payload ?? {}) as { costEstimateUsd?: unknown; inputTokens?: unknown; outputTokens?: unknown; provider?: unknown; model?: unknown };
+      const cost = typeof p.costEstimateUsd === 'number' && Number.isFinite(p.costEstimateUsd) ? p.costEstimateUsd : null;
+      if (isInheritedSpend(fork, ev.sequence)) {
+        if (cost !== null) inheritedUsd += cost;
+        continue;
+      }
+      const inTok = typeof p.inputTokens === 'number' && Number.isFinite(p.inputTokens) ? p.inputTokens : null;
+      const outTok = typeof p.outputTokens === 'number' && Number.isFinite(p.outputTokens) ? p.outputTokens : null;
+      if (cost !== null) {
+        usd += cost;
+        if (typeof ev.nodeId === 'string' && ev.nodeId.length > 0) {
+          perNode.set(ev.nodeId, (perNode.get(ev.nodeId) ?? 0) + cost);
+        } else {
+          unattributedUsd += cost;
+        }
+      }
+      if (inTok !== null) { tokensIn += inTok; sawTokens = true; }
+      if (outTok !== null) { tokensOut += outTok; sawTokens = true; }
+      const bucket = typeof p.provider === 'string' && p.provider.length > 0 && typeof p.model === 'string' && p.model.length > 0
+        ? (perModel.get(`${p.provider}/${p.model}`) ?? { usd: 0, in: 0, out: 0 })
+        : unattributedModel;
+      bucket.usd += cost ?? 0; bucket.in += inTok ?? 0; bucket.out += outTok ?? 0;
+      if (bucket !== unattributedModel) perModel.set(`${p.provider as string}/${p.model as string}`, bucket);
+    }
+    // A short page is the end. So is a page without a numeric sequence to
+    // advance the cursor from (a reader that ignores paging) — never loop.
+    const last = page.length > 0 ? page[page.length - 1]!.sequence : undefined;
+    if (page.length < COST_FOLD_PAGE_SIZE || typeof last !== 'number' || last <= cursor) break;
+    cursor = last;
+  }
+  return { usd, inheritedUsd, tokensIn, tokensOut, sawTokens, perNode, unattributedUsd, perModel, unattributedModel, usageEvents };
+}
+
 export async function stampRunCostOnTerminal(
   storage: {
     listEvents(runId: string, opts?: { fromSeq?: number; limit?: number }): Promise<readonly { type: string; sequence?: number; nodeId?: string; payload?: unknown }[]>;
     mergeRunMetadata(runId: string, patch: Record<string, unknown>, opts?: { ifAbsentKey?: string }): Promise<boolean>;
     /** ADR 1226 D4 — the fork provenance (`parentRunId`, `parentSeq`,
-     *  `forkMode`) that splits own from inherited spend. */
-    getRun(runId: string): Promise<CostForkProvenance | null | undefined>;
+     *  `forkMode`) that splits own from inherited spend; D5 also reads the
+     *  tenant, the workflow and the terminal time for the `run.cost` rows. */
+    getRun(runId: string): Promise<(CostForkProvenance & RunCostRowSource) | null | undefined>;
+    /** ADR 1226 D5 — the analytics outbox. Optional: a caller without it
+     *  (a test double) stamps exactly as before and offers no rows. */
+    appendAnalyticsOutbox?(rows: readonly AnalyticsOutboxRow[]): Promise<{ inserted: number }>;
   },
   runId: string,
 ): Promise<number> {
   try {
-    let usd = 0;
-    let inheritedUsd = 0;
-    let tokensIn = 0;
-    let tokensOut = 0;
-    let sawTokens = false;
-    // ADR 0482 §1 — per-node attribution rides the same single event scan.
-    const perNode = new Map<string, number>();
-    let unattributedUsd = 0;
-    // ADR 1226 D4 — per-model attribution, own spend only.
-    const perModel = new Map<string, ModelCost>();
-    const unattributedModel: ModelCost = { usd: 0, in: 0, out: 0 };
     const fork = await storage.getRun(runId);
-    // Durable lane: fold the run's provider.usage events, the WHOLE log, a
-    // page at a time (ADR 1226 D4: a single 5,000-event read under-stamped a
-    // longer run and nothing reported it). The cursor is exclusive.
-    let cursor = -1;
-    for (;;) {
-      const page = await storage.listEvents(runId, { fromSeq: cursor, limit: COST_FOLD_PAGE_SIZE });
-      for (const ev of page) {
-        if (ev.type !== 'provider.usage') continue;
-        const p = (ev.payload ?? {}) as { costEstimateUsd?: unknown; inputTokens?: unknown; outputTokens?: unknown; provider?: unknown; model?: unknown };
-        const cost = typeof p.costEstimateUsd === 'number' && Number.isFinite(p.costEstimateUsd) ? p.costEstimateUsd : null;
-        if (isInheritedSpend(fork, ev.sequence)) {
-          if (cost !== null) inheritedUsd += cost;
-          continue;
-        }
-        const inTok = typeof p.inputTokens === 'number' && Number.isFinite(p.inputTokens) ? p.inputTokens : null;
-        const outTok = typeof p.outputTokens === 'number' && Number.isFinite(p.outputTokens) ? p.outputTokens : null;
-        if (cost !== null) {
-          usd += cost;
-          if (typeof ev.nodeId === 'string' && ev.nodeId.length > 0) {
-            perNode.set(ev.nodeId, (perNode.get(ev.nodeId) ?? 0) + cost);
-          } else {
-            unattributedUsd += cost;
-          }
-        }
-        if (inTok !== null) { tokensIn += inTok; sawTokens = true; }
-        if (outTok !== null) { tokensOut += outTok; sawTokens = true; }
-        const bucket = typeof p.provider === 'string' && p.provider.length > 0 && typeof p.model === 'string' && p.model.length > 0
-          ? (perModel.get(`${p.provider}/${p.model}`) ?? { usd: 0, in: 0, out: 0 })
-          : unattributedModel;
-        bucket.usd += cost ?? 0; bucket.in += inTok ?? 0; bucket.out += outTok ?? 0;
-        if (bucket !== unattributedModel) perModel.set(`${p.provider as string}/${p.model as string}`, bucket);
-      }
-      // A short page is the end. So is a page without a numeric sequence to
-      // advance the cursor from (a reader that ignores paging) — never loop.
-      const last = page.length > 0 ? page[page.length - 1]!.sequence : undefined;
-      if (page.length < COST_FOLD_PAGE_SIZE || typeof last !== 'number' || last <= cursor) break;
-      cursor = last;
-    }
+    // Durable lane: the run's provider.usage events, the whole log (ADR 1226 D4).
+    const f = await foldRunUsageEvents(storage, runId, fork);
+    let { usd, tokensIn, tokensOut, sawTokens, unattributedUsd } = f;
+    const { inheritedUsd, perNode, perModel, unattributedModel } = f;
     // In-process lane (conformance fixture node — no provider.usage event).
     // It is never copied (keyed by this run's id, in this process), so it is
     // always the run's own.
@@ -366,6 +421,10 @@ export async function stampRunCostOnTerminal(
       ...(inheritedR > 0 ? { costInheritedUsd: inheritedR } : {}),
       costStampV: COST_STAMP_VERSION,
     }, { ifAbsentKey: 'costUsd' });
+    // ADR 1226 D5 — the stamp that wrote offers its per-model rows. Only a
+    // write offers (a retried stamp is skipped above, and the dedupe key would
+    // drop it anyway). A failure here never touches the stamp or the ticket.
+    if (wrote && costByModel && analyticsOutboxEnabled()) await offerRunCostRows(storage, runId, fork, costByModel);
     // ADR 0482 review C1 — the return is the FOLD TICKET: the budget counter
     // consumes only spend this call actually WROTE. A skipped merge (an
     // earlier writer stamped — a raced cancel, a crash-retry re-dispatch, the

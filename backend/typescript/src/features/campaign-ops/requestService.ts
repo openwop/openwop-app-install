@@ -31,7 +31,7 @@ const requests = new DurableCollection<StoredRequest>(
   (r) => r.tenantId,
 );
 declareCollection('campaign-ops:request', { // ADR 1169 P2
-  owner: 'campaign-ops', description: 'A client change request: text, campaign and assets, answers, interpretation, status, duplicate override, change set, runs, earlier versions and the creating user', tenantKey: 'indexed', pii: ['createdBy', 'answers', 'duplicateOverride', 'text', 'previous'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'never deleted outside the demo seed; an edit keeps up to 20 earlier versions in the row' },
+  owner: 'campaign-ops', description: 'A client change request: text, campaign and assets, answers, interpretation, status, duplicate override, change set, runs, earlier versions and the creating user', tenantKey: 'indexed', pii: ['createdBy', 'answers', 'duplicateOverride', 'text', 'previous'], erasure: 'eraser', eraser: 'eraseCampaignOpsSubject', retention: { kind: 'permanent', reason: 'never deleted outside the demo seed; an edit keeps up to 20 earlier versions in the row' },
 });
 /** CHAN-F19 (ADR 0464 §9) — who made, answered and overrode a request. `eraseRequestActors` tombstones them. */
 declarePiiFields('campaign-ops:request', ['createdBy', 'answers', 'duplicateOverride'], { maskGloballyByFieldName: false });

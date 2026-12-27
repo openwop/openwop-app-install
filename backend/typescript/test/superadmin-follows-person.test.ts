@@ -26,7 +26,7 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Request } from 'express';
-import { isSuperadmin, isSuperadminTenant } from '../src/host/superadmin.js';
+import { isListedSuperadmin, isSuperadmin, isSuperadminTenant } from '../src/host/superadmin.js';
 
 /** A session: an active workspace plus the caller's own personal tenant. */
 // `isSuperadmin` reads only these members. A typed partial plus ONE widening
@@ -65,6 +65,16 @@ describe('isSuperadmin — the allowlist follows the person', () => {
     // `default` is the other shape a SAML/self-host deploy can mint.
     process.env.OPENWOP_SUPERADMIN_TENANTS = 'default';
     expect(isSuperadmin(req('ws:7f3a9c10-0000-4000-8000-000000000001', 'default'))).toBe(false);
+  });
+
+  it('a session from a workspace\'s own sign-on is never superadmin, whatever is listed or open (ADR-1345 D3)', () => {
+    const ws = 'ws:7f3a9c10-0000-4000-8000-000000000001';
+    process.env.OPENWOP_SUPERADMIN_TENANTS = ws;
+    process.env.OPENWOP_FEATURE_TOGGLES_DEV_OPEN = 'true';
+    expect(isSuperadmin(req(ws)), 'positive control').toBe(true);
+    const own = asReq({ tenantId: ws, workspaceSsoConnectionId: 'wsc-1' });
+    expect(isSuperadmin(own)).toBe(false);
+    expect(isListedSuperadmin(own)).toBe(false);
   });
 
   it('an UNLISTED personal tenant grants nothing, and a listed one grants nothing to a different person', () => {

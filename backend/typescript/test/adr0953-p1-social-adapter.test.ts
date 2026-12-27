@@ -6,6 +6,11 @@
  * Page token is derived inside the broker and never leaves it; another client
  * org's connection can never serve a post; an unverified or unbuilt platform is
  * honestly `unsupported`; a post whose outcome is unknown is never re-sent.
+ *
+ * ADR 0945 D5 (end of file) — an image goes through the one creative publish gate.
+ * Sabotage (socialAdapter.ts): drop the gate call (the refusals post); run it before the
+ * ledger lookup (the already-posted case fails); drop `aiLabel` (the label case reddens);
+ * drop the `gate.assetId` check (the vanished-asset case posts).
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -13,11 +18,11 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import { createOrg } from '../src/host/accessControlService.js';
-import { makeSocialAdapter, type PublishPostArgs } from '../src/host/socialAdapter.js';
+import { makeSocialAdapter, registerSocialImageResolver, type PublishPostArgs } from '../src/host/socialAdapter.js';
 import { brokeredDerivedPost } from '../src/host/brokeredEgress.js';
 import { __resetConnectionsStore, createSecretConnection } from '../src/features/connections/connectionsService.js';
 import { registerProvider } from '../src/features/connections/providerRegistry.js';
-import { createAsset } from '../src/features/media/mediaService.js';
+import { createAsset, getAsset, updateAsset } from '../src/features/media/mediaService.js';
 import { assetSignatureRemaining } from '../src/host/assetSigning.js';
 
 const T = 'adr0953-p1';
@@ -242,5 +247,61 @@ describe('ADR 0953 P1a — Facebook Page posting', () => {
     const both = await Promise.all([social().publishPost(a), social().publishPost(a)]);
     expect(posts()).toHaveLength(1);
     expect(both.filter((r) => r.outcome === 'published' && !('deduped' in r && r.deduped))).toHaveLength(1);
+  });
+
+  // ── ADR 0945 D5: the one creative publish gate ──────────────────────────────
+  const aiAsset = (tok: string, extra: { marketing?: unknown; grounding?: unknown } = {}): Promise<string> =>
+    createAsset({ tenantId: T, orgId: orgA, name: `${tok}.png`, contentType: 'image/png', sizeBytes: 2048, storageRef: `mem://${tok}`, serveToken: tok, uploadedBy: 'u-owner', bytes: Buffer.alloc(8), lineage: { generatedBy: 'ai' }, ...extra }).then((a) => a.assetId);
+  const withImage = (mediaAssetId: string, over: Partial<PublishPostArgs> = {}) => photo({ media: [{ mediaAssetId, kind: 'image' }], ...over });
+
+  it('refuses the AI product picture ads refuse, with the gate’s code, before any request', async () => {
+    const ungrounded = await aiAsset('tok-ai-ungrounded', { marketing: { productId: 'prod:mug' } });
+    expect(await social().publishPost(withImage(ungrounded))).toEqual({ outcome: 'failed', error: 'product_depiction_ungrounded' });
+    const unchecked = await aiAsset('tok-ai-unchecked', { grounding: { mode: 'composite', productId: 'prod:mug', sources: [{ assetId: 'masset:src', sha256: 'a'.repeat(64) }], provider: 'openwop', model: 'renderer@x', op: 'render' } });
+    expect(await social().publishPost(withImage(unchecked))).toEqual({ outcome: 'failed', error: 'fidelity_unverified' });
+    expect(hits).toHaveLength(0);
+  });
+
+  it('a refused picture reserves nothing: the same post goes out once the picture is allowed', async () => {
+    const id = await aiAsset('tok-ai-later', { marketing: { productId: 'prod:mug' } });
+    const a = withImage(id);
+    expect(await social().publishPost(a)).toEqual({ outcome: 'failed', error: 'product_depiction_ungrounded' });
+    await updateAsset(T, orgA, id, { marketing: {} });
+    expect(await social().publishPost(a)).toMatchObject({ outcome: 'published' });
+    expect(posts()).toHaveLength(1);
+  });
+
+  it('labels an AI-made picture though the author did not say so', async () => {
+    const id = await aiAsset('tok-ai-plain');
+    const a = withImage(id, { aiDisclosure: { aiGenerated: false } });
+    expect(await social().publishPost(a)).toMatchObject({ outcome: 'published', disclosure: 'caption_label' });
+    expect((JSON.parse(posts()[0].body) as { caption: string }).caption).toBe('Spring is here.\n\nMade with AI');
+    // A replay says how the post went out, not what the author ticked.
+    expect(await social().publishPost(a)).toMatchObject({ outcome: 'published', disclosure: 'caption_label', deduped: true });
+    expect(posts()).toHaveLength(1);
+  });
+
+  it('a post that is already out stays published when a later verdict would refuse its picture', async () => {
+    const id = await aiAsset('tok-ai-out');
+    const a = withImage(id);
+    const first = await social().publishPost(a);
+    expect(first).toMatchObject({ outcome: 'published' });
+    await updateAsset(T, orgA, id, { marketing: { productId: 'prod:mug' } });
+    expect(await social().publishPost(a)).toMatchObject({ outcome: 'published', platformPostId: (first as { platformPostId: string }).platformPostId, deduped: true });
+    expect(await social().publishPost(withImage(id)), 'the verdict did not change, so this proves nothing').toEqual({ outcome: 'failed', error: 'product_depiction_ungrounded' });
+    expect(posts()).toHaveLength(1);
+  });
+
+  it('a picture the gate cannot find is not posted', async () => {
+    registerSocialImageResolver(async () => ({ serveToken: 'tok-gone', contentType: 'image/png', sizeBytes: 2048 }));
+    try {
+      expect(await social().publishPost(withImage('masset:gone'))).toEqual({ outcome: 'failed', error: 'media_not_found' });
+      expect(hits).toHaveLength(0);
+    } finally {
+      registerSocialImageResolver(async (tenantId, orgId, assetId) => {
+        const a = await getAsset(tenantId, orgId, assetId);
+        return a ? { serveToken: a.serveToken, contentType: a.contentType, sizeBytes: a.sizeBytes } : null;
+      });
+    }
   });
 });

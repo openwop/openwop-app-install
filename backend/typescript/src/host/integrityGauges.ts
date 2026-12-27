@@ -18,6 +18,7 @@
  */
 import type { Storage } from '../storage/storage.js';
 import { createLogger } from '../observability/logger.js';
+import { countAlertLogEvent } from '../observability/alertSignalWindow.js';
 
 const log = createLogger('host.integrityGauges');
 
@@ -72,6 +73,7 @@ export async function runIntegrityGaugesOnce(storage: Storage, now: number = Dat
       const numeric = Object.fromEntries(Object.entries(counts).filter(([, v]) => typeof v === 'number' && Number.isFinite(v)));
       log.info('integrity_gauge', { gauge, ...numeric, ms: Date.now() - started });
     } catch (err) {
+      countAlertLogEvent('integrity_gauge_failed');
       log.warn('integrity_gauge_failed', { gauge, error: err instanceof Error ? err.message : String(err) });
     }
   }

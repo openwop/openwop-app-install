@@ -62,6 +62,8 @@ export interface UpgradePlan {
 
 export class PlanError extends Error {}
 export function compareVersions(a: string, b: string): number;
+export const UPGRADING_NOTES_FROM: string;
+export function upgradingNotesProblems(manifest: unknown, changelog: string, opts?: { from?: string }): string[];
 export function validateReleases(manifest: unknown): string[];
 export function planUpgrade(manifest: ReleaseManifest, from: string, to?: string): UpgradePlan;
 export function formatPlan(plan: UpgradePlan): string;

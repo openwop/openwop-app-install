@@ -15,6 +15,7 @@ import { SelectField, TextField } from '../ui/Field.js';
 import { Notice } from '../ui/Notice.js';
 import { UserIcon } from '../ui/icons/index.js';
 import { NEUTRAL_CHIP } from './orgUi.js';
+import { refusalKeyOf } from './orgsHelpers.js';
 import { addExistingMember, linkMember, listMemberCandidates, lookupMemberByEmail, type Addee, type LookupCandidate, type MemberCandidate } from './addExistingClient.js';
 
 const label = (c: { displayName: string; email?: string }): string => (c.email && c.email !== c.displayName ? `${c.displayName} · ${c.email}` : c.displayName);
@@ -116,7 +117,8 @@ export function AddExistingPersonSection({ orgId, canManage, isSuperadmin, assig
       setOpen(false);
       await onChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : t('addExistingFailed'));
+      const refusal = refusalKeyOf(err);
+      setError(refusal ? t(refusal) : err instanceof Error ? err.message : t('addExistingFailed'));
     } finally {
       setBusy(false);
     }
@@ -176,7 +178,8 @@ export function LinkAccountControl({ orgId, memberId, name, isSuperadmin, onChan
       setOpen(false);
       await onChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : t('linkAccountFailed'));
+      const refusal = refusalKeyOf(err);
+      setError(refusal ? t(refusal) : err instanceof Error ? err.message : t('linkAccountFailed'));
     } finally {
       setBusy(false);
     }

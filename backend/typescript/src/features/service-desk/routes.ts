@@ -11,6 +11,7 @@ import { authorizeOrgScope } from '../featureRoute.js';
 import { orgScopeGranted } from './orgScope.js';
 import { ticketLabel } from './sla.js';
 import { OpenwopError } from '../../types.js';
+import { callerCanLinkContact } from '../../host/contactLinkCheck.js';
 import { createTicket, getTicket, listTickets, appendMessageResult, setStatus, assignTicket, setPriority, userAuthorRef } from './tickets.js';
 import { getIntakeConfig, setIntakeConfig, parseSlaHours } from './intake.js';
 import { mintPublicIntakeKey, publicIntakeKeys } from './widgetRoutes.js';
@@ -175,12 +176,18 @@ export function registerServiceDeskRoutes(deps: RouteDeps): void {
     try {
       const { user, orgId, tenantId } = await authz(req, 'workspace:write');
       const body = (req.body ?? {}) as Record<string, unknown>;
+      // ADR 1256 D2 — a person links only a contact they can see, in the ticket's own client.
+      // The inbound lanes resolve theirs in that client already (`intake.ts` contactIdFor).
+      const contactId = str(body.contactId);
+      if (contactId && !(await callerCanLinkContact(req, tenantId, orgId, contactId))) {
+        throw new OpenwopError('not_found', 'Contact not found.', 404, { contactId });
+      }
       const { ticket, created } = await createTicket({
         tenantId, orgId,
         subject: str(body.subject),
         channel: str(body.channel) || 'manual',
         ...(str(body.priority) ? { priority: str(body.priority) } : {}),
-        ...(str(body.contactId) ? { contactId: str(body.contactId) } : {}),
+        ...(contactId ? { contactId } : {}),
         ...(body.firstMessage && typeof body.firstMessage === 'object'
           ? { firstMessage: { messageId: `m-${randomUUID()}`, body: str((body.firstMessage as Record<string, unknown>).body), author: userAuthorRef(user.userId), direction: 'internal' } }
           : {}),

@@ -102,7 +102,7 @@ const steering = new DurableCollection<AgentSteering>(
   (s) => s.tenantId,
 );
 declareCollection('job-search:steering', { // ADR 1169 P2
-  owner: 'job-search', description: 'One person\'s auto-apply steering: their goals in free text and their policy (roles, locations, score floor, caps, tiers), with the last editor', tenantKey: 'indexed', pii: ['subjectId', 'goals', 'updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per person, overwritten in place; deleted when the person is erased' },
+  owner: 'job-search', description: 'One person\'s auto-apply steering: their goals in free text and their policy (roles, locations, score floor, caps, tiers), with the last editor', tenantKey: 'indexed', pii: ['subjectId', 'goals', 'updatedBy'], erasure: 'eraser', eraser: 'eraseSubjectSteering', retention: { kind: 'permanent', reason: 'one row per person, overwritten in place; deleted when the person is erased' },
 });
 
 export async function getSteering(tenantId: string, subjectId: string): Promise<AgentSteering> {

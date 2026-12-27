@@ -138,7 +138,7 @@ export const VERSION_RESPONSE_HEADER = 'OpenWOP-Version';
 //                                    `/schemas`, `/scim`
 //   - an anchored-regex REWRITE    — `/conformance` (`routes/conformanceSeams.ts`
 //                                    aliases the v2 seam space onto its v1
-//                                    address), `/blog` and `/pod`
+//                                    address), `/blog`, `/fn` and `/pod`
 //                                    (`middleware/customDomain.ts`)
 //   - an exact-string COMPARISON   — `/api` (`index.ts`, the Firebase→Cloud Run
 //                                    prefix strip, which runs BEFORE the
@@ -163,7 +163,7 @@ export const VERSION_RESPONSE_HEADER = 'OpenWOP-Version';
 // manifest segments explicitly, so it cannot collide. `/` likewise — a
 // one-character segment never matches.
 export const HOST_OWN_UNVERSIONED_MOUNTS: readonly string[] = [
-  '/api', '/blog', '/conformance', '/docs', '/health', '/llms.txt', '/p',
+  '/api', '/blog', '/conformance', '/docs', '/fn', '/health', '/llms.txt', '/p',
   '/pod', '/pricing', '/readiness', '/robots.txt', '/schemas', '/scim', '/sitemap.xml',
   // ADR 0812 P3b final batch 1 — the test seams now register unversioned.
   '/packs-test', '/test',
@@ -219,7 +219,7 @@ const V2_MOUNTED_PREFIXES: readonly string[] = v2MountedPrefixes();
  * they are never shared names.
  *
  * Named by `operationId` and resolved through the vendored path manifest, never
- * as path literals. `test/adr0840-document-operations.test.ts` checks the ids
+ * as path literals. `test/adr0840-ui-plugin-observation-path.test.ts` checks the ids
  * against the conformance package's OpenAPI: exactly the operations whose `200`
  * is `text/html`. An id the vendored manifest does not carry yet resolves to
  * nothing, so an older corpus pin changes no routing.

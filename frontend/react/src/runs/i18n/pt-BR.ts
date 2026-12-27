@@ -418,6 +418,7 @@ export const messages = {
   errStep: 'Deve seguir passos de {{step}}.',
   errPhone: 'Digite um número de telefone, por exemplo +55 11 90000 0000.',
   errDate: 'Digite uma data.',
+  errConsentChanged: 'O texto deste consentimento mudou. Leia de novo e marque a caixa se concordar.',
   errNumber: 'Digite um número.',
   errTooLong: 'Mantenha abaixo de 5.000 caracteres.',
   errInteger: 'Digite um número inteiro.',

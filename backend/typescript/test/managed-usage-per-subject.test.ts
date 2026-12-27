@@ -14,10 +14,11 @@
  * absent subject must charge the tenant, because the public chat widget is
  * anonymous by design and a design that required a subject would break it.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   managedUsageBucket,
   managedUsageBucketsForSubject,
+  usageBucketMatchersForTenant,
   isReservedUsageBucket,
   GLOBAL_USAGE_BUCKET,
 } from '../src/providers/managedUsageScope.js';
@@ -64,6 +65,19 @@ describe('ADR 0693 — the cases that must NOT change', () => {
       expect(managedUsageBucket(t, 'user:someone')).toBe(t);
       expect(managedUsageBucket(t)).toBe(t);
     }
+  });
+
+  it('`default` charges each person once SAML users share it, and stays inside the tenant matcher', () => {
+    try {
+      for (const k of ['IDP_SSO_URL', 'IDP_CERT', 'SP_ENTITY_ID', 'ACS_URL']) vi.stubEnv(`OPENWOP_SAML_${k}`, 'x');
+      vi.stubEnv('OPENWOP_SAML_TENANT', undefined);
+      const mine = managedUsageBucket('default', A);
+      expect(mine).not.toBe('default');
+      expect(mine).not.toBe(managedUsageBucket('default', B));
+      expect(mine.startsWith(usageBucketMatchersForTenant('default').likePattern.slice(0, -1))).toBe(true);
+      expect(managedUsageBucketsForSubject(A, ['default', 'user:own'])).toEqual([mine]);
+      expect(managedUsageBucket('default')).toBe('default');
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it('a shared workspace with NO subject charges the tenant — the widget path', () => {

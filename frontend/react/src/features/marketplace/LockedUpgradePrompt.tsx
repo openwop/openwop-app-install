@@ -9,7 +9,7 @@
  *    monthly price with the yearly one underneath, a primary "Add {bundle} · $X/mo"
  *    that OPENS the store's detail panel (`?bundle=<id>`, never checkout), and a
  *    plan line when a plan is computably the better buy;
- *  - buyable, but the viewer may not buy: the same facts, "Ask a workspace admin
+ *  - buyable, but the viewer may not buy (or their permissions could not be read): the same facts, "Ask a workspace admin
  *    to add {bundle}", and no buy CTA;
  *  - not purchasable (unpriced / misconfigured / store unreadable): honest copy,
  *    no price, no CTA.
@@ -18,7 +18,8 @@ import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { StateCard } from '../../ui/StateCard.js';
 import { LockIcon } from '../../ui/icons/index.js';
-import { useScopeWriteAccess } from '../../lib/writeAccess.js';
+import { useEffectiveAccessState } from '../../client/useEffectiveAccess.js';
+import { canWriteWithScope } from '../../lib/writeAccess.js';
 import { BILLING_MANAGE_SCOPE } from '../billing/billingClient.js';
 import { bundleHref, COMPARE_HREF, loadUpsellData, resolveUpsell, type LockedUpsell } from './lockedUpsell.js';
 import { ExportDataButton } from '../billing/ExportDataButton.js';
@@ -48,7 +49,35 @@ export async function resolveLockedUpsell(featureId: string): Promise<LockedUpse
         <ExportDataButton featureId={id} />
       </>
     ),
+    renderAction: ({ onUpsellClick }) => <LockedUpgradeAction upsell={upsell} onUpsellClick={onUpsellClick} />,
   };
+}
+
+/**
+ * May the viewer buy? `useScopeWriteAccess` answers yes while the permissions are
+ * loading and after they failed to load, which is right for a control the server can
+ * still refuse and wrong for a purchase link: it sent people who may not buy to the
+ * store. So: `null` while loading (offer nothing yet), false when the read failed.
+ */
+function useMayBuy(): boolean | null {
+  const { access, resolved, failed } = useEffectiveAccessState();
+  if (!resolved) return null;
+  return !failed && canWriteWithScope(access, resolved, BILLING_MANAGE_SCOPE);
+}
+
+/** The prompt's three arms as one short action (`featureToggles/FeatureGate`). */
+export function LockedUpgradeAction({ upsell, onUpsellClick }: { upsell: LockedUpsell; onUpsellClick: () => void }): JSX.Element | null {
+  const { t } = useTranslation('marketplace');
+  const canBuy = useMayBuy();
+  const bundle = upsell.bundle.label;
+  if (!upsell.purchasable) return <span>{t('lockedPromptNotForSale', { bundle })}</span>;
+  if (canBuy === null) return null;
+  if (!canBuy) return <span>{t('lockedPromptAskAdmin', { bundle })}</span>;
+  return (
+    <Link className="btn-ghost btn-sm" to={bundleHref(upsell.bundle.id)} onClick={onUpsellClick}>
+      {t('lockedPromptCtaNoPrice', { bundle })}
+    </Link>
+  );
 }
 
 export function LockedUpgradePrompt({ upsell, onUpsellClick }: {
@@ -58,7 +87,7 @@ export function LockedUpgradePrompt({ upsell, onUpsellClick }: {
 }): JSX.Element {
   const { t } = useTranslation('marketplace');
   // ADR 0786 D5 — only a billing manager may buy; the server refuses anyone else.
-  const canBuy = useScopeWriteAccess(BILLING_MANAGE_SCOPE);
+  const canBuy = useMayBuy();
   const name = upsell.bundle.label;
   if (!upsell.purchasable) {
     return (
@@ -84,7 +113,7 @@ export function LockedUpgradePrompt({ upsell, onUpsellClick }: {
           <Link to={COMPARE_HREF} onClick={() => onUpsellClick?.('compare')}>{t('lockedPromptCompare')}</Link>
         </span>
       ) : null}
-      {canBuy ? null : <span>{t('lockedPromptAskAdmin', { bundle: name })}</span>}
+      {canBuy === false ? <span>{t('lockedPromptAskAdmin', { bundle: name })}</span> : null}
     </span>
   );
   const price = upsell.monthly ?? upsell.yearly;

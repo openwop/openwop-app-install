@@ -225,6 +225,22 @@ describe('review fold-ins — defects the independent pass found in the fix', ()
     expect(r.placementId).not.toBe(generic.placementId);
   });
 
+  // ADR 1256 P4 — a store targets its own org's audience: a segment member assigned to
+  // another org is not this store's member, so the targeted placement does not fire for it.
+  it("ADR 1256 P4: another org's contact in the segment is not this store's member", async () => {
+    const { createOrg } = await import('../../../host/accessControlService.js');
+    const ORG_P = (await createOrg({ tenantId: T, createdBy: 'seed', name: 'P4 store org' })).orgId;
+    const other = (await createOrg({ tenantId: T, createdBy: 'seed', name: 'P4 other org' })).orgId;
+    await segments.createSegment({ tenantId: T, name: 'All', filters: [], createdBy: 'u', segmentId: 'seg:p4' });
+    const theirs = await createContact({ tenantId: T, orgId: other, name: 'Their shopper' });
+    const ours = await createContact({ tenantId: T, orgId: ORG_P, name: 'Our shopper' });
+    const targeted = await createPlacement({ tenantId: T, orgId: ORG_P, createdBy: 'u', slot: 'pdp', source: 'trending', segmentId: 'seg:p4' });
+    expect((await resolveRecommendations({ tenantId: T, orgId: ORG_P, slot: 'pdp', contactId: ours.contactId })).placementId).toBe(targeted.placementId);
+    const r = await resolveRecommendations({ tenantId: T, orgId: ORG_P, slot: 'pdp', contactId: theirs.contactId });
+    expect(r.placementId).not.toBe(targeted.placementId);
+    expect(r.segmentNotMatched).toBe(true);
+  });
+
   it('MJ-1: a contact who is not a member gets its OWN reason, not "unconfigured"', async () => {
     // The segment must RESOLVE (otherwise this is the M1 unresolved case) and simply not
     // contain the contact — the likely outcome of the new "preview as contact" field.

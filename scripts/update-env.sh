@@ -119,8 +119,15 @@ if [ "$DRY_RUN" -eq 0 ] && [ -f "$ROOT/scripts/lib/release-bus.sh" ]; then
   . "$ROOT/scripts/lib/release-bus.sh"
   UE_TARGET="$(OPENWOP_DEPLOY_REGION="$REGION" release_bus_targets backend)"
   ue_bus_end() { printf '{"kind":"deploy","phase":"end","what":"update-env","exit":%s,"targets":"%s"}' "$1" "$UE_TARGET"; }
+  UE_BUS_RC=0
   release_bus_acquire_hold "update-env-$(hostname -s 2>/dev/null || hostname)-$$" deploy ue_bus_end \
-    ${UE_TARGET:+--targets "$UE_TARGET"} --expected-min 5 --ttl-min 20
+    ${UE_TARGET:+--targets "$UE_TARGET"} --expected-min 5 --ttl-min 20 || UE_BUS_RC=$?
+  # Only an UNATTENDED run (OPENWOP_DEPLOY_UNATTENDED=1) can get 75 here; a run
+  # someone started by hand stays fail-open. Stop before reading or changing anything.
+  if [ "$UE_BUS_RC" -ne 0 ]; then
+    echo "update-env: refused — unattended, and the same-target release queue could not clear it (rc $UE_BUS_RC). Nothing changed." >&2
+    exit "$UE_BUS_RC"
+  fi
 fi
 before=$(svc_state) || die "could not read the service's serving revision (gcloud run services describe)"
 SERVING="${before%% *}"

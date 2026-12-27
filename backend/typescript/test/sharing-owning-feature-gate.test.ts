@@ -52,6 +52,7 @@ import { documentsFeature } from '../src/features/documents/feature.js';
 import { commerceFeature } from '../src/features/commerce/feature.js';
 import { createDocument, updateDocument, addVersion } from '../src/features/documents/documentsService.js';
 import { createQuote, sendQuote } from '../src/features/commerce/quotes.js';
+import { SEES_ALL } from '../src/features/crm/contactVisibility.js';
 import { createProduct } from '../src/features/commerce/commerceService.js';
 import {
   createLink,
@@ -212,7 +213,7 @@ describe('SHARE-1 — a public link darkens when its OWNING feature is toggled o
     await setToggle('commerce', 'on');
     const product = await createProduct({ tenantId: T, orgId: ORG, createdBy: 'u1', type: 'service', name: 'Implementation', price: 1000 });
     const quote = await createQuote({
-      tenantId: T, orgId: ORG, createdBy: 'u1',
+      tenantId: T, orgId: ORG, createdBy: 'u1', viewer: async () => SEES_ALL,
       lines: [{ productId: product.productId, quantity: 1 }],
     });
     await sendQuote(T, ORG, quote.quoteId, { actor: 'u1' });

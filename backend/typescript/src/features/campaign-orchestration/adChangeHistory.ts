@@ -16,6 +16,13 @@
  *
  * A change made on the platform itself is not in the audit log, so it is not
  * here either; the screen says so.
+ *
+ * ADR 0952 D10 (correction to the above): since then, each budget or delivery
+ * write first logs a `campaign.ads.intent` row with the value the platform
+ * answered before it, and the result row carries the same `changeId`. A change
+ * with its intent takes `from` from that record; the derived value is kept only
+ * for older rows. An intent with no result is listed as not confirmed, never as
+ * done.
  */
 
 import type { Storage } from '../../storage/storage.js';
@@ -37,6 +44,10 @@ export interface AdChange {
   delivery?: { from?: 'paused' | 'active'; to: 'paused' | 'active' };
   /** Why a delivery change was made (`manual`, `spend-cap`, …), as recorded. */
   reason?: string;
+  /** ADR 0952 D10 — `from` is the value the platform answered before the change (else derived). */
+  fromRecorded?: true;
+  /** ADR 0952 D10 — the change was logged as intended, but no result was recorded. */
+  unconfirmed?: true;
 }
 
 export interface AdChangeHistory {
@@ -96,10 +107,22 @@ export async function listCampaignAdChanges(
       .sort((a, b) => a.timestamp.localeCompare(b.timestamp));
     let budget: number | undefined;
     let delivery: 'paused' | 'active' | undefined;
+    // ADR 0952 D10 — intents by change id; each is consumed by its result row.
+    const intents = new Map<string, { at: string; actor: string; p: Record<string, unknown> }>();
+    for (const r of mine) {
+      if (r.action !== 'campaign.ads.intent') continue;
+      const p = (r.payload ?? {}) as Record<string, unknown>;
+      const id = str(p.changeId);
+      if (id) intents.set(id, { at: r.timestamp, actor: r.principalId ?? 'system', p });
+    }
+    const resolved = new Set<string>();
     for (const r of mine) {
       const kind = KIND_FOR_ACTION[r.action];
       if (!kind) continue;
       const p = (r.payload ?? {}) as Record<string, unknown>;
+      const changeId = str(p.changeId);
+      const intent = changeId ? intents.get(changeId) : undefined;
+      if (changeId && intent) resolved.add(changeId);
       const base: AdChange = { at: r.timestamp, actor: r.principalId ?? 'system', kind, platform: target.platform, platformCampaignId: target.platformCampaignId, ...(target.campaignName ? { campaignName: target.campaignName } : {}) };
       if (kind === 'published') {
         const to = num(p.dailyBudgetMinor);
@@ -110,11 +133,17 @@ export async function listCampaignAdChanges(
       } else if (kind === 'budget') {
         const to = num(p.dailyBudgetMinor);
         if (to === undefined) continue; // a budget change with no amount says nothing
-        base.budget = { ...(budget !== undefined ? { from: budget } : {}), to };
+        const recorded = intent ? num(intent.p.from) : undefined;
+        const from = recorded ?? budget;
+        base.budget = { ...(from !== undefined ? { from } : {}), to };
+        if (recorded !== undefined) base.fromRecorded = true;
         budget = to;
       } else if (kind === 'paused' || kind === 'activated') {
         const to = kind === 'paused' ? 'paused' as const : 'active' as const;
-        base.delivery = { ...(delivery !== undefined ? { from: delivery } : {}), to };
+        const recorded = intent && (intent.p.from === 'paused' || intent.p.from === 'active') ? intent.p.from : undefined;
+        const from = recorded ?? delivery;
+        base.delivery = { ...(from !== undefined ? { from } : {}), to };
+        if (recorded !== undefined) base.fromRecorded = true;
         delivery = to;
         const reason = str(p.reason);
         if (reason) base.reason = reason;
@@ -122,6 +151,23 @@ export async function listCampaignAdChanges(
         const what = str(p.kind);
         if (what) base.reason = what;
       }
+      changes.push(base);
+    }
+    // An intent with no result: the write may or may not have happened. Listed, never as done.
+    for (const [id, intent] of intents) {
+      if (resolved.has(id)) continue;
+      const p = intent.p;
+      const base: AdChange = { at: intent.at, actor: intent.actor, kind: 'budget', platform: target.platform, platformCampaignId: target.platformCampaignId, ...(target.campaignName ? { campaignName: target.campaignName } : {}), unconfirmed: true, fromRecorded: true };
+      if (p.action === 'budget-updated') {
+        const to = num(p.to);
+        if (to === undefined) continue;
+        const from = num(p.from);
+        base.budget = { ...(from !== undefined ? { from } : {}), to };
+      } else if (p.action === 'delivery-paused' || p.action === 'delivery-activated') {
+        base.kind = p.action === 'delivery-paused' ? 'paused' : 'activated';
+        const from = p.from === 'paused' || p.from === 'active' ? p.from : undefined;
+        base.delivery = { ...(from ? { from } : {}), to: p.action === 'delivery-paused' ? 'paused' : 'active' };
+      } else continue;
       changes.push(base);
     }
   }

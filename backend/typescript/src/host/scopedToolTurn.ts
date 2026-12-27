@@ -136,6 +136,13 @@ export async function runScopedToolTurn(params: ScopedToolTurnParams): Promise<S
       onEvent,
       firewall,
       onFirewallDecision,
+      // ADR 1009 P2b — NOT held here, by the user's decision (2026-12-21): the
+      // anonymous widget and collaborator lanes keep the OPERATOR's ADR 0469
+      // setting. Every write on them already rides the control the operator granted
+      // it (`hitl`, held for a member's approval, or the capped
+      // `rate-limit-session-cap` auto-run), and the caller is never a member who
+      // could approve, so the hold would only refuse writes the operator allowed.
+      untrustedHold: { mode: 'off' },
     },
     { callAIWithTools: params.callAIWithTools, executeTool },
   );

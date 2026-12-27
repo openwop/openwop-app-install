@@ -477,7 +477,7 @@ export function registerAssistantActionApproval(deps?: StartRunDeps): void {
   // through the same check. `hasAssistantWriteAuthority` is the SAME predicate
   // the route and the agent tools already use — one helper, three callers, per
   // the ADR 0458 route↔tool parity rule extended to route↔ROUTE.
-  registerApprovalEligibility('assistant-action', async (tenantId, decidedBy, approval, opts) => {
+  registerApprovalEligibility('assistant-action', async (tenantId, decider, approval, opts) => {
     // The wildcard-operator / superadmin escape the ROUTES already grant
     // (`requireTenantScope` returns early on `principal.tenants:['*']`). It has
     // to be honoured here too, or this gate would REVOKE admin tooling's access
@@ -491,7 +491,7 @@ export function registerAssistantActionApproval(deps?: StartRunDeps): void {
     //  - the caller acting in their OWN personal/anon workspace, which is what
     //    keeps the solo-user and demo-sandbox Approve buttons working.
     if (opts?.isOperator || opts?.isPersonalOwner) return;
-    if (!decidedBy || !(await hasAssistantWriteAuthority(tenantId, decidedBy))) {
+    if (!decider || !(await hasAssistantWriteAuthority(tenantId, decider.ref))) {
       throw new OpenwopError(
         'forbidden_scope',
         'Deciding an assistant action requires write access in this workspace — it can send a real message.',
@@ -502,7 +502,7 @@ export function registerAssistantActionApproval(deps?: StartRunDeps): void {
     // ADR 0878 D6 — and an org's action needs write in THAT org. The decide core
     // repeats this for the lane that never reaches eligibility (the assistant route).
     const action = approval.actionId ? await getPendingAction(tenantId, approval.actionId) : null;
-    if (action && !(await mayActOnAction(tenantId, action, { spellings: opts?.spellings?.length ? opts.spellings : [decidedBy] }))) {
+    if (action && !(await mayActOnAction(tenantId, action, { spellings: [...decider.grantIds] }))) {
       throw new OpenwopError('forbidden_scope', 'Deciding this action requires write access in the organization it belongs to.', 403, { requiredScope: ASSISTANT_WRITE_SCOPE, actionId: approval.actionId });
     }
   });

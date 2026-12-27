@@ -112,6 +112,14 @@ export const DEFAULT_THRESHOLDS = Object.freeze({
   // 80 ms is not an incident).
   p95Ratio: 1.5,
   p95FloorMs: 500,
+  // p95 needs more evidence than the 5xx check. At 20 requests it is the slowest
+  // one or two, and a new revision's first minute is warm-up: on 2026-12-25 a
+  // revision was rolled back at t+2m on under 30 requests, p95 511 ms (ADR 1253 P2).
+  p95MinRequests: 100,
+  p95MinMinutes: 5,
+  // Most windows here never see 100 requests (5 of 7 healthy ones that day), so a
+  // SEVERE p95 is still judged from minRequests. Warm-up pages measured under 0.9 s.
+  p95SevereMs: 2000,
 });
 
 export function thresholdsFromEnv(env = process.env) {
@@ -126,6 +134,9 @@ export function thresholdsFromEnv(env = process.env) {
     errLogFloorPerMin: num('OPENWOP_CANARY_ERRLOG_FLOOR_PER_MIN', t.errLogFloorPerMin),
     p95Ratio: num('OPENWOP_CANARY_P95_RATIO', t.p95Ratio),
     p95FloorMs: num('OPENWOP_CANARY_P95_FLOOR_MS', t.p95FloorMs),
+    p95MinRequests: num('OPENWOP_CANARY_P95_MIN_REQUESTS', t.p95MinRequests),
+    p95MinMinutes: num('OPENWOP_CANARY_P95_MIN_MINUTES', t.p95MinMinutes),
+    p95SevereMs: num('OPENWOP_CANARY_P95_SEVERE_MS', t.p95SevereMs),
   };
 }
 
@@ -157,7 +168,7 @@ export function judgeCanary({ baseline, canary, baselineMin, canaryMin, threshol
     const limit = Math.max(t.r5xxRatio * baseRate, t.r5xxFloor);
     if (rate > limit) breaches.push(`5xx rate ${pct(rate)} (${r5}/${req}) > limit ${pct(limit)} (baseline ${pct(baseRate)})`);
   } else {
-    notes.push(`low traffic (${req} requests < ${t.minRequests}): 5xx judged on a count, p95 not judged`);
+    notes.push(`low traffic (${req} requests < ${t.minRequests}): 5xx judged on a count`);
     if (r5 >= t.r5xxAbsCount) breaches.push(`${r5} 5xx responses in ${req} requests (≥ ${t.r5xxAbsCount} at low traffic)`);
   }
 
@@ -168,14 +179,17 @@ export function judgeCanary({ baseline, canary, baselineMin, canaryMin, threshol
   const errLimit = Math.max(t.errLogRatio * baseErr, t.errLogFloorPerMin);
   if (errRate > errLimit) breaches.push(`error logs ${errRate.toFixed(2)}/min > limit ${errLimit.toFixed(2)}/min (baseline ${baseErr.toFixed(2)}/min)`);
 
-  // p95, only with enough traffic to have one
+  // p95, only with enough traffic and time to have one
   const p95Samples = canary.p95Samples ?? req;
-  if (req >= t.minRequests && p95Samples < t.minRequests) notes.push(`only ${p95Samples} requests were not live streams (< ${t.minRequests}): p95 not judged`);
-  if (req >= t.minRequests && p95Samples >= t.minRequests && canary.p95Ms != null) {
+  if (canaryMin < t.p95MinMinutes) notes.push(`only ${canaryMin.toFixed(1)} min since the shift (< ${t.p95MinMinutes}): p95 not judged yet`);
+  else if (p95Samples < t.minRequests) notes.push(`only ${p95Samples} requests were not live streams (< ${t.minRequests}): p95 not judged`);
+  else if (canary.p95Ms != null) {
     const p95 = Number(canary.p95Ms);
     const baseP95 = base && base.p95Ms != null ? Number(base.p95Ms) : null;
     const over = baseP95 != null ? p95 > t.p95Ratio * baseP95 : true;
-    if (over && p95 > t.p95FloorMs) {
+    if (over && p95 > t.p95FloorMs && p95Samples < t.p95MinRequests && p95 <= t.p95SevereMs) {
+      notes.push(`WARN slow, not a breach: p95 ${Math.round(p95)} ms on only ${p95Samples} requests (< ${t.p95MinRequests} breaches only above ${t.p95SevereMs} ms)`);
+    } else if (over && p95 > t.p95FloorMs) {
       breaches.push(`p95 ${Math.round(p95)} ms > ${baseP95 != null ? `${t.p95Ratio}× baseline ${Math.round(baseP95)} ms` : 'no baseline'} and > floor ${t.p95FloorMs} ms`);
     }
   }

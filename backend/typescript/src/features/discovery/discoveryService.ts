@@ -104,7 +104,7 @@ export interface Collection {
 }
 const collections = new DurableCollection<Collection>('discovery:collection', (c) => c.collectionId, undefined, (c) => c.tenantId);
 declareCollection('discovery:collection', { // ADR 1169 P2
-  owner: 'discovery', description: 'A storefront collection of an org: name, slug, manual product ids or a dynamic facet rule, taxonomy parent, active flag and the creating user or agent', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'merchant configuration kept until a user deletes the collection' }, references: [{ field: 'productIds', target: 'commerce:product', onDelete: 'unlink' }, { field: 'parentId', target: 'discovery:collection', onDelete: 'keep' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
+  owner: 'discovery', description: 'A storefront collection of an org: name, slug, manual product ids or a dynamic facet rule, taxonomy parent, active flag and the creating user or agent', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseDiscoverySubject', retention: { kind: 'permanent', reason: 'merchant configuration kept until a user deletes the collection' }, references: [{ field: 'productIds', target: 'commerce:product', onDelete: 'unlink' }, { field: 'parentId', target: 'discovery:collection', onDelete: 'keep' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
 });
 
 const slugify = (s: string): string => s.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'collection';
@@ -331,7 +331,7 @@ export interface MerchRule {
 }
 const merchRules = new DurableCollection<MerchRule>('discovery:merch-rule', (r) => r.ruleId, undefined, (r) => r.tenantId);
 declareCollection('discovery:merch-rule', { // ADR 1169 P2
-  owner: 'discovery', description: 'A merchandising rule of an org: name, scope, pin, boost, bury and hide actions, holdout, active and proposed flags and the creating user or agent', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'merchant configuration kept until a user deletes the rule; a rule whose pinned products are all deleted is deactivated, not deleted' }, references: [{ field: 'actions.productId', target: 'commerce:product', onDelete: 'unlink' }, { field: 'scope', target: 'discovery:collection', onDelete: 'keep' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
+  owner: 'discovery', description: 'A merchandising rule of an org: name, scope, pin, boost, bury and hide actions, holdout, active and proposed flags and the creating user or agent', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseDiscoverySubject', retention: { kind: 'permanent', reason: 'merchant configuration kept until a user deletes the rule; a rule whose pinned products are all deleted is deactivated, not deleted' }, references: [{ field: 'actions.productId', target: 'commerce:product', onDelete: 'unlink' }, { field: 'scope', target: 'discovery:collection', onDelete: 'keep' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
 });
 
 export async function listMerchRules(tenantId: string, orgId: string): Promise<MerchRule[]> {

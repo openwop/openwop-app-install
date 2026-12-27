@@ -189,7 +189,7 @@ export function registerSlidesAgentTools(): void {
     // TRUSTED: returns slidesCatalogProjection() — the host-authored CLOSED block
     // catalog (legal types + enum values), no tenant or user data. Fencing a closed
     // catalog tells the model to distrust the very vocabulary it must author against.
-    contentTrust: 'trusted',
+    contentTrust: 'trusted', contentOrigin: 'workspace',
     effect: 'read',
     // ADR 0604 (TOCC-2) — closed world: an elided enum/id list here makes the
     // model author against a catalog that is not this host's.
@@ -212,7 +212,7 @@ export function registerSlidesAgentTools(): void {
 
   // ── The deck-state read path: the model READS an existing deck. ───────────
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',   // the USER's deck content
+    contentTrust: 'untrusted', contentOrigin: 'workspace',   // the USER's deck content
     effect: 'read',
     // ADR 0604 (TOCC-2) — closed world: an elided enum/id list here makes the
     // model author against a catalog that is not this host's.
@@ -261,7 +261,7 @@ export function registerSlidesAgentTools(): void {
 
   // ── The deliverable path: normalize → validate → persist → real reference. ─
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',   // echoes the deck it rendered
+    contentTrust: 'untrusted', contentOrigin: 'workspace',   // echoes the deck it rendered
     effect: 'write',
     def: {
       name: SLIDES_RENDER_TOOL_ID,

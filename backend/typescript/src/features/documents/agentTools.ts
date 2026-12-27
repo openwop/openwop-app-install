@@ -197,7 +197,7 @@ const oneLine = (v: string): string => v.replace(/\s+/g, ' ').trim();
 
 export function registerDocumentsAgentTools(): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: DOCUMENTS_DRAFT_TOOL_ID,
@@ -233,7 +233,7 @@ export function registerDocumentsAgentTools(): void {
   // ADR 0308 P2 — the email draft. Never sends; see the module header for the
   // OQ-1 ownership rationale (an `email-draft` Document, not an email entity).
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: EMAIL_DRAFT_TOOL_ID,
@@ -283,7 +283,7 @@ export function registerDocumentsAgentTools(): void {
   // never had: an agent can now read a document it (or the user) just drafted
   // instead of blind re-authoring, and see which templates exist.
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: DOCUMENTS_GET_TOOL_ID,
@@ -347,7 +347,7 @@ export function registerDocumentsAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     // ADR 0604 (TOCC-2) — closed world: an elided enum/id list here makes the
     // model author against a catalog that is not this host's.
@@ -390,7 +390,7 @@ export function registerDocumentsAgentTools(): void {
   // (the ADR 0358 read-before-write contract). Reuses the SAME getTemplate seam
   // the node/routes use; same read RBAC as the HTTP path.
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     // ADR 0604 (TOCC-2) — closed world: an elided enum/id list here makes the
     // model author against a catalog that is not this host's.
@@ -443,7 +443,7 @@ export function registerDocumentsAgentTools(): void {
   // and resolves the template's kind/output-format — then persists through the ONE
   // documents owner with the template stamped, exactly as the node does.
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: DOCUMENTS_GENERATE_FROM_TEMPLATE_TOOL_ID,
@@ -579,7 +579,7 @@ export function registerDocumentsAgentTools(): void {
   // landing on text the model never saw; the error names the current version
   // and the loop's one bounded repair re-reads.
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: DOCUMENTS_REVISE_TOOL_ID,

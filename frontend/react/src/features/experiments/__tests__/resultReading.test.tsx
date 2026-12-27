@@ -9,6 +9,9 @@
  *  4. with no winner there is no Result column and no row is marked.
  *
  *  5. (pure) a guardrail breach names an arm too, and that arm is never marked Winner.
+ *  6. a variant's win states both rates and the likely range under the verdict; a loss
+ *     states no such figures; a finished test shows its result before its arms and
+ *     plan, a running one after them.
  *
  * Sabotage-witnessed (resultReading.ts): `isLoss` always false reds 1; dividing by the
  * arm's own rate reds 1 and 2; marking rows under any verdict reds 5 (not 4: the page
@@ -48,7 +51,7 @@ const cms = vi.hoisted(() => ({ listVersions: vi.fn(async () => [{ versionId: 'v
 vi.mock('../../cms/cmsClient.js', async (importOriginal) => ({ ...(await importOriginal<Record<string, unknown>>()), ...cms }));
 
 const { ExperimentDetailPage } = await import('../ExperimentDetailPage.js');
-const { armOutcome, isLoss, relativeLift } = await import('../resultReading.js');
+const { armOutcome, isLoss, relativeLift, winnerFigures } = await import('../resultReading.js');
 
 const PLAN = { primaryMetric: { kind: 'conversion' as const, name: 'signup' }, guardrails: [] as [], baselineRate: 0.1, mde: 0.02, alpha: 0.05, power: 0.8, fdrQ: 0.05, minDays: 7, maxDays: 30 };
 const EXP = (over: Partial<Experiment> = {}): Experiment => ({
@@ -125,6 +128,28 @@ describe('EXP-08 — reading a Decide result', () => {
     expect(table.slice(1).map((r) => r.at(-1))).toEqual([t('experiments:outcomeLost'), t('experiments:outcomeWinner'), '—']);
     expect(table.slice(1).map((r) => r[5])).toEqual(['—', '+25%', '+2%']);
     expect(screen.getByText(t('experiments:relativeHelp'))).toBeTruthy();
+    expect(screen.getByTestId('verdict-figures').textContent).toBe(t('experiments:verdictFiguresRange', { rate: '12.5%', control: '10%', lo: '+1', hi: '+4' }));
+  });
+
+  it('a finished test leads with its result; a running one keeps it after the arms and plan', async () => {
+    const won = RESULTS({ verdict: { kind: 'winner', arm: 'b' }, srm: null, arms: [
+      { key: 'control', units: 8000, conversions: 800, rate: 0.1 },
+      { key: 'b', units: 8000, conversions: 1000, rate: 0.125, delta: 0.025, confidenceSequence: [0.01, 0.04], pValue: 0.001, qValue: 0.002 },
+    ] });
+    const order = async (): Promise<boolean> => {
+      const results = await screen.findByRole('heading', { name: t('experiments:resultsTitle') });
+      const arms = screen.getByRole('heading', { name: t('experiments:armsTitle') });
+      return !!(results.compareDocumentPosition(arms) & Node.DOCUMENT_POSITION_FOLLOWING);
+    };
+    api.getExperiment.mockResolvedValue({ ...RUNNING(), status: 'stopped' });
+    api.getResults.mockResolvedValue({ ...won, status: 'stopped' });
+    view();
+    expect(await order(), 'stopped: result first').toBe(true);
+    cleanup();
+    api.getExperiment.mockResolvedValue(RUNNING());
+    api.getResults.mockResolvedValue(won);
+    view();
+    expect(await order(), 'running: result last').toBe(false);
   });
 
   it('relative lift is a dash when the original has no conversions', async () => {
@@ -147,6 +172,13 @@ describe('EXP-08 — reading a Decide result', () => {
     expect(table[0]).not.toContain(t('experiments:colOutcome'));
     expect(screen.queryByText(t('experiments:outcomeWinner'))).toBeNull();
     expect(screen.queryByText(t('experiments:outcomeLost'))).toBeNull();
+  });
+
+  it('(pure) a loss and a no-call give no winner figures; a win without a range gives the rates only', () => {
+    const arms = [{ key: 'control', units: 10, conversions: 2, rate: 0.2 }, { key: 'b', units: 10, conversions: 1, rate: 0.1, delta: -0.1 }];
+    expect(winnerFigures({ verdict: { kind: 'winner', arm: 'control' }, arms })).toBeNull();
+    expect(winnerFigures({ verdict: { kind: 'no_difference' }, arms })).toBeNull();
+    expect(winnerFigures({ verdict: { kind: 'winner', arm: 'b' }, arms })).toEqual({ arm: 'b', rate: 0.1, controlRate: 0.2 });
   });
 
   it('(pure) a guardrail breach names an arm too, and that arm is never marked Winner', () => {

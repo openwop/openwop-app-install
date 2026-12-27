@@ -186,6 +186,28 @@ describe('approver resolution (ADR 0075)', () => {
       expect((await isEligibleApprover('user-mallory', { approverGroupRefs: [g.groupId] }, { tenantId: T, orgId: ORG })).eligible).toBe(false);
     });
 
+    it('RULE 1b: a direct oidc: approver matches a user: reviewer ONLY when the resolver says they are the same person', async () => {
+      // The RFC 0256 untrusted-write hold names the key issuer (`oidc:<sub>` for an
+      // unbound OIDC person); that person's bearer reviews as `user:<id>`.
+      registerSubjectToUserIdResolver(async (_t, s) => (s === 'user:pat' ? 'user:pat' : s === 'oidc:pat-sub' ? 'user:pat' : s === 'oidc:quinn-sub' ? 'user:quinn' : null));
+      expect(await isEligibleApprover('user:pat', { approverRefs: ['oidc:pat-sub'] }, { tenantId: T })).toEqual({ eligible: true, openGate: false });
+      // A different person's oidc: subject never matches, mapped or not.
+      expect((await isEligibleApprover('user:pat', { approverRefs: ['oidc:quinn-sub'] }, { tenantId: T })).eligible).toBe(false);
+      expect((await isEligibleApprover('user:pat', { approverRefs: ['oidc:unknown-sub'] }, { tenantId: T })).eligible).toBe(false);
+    });
+
+    it('RULE 1b fails closed: a resolver that throws or names nobody grants nothing', async () => {
+      // A throw while mapping the APPROVER's subject is no match (no raw fallback).
+      registerSubjectToUserIdResolver(async (_t, s) => { if (s.startsWith('oidc:')) throw new Error('users store down'); return s; });
+      expect((await isEligibleApprover('user:pat', { approverRefs: ['oidc:pat-sub'] }, { tenantId: T })).eligible).toBe(false);
+      // A throw while canonicalizing the REVIEWER refuses the decision; it is never a grant.
+      registerSubjectToUserIdResolver(async () => { throw new Error('users store down'); });
+      const r = await isEligibleApprover('user:pat', { approverRefs: ['oidc:pat-sub'] }, { tenantId: T }).catch(() => ({ eligible: false }));
+      expect(r.eligible).toBe(false);
+      registerSubjectToUserIdResolver(async () => null);
+      expect((await isEligibleApprover('user:pat', { approverRefs: ['oidc:pat-sub'] }, { tenantId: T })).eligible).toBe(false);
+    });
+
     it('a group member with no mappable identity does not grant eligibility (never silently allowed)', async () => {
       const m = await createMember({ tenantId: T, orgId: ORG, displayName: 'Ghost', subject: 'oidc:ghost' });
       const g = await createGroup({ tenantId: T, orgId: ORG, name: 'g', memberIds: [m.memberId] });

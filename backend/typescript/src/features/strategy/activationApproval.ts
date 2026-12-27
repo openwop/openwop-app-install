@@ -21,6 +21,8 @@
 import { createHash } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
 import { canonicalJSON } from '../../host/jcs.js';
+import { selfApprovalRefusal, selfApprovalVerdict } from '../../host/approvalSelfCheck.js';
+import type { DeciderIdentity } from '../../host/approvalIdentity.js';
 import { canonicalDecider } from '../../host/delegatedSubject.js';
 import { createLogger } from '../../observability/logger.js';
 import {
@@ -86,15 +88,16 @@ async function decideStrategyActivation(
   tenantId: string,
   approvalId: string,
   outcome: 'approved' | 'rejected',
-  opts: { decidedByUserId?: string; note?: string },
+  opts: { decider: DeciderIdentity | undefined; note?: string },
 ): Promise<{ approval: PendingApproval; changed: boolean } | null> {
   const approval = await getApproval(approvalId);
   if (!approval || approval.tenantId !== tenantId || approval.kind !== 'strategy-activation') return null;
 
   const orgId = approval.orgId ?? '';
   const strategyId = approval.strategyId ?? '';
-  const decidedBy = opts.decidedByUserId;
-  if (!decidedBy) {
+  const decider = opts.decider;
+  const decidedBy = decider?.ref;
+  if (!decider || !decidedBy) {
     throw new OpenwopError('forbidden_scope', 'A signed-in member is required to decide an approval.', 403, {});
   }
 
@@ -137,16 +140,13 @@ async function decideStrategyActivation(
     const recorded = approval.strategyRequestedBy;
     if (recorded) {
       // STR3CD-7 — a key whose delegation could not be resolved at queue time was
-      // recorded raw; canonicalize again now. Still unresolvable ⇒ unknown submitter,
-      // which fails closed like an unknown decider.
-      const requestedBy = await canonicalDecider(tenantId, recorded);
-      const decider = await canonicalDecider(tenantId, decidedBy);
-      if ((decider === null || requestedBy === null || decider === requestedBy)
-        && await hasDistinctScopeHolder(tenantId, 'host:members:manage', requestedBy ?? recorded, { orgId })) {
-        throw new OpenwopError('forbidden', 'You submitted this activation, so someone else in the organization has to approve it.', 403, {
-          reason: 'separation-of-duties',
-        });
-      }
+      // recorded raw; the shared check (ADR 1355) resolves it again now. Still
+      // unresolvable ⇒ unknown submitter, which fails closed.
+      const verdict = await selfApprovalVerdict({
+        tenantId, approvalId, decider, submitters: [recorded], logTag: 'strategy_activation',
+        otherApproverExists: (self, exclude) => hasDistinctScopeHolder(tenantId, 'host:members:manage', self, { orgId, alsoExclude: exclude }),
+      });
+      if (verdict !== 'allowed') throw selfApprovalRefusal(verdict, 'You submitted this activation, so someone else in the organization has to approve it.');
     } else {
       log.warn('strategy_activation_unbound_requester', { tenantId, approvalId });
     }
@@ -178,7 +178,7 @@ async function decideStrategyActivation(
 
   const lock = await resolveApproval(approvalId, {
     status: outcome,
-    ...(opts.decidedByUserId ? { decidedBy: opts.decidedByUserId } : {}),
+    decidedBy,
     ...(opts.note !== undefined ? { note: opts.note } : {}),
   });
   if (!lock) return null;

@@ -39,6 +39,10 @@ const DATA: Record<SectionType, Array<Record<string, unknown>>> = {
     { src: 'https://media.example.test/f.mp4', poster: 'https://media.example.test/f.jpg', title: 'Film', heading: 'Beside', layout: 'split' },
   ],
   films: [{ films: [{ src: 'https://cdn.example.com/a.mp4', poster: 'https://cdn.example.com/a.jpg', title: 'Onboard', length: '0:45' }] }],
+  component: [
+    { heading: 'Our cards' },
+    { ref: 'card', version: 1, design: { tree: { id: 'root', part: 'box', children: [{ id: 'title', part: 'heading', field: 'title' }] }, fields: [{ key: 'title', label: 'Title', kind: 'text' }], variants: [] }, items: [{ texts: [{ key: 'title', text: 'One' }] }, { texts: [{ key: 'title', text: 'Two' }] }] },
+  ],
   statusTable: [{ columns: ['Tag'], rows: [{ cells: ['UP-07'], status: 'Late', tone: 'bad' }] }],
   dateCalc: [{ needDate: '2027-03-12', leadWeeks: 10, floatDays: 10, approveDays: 5 }],
   conversation: [{ exchanges: [{ q: 'Why?', a: 'Because.' }] }],

@@ -420,6 +420,7 @@ export const messages = {
   errStep: 'Must be in steps of {{step}}.',
   errPhone: 'Enter a phone number, for example +1 555 010 0199.',
   errDate: 'Enter a date.',
+  errConsentChanged: 'The wording of this consent has changed. Read it again, and tick the box if you agree.',
   errNumber: 'Enter a number.',
   errTooLong: 'Keep this under 5,000 characters.',
   errInteger: 'Enter a whole number.',

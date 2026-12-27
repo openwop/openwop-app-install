@@ -41,6 +41,14 @@ vi.mock('../pricingFaq.js', async (importOriginal) => {
   return { ...m, loadPricingFaq: vi.fn(m.loadPricingFaq) };
 });
 
+// BEH-01 (ADR 1288) — which page key the page measures under, read through the hook.
+const heatCalls = vi.fn<(orgId: unknown, page: unknown, experimentId?: unknown) => void>();
+vi.mock('../usePublicHeat.js', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  usePublicHeat: (orgId: unknown, page: unknown, experimentId?: unknown) => heatCalls(orgId, page, experimentId),
+}));
+const lastHeat = (): unknown[] | undefined => heatCalls.mock.calls.at(-1);
+
 const { PricingPage } = await import('../PricingPage.js');
 const { loadPricingFaq } = await import('../pricingFaq.js');
 
@@ -163,3 +171,17 @@ describe('PricingPage fallback FAQ', () => {
     expect(screen.queryByRole('link', { name: en.pricingSupportLabel })).toBeNull();
   });
 });
+
+describe('BEH-01 — pricing measures its clicks', () => {
+  it('under `pricing` (a custom domain\'s key) once the page or its fallback has loaded', async () => {
+    heatCalls.mockClear();
+    stub({ tiers: PAID_TIERS, creditPacks: [], billingPolicy: { pastDueGraceDays: 7, publicLapseGraceDays: 14 } }, []);
+    pageResult.mockResolvedValue({ status: 'notFound' });
+    render(<MemoryRouter><PricingPage /></MemoryRouter>);
+    await faqGroups();
+    const { SYSTEM_SITE_ORG } = await import('../../cms/cmsClient.js');
+    expect(lastHeat()).toEqual([SYSTEM_SITE_ORG, 'pricing', undefined]);
+    expect(heatCalls.mock.calls[0]).toEqual([SYSTEM_SITE_ORG, null, undefined]);
+  });
+});
+

@@ -241,6 +241,8 @@
  *      `campaign-intel:utm-alias.createdBy`. The rows are a client org's UTM
  *      configuration and are kept; the editor is tombstoned.
  *    ADR 0956 P1 widens the same eraser to `campaign-intel:attribution-settings.updatedBy`.
+ *    ADR 1305 P2 widens it to `campaign-intel:prediction.createdBy` (tombstoned; the
+ *    saved plan or forecast is the client's and is kept).
  *    Touch paths add NO eraser: they are computed from analytics events at read
  *    time, so `eraseSubjectAnalytics` (already listed) is their eraser.
  *  +1 (2026-10-20, ADR 0959 P0):
@@ -405,6 +407,8 @@ import { BUILD_EXCLUDED_SUBJECT_ERASERS } from './subjectEraserExclusions.js';
  *    + `eraseExperimentCreatorSubject` — `experiments:experiment.createdBy`, reached
  *      before only through the cms eraser, so a host without cms never erased it.
  *    + `eraseServiceDeskIntakeConfigSubject` — `service-desk:config.updatedBy`.
+ *  +0 (2026-12-23, ADR 0755): `eraseOperatorAttributionSubject` also covers the SQL
+ *    column `webhooks.created_by` (`[erased]`; the webhook keeps delivering).
  */
 /*
  *  +1 (2026-12-17, core-shrink S10, ADR 1241 P5 Wave 2, the action queue):
@@ -441,6 +445,8 @@ export const EXPECTED_SUBJECT_ERASERS: ReadonlySet<string> = new Set([
   'eraseChannelIngressSubject', // ADR 1042 D8
   'eraseRelayOwnerSubject', // ADR 1042 D8
   'eraseRelayDeliveryLogSubject', // ADR 1043 RELAY-LOG-RETENTION-1
+  'eraseAnalyticsOutboxSubject', // ADR 1186 D7 / ANA-7a (analytics_event_outbox)
+  'eraseAnalyticsFilesSubject', // ADR 1192 D8 / ANA-7b (the exported Parquet files)
   'eraseExperimentFirstExposures',
   'commentsEraser',
   'consentSubjectEraser',
@@ -629,6 +635,10 @@ export const EXPECTED_SUBJECT_ERASERS: ReadonlySet<string> = new Set([
   // features/email/scheduledSends.ts; #7109 landed without this entry, which
   // reddened this file's LAYER 1 and LAYER 2 on main 0f9b92f7a.
   'eraseScheduleSubject',
+  // ADR 1326 D2 (Campaign Studio FUN-03) — a consented visitor's kept place in a
+  // funnel, keyed by consent subject and holding the visitor key: deleted.
+  // Registered in features/funnels/funnelVisits.ts.
+  'eraseFunnelVisitSubject',
 ]);
 
 /** ADR 1031 P2 — the host manifest plus every composed feature's declared

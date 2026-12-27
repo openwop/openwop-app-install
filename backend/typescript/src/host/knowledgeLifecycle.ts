@@ -56,6 +56,23 @@ export async function fireKnowledgeDocumentChanged(e: KnowledgeDocumentChangedEv
   return ran;
 }
 
+/** Asked before a PERSON deletes a collection; it throws the typed refusal. Unlike the
+ *  hook above it is not best-effort: a guard that cannot answer stops the delete. */
+export type KnowledgeCollectionDeleteGuard = (c: { tenantId: string; orgId: string; collectionId: string }) => Promise<void>;
+
+const deleteGuards = new Map<string, KnowledgeCollectionDeleteGuard>();
+
+/** A feature that keeps something reachable only through a collection registers here
+ *  (idempotently, keyed), so `kb` need not import it. */
+export function registerKnowledgeCollectionDeleteGuard(key: string, fn: KnowledgeCollectionDeleteGuard): void {
+  deleteGuards.set(key, fn);
+}
+
+/** Called by kb before anything of the collection is touched. The first refusal is thrown. */
+export async function assertKnowledgeCollectionDeletable(c: { tenantId: string; orgId: string; collectionId: string }): Promise<void> {
+  for (const guard of deleteGuards.values()) await guard(c);
+}
+
 /** Test-only: drop all registrations so suites don't leak handlers across files. */
 export function __resetKnowledgeLifecycleHooks(): void {
   handlers.clear();

@@ -13,7 +13,7 @@
  *
  * The honest execution surface is the DECLARATIVE channel spine: `generate`
  * ignites `campaign-studio.channel.<channel>` (generate → approve), one tool with
- * a `channel` parameter over the five registered channel workflows (beats five
+ * a `channel` parameter over the registered channel workflows (beats six
  * near-identical tools). The generated draft's approval renders INLINE in the run
  * through the existing `core.approvalGate` HITL card.
  *
@@ -29,9 +29,10 @@
  */
 
 import { registerFeatureAgentTool } from '../../host/agentToolProvider.js';
-import { CAMPAIGN_RUN_TAG_KEY, campaignRunTagForBrief } from '../../host/campaignRefs.js';
+import { CAMPAIGN_RUN_TAG_KEY, campaignRunTagForBrief, type CampaignRunTag } from '../../host/campaignRefs.js';
 import { resolveEffectiveAccess, type Scope } from '../../host/accessControlService.js';
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
+import { clientRunStamp } from '../../host/runClientOrg.js';
 import { startWorkflowRun, type StartRunDeps } from '../../host/runStarter.js';
 import { claimIgnition, recordIgnitionRun, releaseIgnition, ignitionKey } from '../../host/ignitionGuard.js';
 import { surfaceDispatchedRun } from '../../host/turnRunDispatch.js';
@@ -57,6 +58,7 @@ const CHANNEL_LABELS: Record<CampaignChannel, string> = {
   email_sequence: 'Email sequence',
   creative_briefs: 'Creative briefs',
   social_posts: 'Social posts',
+  sms: 'Text messages (SMS)',
 };
 const workflowIdFor = (channel: CampaignChannel): string => `campaign-studio.channel.${channel.replace(/_/g, '-')}`;
 
@@ -150,6 +152,20 @@ export async function runChannelGenerateTool(deps: StartRunDeps, input: Record<s
     return toolError('channel_disabled', 'This brief does not enable that channel, so nothing was generated. Enable it on the brief first, then generate it.', { channel });
   }
 
+  // ADR 0941 P2 (CO941WF-2) — a channel run about a brief that has a campaign is
+  // a campaign run: it carries the run tag (role 'stage'), composed by the
+  // campaign owner, so the campaign's policy, caps and run index cover it.
+  // ADR-1307 D7 — a brief with NO campaign may start (its approval joins the campaign
+  // made later, `reviewProjection.ts`). A lookup that FAILED may not: the run would
+  // miss the campaign's stop and caps. Read before the claim, so a refusal holds nothing.
+  let campaignTag: CampaignRunTag | null;
+  try {
+    campaignTag = await campaignRunTagForBrief(scope.tenantId, briefId, { role: 'stage', agentId: scope.agentProfileId ?? GENERATOR_AGENT_ID });
+  } catch (err) {
+    log.warn('campaign_channel_campaign_lookup_failed', { tenantId: scope.tenantId, briefId, channel, error: err instanceof Error ? err.message : String(err) });
+    return toolError('campaign_unreadable', 'Could not check which campaign this brief belongs to, so nothing was generated. Try again in a moment.', { channel });
+  }
+
   // HIGH-1 ignition dedup — a repeated identical generate call (same brief +
   // channel) inside the window reuses the run already started.
   const key = ignitionKey('campaign-channels.generate', briefId, channel);
@@ -159,10 +175,6 @@ export async function runChannelGenerateTool(deps: StartRunDeps, input: Record<s
   }
 
   const workflowId = workflowIdFor(channel);
-  // ADR 0941 P2 (CO941WF-2) — a channel run about a brief that has a campaign is
-  // a campaign run: it carries the run tag (role 'stage'), composed by the
-  // campaign owner, so the campaign's policy, caps and run index cover it.
-  const campaignTag = await campaignRunTagForBrief(scope.tenantId, briefId, { role: 'stage', agentId: scope.agentProfileId ?? GENERATOR_AGENT_ID }).catch(() => null);
   let startError: unknown;
   const runId = await startWorkflowRun(deps, {
     tenantId: scope.tenantId,
@@ -172,7 +184,9 @@ export async function runChannelGenerateTool(deps: StartRunDeps, input: Record<s
       actingUserId: scope.actingUserId,
       ...(scope.conversationId ? { chatSessionId: scope.conversationId } : {}),
       campaignChannel: { channel, briefId, agentId: scope.agentProfileId ?? GENERATOR_AGENT_ID },
-      ...(campaignTag ? { [CAMPAIGN_RUN_TAG_KEY]: campaignTag } : {}),
+      // The campaign tag names the client. With no campaign, the run still belongs to
+      // the brief's client, so it says so itself (ADR 0941 D2b, ADR 1121).
+      ...(campaignTag ? { [CAMPAIGN_RUN_TAG_KEY]: campaignTag } : clientRunStamp(brief.orgId)),
     },
     // CC-CHAN-1 / ADR 1108 — the run keeps the operator's exemption (re-checked at
     // the run-start gate). Without it the operator's every generate was refused
@@ -204,21 +218,22 @@ export async function runChannelGenerateTool(deps: StartRunDeps, input: Record<s
  *  init with the run-starter deps. */
 export function registerCampaignChannelsAgentTools(deps: StartRunDeps): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     // ADR 0604 review H4 — the closed channel catalog. `channelCatalog()`'s own
     // comment states the property verbatim: "grounds the agent — never a
     // guessed channel id", and each entry carries the `workflowId` the
-    // generator dispatches. MEASURED: `CAMPAIGN_CHANNELS` currently holds FIVE
-    // entries and the lossy default elides at >5, so this exemption is
-    // PREVENTIVE today — a sixth channel is what makes it bite. Exempt on the
+    // generator dispatches. `CAMPAIGN_CHANNELS` held FIVE entries and the lossy
+    // default elides at >5, so this exemption was PREVENTIVE — and the sixth
+    // channel (`sms`, ADR 1347 D9) is what makes it bite now. Exempt on the
     // contract, not on the current length, because the length is not the
     // invariant.
     schemaCarrying: true,
     def: {
       name: CAMPAIGN_CHANNELS_LIST_TOOL_ID,
       description:
-        'List the channels you can generate (landing_page, ad_variants, email_sequence, creative_briefs, social_posts) with '
+        // ADR 1347 D9 — generated from the one list, never hand-copied.
+        `List the channels you can generate (${CAMPAIGN_CHANNELS.join(', ')}) with `
         + 'their labels. Pass a `briefId` to also see whether the brief has an approved messaging kernel (channels echo the '
         + 'kernel, so it must exist first) and which channels the brief enabled. Call this BEFORE generating. Read-only.',
       inputSchema: {
@@ -233,17 +248,18 @@ export function registerCampaignChannelsAgentTools(deps: StartRunDeps): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: CAMPAIGN_CHANNELS_GENERATE_TOOL_ID,
       description:
         'Generate ONE channel deliverable from a brief. Starts the channel workflow: generate the draft (grounded in the '
         + 'brief\'s KB + brand voice, echoing the kernel) → the human APPROVES it on an inline card. Pass the `briefId` and the '
-        + '`channel` (landing_page | ad_variants | email_sequence | creative_briefs | social_posts); the brief must enable that '
+        + `\`channel\` (${CAMPAIGN_CHANNELS.join(' | ')}); the brief must enable that `
         + 'channel (else `channel_disabled`). Nothing publishes and the run pauses at the approval gate; for '
         + '`creative_briefs`, approving adds all of the draft\'s briefs to the Creative Briefs page as drafts (rejecting adds '
-        + 'none; nothing is added if Creative Briefs is turned off). Returns the started `runId`.',
+        + 'none; nothing is added if Creative Briefs is turned off); for `sms`, approving saves the texts as SMS templates '
+        + 'and sends nothing. Returns the started `runId`.',
       inputSchema: {
         type: 'object',
         properties: {

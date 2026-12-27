@@ -15,6 +15,7 @@ export const FAILURE_CODES: ReadonlySet<string> = new Set([
   'podcast_content_empty', 'podcast_outline_empty', 'podcast_transcript_unusable',
   'podcast_no_cast_voice', 'podcast_synthesis_returned_no_audio', 'podcast_mix_no_clips',
   'podcast_mix_clips_rejected', 'podcast_run_not_claimed', 'podcast_episode_published',
+  'podcast_audio_projects',
 ]);
 
 /** The typed 409 reasons the doors answer with; each has a `refusal_<reason>` key. */

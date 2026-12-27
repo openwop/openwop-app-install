@@ -234,20 +234,79 @@ export async function resolveAgentToolPermissionSet(
   return blocks.flatMap((b) => (b ? [b] : []));
 }
 
-/** Create-or-replace a profile for `profileId` under `tenantId`. Preserves the
- *  original `createdAt` on update; always bumps `updatedAt`. The enforced
- *  autonomy `level` is derived from `specLevel` when not explicitly provided. */
+type ProfileFieldPath = Exclude<keyof AgentProfile, 'autonomy'> | `autonomy.${keyof AgentProfile['autonomy']}`;
+
+interface ProfileFieldRule {
+  /** What a profile write does when its input omits the field: `kept` = the stored
+   *  value stays; `required` = the input always has it; `fixed` = the service sets it. */
+  omitted: 'kept' | 'required' | 'fixed';
+  /** What an export bundle does with it (RFC 0098): `carried`; `named` = left out and
+   *  its name listed, so the import result can say so; `reset` = taken from
+   *  the roster member it lands on; `none` = belongs to the row, not the agent's settings. */
+  bundle: 'carried' | 'named' | 'reset' | 'none';
+}
+
+/**
+ * Every `AgentProfile` field, with a decision for each place that rebuilds a profile.
+ * A field added to the type without a row here does not compile. A `kept` row that
+ * `buildAgentProfile` / `EDITOR_PROFILE_FIELDS` does not honour fails
+ * `test/adr0775-p4-stale-write-guards.test.ts`.
+ */
+export const PROFILE_FIELD_RULES = {
+  profileId: { omitted: 'fixed', bundle: 'carried' },
+  tenantId: { omitted: 'fixed', bundle: 'none' },
+  roleKey: { omitted: 'required', bundle: 'carried' },
+  capabilities: { omitted: 'kept', bundle: 'named' },
+  'memoryScope': { omitted: 'kept', bundle: 'named' }, // quoted: the ADR 0944 D3 ratchet reads a bare key as a scope value
+  department: { omitted: 'kept', bundle: 'carried' },
+  configParameters: { omitted: 'kept', bundle: 'carried' },
+  permissions: { omitted: 'kept', bundle: 'carried' },
+  hitl: { omitted: 'kept', bundle: 'carried' },
+  escalation: { omitted: 'kept', bundle: 'named' },
+  channels: { omitted: 'kept', bundle: 'named' },
+  adminControls: { omitted: 'kept', bundle: 'named' },
+  riskCompliance: { omitted: 'kept', bundle: 'named' },
+  requiredConnections: { omitted: 'kept', bundle: 'carried' },
+  knowledge: { omitted: 'kept', bundle: 'named' },
+  twin: { omitted: 'kept', bundle: 'named' },
+  metrics: { omitted: 'kept', bundle: 'named' },
+  'autonomy.level': { omitted: 'required', bundle: 'reset' },
+  'autonomy.specLevel': { omitted: 'required', bundle: 'reset' },
+  'autonomy.withinPolicyActions': { omitted: 'kept', bundle: 'carried' },
+  createdAt: { omitted: 'fixed', bundle: 'none' },
+  updatedAt: { omitted: 'fixed', bundle: 'none' },
+} as const satisfies Record<ProfileFieldPath, ProfileFieldRule>;
+
+/** The fields an export bundle leaves out and names. */
+export type NamedProfileField = { [K in ProfileFieldPath]: (typeof PROFILE_FIELD_RULES)[K]['bundle'] extends 'named' ? K : never }[ProfileFieldPath];
+
+/** One field of a profile by its {@link PROFILE_FIELD_RULES} path. */
+export function profileFieldValue(profile: AgentProfile, path: string): unknown {
+  const nested = path.startsWith('autonomy.');
+  const from: Record<string, unknown> = nested ? { ...profile.autonomy } : { ...profile };
+  return from[nested ? path.slice('autonomy.'.length) : path];
+}
+
+/** Create a profile, or MERGE onto the stored one: a field the input omits keeps its
+ *  value (see {@link PROFILE_FIELD_RULES}). Preserves `createdAt`, bumps `updatedAt`,
+ *  and derives the autonomy `level` from `specLevel` when it is not given. */
 export async function upsertAgentProfile(
   tenantId: string,
   profileId: string,
   input: AgentProfileInput,
 ): Promise<AgentProfile> {
-  const existing = await profiles.get(profileKey(tenantId, profileId));
-  // Defensive: never let an upsert silently re-own another tenant's profile.
-  const prior = existing && existing.tenantId === tenantId ? existing : undefined;
-  const profile = buildAgentProfile(tenantId, profileId, input, prior);
-  await profiles.put(profile);
-  return profile;
+  return putAgentProfileMerged(tenantId, profileId, input);
+}
+
+/** Create a profile only if the agent has none. Returns null, and writes nothing, when
+ *  it already has one. */
+export async function createAgentProfileIfAbsent(
+  tenantId: string,
+  profileId: string,
+  input: AgentProfileInput,
+): Promise<AgentProfile | null> {
+  const built = buildAgentProfile(tenantId, profileId, input, undefined);
+  return (await profiles.compareAndSwap(null, built)) ? built : null;
 }
 
 /** The governance-editor fields a profile PUT owns (ADR 0775 P4). A PUT that
@@ -278,14 +337,15 @@ export function agentProfileEtag(profile: AgentProfile): string {
  * ADR 0775 P4 (`ARWF-11`) — the profile PUT: a MERGE onto the stored profile
  * (an omitted editor field keeps its value; `clear` removes one), written by
  * compare-and-swap. With `ifMatch`, a profile that changed since the caller read
- * it is refused (409) instead of overwritten. Without it, a lost swap re-reads
+ * it is refused (409) instead of overwritten; with `createOnly`, so is a profile that
+ * exists at all. Without either, a lost swap re-reads
  * and re-merges, so a concurrent write by another subsystem is kept.
  */
 export async function putAgentProfileMerged(
   tenantId: string,
   profileId: string,
   input: AgentProfileInput,
-  opts: { ifMatch?: string; clear?: ReadonlySet<EditorProfileField> } = {},
+  opts: { ifMatch?: string; createOnly?: boolean; clear?: ReadonlySet<EditorProfileField> } = {},
 ): Promise<AgentProfile> {
   const clear = opts.clear ?? new Set<EditorProfileField>();
   for (let attempt = 0; attempt < CAS_RETRIES; attempt += 1) {
@@ -295,6 +355,7 @@ export async function putAgentProfileMerged(
     if (opts.ifMatch !== undefined && (!prior || agentProfileEtag(prior) !== opts.ifMatch)) {
       throw staleWriteError('agent profile', prior ? agentProfileEtag(prior) : undefined);
     }
+    if (opts.createOnly && prior) throw staleWriteError('agent profile', agentProfileEtag(prior));
     const merged: AgentProfileInput = { ...input };
     for (const field of EDITOR_PROFILE_FIELDS) {
       if (merged[field] !== undefined || clear.has(field) || prior?.[field] === undefined) continue;
@@ -323,6 +384,21 @@ async function casUpdateProfile(
     const next = mutate(existing);
     if (next === existing) return existing;
     if (await profiles.compareAndSwap(existing, next)) return next;
+  }
+  throw staleWriteError('agent profile', undefined);
+}
+
+/** {@link casUpdateProfile}, or create the profile from `init` when there is none. A
+ *  profile created by someone else in between is updated, never replaced. */
+async function updateOrCreateProfile(
+  tenantId: string,
+  profileId: string,
+  mutate: (existing: AgentProfile) => AgentProfile,
+  init: AgentProfileInput,
+): Promise<AgentProfile> {
+  for (let attempt = 0; attempt < CAS_RETRIES; attempt += 1) {
+    const written = (await casUpdateProfile(tenantId, profileId, mutate)) ?? (await createAgentProfileIfAbsent(tenantId, profileId, init));
+    if (written) return written;
   }
   throw staleWriteError('agent profile', undefined);
 }
@@ -379,9 +455,10 @@ export function buildAgentProfile(
     autonomy: {
       level,
       specLevel: input.autonomy.specLevel,
+      // Kept when omitted, like the fields above; an explicit `[]` clears it.
       ...(input.autonomy.withinPolicyActions !== undefined
         ? { withinPolicyActions: input.autonomy.withinPolicyActions }
-        : {}),
+        : prior?.autonomy.withinPolicyActions !== undefined ? { withinPolicyActions: prior.autonomy.withinPolicyActions } : {}),
     },
     createdAt: prior?.createdAt ?? now,
     updatedAt: now,
@@ -453,10 +530,9 @@ export async function setAgentMemoryScope(
   memoryScope: NonNullable<AgentProfile['memoryScope']>,
   init: { roleKey: string; autonomy: AgentProfileInput['autonomy'] },
 ): Promise<AgentProfile> {
-  const updated = await casUpdateProfile(tenantId, profileId, (existing) =>
+  return updateOrCreateProfile(tenantId, profileId, (existing) =>
     existing.memoryScope === memoryScope ? existing : { ...existing, memoryScope, updatedAt: nowIso() },
-  );
-  return updated ?? upsertAgentProfile(tenantId, profileId, { ...init, memoryScope });
+  { ...init, memoryScope });
 }
 
 /** ADR 0373 — capabilities a TENANT may elect on their OWN agent.
@@ -538,7 +614,9 @@ export async function setAgentKnowledge(
   init: { roleKey: string; autonomy: AgentProfileInput['autonomy'] },
   opts: { activateCapability: boolean } = { activateCapability: true },
 ): Promise<AgentProfile> {
-  const updated = await casUpdateProfile(tenantId, profileId, (existing) => {
+  // A first write on a profile-less agent is a grant by construction: without the
+  // capability the binding it is creating would retrieve nothing.
+  return updateOrCreateProfile(tenantId, profileId, (existing) => {
     const merged: NonNullable<AgentProfile['knowledge']> = { ...(existing.knowledge ?? {}), ...patch };
     const capabilities = !opts.activateCapability || (existing.capabilities ?? []).includes('knowledge')
       ? existing.capabilities
@@ -549,14 +627,7 @@ export async function setAgentKnowledge(
       knowledge: merged,
       updatedAt: nowIso(),
     };
-  });
-  // A first write on a profile-less agent is a grant by construction: without the
-  // capability the binding it is creating would retrieve nothing.
-  return updated ?? upsertAgentProfile(tenantId, profileId, {
-    ...init,
-    capabilities: ['knowledge'],
-    knowledge: patch,
-  });
+  }, { ...init, capabilities: ['knowledge'], knowledge: patch });
 }
 
 /** Set or clear the digital-twin LINK on an agent's profile (ADR 0044) — `twin`
@@ -569,7 +640,7 @@ export async function setAgentTwin(
   twin: AgentProfile['twin'] | null,
   init: { roleKey: string; autonomy: AgentProfileInput['autonomy'] },
 ): Promise<AgentProfile> {
-  if (!(await getAgentProfile(tenantId, profileId))) await upsertAgentProfile(tenantId, profileId, init);
+  if (!(await getAgentProfile(tenantId, profileId))) await createAgentProfileIfAbsent(tenantId, profileId, init);
   const updated = await casUpdateProfile(tenantId, profileId, (existing) => {
     const next: AgentProfile = { ...existing, updatedAt: nowIso() };
     if (twin) next.twin = twin; else delete next.twin;

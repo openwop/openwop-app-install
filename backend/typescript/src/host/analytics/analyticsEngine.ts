@@ -23,6 +23,7 @@
  * No caller-supplied SQL exists: the API is typed functions.
  */
 import { createLogger } from '../../observability/logger.js';
+import type { RollupName } from './analyticsLayout.js';
 
 const log = createLogger('analytics.engine');
 
@@ -71,6 +72,48 @@ export interface AnalyticsEngine {
    * already only that tenant's partitions.
    */
   countEventsByTypeAndDay(input: { files: readonly string[]; tenantId: string; fromIso: string; toExclusiveIso: string }): Promise<EventCountRow[]>;
+  /**
+   * ADR 1226 D3 — build one tenant-day's three rollups from exactly `files`
+   * (that tenant-day's part files), deduplicated on `dedupe_key` as reads are,
+   * writing each to its `out` path (absolute, overwritten). Rows of another
+   * tenant or another day are ignored (defence in depth; the builder already
+   * hands only this tenant-day's files). Optional: a stub engine may omit it,
+   * and the builder then builds nothing.
+   */
+  buildRollups?(input: { files: readonly string[]; tenantId: string; day: string; out: Readonly<Record<RollupName, string>> }): Promise<void>;
+  /**
+   * ADR 1192 D8 / ANA-7b — subject erasure of one part file. Counts the rows of
+   * `tenantId` whose `subject_ref` is exactly one of `subjectRefs` (`removed`)
+   * and every other row (`kept`). When both are non-zero, writes the kept rows,
+   * in the file's own order and columns, to `output` (absolute). It never
+   * touches `input`; the caller uploads the replacement and deletes the
+   * original. Optional: an engine without it cannot erase, and the eraser fails.
+   */
+  rewriteWithoutSubjects?(input: { input: string; output: string; tenantId: string; subjectRefs: readonly string[] }): Promise<{ removed: number; kept: number }>;
+  /**
+   * ADR 1192 D8 / ANA-7b — the access-export read: at most `limit` distinct
+   * events (deduplicated on `dedupe_key`) of `tenantId` whose `subject_ref` is
+   * exactly one of `subjectRefs`, over exactly `files`, oldest first.
+   */
+  selectSubjectRows?(input: { files: readonly string[]; tenantId: string; subjectRefs: readonly string[]; limit: number }): Promise<AnalyticsSubjectRow[]>;
+}
+
+/** One exported event as the subject-access export returns it. */
+export interface AnalyticsSubjectRow {
+  eventType: string;
+  occurredAt: string;
+  source: string;
+  subjectRef: string;
+  properties: string;
+}
+
+/** The column names of `PARQUET_COLUMNS`, for a `SELECT` that must not pick up
+ *  the hive-style `tenant=`/`day=` path segments DuckDB adds to `SELECT *`. */
+const PARQUET_COLUMN_NAMES = PARQUET_COLUMNS.map((c) => c.split(' ')[0]).join(', ');
+
+/** True for this tenant's rows of the given subjects, false for every other row (NULLs included). */
+function subjectMatch(tenantId: string, subjectRefs: readonly string[]): string {
+  return `coalesce(tenant_id = ${sqlString(tenantId)} AND subject_ref IN (${subjectRefs.map(sqlString).join(', ')}), false)`;
 }
 
 export type AnalyticsEngineStatus =
@@ -199,6 +242,102 @@ function createDuckEngine(mod: DuckModule): AnalyticsEngine {
           }
           await conn.run(`COPY (SELECT * FROM batch_rows ORDER BY occurred_at, dedupe_key) TO ${sqlString(f.path)} (FORMAT parquet, COMPRESSION zstd)`);
         }
+      } finally {
+        conn.close();
+      }
+    },
+
+    async buildRollups({ files, tenantId, day, out }) {
+      if (files.length === 0) return;
+      const from = toDuckTimestamp(`${day}T00:00:00.000Z`);
+      const to = toDuckTimestamp(new Date(Date.parse(`${day}T00:00:00.000Z`) + 86_400_000).toISOString());
+      const conn = await openLocked(mod, [...files, out.event_counts_daily, out.run_outcomes_daily, out.run_cost_daily]);
+      try {
+        // One deduplicated, tenant- and day-filtered view of the day's rows.
+        // Literals, not parameters: COPY does not take them; every value is
+        // quoted by sqlString or produced by toDuckTimestamp.
+        await conn.run(
+          `CREATE TEMP TABLE d AS
+           SELECT source, event_type, properties
+           FROM (
+             SELECT DISTINCT ON (dedupe_key) dedupe_key, tenant_id, source, event_type, occurred_at, properties
+             FROM read_parquet([${files.map(sqlString).join(', ')}])
+             WHERE tenant_id = ${sqlString(tenantId)}
+           )
+           WHERE occurred_at >= CAST(${sqlString(from)} AS TIMESTAMP) AND occurred_at < CAST(${sqlString(to)} AS TIMESTAMP)`,
+        );
+        const dayLit = sqlString(day);
+        await conn.run(
+          `COPY (SELECT ${dayLit} AS day, source, event_type, count(*)::BIGINT AS count
+                 FROM d GROUP BY source, event_type ORDER BY source, event_type)
+           TO ${sqlString(out.event_counts_daily)} (FORMAT parquet, COMPRESSION zstd)`,
+        );
+        await conn.run(
+          `COPY (SELECT ${dayLit} AS day, json_extract_string(properties, '$.workflowId') AS workflow_id,
+                        count(*) FILTER (WHERE event_type = 'run.started')::BIGINT AS started,
+                        count(*) FILTER (WHERE event_type = 'run.completed')::BIGINT AS completed,
+                        count(*) FILTER (WHERE event_type = 'run.failed')::BIGINT AS failed,
+                        count(*) FILTER (WHERE event_type = 'run.cancelled')::BIGINT AS cancelled,
+                        count(*) FILTER (WHERE event_type IN ('run.dead_lettered', 'run.dead-lettered'))::BIGINT AS dead_lettered
+                 FROM d
+                 WHERE source = 'run-events' AND event_type IN ('run.started', 'run.completed', 'run.failed', 'run.cancelled', 'run.dead_lettered', 'run.dead-lettered')
+                 GROUP BY ALL ORDER BY workflow_id NULLS FIRST)
+           TO ${sqlString(out.run_outcomes_daily)} (FORMAT parquet, COMPRESSION zstd)`,
+        );
+        await conn.run(
+          `COPY (SELECT ${dayLit} AS day, json_extract_string(properties, '$.workflowId') AS workflow_id,
+                        json_extract_string(properties, '$.provider') AS provider,
+                        json_extract_string(properties, '$.model') AS model,
+                        count(DISTINCT json_extract_string(properties, '$.runId'))::BIGINT AS runs,
+                        coalesce(sum(TRY_CAST(json_extract(properties, '$.costUsd') AS DOUBLE)), 0)::DOUBLE AS cost_usd,
+                        coalesce(sum(TRY_CAST(json_extract(properties, '$.tokensIn') AS BIGINT)), 0)::BIGINT AS tokens_in,
+                        coalesce(sum(TRY_CAST(json_extract(properties, '$.tokensOut') AS BIGINT)), 0)::BIGINT AS tokens_out
+                 FROM d
+                 WHERE source = 'run-events' AND event_type = 'run.cost'
+                 GROUP BY ALL ORDER BY workflow_id NULLS FIRST, provider NULLS FIRST, model)
+           TO ${sqlString(out.run_cost_daily)} (FORMAT parquet, COMPRESSION zstd)`,
+        );
+      } finally {
+        conn.close();
+      }
+    },
+
+    async rewriteWithoutSubjects({ input, output, tenantId, subjectRefs }) {
+      if (subjectRefs.length === 0) return { removed: 0, kept: 0 };
+      const conn = await openLocked(mod, [input, output]);
+      try {
+        const src = `read_parquet(${sqlString(input)}, hive_partitioning = false)`;
+        const m = subjectMatch(tenantId, subjectRefs);
+        const [c] = await conn.readRows(`SELECT count(*) FILTER (WHERE ${m})::BIGINT AS removed, count(*) FILTER (WHERE NOT ${m})::BIGINT AS kept FROM ${src}`);
+        const removed = Number(c?.removed ?? 0);
+        const kept = Number(c?.kept ?? 0);
+        if (removed > 0 && kept > 0) {
+          await conn.run(`COPY (SELECT ${PARQUET_COLUMN_NAMES} FROM ${src} WHERE NOT ${m} ORDER BY occurred_at, dedupe_key) TO ${sqlString(output)} (FORMAT parquet, COMPRESSION zstd)`);
+        }
+        return { removed, kept };
+      } finally {
+        conn.close();
+      }
+    },
+
+    async selectSubjectRows({ files, tenantId, subjectRefs, limit }) {
+      if (files.length === 0 || subjectRefs.length === 0 || limit <= 0) return [];
+      const conn = await openLocked(mod, files);
+      try {
+        const rows = await conn.readRows(
+          `SELECT event_type, strftime(occurred_at, '%Y-%m-%dT%H:%M:%S.%gZ') AS occurred_at, source, subject_ref, properties
+           FROM (
+             SELECT DISTINCT ON (dedupe_key) dedupe_key, tenant_id, subject_ref, event_type, source, occurred_at, properties
+             FROM read_parquet([${files.map(sqlString).join(', ')}], hive_partitioning = false)
+             WHERE ${subjectMatch(tenantId, subjectRefs)}
+           )
+           ORDER BY occurred_at, dedupe_key
+           LIMIT ${Math.floor(limit)}`,
+        );
+        return rows.map((r) => ({
+          eventType: String(r.event_type), occurredAt: String(r.occurred_at), source: String(r.source),
+          subjectRef: String(r.subject_ref), properties: String(r.properties),
+        }));
       } finally {
         conn.close();
       }

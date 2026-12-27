@@ -82,6 +82,16 @@ export function priorSend(key: string): Promise<EmailSentRecord | null> {
   return ledger.get(key);
 }
 
+/** The ledger key of a caller's own `idempotencyKey`: never shared between tenants. */
+export const sendLedgerKey = (tenantId: string, idempotencyKey: string): string => `${tenantId}:${idempotencyKey}`;
+
+/** Whether the email with this caller key already went out, as `emailAdapter.send` would
+ *  answer a repeat of it. For a caller that must know before it spends a limit. */
+export async function alreadySent(tenantId: string, idempotencyKey: string): Promise<boolean> {
+  const prior = await priorSend(sendLedgerKey(tenantId, idempotencyKey));
+  return prior !== null && prior.messageId !== '' && prior.state !== 'unknown' && prior.state !== 'held' && prior.settledAs !== 'bounced';
+}
+
 /** Record an accepted send (put-on-accept only — a failed send is not recorded,
  *  so a retry re-sends). */
 export function recordSend(rec: EmailSentRecord): Promise<void> {

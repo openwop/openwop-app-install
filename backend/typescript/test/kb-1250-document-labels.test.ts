@@ -10,10 +10,10 @@
  *    id set as "no filter" ⇒ red);
  *  - a label edit keeps what another writer stored in between, and the re-chunk count and the
  *    stable-id replace keep a label stored in between (a blind put, the old single try in
- *    `reconcileChunkCounts`, or a replace that reads the labels before the delete ⇒ red).
+ *    `reconcileChunkCounts`, or a replace that keeps the labels of the row it read first ⇒ red).
  *
- * Interference is injected at the storage seam: `beforeSwap` / `beforeRemove` run once, just
- * before the KB's own compare-and-swap or delete of a document row reaches storage.
+ * Interference is injected at the storage seam: `beforeSwap` runs once, just
+ * before the KB's own compare-and-swap of a document row reaches storage.
  */
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { mkdtempSync } from 'node:fs';
@@ -29,26 +29,24 @@ import { applyLabelEdit, LABEL_LIMITS, matchesDocumentFilter, parseBulkLabelEdit
 const ORG = 'org-1';
 const docs = new DurableCollection<KnowledgeDocument>('kb:document', (d) => `${d.tenantId}:${d.orgId}:${d.documentId}`);
 let beforeSwap: (() => Promise<void>) | null = null;
-let beforeRemove: (() => Promise<void>) | null = null;
 let n = 0;
 let T = '';
 
 beforeAll(() => { initInMemorySurfaces({ dataDir: mkdtempSync(join(tmpdir(), 'openwop-kb1250-')) }); });
 beforeEach(() => {
   T = `kb1250-${n++}`;
-  beforeSwap = null; beforeRemove = null;
+  beforeSwap = null;
   const storage = openSqliteStorage(':memory:');
   initHostExtPersistence(new Proxy(storage, {
     get(target, prop) {
       const v: unknown = Reflect.get(target, prop);
       if (typeof v !== 'function') return v;
       const call = v.bind(target) as (...a: unknown[]) => unknown;
-      const hooked = prop === 'kvCompareAndSwap' ? 'swap' : prop === 'kvCompareAndDelete' || prop === 'kvDelete' ? 'remove' : null;
-      if (!hooked) return call;
+      if (prop !== 'kvCompareAndSwap') return call;
       return async (...args: unknown[]) => {
         if (String(args[0]).startsWith('hostext:kb:document:')) {
-          const hook = hooked === 'swap' ? beforeSwap : beforeRemove;
-          if (hooked === 'swap') beforeSwap = null; else beforeRemove = null;
+          const hook = beforeSwap;
+          beforeSwap = null;
           await hook?.();
         }
         return call(...args);
@@ -241,11 +239,11 @@ describe('concurrent writes', () => {
     } finally { __setHeadlessEmbedderForTest(null); }
   });
 
-  it('a source re-sync keeps the labels, including one saved while the old row was being removed', async () => {
+  it('a source re-sync keeps the labels, including one saved while the row was being replaced', async () => {
     const col = await newCollection();
     await upsertDocument(T, ORG, col, 'synced', 'owner', { title: 'Sheet', text: 'Version one.', labels: { folder: 'First' } });
     expect(await row('synced')).toMatchObject({ folder: 'First' });
-    beforeRemove = async () => { await docs.put({ ...(await row('synced')), folder: 'Renamed', tags: { type: ['sheet'] } }); };
+    beforeSwap = async () => { await docs.put({ ...(await row('synced')), folder: 'Renamed', tags: { type: ['sheet'] } }); };
     await upsertDocument(T, ORG, col, 'synced', 'owner', { title: 'Sheet', text: 'Version two.', labels: { folder: 'First' } });
     expect(await row('synced')).toMatchObject({ text: 'Version two.', revision: 2, folder: 'Renamed', tags: { type: ['sheet'] } });
   });

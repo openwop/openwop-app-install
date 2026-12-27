@@ -10,6 +10,13 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (k: string, o?: Record<string, unknown>) => (o?.name ? `${k}:${String(o.name)}` : k) }) }));
 vi.mock('../../../i18n/useFormat.js', () => ({ useFormat: () => ({ date: (d: string) => d, currency: (n: number) => String(n) }) }));
 
+// BEH-01 (ADR 1288) — which page key the page measures under, read through the hook.
+const heatCalls = vi.hoisted(() => ({ calls: [] as unknown[][] }));
+vi.mock('../../site/usePublicHeat.js', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  usePublicHeat: (...a: unknown[]) => { heatCalls.calls.push(a); },
+}));
+
 import { StorefrontPage } from '../StorefrontPage.js';
 import { __resetVisitorConsentForTests, loadPosture, recordChoice } from '../../site/visitorConsent.js';
 import { __resetVisitorSignalForTests } from '../../site/visitorSignal.js';
@@ -63,3 +70,14 @@ describe('storefront checkout source', () => {
     for (const k of ['visitorKey', 'consentToken', 'utm', 'referrer']) expect(body).not.toHaveProperty(k);
   });
 });
+
+describe('BEH-01 — the store measures its clicks', () => {
+  it('under `/store` once its products have loaded', async () => {
+    heatCalls.calls.length = 0;
+    render(<StorefrontPage orgId={ORG} />);
+    expect(heatCalls.calls[0]).toEqual([ORG, null]);
+    await screen.findByRole('button', { name: 'addOne:Guide' });
+    expect(heatCalls.calls.at(-1)).toEqual([ORG, '/store']);
+  });
+});
+

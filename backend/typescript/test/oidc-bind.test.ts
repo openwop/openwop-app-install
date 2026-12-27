@@ -35,12 +35,29 @@ import { createSign, generateKeyPairSync, createHash, type KeyObject } from 'nod
 import express from 'express';
 import { createApp } from '../src/index.js';
 import { _resetOidcVerifier } from '../src/middleware/auth.js';
-import { listMembers, isWorkspaceMember } from '../src/host/accessControlService.js';
+import { createMember, listMembers, isWorkspaceMember } from '../src/host/accessControlService.js';
+import { createCampaignSpendApproval, getApproval, listApprovals } from '../src/host/approvalService.js';
+import { appendDecision, eraseReviewDecisionsForSubject, listGateDecisions, tallyDecisions } from '../src/host/reviewDecisionLedger.js';
+import { saveConfig } from '../src/host/featureToggles/service.js';
+import { getToggleDefault } from '../src/host/featureToggles/registry.js';
+import { createEnvironment, movePointer, setEnvironmentSettings, snapshotLiveConfig } from '../src/features/environments/environmentsService.js';
 import { ensureFeatureDefaultOrgs, type FeatureDefaultOrg } from '../src/host/featureDefaultOrgs.js';
 import { setDefaultWorkspaceTargets } from '../src/host/workspaceJoinLedger.js';
 import { registerToggleDefault } from '../src/host/featureToggles/registry.js';
 import { getBoard, personalBoardId } from '../src/host/kanbanService.js';
-import { setUserStatus } from '../src/features/users/usersService.js';
+import { setUserStatus, type User } from '../src/features/users/usersService.js';
+import { DurableCollection } from '../src/host/hostExtPersistence.js';
+import { issueApiKey } from '../src/features/developer-keys/apiKeyService.js';
+import { createDelegation } from '../src/host/approvalDelegations.js';
+import { signVoterBinding } from '../src/host/interruptVoterBinding.js';
+import { registerWorkflow as registerHostWorkflow } from '../src/host/workflowsRegistry.js';
+import { executeRun } from '../src/executor/executor.js';
+import { persistStatement, getStatementRaw, type CommissionStatement } from '../src/features/sales-commissions/entities/statement.js';
+import { submitStatementForReview } from '../src/features/sales-commissions/pin.js';
+import { toWireRunId } from '../src/host/v2Ids.js';
+import type { HostAdapterSuite } from '../src/host/index.js';
+import type { Storage } from '../src/storage/storage.js';
+import type { RunRecord } from '../src/types.js';
 
 function b64url(buf: Buffer | string): string {
   return Buffer.from(buf).toString('base64').replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
@@ -52,6 +69,8 @@ let server: http.Server;
 let issuerServer: http.Server;
 let issuer: string;
 let privateKey: KeyObject;
+let storage: Storage;
+let hostSuite: HostAdapterSuite;
 
 function mint(sub: string): string {
   const now = Math.floor(Date.now() / 1000);
@@ -86,6 +105,8 @@ beforeAll(async () => {
   _resetOidcVerifier();
 
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
+  storage = app.locals.storage as Storage;
+  hostSuite = app.locals.hostSuite as HostAdapterSuite;
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
 });
 
@@ -378,5 +399,355 @@ describe('ADR 0684 — bind auto-joins the CANONICAL subject into a declared def
     expect(bind2.status).toBe(200);
     const me2 = await c2.get('/host/openwop-app/me/workspaces');
     expect(me2.body.active).toBe(DECL.tenantId);
+  });
+});
+
+// ADR 1355 - one person is one person in an approval decision, however their
+// session or key names them. Each case has a control: a second person CAN decide.
+describe('ADR 1355 - one identity for approval decisions', () => {
+  const H = '/host/openwop-app';
+  const enc = encodeURIComponent;
+  let n = 0;
+  type Client = ReturnType<typeof client>;
+
+  beforeAll(async () => {
+    for (const id of ['environments', 'cms-approval-gate']) {
+      const def = getToggleDefault(id);
+      expect(def, `toggle ${id}`).toBeTruthy();
+      if (def) await saveConfig({ ...def, status: 'on' }, 'test');
+    }
+  });
+
+  /** A person who has touched the host but not bound: their two ids. `legacyId` gives
+   *  them a user row from before ids were derived from the principal. */
+  async function person(label: string, legacyId?: string): Promise<{ c: Client; sub: string; raw: string; userId: string }> {
+    const sub = `adr1355-${label}-${Date.now()}-${n++}`;
+    if (legacyId) {
+      const at = '2026-01-01T00:00:00.000Z';
+      await new DurableCollection<User>('users:user', (u) => u.userId).put({ userId: legacyId, tenantId: personalTenantOfSub(sub), principalId: `oidc:${sub}`, groups: [], source: 'oidc', status: 'active', createdAt: at, updatedAt: at });
+    }
+    const c = client(mint(sub));
+    expect((await c.get(`${H}/me/workspaces`)).status).toBe(200);
+    const home = personalTenantOfSub(sub);
+    const owner = (await listMembers(home, home)).find((m) => m.roles.includes('owner'));
+    expect(owner?.subject).toMatch(/^user:/);
+    return { c, sub, raw: `oidc:${sub}`, userId: owner!.subject! };
+  }
+  async function bind(c: Client, userId: string): Promise<void> {
+    const r = await c.post(`${H}/users/auth/oidc/bind`);
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(r.body.user!.userId).toBe(userId);
+  }
+  async function enter(c: Client, ws: string): Promise<void> {
+    const r = await c.post(`${H}/workspaces/${enc(ws)}/switch`);
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+  }
+  /** A shared workspace whose owner created it unbound, plus a second, bound owner. */
+  async function workspace(label: string, legacyId?: string): Promise<{ ws: string; a: Awaited<ReturnType<typeof person>>; b: Awaited<ReturnType<typeof person>> }> {
+    const a = await person(`${label}-a`, legacyId);
+    const ws = (await a.c.post(`${H}/workspaces`, { name: `Decide ${label}` })).body.workspaceId!;
+    expect(ws).toMatch(/^ws:/);
+    expect(await isWorkspaceMember(a.raw, ws), 'premise: the unbound owner row').toBe(true);
+    const b = await person(`${label}-b`);
+    await bind(b.c, b.userId);
+    await createMember({ orgId: ws, tenantId: ws, subject: b.userId, displayName: 'B', roles: ['owner'] });
+    await enter(a.c, ws);
+    await enter(b.c, ws);
+    return { ws, a, b };
+  }
+  /** Another bound owner of the workspace. */
+  async function owner(ws: string, label: string): Promise<Awaited<ReturnType<typeof person>>> {
+    const p = await person(label);
+    await bind(p.c, p.userId);
+    await createMember({ orgId: ws, tenantId: ws, subject: p.userId, displayName: label, roles: ['owner'] });
+    await enter(p.c, ws);
+    return p;
+  }
+  const windowNow = (): { startsAt: string; endsAt: string } => ({ startsAt: new Date(Date.now() - 60_000).toISOString(), endsAt: new Date(Date.now() + 3_600_000).toISOString() });
+  async function keyOf(c: Client, scopes: string[]): Promise<Client> {
+    const r = await c.post(`${H}/developer-keys`, { name: 'decide', scopes });
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    return client((r.body as Body & { token: string }).token);
+  }
+  /** A run `requester` started, waiting on an autonomy gate that takes one approval. */
+  async function autonomyGate(ws: string, requester: string, approverRefs: string[]): Promise<{ runId: string; interruptId: string; token: string }> {
+    const workflowId = `wf.adr1355.${n++}`;
+    registerHostWorkflow({
+      workflowId,
+      nodes: [
+        { nodeId: 'gate', typeId: 'core.interrupt', config: { kind: 'approval', data: { prompt: 'Go?', actions: ['accept', 'reject'], approverRefs, autonomy: { actionClass: 'plan.approve' } } } },
+        { nodeId: 'after', typeId: 'core.noop', config: {} },
+      ],
+      edges: [{ edgeId: 'e1', sourceNodeId: 'gate', targetNodeId: 'after', triggerRule: 'all_success' }],
+    });
+    const at = new Date().toISOString();
+    const run: RunRecord = { runId: `run-adr1355-${Date.now()}-${n++}`, workflowId, tenantId: ws, status: 'pending', inputs: {}, metadata: { actingUserId: requester }, configurable: {}, createdAt: at, updatedAt: at };
+    await storage.insertRun(run);
+    const def = (await hostSuite.workflowCatalog.getWorkflow(workflowId))!.definition;
+    expect((await executeRun(storage, run, def)).status).toBe('waiting-approval');
+    const [open] = await storage.listOpenInterrupts(run.runId);
+    return { runId: run.runId, interruptId: open!.interruptId, token: open!.token };
+  }
+  const linkVote = async (gate: { token: string }, voter: string): Promise<{ status: number; text: string }> => {
+    const r = await fetch(`${BASE}/interrupts/${enc(gate.token)}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ resumeValue: { action: 'accept', voter, voterSig: signVoterBinding(gate.token, voter) } }),
+    });
+    return { status: r.status, text: await r.text() };
+  };
+  const isOpen = async (interruptId: string): Promise<boolean> => !(await storage.getInterrupt(interruptId))?.resolvedAt;
+  const claim = (c: Client, id: string): Promise<Res> => c.post(`${H}/approvals/${enc(id)}/claim`);
+
+  async function gatedEnvironments(ws: string): Promise<void> {
+    await createEnvironment({ tenantId: ws, name: 'staging', order: 1 });
+    await createEnvironment({ tenantId: ws, name: 'prod', order: 2 });
+    const snap = await snapshotLiveConfig({ tenantId: ws, sourceEnv: 'staging', createdBy: 'user:seed' });
+    await movePointer({ tenantId: ws, fromEnvName: null, toEnvName: 'staging', snapshotHash: snap.hash, actor: 'user:seed' });
+    await setEnvironmentSettings(ws, { requireApprovalForPromotion: true });
+  }
+  async function propose(c: Client, ws: string): Promise<string> {
+    const r = await c.post(`${H}/environments/promote`, { fromEnv: 'staging', toEnv: 'prod' });
+    expect(r.status, JSON.stringify(r.body)).toBe(202);
+    const row = (await listApprovals(ws, 'pending')).find((x) => x.kind === 'environment-promotion');
+    expect(row).toBeTruthy();
+    return row!.approvalId;
+  }
+
+  it('a page review: one unbound session is one person at submit and at decide', async () => {
+    const { ws, a, b } = await workspace('page');
+    await createMember({ orgId: ws, tenantId: ws, subject: a.userId, displayName: 'A', roles: ['owner'] });
+    const page = await a.c.post(`${H}/cms/orgs/${enc(ws)}/pages`, { title: 'Home', sections: [{ type: 'hero', data: { heading: 'Hi' } }] });
+    expect(page.status, JSON.stringify(page.body)).toBe(201);
+    const pageId = (page.body as Body & { pageId: string }).pageId;
+    const sub = await a.c.post(`${H}/cms/orgs/${enc(ws)}/pages/${enc(pageId)}/submit`);
+    expect(sub.status, JSON.stringify(sub.body)).toBe(200);
+    const row = (await listApprovals(ws, 'pending')).find((x) => x.pageId === pageId)!;
+    expect(row.submitters).toEqual([a.userId]);
+
+    const own = await claim(a.c, row.approvalId);
+    expect(own.status, JSON.stringify(own.body)).toBe(403);
+    expect((await getApproval(row.approvalId))?.status).toBe('pending');
+    const other = await claim(b.c, row.approvalId);
+    expect(other.status, JSON.stringify(other.body)).toBe(200);
+  });
+
+  it('a promotion: the proposer is the same person after they bind', async () => {
+    const { ws, a, b } = await workspace('bind');
+    await gatedEnvironments(ws);
+    const id = await propose(a.c, ws);
+    expect((await getApproval(id))?.envPromotion?.requestedBy).toBe(a.raw);
+    await bind(a.c, a.userId);
+    await enter(a.c, ws);
+
+    const own = await claim(a.c, id);
+    expect(own.status, JSON.stringify(own.body)).toBe(403);
+    expect((await getApproval(id))?.status).toBe('pending');
+    const other = await claim(b.c, id);
+    expect(other.status, JSON.stringify(other.body)).toBe(200);
+  });
+
+  it('a promotion: a key decides as the person who issued it', async () => {
+    const { ws, a, b } = await workspace('key');
+    await gatedEnvironments(ws);
+    await bind(a.c, a.userId);
+    await enter(a.c, ws);
+    const id = await propose(a.c, ws);
+    const scopes = ['host:members:manage', 'approvals:respond', 'workspace:write', 'workspace:read'];
+
+    const own = await claim(await keyOf(a.c, scopes), id);
+    expect(own.status, JSON.stringify(own.body)).toBe(403);
+    expect((await getApproval(id))?.status).toBe('pending');
+    const other = await claim(await keyOf(b.c, scopes), id);
+    expect(other.status, JSON.stringify(other.body)).toBe(200);
+  });
+
+  it('a two-person approval: votes cast before and after the bind are one vote', async () => {
+    const { ws, a, b } = await workspace('votes');
+    const row = await createCampaignSpendApproval({
+      tenantId: ws, spendKind: 'budget', platform: 'google', adAccountId: 'acct-1', dailyBudgetMinor: 1000,
+      spendIdemKey: `adr1355-${n++}`, proposal: 'Raise the budget', policy: { requiredApprovals: 2 },
+    });
+    const first = await claim(a.c, row.approvalId);
+    expect(first.status, JSON.stringify(first.body)).toBe(200);
+    await bind(a.c, a.userId);
+    await enter(a.c, ws);
+    const again = await claim(a.c, row.approvalId);
+    expect(again.status, JSON.stringify(again.body)).toBe(200);
+    expect((await getApproval(row.approvalId))?.status, 'one person, one vote').toBe('pending');
+    expect(await listGateDecisions(row.approvalId), 'the second vote replaced the first').toHaveLength(1);
+    const other = await claim(b.c, row.approvalId);
+    expect(other.status, JSON.stringify(other.body)).toBe(200);
+    expect((await getApproval(row.approvalId))?.status).toBe('approved');
+  });
+
+  it('two votes recorded for one person under two ids count once; two people count twice', async () => {
+    const a = await person('fold-a');
+    const b = await person('fold-b');
+    const gateId = `appr:adr1355-fold-${n++}`;
+    const vote = (reviewerRef: string, at: number): Promise<void> => appendDecision({ gateId, reviewerRef, tenantId: 't-fold', outcome: 'approved', decidedAt: new Date(at).toISOString() });
+    await vote(a.raw, 1000);
+    await vote(a.userId, 2000);
+    expect((await tallyDecisions(gateId)).accepts).toEqual([a.userId]);
+    await vote(b.raw, 3000);
+    expect((await tallyDecisions(gateId)).accepts).toHaveLength(2);
+  });
+
+  it('handing your approvals to another id of your own is refused; to someone else is not', async () => {
+    const { a, b } = await workspace('delegate');
+    const window = windowNow();
+    const own = await a.c.post(`${H}/approval-delegations`, { toSubject: a.userId, ...window });
+    expect(own.status, JSON.stringify(own.body)).toBe(400);
+    const other = await a.c.post(`${H}/approval-delegations`, { toSubject: b.userId, ...window });
+    expect(other.status, JSON.stringify(other.body)).toBe(201);
+  });
+
+  it('a commission statement: the person being paid is the same person through a key they issued', async () => {
+    const { ws, a, b } = await workspace('commission');
+    await bind(a.c, a.userId);
+    await enter(a.c, ws);
+    const planId = `plan-adr1355-${n++}`;
+    const at = new Date().toISOString();
+    const statement: CommissionStatement = {
+      statementId: `${planId}:${a.userId}:2026-01`, tenantId: ws, orgId: ws, subjectId: a.userId, period: '2026-01', planId, currency: 'USD',
+      lines: [{ dealId: `deal-${planId}`, dealAmount: 100, rate: 5, commission: 5, dealAmountMinor: 10000, commissionMinor: 500 }],
+      total: 5, totalMinor: 500, status: 'draft', computedAt: at, updatedAt: at,
+    };
+    await persistStatement(statement);
+    const { approvalId } = await submitStatementForReview(ws, ws, statement, b.userId);
+    const scopes = ['host:commissions:manage', 'approvals:respond', 'workspace:write', 'workspace:read'];
+
+    const own = await claim(await keyOf(a.c, scopes), approvalId);
+    expect(own.status, JSON.stringify(own.body)).toBe(403);
+    expect(own.body, 'refused as the payee, not for a missing scope').toMatchObject({ message: 'You cannot approve your own commission statement.' });
+    expect((await getStatementRaw(ws, ws, statement.statementId))?.status).toBe('draft');
+    const other = await claim(await keyOf(b.c, scopes), approvalId);
+    expect(other.status, JSON.stringify(other.body)).toBe(200);
+    expect((await getStatementRaw(ws, ws, statement.statementId))?.status).toBe('approved');
+  });
+
+  it('a one-approval gate: covering only the person who started the run is refused; covering someone else is not', async () => {
+    const { ws, a, b } = await workspace('single');
+    const c = await owner(ws, 'single-c');
+    const gate = await autonomyGate(ws, a.userId, [a.userId, c.userId]);
+    const vote = (): Promise<Res> => b.c.post(`/runs/${enc(toWireRunId(gate.runId, ws))}/interrupts/gate`, { resumeValue: { action: 'accept' } });
+    await createDelegation({ tenantId: ws, fromSubject: a.userId, toSubject: b.userId, createdBy: a.userId, ...windowNow() });
+
+    const covering = await vote();
+    expect(covering.status, JSON.stringify(covering.body)).toBe(403);
+    expect(covering.body).toMatchObject({ message: expect.stringContaining('The person you are covering requested this step'), details: { reason: 'autonomy_self_approval_refused' } });
+    expect(await isOpen(gate.interruptId)).toBe(true);
+    await createDelegation({ tenantId: ws, fromSubject: c.userId, toSubject: b.userId, createdBy: c.userId, ...windowNow() });
+    const other = await vote();
+    expect(other.status, JSON.stringify(other.body)).toBeLessThan(300);
+    expect(await isOpen(gate.interruptId)).toBe(false);
+  });
+
+  it('a one-approval gate: an emailed link signed for the person who started the run is refused; another approver\'s is not', async () => {
+    const { ws, a, b } = await workspace('link');
+    const gate = await autonomyGate(ws, a.userId, [a.userId, b.userId]);
+
+    const own = await linkVote(gate, a.userId);
+    expect(own.status, own.text).toBe(403);
+    expect(own.text, 'the one way a sole approver has').toContain('approve it in the app');
+    // The page behind the emailed button says the same, not a raw error.
+    const page = await fetch(`${BASE}${H}/interrupt-action`, {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ token: gate.token, action: 'approve', voter: a.userId, sig: signVoterBinding(gate.token, a.userId) }).toString(),
+    });
+    expect(page.status).toBe(403);
+    expect(page.headers.get('content-type')).toContain('text/html');
+    expect(await page.text()).toContain('approve it in the app');
+    expect(await isOpen(gate.interruptId)).toBe(true);
+    const other = await linkVote(gate, b.userId);
+    expect(other.status, other.text).toBeLessThan(300);
+    expect(await isOpen(gate.interruptId)).toBe(false);
+  });
+
+  it('a one-approval gate: covering another approver does not let the person who started the run approve by link', async () => {
+    const { ws, a, b } = await workspace('link-cover');
+    const c = await owner(ws, 'link-cover-c');
+    const gate = await autonomyGate(ws, a.userId, [c.userId]);
+    for (const to of [a, b]) await createDelegation({ tenantId: ws, fromSubject: c.userId, toSubject: to.userId, createdBy: c.userId, ...windowNow() });
+
+    const own = await linkVote(gate, a.userId);
+    expect(own.status, own.text).toBe(403);
+    expect(await isOpen(gate.interruptId)).toBe(true);
+    const other = await linkVote(gate, b.userId);
+    expect(other.status, other.text).toBeLessThan(300);
+    expect(await isOpen(gate.interruptId)).toBe(false);
+  });
+
+  it('a vote already stored under a key and its issuer\'s own vote are one vote', async () => {
+    const { ws, a, b } = await workspace('old-key');
+    await bind(a.c, a.userId);
+    await enter(a.c, ws);
+    const { key } = await issueApiKey({ scopes: ['approvals:respond'], tenantId: ws, name: 'old vote', createdBy: a.userId });
+    const { approvalId } = await createCampaignSpendApproval({
+      tenantId: ws, spendKind: 'budget', platform: 'google', adAccountId: 'acct-1', dailyBudgetMinor: 1000,
+      spendIdemKey: `adr1355-${n++}`, proposal: 'Raise the budget', policy: { requiredApprovals: 2 },
+    });
+    const stored = (gateId: string, reviewerRef: string, at: number): Promise<void> => appendDecision({ gateId, reviewerRef, tenantId: ws, outcome: 'approved', decidedAt: new Date(at).toISOString() });
+    await stored(approvalId, `apikey:${key.keyId}`, 1000);
+    const own = await claim(a.c, approvalId);
+    expect(own.status, JSON.stringify(own.body)).toBe(200);
+    expect((await getApproval(approvalId))?.status, 'one person, one vote').toBe('pending');
+    expect(await listGateDecisions(approvalId)).toHaveLength(1);
+    const other = await claim(b.c, approvalId);
+    expect(other.status, JSON.stringify(other.body)).toBe(200);
+    expect((await getApproval(approvalId))?.status).toBe('approved');
+    const gateId = `appr:adr1355-old-key-${n++}`;
+    await stored(gateId, `apikey:${key.keyId}`, 1000);
+    await stored(gateId, a.userId, 2000);
+    expect((await tallyDecisions(gateId)).accepts).toEqual([a.userId]);
+  });
+
+  it('erasure: one person\'s votes under several ids are still one vote, the newest, and name nobody', async () => {
+    const { ws, a, b } = await workspace('erase', `user:legacy-${Date.now()}-${n++}`);
+    const { key } = await issueApiKey({ scopes: ['approvals:respond'], tenantId: ws, name: 'old vote', createdBy: a.userId });
+    const ids = [a.raw, a.userId, `apikey:${key.keyId}`];
+    for (const order of [[a.userId, a.raw], [a.raw, a.userId]]) {
+      for (const newest of ids) {
+        const gateId = `appr:adr1355-erase-${n++}`;
+        for (const reviewerRef of ids) await appendDecision({ gateId, reviewerRef, tenantId: ws, outcome: reviewerRef === newest ? 'approved' : 'rejected', decidedAt: new Date(reviewerRef === newest ? 2000 : 1000).toISOString() });
+        await appendDecision({ gateId, reviewerRef: b.userId, tenantId: ws, outcome: 'approved', decidedAt: new Date(1500).toISOString() });
+        const before = await tallyDecisions(gateId);
+        expect([before.accepts.length, before.rejects.length], 'premise: two people').toEqual([2, 0]);
+        for (const id of order) await eraseReviewDecisionsForSubject(ws, id);
+        const after = await tallyDecisions(gateId);
+        expect(after.accepts, `newest ${newest}`).toHaveLength(2);
+        expect(after.accepts).toContain(b.userId);
+        expect(after.rejects).toEqual([]);
+        const rows = JSON.stringify(await listGateDecisions(gateId));
+        for (const id of ids) expect(rows).not.toContain(id);
+      }
+    }
+  });
+
+  it('a user row older than derived ids: that person and a delegate for their provider id are one vote, in either order', async () => {
+    const { ws, a, b } = await workspace('legacy', `user:legacy-${Date.now()}-${n++}`);
+    expect(a.userId, 'premise: the old row was adopted').toMatch(/^user:legacy-/);
+    await bind(a.c, a.userId);
+    await enter(a.c, ws);
+    const c = await owner(ws, 'legacy-c');
+    await createDelegation({ tenantId: ws, fromSubject: a.raw, toSubject: b.userId, createdBy: a.userId, ...windowNow() });
+    for (const [first, second] of [[a, b], [b, a]] as const) {
+      const { approvalId } = await createCampaignSpendApproval({
+        tenantId: ws, spendKind: 'budget', platform: 'google', adAccountId: 'acct-1', dailyBudgetMinor: 1000,
+        spendIdemKey: `adr1355-${n++}`, proposal: 'Raise the budget', policy: { requiredApprovals: 2, approverRefs: [a.userId, a.raw, c.userId] },
+      });
+      for (const voter of [first, second]) {
+        const r = await claim(voter.c, approvalId);
+        expect(r.status, JSON.stringify(r.body)).toBe(200);
+      }
+      expect((await getApproval(approvalId))?.status, 'one person, one vote').toBe('pending');
+      expect(await listGateDecisions(approvalId)).toHaveLength(1);
+      const other = await claim(c.c, approvalId);
+      expect(other.status, JSON.stringify(other.body)).toBe(200);
+      expect((await getApproval(approvalId))?.status).toBe('approved');
+    }
+    // Two rows already recorded under both ids fold when they are read.
+    const gateId = `appr:adr1355-legacy-${n++}`;
+    for (const [i, reviewerRef] of [a.userId, a.raw].entries()) await appendDecision({ gateId, reviewerRef, tenantId: ws, outcome: 'approved', decidedAt: new Date(1000 * (i + 1)).toISOString() });
+    expect((await tallyDecisions(gateId)).accepts).toEqual([a.raw]);
   });
 });

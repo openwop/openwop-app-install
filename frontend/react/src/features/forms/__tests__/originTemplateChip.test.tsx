@@ -11,9 +11,13 @@
  * Sabotages that redden it (grade-tests wave 8): rendering the pack identifier
  * without `bidiIsolate`, dropping the template id from the title, or rendering a
  * chip on a hand-authored form.
+ *
+ * Also ADR 1322 D1 — the form-analysis panel on the same page: it reads nothing
+ * until opened, then shows the totals, and under the minimum it says how many more
+ * starts are needed instead of a table. Sabotage: loading on mount reds case 1.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import type { FormDef } from '../formsClient.js';
 import { makeFeatureAccess } from '../../../featureToggles/__testing__/makeFeatureAccess.js';
@@ -34,6 +38,7 @@ const client = vi.hoisted(() => ({
   listSubmissionsPage: vi.fn<FC['listSubmissionsPage']>(), listSubmissions: vi.fn<FC['listSubmissions']>(),
   deleteSubmission: vi.fn<FC['deleteSubmission']>(), releaseSubmission: vi.fn<FC['releaseSubmission']>(),
   listFormTemplates: vi.fn<FC['listFormTemplates']>(), createFormFromTemplate: vi.fn<FC['createFormFromTemplate']>(),
+  getFormBehavior: vi.fn<FC['getFormBehavior']>(),
 }));
 vi.mock('../formsClient.js', async (orig) => ({ ...(await orig<FC>()), ...client }));
 vi.mock('../../../featureToggles/FeatureAccessContext.js', () => ({
@@ -49,8 +54,8 @@ const form = (over: Partial<FormDef> = {}): FormDef => ({
   ...over,
 });
 
-const renderDetail = () => render(
-  <MemoryRouter initialEntries={['/forms/f1?org=o1']}>
+const renderDetail = (tab?: 'analysis' | 'submissions') => render(
+  <MemoryRouter initialEntries={[tab ? `/forms/f1?org=o1&tab=${tab}` : '/forms/f1?org=o1']}>
     <Routes><Route path="/forms/:formId" element={<FormDetailPage />} /></Routes>
   </MemoryRouter>,
 );
@@ -83,5 +88,37 @@ describe('DOCTPL-19 — the per-form origin chip', () => {
     expect(screen.queryByText((text) => text.includes('⁨'))).toBeNull();
     // No chip AT ALL — not merely no isolate (an un-isolated chip passed the line above).
     expect(screen.queryByText(/From template/)).toBeNull();
+  });
+});
+
+describe('ADR 1322 D1 — the form-analysis panel', () => {
+  const behavior = (over: Partial<Awaited<ReturnType<FC['getFormBehavior']>>> = {}): Awaited<ReturnType<FC['getFormBehavior']>> => ({
+    formId: 'f1', days: 30, device: 'all', views: 40, started: 25, submitted: 10, serverSubmitted: 9, shortfall: 5,
+    fields: [], timeEdgesS: [10, 30, 60, 120, 300, 900, 3600], ...over,
+  });
+  it('1. reads nothing until opened; then shows the totals and, under the minimum, how many more starts', async () => {
+    client.getForm.mockResolvedValue(form());
+    client.getFormBehavior.mockResolvedValue(behavior());
+    renderDetail('analysis');
+    const open = await screen.findByRole('button', { name: 'Show figures' });
+    expect(screen.getByText('We record timing and counts. We never record what people type.')).toBeTruthy();
+    expect(client.getFormBehavior).not.toHaveBeenCalled();
+    fireEvent.click(open);
+    expect(open.getAttribute('aria-expanded')).toBe('true');
+    const totals = await screen.findByTestId('form-behavior-totals');
+    expect(totals.textContent).toContain('40');
+    expect(totals.textContent).toContain('25');
+    expect(client.getFormBehavior).toHaveBeenCalledWith('o1', 'f1', { days: 30, device: 'all' });
+    expect(screen.queryByRole('table', { name: 'Where people stop' })).toBeNull();
+  });
+
+  it('2. at the minimum it lists each field with its share who left there', async () => {
+    client.getForm.mockResolvedValue(form());
+    client.getFormBehavior.mockResolvedValue(behavior({ started: 30, shortfall: 0, fields: [{ key: 'name', label: 'Name', reachedShare: 1, typicalSlot: 1, returns: 3, deletes: 4, errors: 2, leftShare: 0.4 }] }));
+    renderDetail('analysis');
+    fireEvent.click(await screen.findByRole('button', { name: 'Show figures' }));
+    const table = await screen.findByRole('table', { name: 'Where people stop' });
+    expect(table.textContent).toContain('Name');
+    expect(table.textContent).toContain('40%');
   });
 });

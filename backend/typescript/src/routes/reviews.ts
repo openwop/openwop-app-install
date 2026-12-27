@@ -21,15 +21,16 @@ import type { Express, Request } from 'express';
 import { OpenwopError } from '../types.js';
 import type { HostAdapterSuite } from '../host/index.js';
 import type { Storage } from '../storage/storage.js';
-import { requireKeyDeclaredScope, requireProtocolScope } from '../host/protocolAuthorization.js';
-import { approvalKindOwnsDecideAuthority, getApproval } from '../host/approvalService.js';
+import { requireProtocolScope } from '../host/protocolAuthorization.js';
 import { isSuperadmin } from '../host/superadmin.js';
 import { planExemptScopeOfRequest, planExemptStampOf } from '../host/operatorPlanExemption.js';
 import { isOwnPersonalWorkspace } from '../host/requestSubject.js';
+import { requestRunReviewAccess } from '../host/runClientAccess.js';
 import { listReviews, getReview, type ReviewStatus, type ReviewAuthCtx } from '../host/reviewProjection.js';
 import { claimApproval, rejectApproval } from '../host/approvalDecision.js';
-import { requireInterruptDecider, resolveAndResume, reviewerOf, validateResumeValue } from './interrupts.js';
-import { callerHoldsTenantScope, callerSubjectSpellings } from '../features/featureRoute.js';
+import { requireApprovalRespond } from '../host/approvalDecideScope.js';
+import { requireInterruptAnswerScope, requireInterruptDecider, resolveAndResume, runControlAnswerer, reviewerOf, validateResumeValue } from './interrupts.js';
+import { callerHoldsTenantScope, deciderIdentityOf } from '../features/featureRoute.js';
 import { requestSubjectV2 } from '../host/runOwner.js';
 import { isHumanSignInSubject } from '../host/autonomyPolicy/selfApproval.js';
 
@@ -48,6 +49,7 @@ export function authCtx(req: Request): ReviewAuthCtx {
     ...(subjectRef ? { subjectRef } : {}),
     // READ gate (ADR 0862); the decide route's spelling is source-counted by assistant-decide-authority.test.ts.
     viewerExits: { isOperator: (req.principal?.tenants ?? []).includes('*'), isPersonalOwner: isOwnPersonalWorkspace(req) },
+    runAccess: requestRunReviewAccess(req, tenantId), // ADR 1121 / 1133
   };
 }
 
@@ -56,7 +58,7 @@ export function authCtx(req: Request): ReviewAuthCtx {
 async function withDecider(req: Request, ctx: ReviewAuthCtx): Promise<ReviewAuthCtx> {
   const reviewer = await reviewerOf(req);
   const holdsRespond = await callerHoldsTenantScope(req, ctx.tenantId, 'approvals:respond');
-  return { ...ctx, decider: { holdsRespond, ...('subjectRef' in reviewer ? { reviewerRef: reviewer.subjectRef } : {}) } };
+  return { ...ctx, decider: { holdsRespond, answersRun: runControlAnswerer(req, ctx.tenantId), ...('subjectRef' in reviewer ? { reviewerRef: reviewer.subjectRef } : {}) } };
 }
 
 function noteOf(req: Request): string | undefined {
@@ -127,22 +129,18 @@ export function registerReviewRoutes(app: Express, deps: Deps): void {
         // The mapper always sets approvalId for an approval-source review; guard
         // explicitly rather than assert, so a future mapper change fails loud.
         if (!review.approvalId) throw new OpenwopError('internal_error', 'review missing approvalId', 500, {});
-        // ADR 0910 D11 correction — a kind whose owner states who decides
-        // (`decidesAuthority`) keeps only the key-lane half; `claimApproval` /
-        // `rejectApproval` run that owner check before any effect.
-        const stored = await getApproval(review.approvalId);
-        if (stored?.tenantId === ctx.tenantId && approvalKindOwnsDecideAuthority(stored.kind)) {
-          requireKeyDeclaredScope(req, 'approvals:respond');
-        } else {
-          await requireProtocolScope(req, 'approvals:respond');
-        }
+        // ADR 0068 correction (2026-12-23) — the SAME entry ask as
+        // `/approvals/:id/claim|reject`, including the kinds whose own rule
+        // decides (ADR 0910 D11 correction, `decidesAuthority`).
+        const decider = await deciderIdentityOf(req);
+        await requireApprovalRespond(req, review.approvalId, decider, action === 'approve' ? 'approved' : 'rejected');
         // ADR 0473 — `expectedDefinitionHash` is the approve-what-you-see pin a
         // composed-workflow card sends; other kinds ignore it.
         const bodyHash = (req.body as { expectedDefinitionHash?: unknown } | undefined)?.expectedDefinitionHash;
         // ADR 0862 D1 — the assistant-action sibling (a different hash over a different object).
         const contentHash = (req.body as { expectedContentHash?: unknown } | undefined)?.expectedContentHash;
         const changeSetHash = (req.body as { expectedChangeSetHash?: unknown } | undefined)?.expectedChangeSetHash;
-        const decideCtx = { tenantId: ctx.tenantId, ...(ctx.subjectRef ? { decidedBy: ctx.subjectRef } : {}), ...(noteOf(req) !== undefined ? { note: noteOf(req) } : {}), ...(typeof bodyHash === 'string' && bodyHash.trim().length > 0 ? { expectedDefinitionHash: bodyHash.trim() } : {}), ...(typeof contentHash === 'string' && contentHash.trim().length > 0 ? { expectedContentHash: contentHash.trim() } : {}), ...(typeof changeSetHash === 'string' && changeSetHash.trim().length > 0 ? { expectedChangeSetHash: changeSetHash.trim() } : {}), ...(isSuperadmin(req) ? { decidedBySuperadmin: true } : {}), ...(planExemptStampOf(req) ? { decidedByPlanExemption: planExemptScopeOfRequest(req, ctx.tenantId) } : {}), ...(req.principal?.tenants?.includes('*') ? { decidedByWildcardOperator: true } : {}), ...(isOwnPersonalWorkspace(req) ? { decidedByPersonalOwner: true } : {}), decidedBySpellings: await callerSubjectSpellings(req), ...(isHumanSignInSubject(requestSubjectV2(req, ctx.tenantId)) ? { decidedByHumanSession: true } : {}) };
+        const decideCtx = { tenantId: ctx.tenantId, decider, ...(noteOf(req) !== undefined ? { note: noteOf(req) } : {}), ...(typeof bodyHash === 'string' && bodyHash.trim().length > 0 ? { expectedDefinitionHash: bodyHash.trim() } : {}), ...(typeof contentHash === 'string' && contentHash.trim().length > 0 ? { expectedContentHash: contentHash.trim() } : {}), ...(typeof changeSetHash === 'string' && changeSetHash.trim().length > 0 ? { expectedChangeSetHash: changeSetHash.trim() } : {}), ...(isSuperadmin(req) ? { decidedBySuperadmin: true } : {}), ...(planExemptStampOf(req) ? { decidedByPlanExemption: planExemptScopeOfRequest(req, ctx.tenantId) } : {}), ...(req.principal?.tenants?.includes('*') ? { decidedByWildcardOperator: true } : {}), ...(isOwnPersonalWorkspace(req) ? { decidedByPersonalOwner: true } : {}), ...(isHumanSignInSubject(requestSubjectV2(req, ctx.tenantId)) ? { decidedByHumanSession: true } : {}) };
         const result = action === 'approve'
           ? await claimApproval(deps, decideCtx, review.approvalId)
           : await rejectApproval(deps, decideCtx, review.approvalId);
@@ -159,10 +157,11 @@ export function registerReviewRoutes(app: Express, deps: Deps): void {
       // requires (`approvals:respond`, ADR 0745), not the `runs:read` this route
       // checked, which let a read-only key answer any open gate. Then the
       // always-on floor for an open approval gate (key-narrowing + membership,
-      // under both identity spellings).
-      await requireProtocolScope(req, 'approvals:respond');
+      // under both identity spellings). The interrupt is read first: an answer to a
+      // clarification is not a decision (ADR 0778 C3).
       const interrupt = await storage.getInterrupt(review.interruptId);
       if (!interrupt) throw new OpenwopError('interrupt_not_found', 'Interrupt missing on resume.', 404, {});
+      await requireInterruptAnswerScope(req, storage, interrupt);
       if (interrupt.resolvedAt) throw new OpenwopError('interrupt_already_resolved', 'Review already resolved.', 409, {});
       await requireInterruptDecider(req, storage, interrupt);
       const bodyValue = (req.body as { value?: unknown } | undefined)?.value;

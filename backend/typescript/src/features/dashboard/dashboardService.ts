@@ -47,7 +47,7 @@ export const MAX_TILES = 100;
 
 const layouts = new DurableCollection<DashboardLayout>('dashboardlayout', (l) => `${l.tenantId}:${l.subject}`);
 declareCollection('dashboardlayout', { // ADR 1169 P2
-  owner: 'dashboard', description: 'One user\'s dashboard layout in one workspace: which tiles are enabled, their order and size', tenantKey: 'id-prefix', pii: ['subject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per user per workspace, overwritten on save and deleted on subject erasure' },
+  owner: 'dashboard', description: 'One user\'s dashboard layout in one workspace: which tiles are enabled, their order and size', tenantKey: 'id-prefix', pii: ['subject'], erasure: 'eraser', eraser: 'eraseDashboard', retention: { kind: 'permanent', reason: 'one row per user per workspace, overwritten on save and deleted on subject erasure' },
 });
 
 /** The caller's layout, or null when they have none yet (⇒ the FE derives
@@ -82,7 +82,7 @@ export const MAX_NOTE_CHARS = 4000;
 
 const notes = new DurableCollection<DashboardNote>('dashboardnote', (n) => `${n.tenantId}:${n.subject}`);
 declareCollection('dashboardnote', { // ADR 1169 P2
-  owner: 'dashboard', description: 'One user\'s personal dashboard note text in one workspace', tenantKey: 'id-prefix', pii: ['subject', 'text'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per user per workspace, overwritten on save and deleted on subject erasure' },
+  owner: 'dashboard', description: 'One user\'s personal dashboard note text in one workspace', tenantKey: 'id-prefix', pii: ['subject', 'text'], erasure: 'eraser', eraser: 'eraseDashboard', retention: { kind: 'permanent', reason: 'one row per user per workspace, overwritten on save and deleted on subject erasure' },
 });
 
 export async function getNote(tenantId: string, subject: string): Promise<DashboardNote | null> {
@@ -110,7 +110,7 @@ export interface DashboardBriefingConfig {
 
 const briefings = new DurableCollection<DashboardBriefingConfig>('dashboardbriefing', (b) => `${b.tenantId}:${b.subject}`);
 declareCollection('dashboardbriefing', { // ADR 1169 P2
-  owner: 'dashboard', description: 'Which conversation one user\'s AI briefing tile shows in one workspace', tenantKey: 'id-prefix', pii: ['subject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per user per workspace, overwritten on save and deleted on subject erasure' }, references: [{ field: 'conversationId', target: 'chat:conversation', onDelete: 'keep' }],
+  owner: 'dashboard', description: 'Which conversation one user\'s AI briefing tile shows in one workspace', tenantKey: 'id-prefix', pii: ['subject'], erasure: 'eraser', eraser: 'eraseDashboard', retention: { kind: 'permanent', reason: 'one row per user per workspace, overwritten on save and deleted on subject erasure' }, references: [{ field: 'conversationId', target: 'chat:conversation', onDelete: 'keep' }],
 });
 
 export async function getBriefingConfig(tenantId: string, subject: string): Promise<DashboardBriefingConfig | null> {

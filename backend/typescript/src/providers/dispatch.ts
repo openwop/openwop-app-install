@@ -24,6 +24,7 @@ import { cacheableAnthropicSystem, extractAnthropicCacheTokens } from './promptC
 import { isAdaptiveThinkingOnly } from './catalog.js';
 import type { LogReasonCode } from '../observability/logReasonCodes.js';
 import { toGeminiSchema, geminiSchemaViolations } from './geminiSchema.js';
+import { noteServedModel } from './servedModelReports.js';
 
 const log = createLogger('providers.dispatch');
 
@@ -181,6 +182,17 @@ const DEFAULT_DISPATCH_TIMEOUT_MS = (() => {
   return Number.isFinite(n) && n > 0 ? n : 120_000;
 })();
 
+/** The output budget sent when the caller names none, and the one for a model that
+ *  may think inside it. */
+const DEFAULT_OUTPUT_TOKENS = 4096;
+const REASONING_OUTPUT_TOKENS = 8192;
+
+/** The most a call without `maxTokens` or a reasoning setting may have been given:
+ *  what a retry after a cut-off reply grows from. */
+export function defaultOutputBudget(provider: string, model: string): number {
+  return provider === 'google' && googleThinkingPlan(model, false).isReasoningModel ? REASONING_OUTPUT_TOKENS : DEFAULT_OUTPUT_TOKENS;
+}
+
 /** Max provider-error body bytes surfaced in a thrown Error (INT-5 — was
  *  inconsistent: 300 for anthropic/openai/minimax, 500 for google). */
 const ERR_BODY_MAX = 500;
@@ -208,12 +220,54 @@ export function providerErrorCodes(text: string): string[] {
  *  message keeps only its first ERR_BODY_MAX bytes. */
 export interface ProviderHttpError extends Error { providerCodes?: readonly string[] }
 
-/** Build a consistent provider HTTP error. Drains the body (so the socket can
- *  be reused) and truncates uniformly. */
-async function providerHttpError(provider: string, res: { status: number; text(): Promise<string> }): Promise<ProviderHttpError> {
-  const body = await res.text().catch(() => '');
+/** How long a refusal's body may take. The status is already known; a body that
+ *  never ends used to hold the call until its deadline, which reported a 5xx as a
+ *  timeout with no status. */
+const ERR_BODY_WAIT_MS = 2_000;
+
+/** What arrives of a refusal's body within `ERR_BODY_WAIT_MS`. Never throws. */
+async function readErrorBody(res: { body?: ReadableStream<Uint8Array> | null; text(): Promise<string> }): Promise<string> {
+  if (!res.body) return res.text().catch(() => '');
+  let text = '';
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const reader = res.body.getReader();
+    const late = new Promise<{ value?: undefined; done: true }>((resolve) => { timer = setTimeout(() => resolve({ done: true }), ERR_BODY_WAIT_MS); });
+    const decoder = new TextDecoder();
+    try {
+      while (text.length < PROVIDER_CODE_SCAN_MAX) {
+        const { value, done } = await Promise.race([reader.read(), late]);
+        if (done) break;
+        text += decoder.decode(value, { stream: true });
+      }
+    } finally {
+      void reader.cancel().catch(() => undefined);
+      reader.releaseLock();
+    }
+  } catch { /* already read, or cut: the status is what matters */ } finally { clearTimeout(timer); }
+  return text;
+}
+
+/** Build a consistent provider HTTP error, truncated uniformly. */
+async function providerHttpError(provider: string, res: { status: number; body?: ReadableStream<Uint8Array> | null; text(): Promise<string> }): Promise<ProviderHttpError> {
+  const body = await readErrorBody(res);
   return Object.assign(new Error(`${provider}_${res.status}: ${body.slice(0, ERR_BODY_MAX)}`),
     { providerCodes: providerErrorCodes(body) });
+}
+
+/** A failure sent as an `error` value inside a 200 stream. It is the same refusal as
+ *  the HTTP one and nothing follows it; skipping it waited for a reply that was not
+ *  coming. OpenAI-shaped errors often have a word where Google has the status. */
+function throwStreamedError(provider: string, data: string): void {
+  if (!data.includes('"error"')) return;
+  let error: unknown;
+  try { error = (JSON.parse(data) as { error?: unknown } | null)?.error; } catch { return; }
+  if (!error) return;
+  const { code, type, status } = (typeof error === 'object' ? error : {}) as { code?: unknown; type?: unknown; status?: unknown };
+  const words = `${String(code)} ${String(type)}`;
+  const http = [code, status].map(Number).find((n) => n >= 400 && n <= 599)
+    ?? (/rate_limit|quota/.test(words) ? 429 : /invalid_request|context_length/.test(words) ? 400 : 503);
+  throw Object.assign(new Error(`${provider}_${http}: ${data.slice(0, ERR_BODY_MAX)}`), { providerCodes: providerErrorCodes(data) });
 }
 
 /** ADR 1026 — a stream that closed before the provider's terminal signal. The
@@ -240,21 +294,24 @@ function streamIncomplete(
     { streamIncomplete: true as const });
 }
 
-/** How far one floor-guarded dispatch got: counts and timings only, never
- *  content. Read when the default floor fires, so the log says WHERE the call
- *  stalled. C6 smoke 2026-12-14: a chat-lane Gemini turn died at 120 s with
- *  only "The operation was aborted due to timeout"; the chat lane calls
- *  dispatchChat directly (no aiProvidersHost, so no provider_call_timed_out),
- *  and dispatchGoogle logs nothing until its stream ends. `rateLimitWaits` keeps
- *  "awaiting_response" honest: that phase also covers time slept on 429s. */
-interface DispatchProgress { startedAt: number; headersAt?: number; status?: number; chunks: number; lastChunkAt?: number; rateLimitWaits: number; rateLimitWaitMs: number }
-const dispatchProgress = new WeakMap<DispatchRequest, DispatchProgress>();
-
-/** The provider answered (final response, after any 429/400 retry ladder). */
-function noteResponseHeaders(req: DispatchRequest, status: number): void {
-  const p = dispatchProgress.get(req);
-  if (p) { p.headersAt = Date.now(); p.status = status; }
+/** How far one dispatch got: counts and timings only, never content. Read when
+ *  its deadline fires, so the log says WHERE the call stalled. C6 smoke
+ *  2026-12-14: a chat-lane Gemini turn died at 120 s with only "The operation was
+ *  aborted due to timeout", and dispatchGoogle logs nothing until its stream
+ *  ends. `rateLimitWaits` keeps "awaiting_response" honest: that phase also covers
+ *  time slept on 429s. */
+interface DispatchProgress {
+  startedAt: number; headersAt?: number; status?: number; chunks: number; lastChunkAt?: number;
+  rateLimitWaits: number; rateLimitWaitMs: number;
+  /** How the schema was last sent, when the call has one. */
+  structuredMode?: DispatchResult['structuredMode'];
+  /** Set only when the default floor guards the call: a caller's own signal does
+   *  not expose its deadline. */
+  floorEndsAt?: number;
 }
+const dispatchProgress = new WeakMap<DispatchRequest, DispatchProgress>();
+/** The same record by abort signal: what the owner of a caller-supplied signal has. */
+const progressBySignal = new WeakMap<AbortSignal, DispatchProgress>();
 
 /** One stream event arrived. */
 function noteStreamChunk(req: DispatchRequest): void {
@@ -262,32 +319,57 @@ function noteStreamChunk(req: DispatchRequest): void {
   if (p) { p.chunks += 1; p.lastChunkAt = Date.now(); }
 }
 
+/** How this attempt asks for the schema (a refused mode is sent again in another). */
+function noteStructuredMode(req: DispatchRequest, mode: DispatchResult['structuredMode']): void {
+  const p = dispatchProgress.get(req);
+  if (p && req.jsonSchema !== undefined) p.structuredMode = mode;
+}
+
+/** Where a dispatch was when its deadline fired: codes and numbers only. */
+function progressFacts(progress: DispatchProgress): Record<string, string | number> {
+  return {
+    phase: progress.headersAt === undefined ? 'awaiting_response' : progress.chunks === 0 ? 'awaiting_first_chunk' : 'streaming',
+    ...(progress.structuredMode ? { structuredMode: progress.structuredMode } : {}),
+    ...(progress.headersAt !== undefined ? { msToResponse: progress.headersAt - progress.startedAt } : {}),
+    ...(progress.status !== undefined ? { status: progress.status } : {}),
+    chunks: progress.chunks,
+    rateLimitWaits: progress.rateLimitWaits,
+    rateLimitWaitMs: progress.rateLimitWaitMs,
+    ...(progress.lastChunkAt !== undefined ? { msSinceLastChunk: Date.now() - progress.lastChunkAt } : {}),
+  };
+}
+
+/** The facts for a call that brought its own signal, for the owner of that signal
+ *  to log (aiProvidersHost `provider_call_timed_out`). Undefined when no chat
+ *  dispatch used it (media, tool rounds). */
+export function dispatchProgressFacts(signal: AbortSignal): Record<string, string | number> | undefined {
+  const progress = progressBySignal.get(signal);
+  return progress ? progressFacts(progress) : undefined;
+}
+
 export async function dispatchChat(reqIn: DispatchRequest): Promise<DispatchResult> {
   // When the caller passed a signal it carries the caller's own deadline /
-  // cancellation (aiProvidersHost logs its own provider_call_timed_out).
-  if (reqIn.signal) return routeDispatch(reqIn);
-  // Otherwise apply a default timeout floor so an unguarded caller can't hang
-  // forever, and log where the call was when the floor fired.
-  const req: DispatchRequest = { ...reqIn, signal: AbortSignal.timeout(DEFAULT_DISPATCH_TIMEOUT_MS) };
-  const progress: DispatchProgress = { startedAt: Date.now(), chunks: 0, rateLimitWaits: 0, rateLimitWaitMs: 0 };
+  // cancellation, and the caller logs it. Otherwise apply a default timeout floor
+  // so an unguarded caller can't hang forever, and log here when it fires.
+  const signal = reqIn.signal ?? AbortSignal.timeout(DEFAULT_DISPATCH_TIMEOUT_MS);
+  const req: DispatchRequest = { ...reqIn, signal };
+  const startedAt = Date.now();
+  const progress: DispatchProgress = {
+    startedAt, chunks: 0, rateLimitWaits: 0, rateLimitWaitMs: 0,
+    ...(req.jsonSchema !== undefined ? { structuredMode: 'prompt' as const } : {}),
+    ...(reqIn.signal ? {} : { floorEndsAt: startedAt + DEFAULT_DISPATCH_TIMEOUT_MS }),
+  };
   dispatchProgress.set(req, progress);
+  progressBySignal.set(signal, progress);
   try {
     return await routeDispatch(req);
   } catch (err) {
-    if (req.signal?.aborted) {
-      const now = Date.now();
-      const phase = progress.headersAt === undefined ? 'awaiting_response'
-        : progress.chunks === 0 ? 'awaiting_first_chunk' : 'streaming';
+    if (!reqIn.signal && signal.aborted) {
       log.warn('provider_dispatch_timed_out', {
         provider: req.provider,
         model: req.model,
         timeoutMs: DEFAULT_DISPATCH_TIMEOUT_MS,
-        phase,
-        ...(progress.headersAt !== undefined ? { msToResponse: progress.headersAt - progress.startedAt, status: progress.status } : {}),
-        chunks: progress.chunks,
-        rateLimitWaits: progress.rateLimitWaits,
-        rateLimitWaitMs: progress.rateLimitWaitMs,
-        ...(progress.lastChunkAt !== undefined ? { msSinceLastChunk: now - progress.lastChunkAt } : {}),
+        ...progressFacts(progress),
         code: 'provider_timed_out',
       });
     }
@@ -389,12 +471,18 @@ async function fetchWith429Retry(
 ): Promise<Response> {
   const progress = target.req ? dispatchProgress.get(target.req) : undefined;
   let waitedMs = 0;
+  /** The provider answered. A refused request that is sent again starts over. */
+  const answered = (res: Response): Response => {
+    if (progress) { progress.headersAt = Date.now(); progress.status = res.status; }
+    return res;
+  };
+  if (progress) { delete progress.headersAt; delete progress.status; }
   for (let attempt = 1; ; attempt++) {
     const res = await thunk();
-    if (res.status !== 429) return res;
+    if (res.status !== 429) return answered(res);
     const retryAfterMs = parseRetryAfterMs(res.headers.get('Retry-After'));
     const waitMs = retryAfterMs ?? 1000 * Math.pow(2, attempt - 1);
-    const floorLeftMs = progress ? progress.startedAt + DEFAULT_DISPATCH_TIMEOUT_MS - Date.now() : Infinity;
+    const floorLeftMs = progress?.floorEndsAt !== undefined ? progress.floorEndsAt - Date.now() : Infinity;
     const giveUp: LogReasonCode | undefined = attempt >= RATE_LIMIT_MAX_ATTEMPTS ? 'rate_limit_attempts_exhausted'
       : waitedMs + waitMs > RATE_LIMIT_WAIT_BUDGET_MS ? 'rate_limit_wait_over_budget'
         : waitMs >= floorLeftMs ? 'rate_limit_wait_past_deadline' : undefined;
@@ -408,7 +496,7 @@ async function fetchWith429Retry(
       action: giveUp ? 'give_up' : 'wait',
       ...(giveUp ? { reasonCode: giveUp } : {}), // not `reason`: the PII mask hashes that name (ADR 0900 D2)
     });
-    if (giveUp) return res;
+    if (giveUp) return answered(res);
     waitedMs += waitMs;
     if (progress) { progress.rateLimitWaits += 1; progress.rateLimitWaitMs += waitMs; }
     // Drain the body before sleeping so the underlying socket can be
@@ -471,7 +559,7 @@ async function dispatchAnthropic(req: DispatchRequest): Promise<DispatchResult> 
   // prompt hint; a 400 naming tool_choice/tools also falls back to it.
   let forceTool = req.jsonSchema !== undefined && isObjectSchema(req.jsonSchema) && !thinkingEnabled && !adaptiveOnly && !req.webSearch;
   const RESPOND_TOOL = 'respond';
-  const sendMessages = (withManualThinking: boolean) => fetchWith429Retry(() => fetch('https://api.anthropic.com/v1/messages', {
+  const sendMessages = (withManualThinking: boolean) => { noteStructuredMode(req, forceTool ? 'tool' : 'prompt'); return fetchWith429Retry(() => fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -482,7 +570,7 @@ async function dispatchAnthropic(req: DispatchRequest): Promise<DispatchResult> 
       model: req.model,
       // Thinking consumes the same output-tokens bucket; raise the floor so
       // visible text still has room — for an adaptive-only model too.
-      max_tokens: req.maxTokens ?? (withManualThinking || (wantsThinking && adaptiveOnly) ? 8192 : 4096),
+      max_tokens: req.maxTokens ?? (withManualThinking || (wantsThinking && adaptiveOnly) ? REASONING_OUTPUT_TOKENS : DEFAULT_OUTPUT_TOKENS),
       stream: true,
       ...(cachedSystem !== undefined ? { system: cachedSystem } : {}),
       messages: conversation.map((m) => ({ role: m.role, content: contentToAnthropicBlocks(m.content) })),
@@ -493,10 +581,10 @@ async function dispatchAnthropic(req: DispatchRequest): Promise<DispatchResult> 
       } : {}),
     }),
     ...(req.signal ? { signal: req.signal } : {}),
-  }), req.signal, { provider: 'anthropic', model: req.model, req });
+  }), req.signal, { provider: 'anthropic', model: req.model, req }); };
   let res = await sendMessages(thinkingEnabled);
   if (!res.ok && forceTool && res.status === 400) {
-    const body = await res.text().catch(() => '');
+    const body = await readErrorBody(res);
     if (/tool_choice|tools|input_schema/i.test(body)) {
       log.warn('anthropic_forced_tool_refused_retrying_prompt', { model: req.model });
       forceTool = false;
@@ -510,7 +598,7 @@ async function dispatchAnthropic(req: DispatchRequest): Promise<DispatchResult> 
     // adaptive-only release) refuses the manual shape with a documented 400.
     // Retry ONCE without `thinking` rather than failing the turn; any other 400
     // is reported unchanged.
-    const body = await res.text().catch(() => '');
+    const body = await readErrorBody(res);
     // The message sits inside a JSON string, so its quotes arrive escaped
     // (`\"thinking.type.enabled\" is not supported`) — tolerate either form.
     if (/thinking\.type\.enabled[\\"]* is not supported/.test(body)) {
@@ -548,7 +636,7 @@ async function dispatchAnthropic(req: DispatchRequest): Promise<DispatchResult> 
   let streamError: string | undefined;
   let messageStopped = false;
 
-  for await (const event of parseSseStream(res.body)) {
+  for await (const event of parseSseStream(res.body, req, () => messageStopped || finishReason !== undefined || streamError !== undefined)) {
     chunkCount++;
     if (event.event === 'message_stop') {
       messageStopped = true;
@@ -612,8 +700,9 @@ async function dispatchAnthropic(req: DispatchRequest): Promise<DispatchResult> 
     } else if (event.event === 'message_start') {
       try {
         const data = JSON.parse(event.data) as {
-          message?: { usage?: { input_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number } };
+          message?: { model?: string; usage?: { input_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number } };
         };
+        noteServedModel('anthropic', req.model, data.message?.model);
         inputTokens = data.message?.usage?.input_tokens;
         // ADR 0148 A2 — cache token split arrives in the message_start usage block.
         const ct = extractAnthropicCacheTokens(data.message?.usage);
@@ -686,7 +775,7 @@ async function dispatchOpenAI(req: DispatchRequest): Promise<DispatchResult> {
   const formats: Array<'json_schema' | 'json_object' | 'prompt'> = req.jsonSchema === undefined
     ? ['prompt']
     : isObjectSchema(req.jsonSchema) ? ['json_schema', 'json_object', 'prompt'] : ['json_object', 'prompt'];
-  const send = (format: 'json_schema' | 'json_object' | 'prompt') => fetchWith429Retry(() => fetch('https://api.openai.com/v1/chat/completions', {
+  const send = (format: 'json_schema' | 'json_object' | 'prompt') => { noteStructuredMode(req, format); return fetchWith429Retry(() => fetch('https://api.openai.com/v1/chat/completions', {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -694,7 +783,7 @@ async function dispatchOpenAI(req: DispatchRequest): Promise<DispatchResult> {
     },
     body: JSON.stringify({
       model: req.model,
-      max_tokens: req.maxTokens ?? 4096,
+      max_tokens: req.maxTokens ?? DEFAULT_OUTPUT_TOKENS,
       stream: true,
       stream_options: { include_usage: true },
       messages: req.messages.map((m) => ({ role: m.role, content: contentToOpenAIBlocks(m.content) })),
@@ -703,11 +792,11 @@ async function dispatchOpenAI(req: DispatchRequest): Promise<DispatchResult> {
           : {}),
     }),
     ...(req.signal ? { signal: req.signal } : {}),
-  }), req.signal, { provider: 'openai', model: req.model, req });
+  }), req.signal, { provider: 'openai', model: req.model, req }); };
   let f = 0;
   let res = await send(formats[f]!);
   while (!res.ok && res.status === 400 && f + 1 < formats.length) {
-    const errText = await res.text().catch(() => '');
+    const errText = await readErrorBody(res);
     if (!/response_format|json_schema|json_object|invalid_request_error/i.test(errText)) {
       throw new Error(`openai_400: ${errText.slice(0, ERR_BODY_MAX)}`);
     }
@@ -741,11 +830,13 @@ async function dispatchOpenAI(req: DispatchRequest): Promise<DispatchResult> {
   const splitter = new ThinkBlockSplitter();
   let chunkCount = 0;
 
-  for await (const event of parseSseStream(res.body)) {
+  for await (const event of parseSseStream(res.body, req, () => finishReason !== undefined)) {
     if (event.data === '[DONE]') break;
     chunkCount++;
+    throwStreamedError('openai', event.data);
     try {
       const data = JSON.parse(event.data) as {
+        model?: string;
         choices?: Array<{ delta?: { content?: string; refusal?: string }; finish_reason?: string | null }>;
         usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } };
       };
@@ -764,6 +855,7 @@ async function dispatchOpenAI(req: DispatchRequest): Promise<DispatchResult> {
       if (typeof refusalDelta === 'string' && refusalDelta.length > 0) {
         refusalText += refusalDelta;
       }
+      noteServedModel('openai', req.model, data.model);
       if (choice?.finish_reason) finishReason = choice.finish_reason;
       if (data.usage) {
         inputTokens = data.usage.prompt_tokens;
@@ -853,7 +945,7 @@ async function dispatchOpenAICompatible(
     },
     body: JSON.stringify({
       model: req.model,
-      max_tokens: req.maxTokens ?? 4096,
+      max_tokens: req.maxTokens ?? DEFAULT_OUTPUT_TOKENS,
       stream: true,
       stream_options: { include_usage: true },
       messages: req.messages.map((m) => ({ role: m.role, content: contentToText(m.content, opts.label) })),
@@ -896,9 +988,10 @@ async function dispatchOpenAICompatible(
   const splitter = new ThinkBlockSplitter();
   let chunkCount = 0;
 
-  for await (const event of parseSseStream(res.body)) {
+  for await (const event of parseSseStream(res.body, req, () => finishReason !== undefined)) {
     if (event.data === '[DONE]') break;
     chunkCount++;
+    throwStreamedError(opts.providerId, event.data);
     try {
       const data = JSON.parse(event.data) as {
         choices?: Array<{ delta?: { content?: string }; finish_reason?: string | null }>;
@@ -1266,22 +1359,22 @@ async function dispatchGoogle(req: DispatchRequest): Promise<DispatchResult> {
         // ai.google.dev/gemini-api/docs/pricing.
         ...(req.webSearch ? { tools: [{ googleSearch: {} }] } : {}),
         generationConfig: {
-          maxOutputTokens: req.maxTokens ?? ((thinkingEnabled || (shape === 'none' && isReasoningModel)) ? 8192 : 4096),
+          maxOutputTokens: req.maxTokens ?? ((thinkingEnabled || (shape === 'none' && isReasoningModel)) ? REASONING_OUTPUT_TOKENS : DEFAULT_OUTPUT_TOKENS),
           ...(jsonMode !== 'none' ? { responseMimeType: 'application/json' } : {}),
           ...(jsonMode === 'schema' ? { responseSchema } : {}),
           ...(googleThinkingConfig(shape) ? { thinkingConfig: googleThinkingConfig(shape) } : {}),
         },
       });
-  const send = (shape: GoogleThinkingShape): Promise<Response> => fetchWith429Retry(() => fetch(url, {
+  const send = (shape: GoogleThinkingShape): Promise<Response> => { noteStructuredMode(req, jsonMode === 'none' ? 'prompt' : jsonMode); return fetchWith429Retry(() => fetch(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-goog-api-key': req.apiKey },
     body: buildBody(shape),
     ...(req.signal ? { signal: req.signal } : {}),
-  }), req.signal, { provider: 'google', model: req.model, req });
+  }), req.signal, { provider: 'google', model: req.model, req }); };
   let rung = plan.start;
   let res = await send(ladder[rung]!);
   while (!res.ok && res.status === 400 && (ladder[rung] !== 'none' || jsonMode === 'schema')) {
-    const errText = await res.text().catch(() => '');
+    const errText = await readErrorBody(res);
     // ADR 0912 — a native responseSchema is the likelier invalid argument, so
     // it is dropped (same thinking rung) before the thinking ladder advances;
     // otherwise a schema 400 would walk every rung and memoise the wrong one.
@@ -1302,7 +1395,6 @@ async function dispatchGoogle(req: DispatchRequest): Promise<DispatchResult> {
   if (!res.ok) {
     throw await providerHttpError('google', res);
   }
-  noteResponseHeaders(req, res.status);
   if (!res.body) throw new Error('google_no_response_body');
 
   let completion = '';
@@ -1334,6 +1426,7 @@ async function dispatchGoogle(req: DispatchRequest): Promise<DispatchResult> {
     };
   }
   interface GeminiSseData {
+    modelVersion?: string;
     candidates?: GeminiCandidate[];
     usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
     promptFeedback?: { blockReason?: string; safetyRatings?: Array<{ category?: string; blocked?: boolean }> };
@@ -1348,9 +1441,9 @@ async function dispatchGoogle(req: DispatchRequest): Promise<DispatchResult> {
   // — consumers still see the full reasoning, just not segmented.
   let thoughtBuf = '';
 
-  for await (const event of parseSseStream(res.body)) {
+  for await (const event of parseSseStream(res.body, req, () => finishReason !== undefined || blockReason !== undefined)) {
     chunkCount++;
-    noteStreamChunk(req);
+    throwStreamedError('google', event.data);
     lastRawChunk = event.data;
     let data: GeminiSseData;
     try {
@@ -1358,7 +1451,6 @@ async function dispatchGoogle(req: DispatchRequest): Promise<DispatchResult> {
     } catch {
       continue;
     }
-
     const candidate = data.candidates?.[0];
     const parts = candidate?.content?.parts;
     if (parts) {
@@ -1373,6 +1465,7 @@ async function dispatchGoogle(req: DispatchRequest): Promise<DispatchResult> {
         }
       }
     }
+    noteServedModel('google', req.model, data.modelVersion);
     if (candidate?.finishReason) {
       finishReason = candidate.finishReason;
     }
@@ -1511,12 +1604,17 @@ function requireBytes(part: ContentPart): string {
 
 function unsupported(providerLabel: string, part: ContentPart): Error {
   const kind = part.type === 'file' ? `file (${(part as { mimeType?: string }).mimeType ?? 'unknown'})` : part.type;
-  return new Error(
+  return Object.assign(new Error(
     `${providerLabel} can't accept ${kind} attachments in this sample. ` +
     'Images need a vision model (Anthropic, Gemini, or an OpenAI vision model); ' +
     'PDFs need Anthropic or Gemini; text files (.txt/.md/.json/.csv) work everywhere. ' +
     'Switch models and retry, or remove the attachment.',
-  );
+  ), { unsupportedAttachment: true as const });
+}
+
+/** The model cannot take this attachment type; nothing was sent. */
+export function isUnsupportedAttachmentError(err: unknown): boolean {
+  return err instanceof Error && (err as { unsupportedAttachment?: unknown }).unsupportedAttachment === true;
 }
 
 /** Flatten ContentPart[] → text-only string for providers/messages that take
@@ -1639,13 +1737,39 @@ interface SseEvent {
   data: string;
 }
 
-async function* parseSseStream(stream: ReadableStream<Uint8Array>): AsyncIterable<SseEvent> {
+/** How long a finished stream may go without another event. Usage and the closing
+ *  event follow the finish at once; the socket close may not come at all. Counted
+ *  from the last EVENT: an API that marks every chunk finished is never cut while it
+ *  sends, and keep-alive comments do not hold the call open. */
+const STREAM_TAIL_MS = 5_000;
+
+/** `finished` is true once the caller has read the provider's own end-of-reply
+ *  signal. Until then only the call's deadline ends a silent stream. After it the
+ *  reply is complete, so neither a close that does not come, nor the deadline, nor a
+ *  dropped connection may lose it. A cancel still ends the call. */
+async function* parseSseStream(stream: ReadableStream<Uint8Array>, req: DispatchRequest, finished: () => boolean): AsyncIterable<SseEvent> {
   const reader = stream.getReader();
+  let tailEndsAt: number | undefined;
+  const readTail = async (): Promise<{ value?: Uint8Array; done: boolean }> => {
+    tailEndsAt ??= Date.now() + STREAM_TAIL_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const leftOpen = (): { done: true } => {
+      log.warn('provider_stream_left_open', { provider: req.provider, model: req.model, chunks: dispatchProgress.get(req)?.chunks ?? 0 });
+      return { done: true };
+    };
+    const silent = new Promise<{ done: true }>((resolve) => { timer = setTimeout(() => resolve(leftOpen()), Math.max(0, tailEndsAt! - Date.now())); });
+    try {
+      return await Promise.race([reader.read(), silent]);
+    } catch (err) {
+      if (req.signal?.aborted && (req.signal.reason as { name?: unknown } | undefined)?.name !== 'TimeoutError') throw err;
+      return leftOpen();
+    } finally { clearTimeout(timer); }
+  };
   const decoder = new TextDecoder();
   let buf = '';
   try {
     while (true) {
-      const { value, done } = await reader.read();
+      const { value, done } = await (finished() ? readTail() : reader.read());
       if (done) break;
       buf += decoder.decode(value, { stream: true });
       // SSE messages are separated by \n\n (or \r\n\r\n on Windows-y
@@ -1655,7 +1779,7 @@ async function* parseSseStream(stream: ReadableStream<Uint8Array>): AsyncIterabl
       buf = parts.pop() ?? '';
       for (const part of parts) {
         const ev = parseSseMessage(part);
-        if (ev) yield ev;
+        if (ev) { noteStreamChunk(req); tailEndsAt = undefined; yield ev; }
       }
     }
     // Flush: many servers (Gemini included) terminate the stream
@@ -1664,9 +1788,12 @@ async function* parseSseStream(stream: ReadableStream<Uint8Array>): AsyncIterabl
     buf += decoder.decode();
     if (buf.trim().length > 0) {
       const ev = parseSseMessage(buf.replace(/\r\n/g, '\n'));
-      if (ev) yield ev;
+      if (ev) { noteStreamChunk(req); yield ev; }
     }
   } finally {
+    // A stream left before its close (silent tail, `[DONE]`) would keep its
+    // connection open. After a close or an error this does nothing.
+    void reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
 }

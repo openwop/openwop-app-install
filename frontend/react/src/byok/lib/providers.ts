@@ -79,7 +79,11 @@ export interface ProviderConfig {
   /** Helper text shown under the "Other…" custom-model input. */
   customModelHelp?: string;
   models: readonly ProviderModel[];
+  /** Models that were once in `models` and were removed (see `retiredModelOf`). */
+  retiredModels?: readonly RetiredModel[];
 }
+
+export interface RetiredModel { id: string; label: string }
 
 interface ProvidersDocument {
   providers: ProviderConfig[];
@@ -134,6 +138,13 @@ function assertProviderShape(p: unknown): asserts p is ProviderConfig {
       throw new Error(`providers.json: model \`${String(mrec.id)}\` MUST have a capabilities array`);
     }
   }
+  if (rec.retiredModels !== undefined) {
+    const ok = Array.isArray(rec.retiredModels) && (rec.retiredModels as unknown[]).every((m) => {
+      const r = m as { id?: unknown; label?: unknown } | null;
+      return typeof r?.id === 'string' && typeof r.label === 'string';
+    });
+    if (!ok) throw new Error(`providers.json: \`retiredModels\` in \`${String(rec.id)}\` MUST be an array of {id, label}`);
+  }
 }
 
 const validated = validateProvidersDocument(providersData);
@@ -173,6 +184,17 @@ export function getDefaultModel(providerId: ProviderId): ProviderModel | null {
   const p = PROVIDERS.find((x) => x.id === providerId);
   if (!p) return null;
   return p.models.find((m) => m.recommended) ?? p.models[0] ?? null;
+}
+
+/**
+ * The model a saved choice names, when it LEFT our catalog; null for a current model
+ * and for an id the user typed (a fine-tune, a preview), which we never listed and so
+ * cannot call retired. Display only: nothing here changes what is saved or called.
+ */
+export function retiredModelOf(providerId: ProviderId, modelId: string): RetiredModel | null {
+  const p = findProvider(providerId);
+  if (!p || p.models.some((m) => m.id === modelId)) return null;
+  return p.retiredModels?.find((m) => m.id === modelId) ?? null;
 }
 
 /**

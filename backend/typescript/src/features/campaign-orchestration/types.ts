@@ -52,6 +52,8 @@ export interface MarketingCampaign {
   channels: CampaignChannel[];
   /** ADR 0356 P1 — the production plan generated in the spine's post-merge slot. */
   productionPlanId?: string;
+  /** ADR 1305 D3 — the campaign's current saved budget plan (`campaign-intel:prediction`). */
+  budgetPlanId?: string;
   /** The messaging kernel snapshot (the strategic foundation). */
   kernel?: MessagingKernel;
   /** Spend plan carried from the brief at finalize (C8). */
@@ -105,6 +107,9 @@ export interface MarketingCampaign {
   /** Set while the status is `draft` or `completed` and the campaign was paused or
    *  archived before that: the stop still holds (`stopOf`). */
   stoppedFrom?: 'paused' | 'archived';
+  /** ADR-1346 — paused after it was completed or archived. It still counts as ended for
+   *  the plan limit until it leaves the pause. */
+  pausedAfterEnd?: true;
   /** The last goal version before the goal was cleared, so a later goal never
    *  reuses a version a run may already name. */
   goalVersionFloor?: number;
@@ -145,6 +150,15 @@ export interface ChannelOutcome {
   runId: string;
   state: ChannelOutcomeState;
   at: string;
+  /** CMP-06 (ADR 1274 D3) — the core message (its `generatedAt`) the brief held when
+   *  this run first recorded. Kept for the run's later records, `null` included.
+   *  `null`: the run recorded it and it was unknown (a stale core, none, another
+   *  client's brief, or a run already under way before this existed). Absent: the
+   *  run itself has not recorded yet (a host claim) — never read as a value. */
+  kernelAt?: string | null;
+  /** ADR 1246 / AGT-03 — the entry was written by a host claim (a retry or a start)
+   *  for a run that has not recorded yet. Its run's first record replaces it whole. */
+  claimed?: true;
 }
 
 /** ADR 0941 D3 — a link to a commerce catalog product. */

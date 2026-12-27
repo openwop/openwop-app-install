@@ -46,6 +46,8 @@ export interface StepExperiment {
 }
 export interface FunnelStep {
   stepId: string; kind: FunnelStepKind; pageId: string; name?: string; routing?: StepRule[]; experiment?: StepExperiment;
+  /** ADR 1281 — where the flow editor drew this step; `null` clears it on save. */
+  position?: { x: number; y: number } | null;
   /** ADR 0948 D4 — webinar steps bind a same-org webinar; application steps a same-org form. */
   webinar?: { marketingEventId: string } | null; application?: { formId: string } | null;
 }
@@ -113,7 +115,7 @@ export async function listFunnels(orgId: string): Promise<Funnel[]> {
   return (await parse<{ funnels: Funnel[] }>(res)).funnels;
 }
 
-export interface FunnelDraft { name: string; slug?: string; steps?: Array<Pick<FunnelStep, 'kind' | 'pageId'> & { stepId?: string; name?: string; routing?: StepRule[]; webinar?: { marketingEventId: string } | null; application?: { formId: string } | null }>; completionCta?: { label: string; url: string } | null; primaryHostname?: string | null;
+export interface FunnelDraft { name: string; slug?: string; steps?: Array<Pick<FunnelStep, 'kind' | 'pageId'> & { stepId?: string; name?: string; routing?: StepRule[]; position?: { x: number; y: number } | null; webinar?: { marketingEventId: string } | null; application?: { formId: string } | null }>; completionCta?: { label: string; url: string } | null; primaryHostname?: string | null;
   /** ADR 0559 — true opts in, false opts out. */
   resumeLinks?: boolean;
   /** ADR 1023 D8 — the `updatedAt` this editor loaded; a newer row refuses the edit (409 `funnel_changed`). */
@@ -143,6 +145,26 @@ export async function cloneFunnel(orgId: string, funnelId: string, name: string)
   return (await parse<{ funnel: Funnel }>(res)).funnel;
 }
 
+/** ADR 1277 (FUN-05) — the template gallery: starting points that need no AI. */
+export type FunnelTemplateId = 'lead-magnet' | 'webinar' | 'launch' | 'consultation' | 'tripwire' | 'b2b-demo' | 'account-campaign';
+export interface FunnelTemplate {
+  templateId: FunnelTemplateId;
+  /** In the reader's language, from the server's starter copy. */
+  steps: Array<{ kind: string; name: string }>;
+  /** What the funnel needs before it can be published; only `form` is needed to create it. */
+  needs: { form: boolean; webinar: boolean; applicationForm: boolean; products: boolean };
+}
+export async function listFunnelTemplates(orgId: string, locale: string): Promise<FunnelTemplate[]> {
+  const res = await fetch(`${base}/orgs/${encodeURIComponent(orgId)}/templates?locale=${encodeURIComponent(locale)}`, { headers: authedHeaders(), ...fetchOpts });
+  return (await parse<{ templates: FunnelTemplate[] }>(res)).templates;
+}
+export interface FromTemplateDraft { templateId: FunnelTemplateId; name: string; locale: string; formId?: string; applicationFormId?: string }
+/** Creates the step pages as drafts in `locale` and a draft funnel bound to them. */
+export async function createFunnelFromTemplate(orgId: string, draft: FromTemplateDraft): Promise<Funnel> {
+  const res = await fetch(`${orgBase(orgId)}/from-template`, { method: 'POST', headers: jsonHeaders(), body: JSON.stringify(draft), ...fetchOpts });
+  return (await parse<{ funnel: Funnel }>(res)).funnel;
+}
+
 export async function updateFunnel(orgId: string, funnelId: string, patch: Partial<FunnelDraft>): Promise<Funnel> {
   const res = await fetch(`${orgBase(orgId)}/${encodeURIComponent(funnelId)}`, { method: 'PATCH', headers: jsonHeaders(), body: JSON.stringify(patch), ...fetchOpts });
   return (await parse<{ funnel: Funnel }>(res)).funnel;
@@ -168,6 +190,22 @@ export type FunnelStatsPeriod = (typeof FUNNEL_STATS_PERIODS)[number] | null;
 export async function getFunnelStats(orgId: string, funnelId: string, days?: FunnelStatsPeriod): Promise<FunnelStats> {
   const res = await fetch(`${orgBase(orgId)}/${encodeURIComponent(funnelId)}/stats${days ? `?days=${days}` : ''}`, { headers: authedHeaders(), ...fetchOpts });
   return parse<FunnelStats>(res);
+}
+
+/** ADR 1322 D3 — the closed sets a step's counts split by (the heat map's). */
+export const FUNNEL_SPLIT_DEVICES = ['mobile', 'tablet', 'desktop'] as const;
+export const FUNNEL_SPLIT_SOURCES = ['direct', 'search', 'social', 'email', 'paid', 'campaign', 'referral', 'ai'] as const;
+export type FunnelSplit = { by: 'device'; value: (typeof FUNNEL_SPLIT_DEVICES)[number] } | { by: 'source'; value: (typeof FUNNEL_SPLIT_SOURCES)[number] };
+export interface FunnelSplitStats {
+  funnelId: string;
+  steps: Array<{ stepId: string; kind: string; name?: string; views: number; completions: number; conversion: number | null }>;
+  split: { by: 'device' | 'source'; value: string; notMeasuredViews: number };
+  eventWindow: number; rebuiltAt: string | null;
+}
+export async function getFunnelSplitStats(orgId: string, funnelId: string, split: FunnelSplit, days?: FunnelStatsPeriod): Promise<FunnelSplitStats> {
+  const q = new URLSearchParams({ [split.by]: split.value, ...(days ? { days: String(days) } : {}) });
+  const res = await fetch(`${orgBase(orgId)}/${encodeURIComponent(funnelId)}/stats?${q.toString()}`, { headers: authedHeaders(), ...fetchOpts });
+  return parse<FunnelSplitStats>(res);
 }
 
 export async function rebuildFunnelStats(orgId: string, funnelId: string): Promise<void> {

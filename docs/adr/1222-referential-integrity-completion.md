@@ -1,6 +1,6 @@
 # ADR 1222 — Referential integrity completion: run-child foreign keys, orphan cleanup, discriminated references, org cascade
 
-Status: Accepted (2026-12-10). P1–P3 and the D9 precondition (#6672) implemented; the rest open
+Status: Accepted (2026-12-10). P1–P3, P5, D8 of P6, the D9 precondition (#6672), D9 itself, P7a, P7b and P7c implemented; the rest open
 Date: 2026-12-03
 Plan tasks: ENG-4 (WS4), REF-3, REF-4 (step 2), REF-6, REF-8, REF-9 (WS12)
 
@@ -317,6 +317,33 @@ Rules:
   last read was full. `OPENWOP_ORPHAN_SCAN_ROWS_PER_REF` stays the operator's
   knob; Data Health names the references a sample did not cover.
 
+> **Implementation note (2026-12-23, P7 split).** P7 ships in four PRs, each
+> gateable alone:
+>
+> - **P7a (this note): the preview.** `host/orphanCleanup.ts`:
+>   - `orphanCleanability` applies the cleanable rule above. `keep` and clean
+>     references are not listed. `suspect`/`unchecked` reads, census-blind
+>     targets and unverified references are listed with their reason.
+>   - `previewOrphanCleanup` reads every row of each cleanable reference, page by
+>     page, and re-resolves each id now with the scan's own primitives
+>     (`valuesAt`, the declared prefix, the tenant-keyed read). It counts orphan
+>     rows per reference, and counts `held` instead under ADR 1221 D4's hold read
+>     (`listHeldTenantsFrom`). A failed hold read fails the preview.
+>   - The plan goes in `orphan-cleanup:plan`: counts only, a plan id, 24-hour expiry.
+>   - `OPENWOP_ORPHAN_CLEANUP=off` refuses it.
+>   - No route and no delete yet.
+>   - Two narrowings, both recorded:
+>     1. The preview counts a row as an orphan only when it can prove it. A row
+>        whose ids it cannot check (a tenant-keyed target and a row with no
+>        tenant) is not counted.
+>     2. Discriminated references (D7) are not cleanable until P5 is on `main`.
+>        Until then `planReference` reads them as unresolvable.
+> - **P7b:** the confirm route (superadmin, CSRF, audit, plan id and typed
+>   total) and the delete job on the backfill runner (re-resolve, CAS delete,
+>   stop on a count above the confirmed one).
+> - **P7c:** the run-children lane. *(Built 2026-12-25; see the P7c row.)*
+> - **P7d:** the Data Health action and the `attention` raise after a first cleanup.
+
 ### D6 — Typed tables: foreign keys between typed tables only (REF-6)
 
 - A reference on a `defineTable` declaration whose target is another typed
@@ -339,6 +366,25 @@ Rules:
 - **Today this creates zero constraints.** No domain has moved, and the first
   candidates (`analytics:event`, `cdp:collected-event`, `email:sendlog`)
   reference no typed table. The rule and its ratchet ship with the seam.
+
+> **Built (P9, 2026-12-23).** `TableSpec.references` (field → `{target,
+> onDelete}`) is validated by `compileTableDef`: the field is a declared text
+> column, `unlink` needs a nullable one, a `table:` target is a table name, and
+> a keyed reference must lead an index (a cascade or a `NO ACTION` check reads
+> the child by that column). `tableForeignKeys(def)` derives the keys exactly as
+> above, named `<table>_<column>_fk`. The ratchet is the existing ADR 1203
+> parity test: `expectedShape` now carries the declared keys and `sqliteShape` /
+> `postgresShape` read the real ones (`pragma_foreign_key_list` plus the table's
+> DDL for the deferral; `pg_constraint`), so every production typed table is
+> held to "no key it did not declare" today. A key refusal maps to
+> `TypedTableError('table_reference_violated')` on both adapters (a deferred key
+> fails at COMMIT).
+>
+> Two limits, both measured: pg-mem cannot parse `DEFERRABLE INITIALLY
+> DEFERRED` and shows no constraints, so its leg loads the keys without the
+> deferral, compares no keys and skips the fold half; and its key refusal has no
+> SQLSTATE, so it is not mapped there. The deferral and the fold are proven on
+> SQLite in the gate and on real Postgres in the opt-in live lane.
 
 ### D7 — A declared discriminator on references (REF-9; amends ADR 1182)
 
@@ -368,6 +414,17 @@ idBefore?: string;
 - The scan evaluates a row against the one declaration whose `when` matches
   and counts the rest `notApplicable`. The engine stops reporting such a
   reference `ambiguous`; its database needle becomes `"<id>` + `idBefore`.
+> **CORRECTED 2026-12-23 (P5, as built):**
+> - **The engine's needle is `"<id>`, not `"<id>` + `idBefore`.** The ADR's needle misses a row that stores the bare id: a whole-canvas
+>   comment stores `<canvasId>`, and only an inline one stores `<canvasId>#<threadId>`. The open needle also matches longer ids that share
+>   the prefix, so each candidate row is kept only when its parsed id equals the deleted one, and its discriminator matches.
+> - **The shape check applies `idBefore` only to rows whose discriminator selects that declaration.** A `media_asset` id that happened
+>   to start with `#` is not a chat-message id.
+> - **The cap is 0, not 3.** All three fields are converted in this change, so the ratchet pins none. What the scan still calls
+>   polymorphic (`review:decision.gateId`) is all-keep.
+> - **`assertReferenceTarget` is not built.** No service needed existence-only yet; the comments `validate` table already checks
+>   existence and visibility. It lands with its first caller.
+
 - **Write time.** `DurableCollection` checks shape only, with no I/O: the
   discriminator is a string, and the value parses under `idBefore`. It uses the
   ADR 1182 D6 mode triple (`OPENWOP_HOSTEXT_SCHEMA_MODE`: warn by default,
@@ -388,6 +445,20 @@ idBefore?: string;
   declares `retired`.
 - Each seam is then removed from `REF2B_CENSUS_BLIND` in its own PR, with its
   edge-coverage fixtures.
+
+> **CORRECTED 2026-12-23 (D8, as built):**
+> - **The three kernel-backed seams left the list in one PR, not three.** One mechanism flips all three at once. The edge-coverage
+>   test, which already had their fixtures, pins each seam's verdict, so a PR that registered one resolver could not keep the other
+>   two pinned as blind.
+> - **`campaign-orchestration:campaign` stays on the list.** Its `retiredField` is declared here, so the scan now reads the marker as
+>   gone. Its removal comes in its own PR, as D8 says, because readiness case 8 tests the census-blind path through this seam.
+> - **The resolver takes the tenant as well as the id.** A kernel record key embeds a per-tenant type id, so an id alone cannot be
+>   resolved. The scan therefore keys these lookups `<tenant>\u0000<id>` and skips a row with no tenant, as it already does for a
+>   tenant-prefixed target.
+> - **No `holdsRows` for the kernel resolver.** Counting a system type's rows across tenants is a scan, so these targets never read
+>   `suspect`.
+> - **The registry is its own module with no imports,** so a feature registers at import time without an import cycle through the
+>   orphan scan.
 
 ### D9 — REF-3: close CRM-5 and RUN-1 in the catalog
 
@@ -486,6 +557,10 @@ From the plan, corrected:
 | P1 | `storage/runChildren.ts` (the list, the soft pointers, the kv keys and patterns, the FK tiers); `deleteRun`, `pruneTerminalRuns` and `deleteAllTenantData` read it on both adapters; `RUN_CHILD_TENANT_TABLES` is a typed subset re-exported by `auditTenant.ts` | `adr1222-run-children.test.ts` §1–2. Sabotage: `envelope_correlations` dropped from `RUN_CHILD_TABLES` reds the leftover cases on both adapters, tenant teardown included; an unclassified `run_id` table reds the ratchet |
 | P2 | `walkRunChildRuns` (both adapters), `host/runChildGauge.ts`, registered from the retention daemon; Data Health `run-child-integrity` (four locales) | `adr1222-run-child-gauge.test.ts`; Postgres half in the pg-live file. Sabotage: walk `events` only → the eight other tables' cases red |
 | P3 | `storage/postgres/runChildFks.ts` (cold set, `NOT VALID`, lock timeout, try-lock, retry), wired into the adapter's boot and close; 23503 → `RunChildRunMissingError`; SQLite D4 append check | `adr1222-run-child-fk-postgres-live.test.ts` (real Postgres) and `adr1222-run-children.test.ts` §3–4. Sabotage: drop `NOT VALID` → with an orphan present the ADD fails 23503 and case 1 reds |
+| P5 | `ReferenceDeclaration.when` / `idBefore` and `referencesDiscriminated` (`host/dataCatalog.ts`); the scan checks a row against the declaration its discriminator names and counts the others `notApplicable` (`host/orphanScan.ts`); the engine treats a discriminated field as one reference and parses the id (`host/deleteEngine.ts`); the shape check rides the schema mode (`host/hostExtSchema.ts`); `comments:thread.resourceId`, `canvas` and `scheduler:job` `ownerSubject.id` declared (plus the single-target media reference, for honest `kept` counts). `chat:conversation` joins `REF2B_EDGE_COVERED` | `adr1181-orphan-scan` 4b; `adr1188-delete-engine-compare` 5b; `adr1182-collection-schemas` 3b; the cap-0 ratchet in `adr1181-orphan-scan-catalog`; the conversation seam in `adr1188-ref2b-edge-coverage` now compares complete. Sabotage: dropping the `when` from one comments declaration reddens the ratchet |
+| P6 (D8) | `host/referenceTargetResolvers.ts` (the registry, no imports) and a `resolver` keying in `host/orphanScan.ts` (key `<tenant>\u0000<id>`, the scan and the engine share `resolveReferencedKey`); `systemEntityTargetResolver` in `entitiesService.ts`, registered by `crm/entities/companies.ts`, `deals.ts` and `commerce/commerceService.ts`; `CollectionDeclaration.retiredField`, declared by `campaign-orchestration:campaign`. `crm:company`, `crm:deal` and `commerce:product` leave `REF2B_CENSUS_BLIND` and join `REF2B_EDGE_COVERED` | `adr1181-orphan-scan` 4c (resolver in the row's tenant, retired marker gone, no tenant skipped); `adr1188-delete-engine-compare` 7b; `adr1188-ref2b-edge-coverage`: the three seams compare complete, every edge `clean`. Sabotage: the scan case unregisters the resolver and live kernel rows read as gone; dropping the `crm:company` registration reddens its seam |
+| P7b | `host/orphanCleanup.ts`: `confirmOrphanCleanup` (the current plan id, the typed total equal to the preview's, `backup: true`; per `refuse` reference the operator may choose `delete`, `unlink` or `leave`, default `leave`, closed-world; insert-if-absent, so two confirms cannot both start; the plan is consumed). `runOrphanCleanupBatch` on the backfill runner as job `orphan-cleanup-delete` (applies and reopens only while a confirmation waits; `kickOrphanCleanup` runs it at once instead of waiting for the runner's hourly slow tick). Per batch: holds read once (a failed read fails the batch); per row: re-read with its version, re-resolve each id now, skip held, stop the reference when the acted count would pass the confirmed one, then compare-and-delete (plus the `hostextidx:` marker for an indexed namespace) or compare-and-swap the field with only its orphan ids removed. At the end: `orphan-cleanup:last-result`, an audit row `data_health.orphan_cleanup_finished` (reference ids and counts only), and the confirmation and progress are cleared. Routes (superadmin, audited, CSRF origin guard): `GET …/data-health/orphan-cleanup`, `POST …/orphan-cleanup/preview` (background, 202), `POST …/orphan-cleanup/confirm` (202). **Decision:** the preview route lands here, not in P7d, so the confirm route can be exercised end to end; P7d keeps the Data Health action and the `attention` raise. **Decision:** deletes go through the raw kv compare-and-delete, not a collection handle, as D5 says: no `onDeleted` hook fires. | `test/adr1181-orphan-scan.test.ts` (P7b block, own store): confirm refusals (plan id, backup, total, actions closed-world, confirms once); deletes and unlinks only orphans (a live tag beside a gone one survives), a refuse reference only as chosen, result and audit with no row id; a target that came back after the confirm survives; a held tenant's rows and tenant-less rows while a hold exists survive; a reference stops at its confirmed count. `test/adr1167-data-health.test.ts`: all three routes refuse a non-superadmin; a confirm without a preview is 409. Sabotage: skip the re-resolve ⇒ the came-back case red; drop the count check ⇒ the stop case red. |
+| P7c | The run-children lane (decision taken without the user, recorded here). Each run-child table is one more plan reference, `run-child:<table>` → `runs`, `cascade`. The preview walks the table whole through `walkRunChildRuns` and counts ROWS whose run is gone, per 100 run ids, with `Storage.cleanRunChildOrphans` (optional, both adapters, host job `orphan-cleanup`). The job walks from its cursor, counts, stops before acting on more rows than were confirmed, then deletes; the statement re-checks `NOT EXISTS runs`, so a run that came back is never touched. Holds: every run-child table carries `tenant_id` on both backends, so a held tenant's rows and NULL-tenant rows (while any hold exists) are counted `held` and kept. The scan report does not list these tables; the preview reads them itself. | `test/adr1181-orphan-scan.test.ts` (P7c describe, SQLite file with planted orphan rows): counts per table, never a live run's; hold keeps held and tenant-less rows; a run that came back is untouched; the job stops above the confirmed count. Contract case `cleanRunChildOrphans never counts or deletes a live run's rows` runs the real SQL on SQLite and Postgres (pg-mem skips with a reason). Sabotage: drop the `NOT EXISTS runs` re-check, or ignore the holds; each reddens the P7c cases |
 
 Commits, measured runs and the witness are listed in the PR.
 
@@ -568,8 +643,28 @@ the host, not a wire error code. No RFC.
 | Part | Commit | What | Evidence |
 |---|---|---|---|
 | D9 precondition | `7e8ece44a` (#6672) | The transient-definition GC (`runRetentionSweeper.ts` `__runTransientDefGcOnce`) no longer collects an archived draft that a scheduler job of its owner names. Before this it was a delete path that skipped the RI-9 `workflow_scheduled` guard, so flipping `scheduler:job.workflowId → wfreg` from `keep` to `refuse` (D9) would have reported it as `refuse-violated` on every install. | `test/run-retention-sweep.test.ts`: the draft is kept while the job exists and collected after it is gone. Sabotage: removing the check turns the case red |
+| D9 | this PR | Declarations: `commerce:order`, `email:sendlog`, `campaign-journeys:enrollment` and the three lead stores (`crm:lead-profile`, `-profile-of`, `-grade`) → `crm:contact` `keep`; `cdp:contact-ident` → `crm:contact` `cascade`; `crm:task` and `crm:activity` `companyId` → `crm:company` `unlink`. `scheduler:job.workflowId → wfreg` is `refuse`. `crmRecordLifecycle.ts` `registeredCrmRecordHookKeys()` | `adr1169-data-catalog.test.ts` case 2d holds every registered delete, merge and unmerge handler key to the stores it touches (a new handler is red until classified). Edge coverage: three new fixtures; `wfreg <- scheduler:job.workflowId` is `refused` through the generic refuse path, and `wfreg` left `REF2B_BEHAVIOUR_CHANGE` |
 
-Not built yet: D9's `keep` → `refuse` flip itself and its contact/company declarations, and D1–D8 and D10.
+Not built yet: D1–D8 and D10 beyond the rows above.
+
+> **Correction (2026-12-23, D9 as built).** Three things differ from the text of D9:
+>
+> 1. **Five handlers declare nothing, each with its reason pinned in case 2d.**
+>    `deals-crm-unlink` writes the deal's `entity:record` row, a store every kernel
+>    type shares, so a reference there needs a per-type scope the catalog lacks.
+>    `territories` writes `crm:territory-assignment.recordId`, which holds a company
+>    or a deal id by `target`: it needs D7's `when`, and is declared after P5 lands.
+>    The three consent merge handlers write `subjectKey`, which holds a contact id or
+>    another subject key, so a single-target reference would be false.
+>    `consent:erasure-tombstone` is keyed by a hash and has no id field at all.
+> 2. **`crm:activity.contactId` stays `unlink`, and is wrong for one kind of row.**
+>    `webinars-activity-unlink` DELETES the `act:webinar:*` rows, while
+>    `activities-crm-unlink` unlinks the rest. One declaration cannot say both. The
+>    fix is a condition on the id prefix (D7 has `when` on a field, not on the key).
+> 3. **`wfreg` is no longer a behaviour change.** With the edge declared `refuse`,
+>    the engine and the bespoke path both refuse while a job names the workflow, so
+>    the one difference `REF2B_BEHAVIOUR_CHANGE` recorded for `wfreg` is gone. The
+>    old `KEEP_BLOCKS` case became the refuse path's first non-org probe.
 
 ## Open questions
 

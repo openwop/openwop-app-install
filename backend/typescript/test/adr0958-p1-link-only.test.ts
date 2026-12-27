@@ -51,6 +51,7 @@ import { createRequest, recordInterpretation } from '../src/features/campaign-op
 import { proposeChangeSet } from '../src/features/campaign-ops/changeSetService.js';
 import { __resetAdoptedApproversForTests, CHANGE_SET_GRANT_KIND, listApprovers } from '../src/features/campaign-ops/portal.js';
 import { getApproval } from '../src/host/approvalService.js';
+import { eraseSubject } from '../src/host/subjectErasure.js';
 import { DurableCollection } from '../src/host/hostExtPersistence.js';
 import {
   bindCollaborator, checkGrantLink, checkGrantUse, createCollaborator, getCollaborator, grantAccess, listGrants,
@@ -276,5 +277,19 @@ describe('ADR 0958 P1 — the approval link is backed by a grant', () => {
       // Ann must stay the client's only active approver for the panel case, in any order.
       expect((await call(adminCookie, 'DELETE', ops(`/approvers/${approverId}`))).status).toBe(200);
     }
+  });
+
+  it('a DSAR for a never-adopted pre-P1 approver leaves no record with their email (adoption runs inside the erasure)', async () => {
+    // The collaborator eraser runs before campaign-ops' (registration order). The
+    // campaign-ops eraser adopts legacy rows first, which mints a collaborator
+    // carrying the email. That record must be erased in the same DSAR.
+    const legacy = new DurableCollection<ClientApprover>('campaign-ops:client-approver', (a) => `${a.tenantId}::${a.orgId}::${a.approverId}`, undefined, (a) => a.tenantId);
+    const approverId = `capr_${randomUUID()}`;
+    const at = '2026-10-20T10:00:00.000Z';
+    await legacy.put({ tenantId: TENANT, orgId: orgA, approverId, kind: 'client-stakeholder', email: 'eve@client.test', displayName: 'Eve', status: 'active', mode: 'link-only', createdBy: adminId, createdAt: at, updatedAt: at });
+    __resetAdoptedApproversForTests();
+    await eraseSubject(TENANT, 'eve@client.test');
+    expect(await legacy.get(`${TENANT}::${orgA}::${approverId}`), 'the legacy row is gone').toBeNull();
+    expect(await getCollaborator(TENANT, orgA, approverId), 'no adopted record survives with the email').toBeNull();
   });
 });

@@ -20,13 +20,15 @@
 
 import type { CreativeLocks } from '../../host/contentRules/creative/types.js';
 
-/** The five Campaign Studio channels per-channel voice rules key on (ADR 0157). */
+/** The Campaign Studio channels per-channel voice rules key on (ADR 0157; `sms`
+ *  since ADR 1347 D9). */
 export const BRAND_CHANNELS = [
   'landing_page',
   'ad_variants',
   'email_sequence',
   'creative_briefs',
   'social_posts',
+  'sms',
 ] as const;
 export type BrandChannel = (typeof BRAND_CHANNELS)[number];
 

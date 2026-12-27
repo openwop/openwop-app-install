@@ -14,6 +14,7 @@ import { authedHeaders, config, fetchOpts } from '../../client/config.js';
 import { toast } from '../../ui/toast.js';
 import { listProviders } from './connectionsClient.js';
 import { formatNumber } from '../../i18n/format.js';
+import { readErrorMessage } from '../../client/errorEnvelope.js';
 
 const base = `${config.baseUrl}/host/openwop-app/governance`;
 
@@ -24,6 +25,9 @@ interface PolicyDoc {
   actionPolicy?: Record<string, KindPolicy>;
   /** ADR 0389 P4 — sessions in this workspace must have verified a second factor. */
   requireMfa?: boolean;
+  /** ADR 0942 D13 — deciding ad spend also needs the spender right. The server keeps
+   *  the threshold when only this changes. */
+  adSpend?: { requireSpender?: boolean };
 }
 
 interface PolicyResponse {
@@ -283,9 +287,13 @@ export function GovernancePanel(): JSX.Element | null {
           providerAllowlist: doc.providerAllowlist ?? null,
           ...(doc.actionPolicy !== undefined ? { actionPolicy: doc.actionPolicy } : {}),
           requireMfa: doc.requireMfa ?? null,
+          adSpend: { requireSpender: doc.adSpend?.requireSpender === true },
         }),
       }));
-      if (!res.ok) throw new Error(`save returned ${res.status}`);
+      if (!res.ok) {
+        // ADR 0942 D13 — a 409 names why (nobody holds the spender right yet).
+        throw new Error(readErrorMessage(await res.json().catch(() => null)) ?? `save returned ${res.status}`);
+      }
       toast.success(t('governanceSaved'));
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t('saveFailed'));
@@ -344,6 +352,19 @@ export function GovernancePanel(): JSX.Element | null {
           {t('requireMfaLabel')}
         </label>
         <p className="muted">{t('requireMfaHint')}</p>
+      </section>
+
+      <section className="u-grid u-gap-1">
+        <h3>{t('spenderTitle')}</h3>
+        <label>
+          <input
+            type="checkbox"
+            checked={doc.adSpend?.requireSpender === true}
+            onChange={(e) => setDoc({ ...doc, adSpend: { ...(doc.adSpend ?? {}), requireSpender: e.target.checked } })}
+          />{' '}
+          {t('spenderLabel')}
+        </label>
+        <p className="muted">{t('spenderHint')}</p>
       </section>
 
       <section className="u-grid u-gap-1">

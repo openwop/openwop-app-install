@@ -10,13 +10,13 @@
  *
  * @see docs/adr/0957-client-reporting-and-portal.md
  */
-import type { Request } from 'express';
+import type { Request, RequestHandler } from 'express';
 import type { ClientAccount } from '../types.js';
 import { OpenwopError } from '../../../types.js';
 import type { RouteDeps } from '../../../routes/registerAllRoutes.js';
 import { launchSubjectOf, publicBaseUrl, requireFeatureEnabled } from '../../featureRoute.js';
 import { authorizeClient } from '../routes.js';
-import { syncReportSchedule } from './schedule.js';
+import { setReportSchedulePaused, syncReportSchedule } from './schedule.js';
 import { startClientReportRun } from '../runLauncher.js';
 import { personalTenantOf } from '../../../host/requestSubject.js';
 import { planExemptStampOf } from '../../../host/operatorPlanExemption.js';
@@ -78,6 +78,19 @@ export function registerClientReportRoutes(deps: RouteDeps): void {
       res.json({ definition: next });
     } catch (err) { next(err); }
   });
+
+  // Pause or resume the schedule. An edit keeps a pause, so resuming is its own act.
+  const setPaused = (paused: boolean): RequestHandler => async (req, res, next) => {
+    try {
+      const { tenantId, orgId, userId } = await gate(req, 'workspace:write');
+      const def = await getDefinition(tenantId, orgId, String(req.params.definitionId));
+      if (!def) throw notFound('Report definition', String(req.params.definitionId));
+      await setReportSchedulePaused(def, paused, userId);
+      res.json({ paused });
+    } catch (err) { next(err); }
+  };
+  app.post(`${BASE}/report-definitions/:definitionId/schedule/pause`, setPaused(true));
+  app.post(`${BASE}/report-definitions/:definitionId/schedule/resume`, setPaused(false));
 
   // Compute a draft report: the sections' numbers, frozen and hashed.
   app.post(`${BASE}/report-definitions/:definitionId/reports`, async (req, res, next) => {

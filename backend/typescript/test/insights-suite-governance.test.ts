@@ -240,17 +240,19 @@ describe('ADR 0599 §7 — the config gates refuse a request with no acting subj
     // Capture the two handlers the feature registers, then invoke them with a
     // request carrying NO userId and NO principal — the shape the fail-open branch
     // needs. Anything other than a refusal means the gate is decorative.
-    // (The `never` casts: a two-method fake of Express + bare req/res literals —
+    // (The `never` casts: a three-method fake of Express + bare req/res literals —
     // `Express`/`Request`/`Response` are far wider than this capture needs. Honest
     // ceiling, recorded by /grade-tests w20.)
     const handlers: Record<string, (req: unknown, res: unknown, next: (e?: unknown) => void) => Promise<void>> = {};
     const app = {
       get: (path: string, h: never) => { handlers[`GET ${path}`] = h; },
       put: (path: string, h: never) => { handlers[`PUT ${path}`] = h; },
+      post: (path: string, h: never) => { handlers[`POST ${path}`] = h; },
     };
     registerInsightsSuiteRoutes({ app } as never);
 
-    for (const key of ['GET /host/openwop-app/insights-suite/config', 'PUT /host/openwop-app/insights-suite/config']) {
+    // POST schedule/resume (scheduler take-over, commit 55ad4f6166) also opens with requireWrite.
+    for (const key of ['GET /host/openwop-app/insights-suite/config', 'PUT /host/openwop-app/insights-suite/config', 'POST /host/openwop-app/insights-suite/schedule/resume']) {
       const handler = handlers[key];
       expect(handler, `${key} was not registered`).toBeTruthy();
       let captured: { httpStatus?: number; code?: string; message?: string } | undefined;

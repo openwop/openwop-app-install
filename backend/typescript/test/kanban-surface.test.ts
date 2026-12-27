@@ -15,15 +15,24 @@
  * (probes w37g1-sf-tenant-*). Also red if: the node's column labels are dropped,
  * automation is silently accepted, the at-risk horizon / open-only load / previous
  * assignee / deterministic ids / dependency schedule / ready gating / by-name move
- * / trigger dispatch break (probes w37g1-sf-*).
+ * / trigger dispatch break (probes w37g1-sf-*). Red too if a run writes a board without
+ * its person's board access (ADR 0774 D5), or a run with no person stops writing.
  */
 
 import { describe, expect, it, beforeAll, afterAll, vi } from 'vitest';
 import type { AddressInfo } from 'node:net';
+import { randomUUID } from 'node:crypto';
 import http from 'node:http';
 import { createApp } from '../src/index.js';
 import { buildHostSurfaceBundle } from '../src/host/inMemorySurfaces.js';
-import { createBoard, createCard, listBoards, getCard } from '../src/host/kanbanService.js';
+import { createBoard, createCard, ensureSubjectBoard, listBoards, listCards, getCard, updateCardFields } from '../src/host/kanbanService.js';
+import { hostExtStorage } from '../src/host/hostExtPersistence.js';
+import { listCanvasesForTenant } from '../src/host/canvasSurface.js';
+import { registerWorkflow } from '../src/host/workflowsRegistry.js';
+import { dispatchSubWorkflow } from '../src/executor/subWorkflowDispatcher.js';
+import type { RunRecord } from '../src/types.js';
+import { createMember, createOrg, createWorkspace } from '../src/host/accessControlService.js';
+import { addProjectMember, createProject, setProjectVisibility } from '../src/features/projects/projectsService.js';
 
 let server: http.Server;
 let BASE: string;
@@ -216,5 +225,171 @@ describe('host.kanban: computed methods over live cards', () => {
     const result = await k().moveTask(card.id, 'To Do');
     expect(result.triggeredRunId).toEqual(expect.any(String));
     expect((await getCard(card.id))?.lastRunId).toBe(result.triggeredRunId);
+  });
+});
+
+describe('host.kanban: a run writes a board as its person may (ADR 0774 D5)', () => {
+  let ws: string;
+  beforeAll(async () => {
+    ws = (await createWorkspace({ name: 'Board writers', ownerSubject: 'user:bw-owner' })).tenantId;
+    for (const [subject, role] of [['user:bw-editor', 'editor'], ['user:bw-viewer', 'viewer']] as const) {
+      await createMember({ tenantId: ws, orgId: ws, subject, displayName: subject, roles: [role] });
+    }
+  });
+  const as = (scope: { actingUserId?: string; orgScopeSubject?: string; personalTenant?: string; runId?: string }, tenantId = ws) =>
+    buildHostSurfaceBundle({ tenantId, ...scope }).kanban;
+  const boardWithCard = async (tenantId = ws) => {
+    const board = await createBoard({ tenantId, name: 'Shared', columns: [{ id: 'todo', name: 'To Do' }, { id: 'done', name: 'Done' }] });
+    return { board, card: await createCard({ boardId: board.id, columnId: 'todo', title: 'Parent' }) };
+  };
+  const putRun = async (tenantId: string, metadata: Record<string, unknown>, parentRunId?: string, forkMode?: 'branch'): Promise<string> => {
+    const now = new Date().toISOString();
+    const run: RunRecord = { runId: randomUUID(), workflowId: 'wf.bw', tenantId, status: 'running', inputs: {}, metadata, configurable: {}, ...(parentRunId ? { parentRunId } : {}), ...(forkMode ? { forkMode } : {}), createdAt: now, updatedAt: now };
+    await hostExtStorage().insertRun(run);
+    return run.runId;
+  };
+  type Surface = ReturnType<typeof as>;
+  let n = 0;
+  const writes = (boardId: string, cardId: string): Array<[string, (s: Surface) => Promise<unknown>]> => {
+    const idempotencyKey = `bw-${++n}`;
+    return [
+      ['boardCreate', (s) => s.boardCreate({ name: 'New from run', columns: [{ id: 'todo', label: 'To Do' }], idempotencyKey })],
+      ['taskAssign', (s) => s.taskAssign({ taskId: cardId, assigneeId: 'user:bw-editor', notifyAssignee: false, idempotencyKey })],
+      ['taskCreateBatch', (s) => s.taskCreateBatch({ parentTaskId: cardId, subtasks: [{ title: 'Child' }], idempotencyKey })],
+      ['materializeWorkItems', (s) => s.materializeWorkItems({
+        boardId, scope: { kind: 'canvas.example', externalRef: idempotencyKey }, source: { kind: 'example.plan', id: idempotencyKey, revision: '1' },
+        items: [{ key: 'k1', title: 'Planned', columnId: 'todo' }], idempotencyKey,
+      })],
+      ['moveTask', (s) => s.moveTask(cardId, 'done')],
+    ];
+  };
+
+  it.each([
+    ['the person it acts for', { actingUserId: 'user:bw-viewer' }],
+    ['the person who caused it', { orgScopeSubject: 'user:bw-viewer' }],
+  ])('a Viewer as %s: every write is refused and nothing changes', async (_label, scope) => {
+    const { board, card } = await boardWithCard();
+    const boardsBefore = (await listBoards(ws)).length;
+    for (const [name, write] of writes(board.id, card.id)) {
+      await expect(write(as(scope)), name).rejects.toMatchObject({ code: 'forbidden_scope', httpStatus: 403 });
+    }
+    expect((await listBoards(ws)).length).toBe(boardsBefore);
+    expect((await listCards(board.id)).map((c) => [c.id, c.columnId, c.assigneeId])).toEqual([[card.id, 'todo', undefined]]);
+    await expect(as(scope).boardReview({ boardId: board.id }), 'reading is unchanged').resolves.toMatchObject({ totalTasks: 1 });
+  });
+
+  it('an Editor, and a run with no person, make every write', async () => {
+    for (const scope of [{ actingUserId: 'user:bw-editor' }, { orgScopeSubject: 'user:bw-editor' }, {}]) {
+      const { board, card } = await boardWithCard();
+      for (const [, write] of writes(board.id, card.id)) await write(as(scope));
+      expect((await listCards(board.id)).map((c) => c.title).sort()).toEqual(['Child', 'Parent', 'Planned']);
+      expect(await getCard(card.id)).toMatchObject({ columnId: 'done', assigneeId: 'user:bw-editor' });
+    }
+  });
+
+  it('a card\'s assignee moves that card, and only that', async () => {
+    const { board, card } = await boardWithCard();
+    const other = await createCard({ boardId: board.id, columnId: 'todo', title: 'Someone else\'s' });
+    await updateCardFields(card.id, { assigneeId: 'user:bw-viewer' });
+    const viewer = as({ actingUserId: 'user:bw-viewer' });
+    await viewer.moveTask(card.id, 'done');
+    expect((await getCard(card.id))!.columnId).toBe('done');
+    await expect(viewer.moveTask(other.id, 'done')).rejects.toMatchObject({ code: 'forbidden_scope' });
+    await expect(as({ orgScopeSubject: 'user:bw-viewer' }).moveTask(card.id, 'todo'), 'who only caused the run').rejects.toMatchObject({ code: 'forbidden_scope' });
+    await expect(viewer.taskCreateBatch({ parentTaskId: card.id, subtasks: [{ title: 'Child' }], idempotencyKey: 'bw-own-card' }))
+      .rejects.toMatchObject({ code: 'forbidden_scope' });
+  });
+
+  it('a project board takes write on that project', async () => {
+    const project = await createProject(ws, ws, { name: 'Private work' }, 'user:bw-owner');
+    const board = await ensureSubjectBoard(ws, { kind: 'project', id: project.id }, 'Private work');
+    const card = await createCard({ boardId: board.id, columnId: board.columns[0]!.id, title: 'Parent' });
+    const add = (actingUserId: string, idempotencyKey: string) =>
+      as({ actingUserId }).taskCreateBatch({ parentTaskId: card.id, subtasks: [{ title: 'Child' }], idempotencyKey });
+    await expect(add('user:bw-viewer', 'bw-p1'), 'may read it, not write it').rejects.toMatchObject({ code: 'forbidden_scope' });
+    await setProjectVisibility(ws, project.id, 'private');
+    await expect(add('user:bw-editor', 'bw-p2'), 'an Editor who may not see the project').rejects.toMatchObject({ code: 'kanban_task_not_found', message: `task ${card.id} not found` });
+    expect(await listCards(board.id)).toHaveLength(1);
+    await addProjectMember(ws, project.id, 'user:user:bw-editor', 'contributor', 'user:bw-owner');
+    expect((await add('user:bw-editor', 'bw-p3')).subtaskIds).toHaveLength(1);
+  });
+
+  it('the owner of a personal workspace writes with no member row; another person there does not', async () => {
+    const own = 'user:bw-personal';
+    const { board, card } = await boardWithCard(own);
+    const [, move] = writes(board.id, card.id).at(-1)!;
+    await expect(move(as({ actingUserId: 'user:bw-guest', personalTenant: 'user:bw-elsewhere' }, own))).rejects.toMatchObject({ code: 'forbidden_scope' });
+    await move(as({ actingUserId: 'user:bw-self', personalTenant: own }, own));
+    expect((await getCard(card.id))!.columnId).toBe('done');
+  });
+
+  it('a child run in a trial workspace writes a board for the person its parent runs for', async () => {
+    const own = `anon:${randomUUID()}`;
+    const me = 'session:bw-trial';
+    const child = async (parentMeta: Record<string, unknown>, opts: { parentTenant?: string; childOf?: string } = {}): Promise<string> => {
+      const parentRunId = opts.childOf ?? await putRun(opts.parentTenant ?? own, parentMeta);
+      return putRun(own, { orgScopeSubject: me }, parentRunId);
+    };
+    const add = async (runId: string, idempotencyKey: string) => {
+      const { board, card } = await boardWithCard(own);
+      await as({ orgScopeSubject: me, runId }, own).taskCreateBatch({ parentTaskId: card.id, subtasks: [{ title: 'Child' }], idempotencyKey });
+      expect((await listCards(board.id)).map((c) => c.title).sort()).toEqual(['Child', 'Parent']);
+    };
+    const owned = await child({ actingUserId: me, personalTenant: own });
+    await add(owned, 'bw-c1');
+    await add(await child({}, { childOf: owned }), 'bw-c2'); // a child of that child
+    const source = await putRun(own, { actingUserId: me, personalTenant: own });
+    const fork = await putRun(own, { actingUserId: me }, source, 'branch');
+    for (const [name, runId] of [
+      ['the parent is a fork without the stamp', await child({}, { childOf: fork })],
+      ['the parent is in another tenant', await child({ actingUserId: me, personalTenant: own }, { parentTenant: ws })],
+      ['the parent runs for someone else', await child({ actingUserId: 'session:bw-other', personalTenant: own })],
+      ['the parent does not own the workspace', await child({ actingUserId: me })],
+      ['the parent owns another workspace', await child({ actingUserId: me, personalTenant: 'anon:bw-elsewhere' })],
+    ] as const) {
+      await expect(add(runId, `bw-${name}`), name).rejects.toMatchObject({ code: 'forbidden_scope' });
+    }
+  });
+
+  it.each([
+    ['a trial workspace', 'anon:bw-real-trial', 'session:bw-real-trial'],
+    ['a signed-in person\'s own workspace', 'user:bw-real-home', 'user:bw-real-person'],
+  ])('a dispatched sub-workflow in %s runs a board step and a canvas step, with no member row', async (_label, own, me) => {
+    const childWorkflowId = `wf.bw-real-child.${randomUUID()}`;
+    registerWorkflow({
+      workflowId: childWorkflowId,
+      nodes: [
+        { nodeId: 'board', typeId: 'kanban.board.create', config: {} },
+        { nodeId: 'canvas', typeId: 'core.coordination.canvasCreate', config: { canvasTypeId: 'doc' } },
+      ],
+      edges: [],
+    });
+    const dispatch = async (parentMeta: Record<string, unknown>, name: string) => dispatchSubWorkflow({
+      parentRunId: await putRun(own, parentMeta), parentTenantId: own, childWorkflowId, parentNodeId: 'call',
+      perItemInputs: { name, columns: [{ id: 'todo', label: 'To Do' }] },
+    });
+    // Steps without edges run as a chain, so the canvas step reads the board step's
+    // outputs and its canvas has no name: count every canvas in this workspace.
+    const made = async (name: string) => ({
+      boards: (await listBoards(own)).filter((b) => b.name === name).length,
+      canvasesHere: (await listCanvasesForTenant(own)).length,
+    });
+    expect(await made('From the owner')).toEqual({ boards: 0, canvasesHere: 0 });
+    const child = await dispatch({ actingUserId: me, personalTenant: own }, 'From the owner');
+    expect(child.childStatus, JSON.stringify((await hostExtStorage().getRun(child.childRunId))?.error)).toBe('completed');
+    expect(await made('From the owner')).toEqual({ boards: 1, canvasesHere: 1 });
+    expect((await hostExtStorage().getRun(child.childRunId))?.metadata, 'the stamp is not copied').not.toHaveProperty('personalTenant');
+    expect((await dispatch({ actingUserId: 'user:bw-not-owner' }, 'From someone else')).childStatus).toBe('failed');
+    expect(await made('From someone else')).toEqual({ boards: 0, canvasesHere: 1 });
+  });
+
+  it('a run started with the workspace\'s own configured key writes a project board', async () => {
+    const org = await createOrg({ tenantId: 'default', createdBy: 'user:bw-owner', name: 'Key org' });
+    const project = await createProject('default', org.orgId, { name: 'Key project' }, 'user:bw-owner');
+    const board = await ensureSubjectBoard('default', { kind: 'project', id: project.id }, 'Key project');
+    const card = await createCard({ boardId: board.id, columnId: board.columns[0]!.id, title: 'Assign by key' });
+    const out = await runNode('sample.kanban.assign', 'kanban.task.assign', { notifyAssignee: false }, { taskId: card.id, assigneeId: 'ada' });
+    expect(out.__status).toBe('completed');
+    expect((await getCard(card.id))!.assigneeId).toBe('ada');
   });
 });

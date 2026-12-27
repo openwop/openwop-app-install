@@ -552,6 +552,27 @@ failed cold.**
 | `cms-nodes`, `adr1049-site-nav`, `docs-backfill-route-system-site`, `system-site-operator-byline` | process-scoped once-guard | eight system-site seeders memoise `let ensuring: Promise \| null` once per PROCESS (`host/systemSite.ts:550`, `systemSiteDocs`, `systemSiteSeo`, `systemSiteBlog`, `marketingContentPages`, `comparisonPage`, `featuresPage`, `systemBrand`). The second `createApp` in a worker gets a fresh storage but no seed | **verified:** keying the memo on `__hostExtStorage()` made the 41 pass under two shuffle seeds (experiment, reverted) |
 | `adr1186-analytics-event-outbox`, `career-apply-chain-gate`, `crm-node-through-surface` | registry left by an earlier boot | each expects the module defaults, but an earlier file's `createApp` or registrations (feature surfaces, node adapters, event hooks) are still installed. The outbox test finds 18 rows in a storage it just opened | needs a per-file registry reset or a boot epoch (P2) |
 | `strategy-pii-and-archival` | import-set dependence | it asserts `title` is not PII. That holds only while the modules that declare `title` as PII are not loaded, and in a warm worker they are | the test pins a partial-graph fact: fix the test or scope the PII registry |
+| `safe-mode-baseline-census` (tool census) | class 13: agent-tool registry, entries ADDED | `registerFeatureAgentTool` changes the registry for the process. The three `toc2cd11-*` files left their probes live | `warmRegistries.ts` restores the worker-start registry (`__snapshotAgentTools`) |
+| `safe-mode-baseline-census` (`contentOrigin`) | class 13: agent-tool registry, an entry REPLACED | `adr0893-voice-session-authority` registers a recorder under `openwop:feature.code-exec.nodes.run`, declared `workspace`; the real tool is `outside`. The id stayed live, so only the `outside` set lacked it | the same restore puts the real tool back |
+| `core-shrink-s6-well-known-snapshot` | class 14: once-per-process init | `initInMemorySurfaces` keeps the FIRST caller's data dir, and the host-surface registry advertises it in the `host.fs` note. In the 2026-12-23 train that note was the only field that differed, and it named an `openwop-gp-` dir, `campaign-grounding-policy`'s. It leaks only when that file runs before any app boot in the worker | `__resetInMemorySurfacesInit` and `__resetHostSurfaceRegistry`; the file's `cold-files.txt` line is removed |
+| `workflow-budgets` (`stampRunCostOnTerminal`) | class 15: per-run cost rollups | `workflow-fleet-insights` books 0.5 + 99 USD on a run called `r1`; the rollups live for the process, so the later file's own `r1` was stamped 99.95 instead of 0.45 (2026-12-23 train) | `__resetCostRollupsForTests` |
+| `builtinMcpServer` | class 16: connection-provider registry | `run-abort-signal` registers a loopback `http://` MCP peer and leaves it, as about ten files do; every built-in must be https (2026-12-23 train) | `warmRegistries.ts` restores the worker-start registry (`__snapshotProviders`) |
+
+> **ADDED 2026-12-23: classes 13 and 14 (the three rows before the last; class 15 followed the same day).** They were found in a
+> merge train, not in the 2026-12-08 spike. `test/setup/warmReset.ts` lists every class;
+> 5 to 12 are described only there.
+>
+> - **Restoring the tool registry loses no feature tool.** Every feature tool is
+>   registered by a boot (`registerRoutes` or `registerWorkflowRoutes`), with no
+>   once-only latch, so the next file's `createApp` registers it again. The declared
+>   compute projections are registered once, when the feature registry loads, which is
+>   before the snapshot. A tool registered at import by a module loaded later would be
+>   lost, so case 11 of `warm-pool-cold-routing.test.ts` fails on one.
+> - **Not reset, and able to leak the same way** (`host/inMemorySurfaces.ts`): the
+>   in-memory rows (`_kvState`, `_tableState`, `_cacheState`, `_blobState`, `_queueState`,
+>   `_busState`, `_vectorState`, `_searchState`, `_nosqlState`, `_memoryState`), the
+>   per-tenant SQLite pool (`_sqlPool`), `_tableSchemas`, `_blobPresignTokens`,
+>   `_busInFlight`, `warnedMissingOwner` and `_lastMediaSweepMs`.
 
 These leaks are **order-dependent**. The four system-site files passed in one
 unshuffled 41-file run and failed in every shuffled one. A warm pool's verdicts

@@ -74,4 +74,5 @@ export const messages = {
   keyNotYours: 'De outra pessoa',
   mayAskApproval: 'Pode pedir aprovação',
   toolsHelpMountOff: 'Quando esta implantação aceitar clientes de IA, um cliente conectado em seu nome poderá usar estas ferramentas.',
+  workspaceOnlyNotice: 'Você entrou pelo login próprio deste espaço de trabalho, então não pode criar uma chave. Peça a um proprietário ou administrador que entre diretamente.',
 } as const;

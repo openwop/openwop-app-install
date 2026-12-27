@@ -23,7 +23,7 @@ import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { getPage } from '../cms/cmsService.js';
-import { getAsset, type MediaAsset } from '../media/mediaService.js';
+import { assetReadFilter, getAsset, type MediaAsset } from '../media/mediaService.js';
 import { getBrief as getCreativeBrief } from '../creative-briefs/creativeBriefsService.js';
 import { getList as getPriorityList, listRankedIdeas } from '../priority-matrix/priorityMatrixService.js';
 import { getCollection } from '../kb/kbService.js';
@@ -100,7 +100,8 @@ export interface Comment {
   /** ADR 0881 D6 — set when the author changed the body. */
   editedAt?: string;
   /** ADR 0947 D2 — a pin on the subject at one version. Root comments only;
-   *  immutable after create (a pin never moves onto another version). */
+   *  immutable after create (a pin never moves onto another version), except when the
+   *  subject itself becomes another one: see `moveThreads`. */
   anchor?: CommentAnchor;
   /** ADR 0947 D2 — absent ⇒ `note`. */
   intent?: CommentIntent;
@@ -228,7 +229,7 @@ function recipientCaller(userId: string): CommentCaller {
 export interface ResolvedTarget {
   title: string; ownerId: string; restricted: boolean; archived?: boolean;
   /** ADR 0947 D2 — present only on targets that accept an anchor: checks one
-   *  against the subject at its CURRENT version, throwing a 400 when it does not fit. */
+   *  against the subject as it is now, throwing a 400 when it does not fit. */
   checkAnchor?: (anchor: CommentAnchor) => void;
 }
 
@@ -258,30 +259,38 @@ const TARGETS: Record<ResourceType, CommentTarget> = {
     async validate(tenantId, orgId, resourceId) {
       const p = await getPage(tenantId, orgId, resourceId);
       if (!p) return null;
-      // ADR 0947 D2 — a page takes `element` pins on a section of its CURRENT version.
+      // ADR 0947 D2 — a page takes `element` pins on one of its sections. ADR-1317 D6
+      // (pages only): the pin may name an OLDER version of the page. A draft saves itself
+      // while someone types, so "the current version" would refuse most comments. The
+      // section must exist in the page NOW; one that belongs to another page is refused
+      // exactly as one that does not exist.
       const sectionIds = new Set(p.sections.map((sec) => sec.sectionId));
       return {
         title: p.title, ownerId: p.createdBy, restricted: false,
         checkAnchor: (anchor) => {
-          if (anchor.subjectVersion !== String(p.version)) throw anchorError('`anchor.subjectVersion` is not this page\'s current version.', 'stale_subject_version');
+          if (!/^[1-9]\d{0,14}$/.test(anchor.subjectVersion) || Number(anchor.subjectVersion) > p.version) {
+            throw anchorError('`anchor.subjectVersion` is not a version of this page.', 'unknown_subject_version');
+          }
           if (anchor.target.kind !== 'element') throw anchorError('A page takes only `element` anchors.', 'kind_not_allowed');
-          if (!sectionIds.has(anchor.target.sectionId)) throw anchorError('`anchor.target.sectionId` is not a section of this page version.', 'unknown_section');
+          if (!sectionIds.has(anchor.target.sectionId)) throw anchorError('`anchor.target.sectionId` is not a section of this page.', 'unknown_section');
         },
       };
     },
   },
   // ADR 0947 D2 — a media asset (image, video, audio, document). Media is ALWAYS-ON
-  // (ADR 0027), so no owning toggle; the org check is `getAsset`'s. Asset bytes are
+  // (ADR 0027), so no owning toggle; the org check is `getAsset`'s, and a private project's
+  // file is there only for someone who can open it (ADR 1211 D5.1; an admin's delete has
+  // been authorized at its door). Asset bytes are
   // immutable (an AI edit mints a new asset, ADR 0229), so the version is the
   // content hash, or `legacy:<assetId>` for rows uploaded before the hash existed.
   media_asset: {
     featureId: null,
-    async validate(tenantId, orgId, resourceId) {
+    async validate(tenantId, orgId, resourceId, caller) {
       const a = await getAsset(tenantId, orgId, resourceId);
-      if (!a) return null;
+      if (!a || !(caller.preAuthorized || (await assetReadFilter(tenantId, caller.subject)(a)))) return null;
       const timed = /^(video|audio)\//.test(a.contentType);
       return {
-        title: a.name, ownerId: a.uploadedBy, restricted: false,
+        title: a.name, ownerId: a.uploadedBy, restricted: Boolean(a.ownerSubject),
         checkAnchor: (anchor) => {
           if (anchor.subjectVersion !== mediaSubjectVersion(a)) throw anchorError('`anchor.subjectVersion` is not this asset\'s version.', 'stale_subject_version');
           if (anchor.target.kind === 'element') throw anchorError('A media asset takes region, point or timecode anchors.', 'kind_not_allowed');
@@ -390,11 +399,17 @@ export function __targetFeatureIds(): Record<ResourceType, string | null> {
 // GOV-1: `tenantOf` arms the tenant secondary index (bounded retention-purge scan).
 const comments = new DurableCollection<Comment>('comments:thread', (c) => c.commentId, undefined, (c) => c.tenantId);
 declareCollection('comments:thread', { // ADR 1169 P2
-  owner: 'comments', description: 'One comment or reply on a resource: body, author or the person an agent wrote for, status, mentions, who resolved it, anchor, intent and visibility', tenantKey: 'indexed', pii: ['body', 'authorId', 'onBehalfOf', 'mentions', 'resolvedBy', 'resolvedOnBehalfOf'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window; the operator\'s confidential-pii retention window deletes threads not touched within it' },
+  owner: 'comments', description: 'One comment or reply on a resource: body, author or the person an agent wrote for, status, mentions, who resolved it, anchor, intent and visibility', tenantKey: 'indexed', pii: ['body', 'authorId', 'onBehalfOf', 'mentions', 'resolvedBy', 'resolvedOnBehalfOf'], erasure: 'eraser', eraser: 'commentsEraser', retention: { kind: 'permanent', reason: 'no fixed window; the operator\'s confidential-pii retention window deletes threads not touched within it' },
   references: [
-    { field: 'resourceId', target: 'cms:page', onDelete: 'cascade' }, { field: 'resourceId', target: 'kb:collection', onDelete: 'cascade' }, { field: 'resourceId', target: 'chat:conversation', onDelete: 'cascade' },
-    { field: 'resourceId', target: 'priority-matrix:list', onDelete: 'cascade' }, { field: 'resourceId', target: 'canvas', onDelete: 'cascade' }, { field: 'resourceId', target: 'creative-briefs:brief', onDelete: 'cascade' },
-    { field: 'resourceId', target: 'media:asset', onDelete: 'cascade' }, { field: 'parentId', target: 'comments:thread', onDelete: 'cascade' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' },
+    // ADR 1222 D7 (REF-9) — `resourceType` says which target a row's id belongs to; a
+    // chat message, priority idea and canvas thread store `<id>#<anchor>` (the TARGETS table above).
+    { field: 'resourceId', target: 'cms:page', onDelete: 'cascade', when: { field: 'resourceType', in: ['cms_page'] } },
+    { field: 'resourceId', target: 'kb:collection', onDelete: 'cascade', when: { field: 'resourceType', in: ['kb_collection'] } },
+    { field: 'resourceId', target: 'chat:conversation', onDelete: 'cascade', when: { field: 'resourceType', in: ['chat_message'] }, idBefore: '#' },
+    { field: 'resourceId', target: 'priority-matrix:list', onDelete: 'cascade', when: { field: 'resourceType', in: ['priority_idea'] }, idBefore: '#' },
+    { field: 'resourceId', target: 'canvas', onDelete: 'cascade', when: { field: 'resourceType', in: ['canvas_document', 'canvas_slides'] }, idBefore: '#' },
+    { field: 'resourceId', target: 'creative-briefs:brief', onDelete: 'cascade', when: { field: 'resourceType', in: ['creative_brief'] } },
+    { field: 'resourceId', target: 'media:asset', onDelete: 'cascade', when: { field: 'resourceType', in: ['media_asset'] } }, { field: 'parentId', target: 'comments:thread', onDelete: 'cascade' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' },
   ],
 });
 
@@ -849,6 +864,32 @@ export async function pruneThreadsForResourceAndComposites(
     if (c.resourceId !== base && !c.resourceId.startsWith(prefix)) continue;
     await comments.delete(c.commentId);
     n += 1;
+  }
+  return n;
+}
+
+/**
+ * ADR-1317 D6 / ADR 1356 — a draft of a live page was published into it: its threads
+ * (roots and replies) go with the content to `to`. Section ids are the same on both. A
+ * pin names the version its draft became (`subjectVersion`), since the draft counted its
+ * own versions. Nothing else changes and nobody is told. Each row moves by
+ * compare-and-swap, so an edit made meanwhile is kept and an erased comment stays gone.
+ * Throws when a row cannot be moved; running it again moves the rest.
+ */
+export async function moveThreads(
+  tenantId: string, orgId: string, resourceType: ResourceType, from: string, to: string, subjectVersion: string,
+): Promise<number> {
+  let n = 0;
+  for (const row of await comments.listForTenantIndexed(tenantId)) {
+    if (row.orgId !== orgId || row.resourceType !== resourceType || row.resourceId !== from) continue;
+    let moved = false;
+    for (let tries = 0; tries < 5 && !moved; tries += 1) {
+      const c = await comments.get(row.commentId);
+      if (!c || c.resourceId !== from) break; // deleted, or moved by another publish of this draft
+      moved = await comments.compareAndSwap(c, { ...c, resourceId: to, ...(c.anchor ? { anchor: { ...c.anchor, subjectVersion } } : {}) });
+      if (!moved && tries === 4) throw new Error(`comment ${row.commentId} kept changing while its thread was moved`);
+    }
+    if (moved) n += 1;
   }
   return n;
 }

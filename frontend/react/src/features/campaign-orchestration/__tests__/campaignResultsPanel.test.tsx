@@ -198,6 +198,15 @@ describe('ADR 1246 P7 — the follow-up campaign', () => {
     expect(h.startFollowUp).toHaveBeenCalledWith('cmp_a', 'Spring push (follow-up)');
   });
 
+  it('a full plan is not called missing write access: it says the limit and links to the plan (ADR-1346)', async () => {
+    const details = { reason: 'plan_limit_reached', limitKey: 'activeCampaigns', limit: 2, count: 2 };
+    h.startFollowUp.mockRejectedValueOnce(new FollowUpError('no', 403, 'plan_limit_reached', details));
+    drawRouted(<FollowUpCard campaign={CAMPAIGN} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Start a follow-up campaign' }));
+    expect((await screen.findByRole('link', { name: 'See your plan' })).getAttribute('href')).toBe('/billing');
+    expect(screen.getByText('Active campaign limit reached: this workspace uses 2 of the 2 in your plan. Complete or archive a campaign, or change your plan.')).toBeTruthy();
+  });
+
   it('a refusal says why and stays on the step', async () => {
     h.startFollowUp.mockRejectedValueOnce(new FollowUpError('no', 403, 'forbidden_scope')).mockRejectedValueOnce(new FollowUpError('gone', 422, 'brief_missing'));
     drawRouted(<FollowUpCard campaign={CAMPAIGN} />);

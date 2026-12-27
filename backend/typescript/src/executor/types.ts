@@ -460,8 +460,8 @@ export interface NodeContext {
   runId: string;
   nodeId: string;
   tenantId: string;
-  /** ADR 1009 — record that this run consumed untrusted content. Sticky and
-   *  write-once. Absent outside a run body. */
+  /** ADR 1009 — record that this run consumed untrusted content. Sticky: no
+   *  node can clear it. Absent outside a run body. */
   markUntrustedContext?: () => Promise<void>;
   /** ADR 0632 — the run's abort signal (armed once per run by `executeRunBody`).
    *  Fires on cancel and on an `immediate` pause; a long-running node body
@@ -987,6 +987,11 @@ export type NodeOutcome =
 export interface NodeModule {
   typeId: string;
   version: string;
+  /** The node's OWN version, from its pack manifest entry (`nodes[].version`). A pack
+   *  module's `version` is its PACK's version, while workflows and chains pin the node's
+   *  (ADR 0766), so a pin is compared with this. Absent on host built-in modules and on a
+   *  manifest entry that declares no version: `version` is then the one to compare. */
+  nodeVersion?: string;
   /** ADR 1151 — host-loader-owned cold refusal. Internal execution admission,
    *  never workflow config, pack-returned data, catalog or wire serialization.
    *  The executor honors this before serving history or calling applyServed. */

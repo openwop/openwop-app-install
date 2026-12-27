@@ -716,3 +716,121 @@ pending the next serialized validation slot.
 > the owner changed. Not built: start and end dates were already here; linked
 > assets still carry no brief version. Tests: `cmp01-campaign-owner.test.ts`.
 
+---
+
+## Addition 2026-12-22 — completing the program: every planned requirement has an ADR and a place in the order
+
+**Status:** accepted (user direction 2026-12-22: ground everything in the existing architecture, write the ADRs for all
+planned work, then build it with little input). Not built, apart from the fixes named in wave 0.
+
+All 324 requirements were checked against the code: 59 built, 14 in progress, 249 planned, 2 that depend on an outside
+party. The list, with the ADR and phase of each, is
+[`docs/research/campaign-studio-requirement-status.md`](../research/campaign-studio-requirement-status.md).
+50 new ADRs (1299 to 1348) and 48 additions to 36 existing ADRs carry the planned work.
+
+**RFC verdict for the whole plan: host only.** No area found a need for a run-event field, a capability, an event type
+or an endpoint contract that an Accepted RFC does not already cover. So no RFC was written. A phase that finds one stops
+and goes through the RFC process in `../openwop` first.
+
+A number written with a hyphen, such as `ADR-1296`, is an ADR still in its own open pull request.
+
+### Rules for every phase
+
+1. Extend the owner named in the ADR's boundaries audit. A new store or package needs the reason written there.
+2. One phase is one PR. Check the claimed gap in the code before building it. Two were already found to be wrong or half right.
+3. No second chat, workflow engine, scheduler, approval queue, inbox, page editor, renderer, experiment engine, Stripe client or evidence store.
+4. New switches start off. Real spend, real messages and live charges keep their approvals.
+
+### Build order
+
+| Wave | What | Waits for |
+|---|---|---|
+| 0. Fix what is wrong today | Booking email (ADR 1337 P1, the sending part); a quote that cannot be paid (ADR 1331 P1); erasure that leaves a subscription charging (ADR 1328 P1); stop a client (ADR 1300 P1); a client's email rule (0942 P7); CSV spend (ADR 1311 P1); social posts and the creative gate (ADR 1312 P2); the ad picture (0399 phase 6); audience removal (0217 P1); test limits lost on save (0949 P7) | Audience removal waits for #7270 |
+| 1. In flight | The eight Campaign Studio branches, ADR-1290 to ADR-1298 | Checks |
+| 2. Shared seams | `runPublishCheck` (0354 P6); evidence fields (ADR 1306 P1); media rights P1; claims library; `displayRules.ts` (ADR 1324 P1); 0933 P0; page working copy P1 and P2; text conversations P1 and P2; ad change log (0952 P8); `preflightSet` (0946 P4b) | Wave 1 files |
+| 3. Daily work | Calendar, review and compare, consistency, copy review, contact page, lead screens, journeys and send limit, form answers and delivery, funnel rules, media library, knowledge library, settings index | Wave 2 |
+| 4. Reach and revenue | Ad accounts and bulk edits, social completion, bookings and webinars, on-page overlays, subscriptions and offers, checkout recovery, reports and client home, tracking proof, factorial tests | Wave 3 owners |
+| 5. Depth | Budget plans and forecasts, monitoring, page content rules, adaptive traffic, data-driven credit and media mix, co-editing, page import, CRM sync, takeout, sign-on, plans, phone answering | Earlier phases named in each ADR |
+
+### Files that take one phase at a time
+
+| File | ADRs |
+|---|---|
+| `frontend/react/src/features/cms/CmsPage.tsx` | every page ADR, ADR-1292 |
+| `host/adsAdapter.ts` | 0217, 0952, 0956, ADR 1299, ADR 1310, ADR 1311, ADR 1312 |
+| `features/email/emailService.ts` | 0354, 0942, 0955, ADR 1334, ADR-1293 |
+| `middleware/customDomain.ts` | 0653 first, then ADR 1315 and 0948 |
+| `host/autonomyPolicy/enforce.ts` | ADR 1300 P1, then 0942 P8, then ADR 1300 P2 |
+| `features/crm/leadIntel/routing.ts` | 0954 P6 and P7, then ADR 1337 P5 |
+| `features/commerce/commerceService.ts` | ADR-1296 first, then 0297 and 0877 |
+| `packs/feature.campaign-channels.nodes` | one version bump at a time |
+
+### Choices left to the owner (the default is in force until changed)
+
+| Choice | Default |
+|---|---|
+| Recordings store their page, version and problems | No |
+| AI phone answering; members-only accounts | Off; email code |
+| Custom code, workspace sign-on, marketplace selling, saved-card charges without the buyer | Off |
+| Block US and Canadian texts from existing numbers with no recorded registration | Warn only |
+| Separate spender for ad approvals | Not required |
+| Who resumes after a stop | A client admin |
+| Older media with no rights record | Refused on ads and social, warned on pages |
+| Count funnel visitors who refused tracking; device and source rules without consent | No |
+
+Accounts, platform approvals, contracts, prices and legal wording are listed in the ADR that needs them.
+
+### The new ADRs
+
+| ADR | Decision |
+|---|---|
+| [1299](1299-campaign-activity-on-the-audit-chain.md) | Campaign activity on the audit chain, and how long decisions take |
+| [1300](1300-campaign-agent-limits-and-ai-spend.md) | One place to limit campaign agents, one button to stop them, and an AI budget |
+| [1301](1301-campaign-agent-roles-chat-parity-and-eval-gate.md) | Two missing campaign roles, chat that can do what the pages do, and tests before a change |
+| [1302](1302-campaign-calendar-and-milestones.md) | Campaign calendar and milestones: every date read from its owner |
+| [1303](1303-campaign-consistency-next-actions-and-package.md) | Campaign consistency check, ranked next actions and the campaign package |
+| [1304](1304-campaign-monitoring-and-grounded-answers.md) | Campaign data that keeps itself current, warns when it breaks, and cites itself |
+| [1305](1305-campaign-plan-forecast-and-outcomes.md) | Budget plans with limits, saved forecasts, and what actually happened |
+| [1306](1306-campaign-research-findings-and-usual-media.md) | Competitor and market findings with sources and dates, and approved media by default |
+| [1307](1307-campaign-review-comments-compare-and-client-package.md) | Review a campaign: comments everywhere, one compare view, and a client package |
+| [1308](1308-brand-claims-library.md) | Brand claims library: approved wording, proof, regions, end date and disclaimer |
+| [1309](1309-knowledge-library-for-marketers.md) | Knowledge library for marketers: who can open it, versions, owners, links, and where each document is used |
+| [1310](1310-ad-accounts-structure-and-policy.md) | Ad accounts: picker, import, structure from the brief, policy check |
+| [1311](1311-creative-level-results.md) | Results per creative: one ad-level store, fatigue with a sample size, and what the winners share |
+| [1312](1312-media-rights-and-publish-enforcement.md) | Media rights and releases travel with the asset and are enforced at every publish edge |
+| [1313](1313-video-checks-at-publish.md) | A video is measured, captioned and checked before it can be published |
+| [1314](1314-competitor-ad-notes.md) | Competitor ad notes: what we saw, where and when, in our own words |
+| [1315](1315-page-addresses-and-redirects.md) | Redirect management and a public address for every workspace |
+| [1316](1316-page-checks-and-search-presence.md) | Server page checks, social preview and structured data |
+| [1317](1317-page-co-editing-and-section-comments.md) | Editing a page together, and comments pinned to a section |
+| [1318](1318-page-content-rules.md) | Page content rules: the right version for the right visitor |
+| [1319](1319-page-dynamic-text.md) | Dynamic text on pages, from approved values only |
+| [1320](1320-page-import-export-and-embed.md) | Bring in a page by address, download a page, embed a page |
+| [1321](1321-page-working-copy-and-shared-block-history.md) | A working copy beside the live page, and history for shared blocks |
+| [1322](1322-form-analysis-visit-paths-and-page-questions.md) | Form analysis, visit paths, funnel splits and page questions |
+| [1323](1323-form-answers-consent-and-scored-results.md) | Forms: more answer kinds, versioned consent, combined conditions, contact mapping and scored results |
+| [1324](1324-form-displays-popup-slide-in-embed.md) | Forms on the page: pop-up, slide-in and embed on other sites |
+| [1325](1325-form-saved-progress-files-and-delivery.md) | Forms: saved progress, file answers, known visitors and lead-magnet delivery |
+| [1326](1326-funnel-rules-versions-and-insight.md) | Funnels: rules by answer and visitor, kept visits, versions, numbers on the flow, suggestions, forecast and private test |
+| [1327](1327-buyer-checkout-address-order-page-and-reorder.md) | Checkout address, honest paid status, tax settings and reorder |
+| [1328](1328-buyer-subscriptions-and-payment-plans.md) | Buyer subscriptions, payment plans and easy cancel |
+| [1329](1329-offer-stack-with-honest-value-claims.md) | Offer stacks with honest value claims |
+| [1330](1330-abandoned-checkout-recovery.md) | Abandoned checkout recovery: consent, resume and results |
+| [1331](1331-quote-purchase-order-and-invoice.md) | Quotes with purchase orders, payment terms and invoices |
+| [1332](1332-crm-contact-page-and-account-records.md) | The contact page, buying groups, stage history, duplicates, segment rules and imports |
+| [1333](1333-crm-external-records.md) | CRM records from outside: vendor sync, enrichment, intent and migration |
+| [1334](1334-journey-events-starters-and-send-limits.md) | Events that name the person, starter journeys, one send limit, and drafted sequences |
+| [1335](1335-text-conversations-and-visitor-push.md) | SMS set-up, text conversations, WhatsApp campaigns and visitor push |
+| [1336](1336-email-audience-sync-and-connection-coverage.md) | Send an audience to an outside email tool, read Google Analytics, and warn before any connection ends |
+| [1337](1337-booking-reminders-calendar-teams.md) | Booking reminders, calendar sync, deposits and team pages |
+| [1338](1338-webinar-attendee-path-and-recorded-sessions.md) | Webinar attendee path and recorded sessions |
+| [1339](1339-onsite-overlays-and-proof.md) | On-page overlays, testimonials with permission, and live activity notices |
+| [1340](1340-gated-content-by-email-code.md) | Members-only pages and files, opened with an email code |
+| [1341](1341-phone-answering.md) | AI phone answering and booking |
+| [1342](1342-tracking-proof-internal-traffic-and-freshness.md) | Tracking proof, internal traffic, and freshness on every figure |
+| [1343](1343-account-journeys-and-customer-value.md) | Account journeys, customer cohorts and lifetime value |
+| [1344](1344-client-data-takeout-and-correction.md) | Take one client's data out in one file, and correct a person's record on request |
+| [1345](1345-workspace-sign-on.md) | Each workspace can bring its own company sign-on |
+| [1346](1346-agency-plans-and-client-packages.md) | Plan limits an agency can feel, and packages an agency can sell to its clients |
+| [1347](1347-campaign-copy-review-and-labelled-versions.md) | Campaign copy: item review, labelled versions and one-change pairs |
+| [1348](1348-comparison-regional-and-answer-ready-copy.md) | Comparison, regional and answer-ready copy |

@@ -7,7 +7,7 @@
  * for a real implementation.
  */
 
-import { toolAdmissionAdvertised } from '../host/toolAdmission.js';
+import { toolAdmissionAdvertised, turnReplayAdvertised } from '../host/toolAdmission.js';
 import { llmCacheKeyRecipe2Enabled, RECIPE_2 } from '../providers/llmCacheKey2.js';
 import { v2TelemetryFamily } from '../observability/telemetryFamily.js';
 import { oauthAdvertisementSnapshot, refreshOAuthAdvertisement } from '../features/connections/oauthAdvertisement.js';
@@ -1459,6 +1459,10 @@ export function buildV2Advertisement(config: AppConfig, req?: Request): Record<s
     // ADR 1146 / RFC 0262 — only behind OPENWOP_TELEMETRY_FAMILY with an exporter wired.
     ...(v2TelemetryFamily(SINCE, EXPERIMENTAL_UNTIL) ?? {}),
     ...v2AgentsFamily(),
+    // RFC 0256 §D — `toolHooks` carries only `turnReplay`, and only once it is
+    // honoured in full (`host/toolAdmission.ts` `turnReplayAdvertised`).
+    // `prePostEvents` and `perToolAuthorization` are not claimed here.
+    ...(turnReplayAdvertised() ? { toolHooks: { status: 'experimental', since: SINCE, until: EXPERIMENTAL_UNTIL, witness: 'witnessable-gated', turnReplay: true } } : {}),
     ...v2MultiAgentFamily(SINCE, EXPERIMENTAL_UNTIL),
     ...v2HostServiceFamilies(SINCE, EXPERIMENTAL_UNTIL),
     // ADR 0858 P4 — `a2a` (major-2-only hosts) and `mcp`, each once its

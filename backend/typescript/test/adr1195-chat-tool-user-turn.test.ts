@@ -57,12 +57,12 @@ beforeAll(async () => {
   initHostExtPersistence(await openStorage('memory://'));
   __setFileTextDefaultsForTests(KB_FILE_TEXT);
   registerFeatureAgentTool({
-    contentTrust: 'untrusted', effect: 'read',
+    contentTrust: 'untrusted', contentOrigin: 'workspace', effect: 'read',
     def: { name: UNTRUSTED, description: 'ADR 1195 untrusted probe', inputSchema: { type: 'object' } },
     run: async (_input, scope) => { seen.untrusted.push(scope.userTurn); return { content: 'ok' }; },
   });
   registerFeatureAgentTool({
-    contentTrust: 'trusted', effect: 'read',
+    contentTrust: 'trusted', contentOrigin: 'workspace', effect: 'read',
     def: { name: TRUSTED, description: 'ADR 1195 trusted probe', inputSchema: { type: 'object' } },
     run: async (_input, scope) => { seen.trusted.push(scope.userTurn); return { content: 'ok' }; },
   });

@@ -213,7 +213,10 @@ if [ -f "$ROOT/scripts/lib/release-bus.sh" ]; then
   cut_bus_end() {
     printf '{"kind":"certify","phase":"end","exit":%s,"commit":"%s","result":"%s"}' "$1" "${COMMIT:-}" "$([ "$1" -eq 0 ] && echo PUBLISHED || echo "FAILED rc=$1")"
   }
-  release_bus_acquire_hold "certify-$(hostname -s 2>/dev/null || hostname)-$$" certify cut_bus_end ${CUT_TARGET:+--targets "$CUT_TARGET"}
+  # Never fail-closed here (2026-12-22): the unattended caller is deploy.sh, which
+  # already passed its own fail-closed acquire on this target and is our exempt
+  # parent; a user-run cut must stay non-blocking. So the cut acquires attended.
+  OPENWOP_DEPLOY_UNATTENDED= release_bus_acquire_hold "certify-$(hostname -s 2>/dev/null || hostname)-$$" certify cut_bus_end ${CUT_TARGET:+--targets "$CUT_TARGET"}
 fi
 
 # ── 0. the cut lock: one cut at a time, across every session and machine ────

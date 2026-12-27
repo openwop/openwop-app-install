@@ -33,6 +33,18 @@ body:has(.app-shell, .app-gate) {
    * own background sets --field-notch-bg; see "Notch surfaces" below. */
   --field-notch-bg: var(--paper);
   --field-notch-fill: var(--paper);
+  /* MOTION-1 (2026-12-22): UI transitions in the app use Material 3's standard
+   * curve. The public site keeps the brand curve declared on :root. */
+  --ease-standard: var(--app-ease);
+  /* MOTION-3 (2026-12-23): the older entrance and control tokens follow the
+   * Material 3 ones the same way, so every rule that reads them moves with no
+   * rename: entrances take the emphasized-decelerate curve and its 400ms,
+   * control transitions the short duration (150ms either way). --ease-stamp
+   * (the completion press), --ease-reveal and --dur-micro have no M3
+   * counterpart and stay. */
+  --ease-enter: var(--app-ease-emphasized-decelerate);
+  --dur-enter: var(--app-dur-emphasized);
+  --dur-ui: var(--app-dur-short);
 }
 
 /* ── 1. Fields: Material 3 outlined ─────────────────────────────────────── */
@@ -109,10 +121,18 @@ body:has(.app-shell, .app-gate) {
 
 /* Disabled: a quiet surface and outline instead of a whole-control fade. */
 :where(body:has(.app-shell, .app-gate)) :where(input:not([type="checkbox"], [type="radio"]), select, textarea):disabled {
-  opacity: 1;
   background-color: var(--surface-low);
   border-color: var(--rule);
   color: var(--ink-3);
+}
+/* Undo the stock fade. global.css fades with `select:disabled` and its siblings,
+ * (0,1,1); the rule above is (0,1,0) and lost, so the fade stacked on the quiet
+ * colours (found by CasaVoga's Material 3 grade, 2026-12-22). This reset matches
+ * (0,1,1) and comes later, so it wins. Only opacity is raised: the colours stay at
+ * (0,1,0), where a feature's own class rule still beats them. `:is()` counts its
+ * heaviest argument, so the input exclusion stays inside `:where()`. */
+:where(body:has(.app-shell, .app-gate)) :is(select, textarea, input:where(:not([type="checkbox"], [type="radio"]))):disabled {
+  opacity: 1;
 }
 
 /* A label that is not notched (a group legend, a custom control, a raw

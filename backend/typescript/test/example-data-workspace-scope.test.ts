@@ -155,16 +155,21 @@ afterAll(cleanup);
 afterEach(() => vi.restoreAllMocks());
 
 describe('seed workspace assertion before effects', () => {
-  it('rejects the cookie-less Personal bearer on a QA-intended write, then seeds only QA with its real cookie', async () => {
+  it('rejects a Personal-resolving bearer on a QA-intended write, then seeds only QA with its real cookie', async () => {
     const bearer = token('seed-owner');
     const owner = caller(bearer);
     const home = (await owner('/me/workspaces')).body.active;
     if (!home) throw new Error('Personal host workspace is missing');
+    // ADR 1360 — a bearer with NO cookie now lands in the workspace its person
+    // switched to, so the Personal-resolving caller here is one whose own cookie
+    // was minted before the switch and still names the personal workspace (an
+    // explicit personal cookie outranks the preference, R10).
+    const direct = caller(bearer);
+    expect((await direct('/me/workspaces')).body.active).toBe(home);
     const ws = (await owner('/workspaces', { name: 'Controlled seed workspace' })).body.workspaceId;
     if (!ws) throw new Error('Shared workspace was not created');
     expect((await owner(`/workspaces/${encodeURIComponent(ws)}/switch`, {})).status).toBe(200);
     expect((await owner('/me/workspaces')).body.active).toBe(ws);
-    const direct = caller(bearer, false);
     const refusal = await direct('/example-data/run', { steps: ['demo-walkthroughs'], expectedTenantId: ws }, 'application/x-ndjson');
     expect(refusal.status).toBe(409);
     expect(refusal.body.details?.reason).toBe('example_data_workspace_mismatch');
@@ -247,7 +252,7 @@ describe('seed workspace assertion before effects', () => {
  */
 describe('ADR 1158 — the direct stream carries the active workspace', () => {
   const SEL = 'x-openwop-workspace-selection';
-  async function sharedWorkspace(sub: string) {
+  async function sharedWorkspace(sub: string, opts: { switchBack?: boolean } = {}) {
     const bearer = token(sub);
     const owner = caller(bearer);
     const listed = await owner('/me/workspaces');
@@ -260,6 +265,11 @@ describe('ADR 1158 — the direct stream carries the active workspace', () => {
     const now = await owner('/me/workspaces');
     expect(now.body.active).toBe(ws);
     if (!now.body.selectionToken) throw new Error('No selection token for the active shared workspace');
+    // ADR 1360 — a bearer with no cookie and no token now lands in the workspace
+    // the person last switched to. These cases pin the TOKEN lane, whose premise
+    // is a direct host that resolves personal without the token, so the person
+    // switches back first. The token, minted while `ws` was active, stays valid.
+    if (opts.switchBack !== false) expect((await owner(`/workspaces/${encodeURIComponent(home)}/switch`, {})).status).toBe(200);
     return { bearer, owner, home, ws, selectionToken: now.body.selectionToken };
   }
 
@@ -330,6 +340,25 @@ describe('ADR 1158 — the direct stream carries the active workspace', () => {
     expect(await getOwned(other.ws, tour)).toBeNull();
   });
 
+  it('ADR 1360 on a cookie host: no cookie and no token lands in the switched-to workspace and mints its cookie; an explicit personal cookie still wins (R10)', async () => {
+    const bearer = token('direct-pref-owner');
+    // A direct-host caller whose FIRST request is made before the switch: its
+    // cookie names the personal workspace.
+    const withPersonalCookie = caller(bearer);
+    const home = (await withPersonalCookie('/me/workspaces')).body.active;
+    if (!home) throw new Error('Personal host workspace is missing');
+    const owner = caller(bearer);
+    const ws = (await owner('/workspaces', { name: 'Direct pref' })).body.workspaceId;
+    if (!ws) throw new Error('Shared workspace was not created');
+    expect((await owner(`/workspaces/${encodeURIComponent(ws)}/switch`, {})).status).toBe(200);
+    // A fresh direct host (no cookie, no token): the deliberate switch decides.
+    expect((await caller(bearer, false)('/me/workspaces')).body.active).toBe(ws);
+    const direct = await cookieOnlyDirect(bearer);
+    expect((await direct('/me/workspaces')).body.active, 'the cookie that request minted names the chosen workspace').toBe(ws);
+    // R10 (user decision 2026-12-23): a same-identity cookie naming personal outranks the preference.
+    expect((await withPersonalCookie('/me/workspaces')).body.active).toBe(home);
+  });
+
   it('a token is only the selection of the person it was minted for: another person, a tampered token and a non-member are refused', async () => {
     const a = await sharedWorkspace('direct-member');
     const otherBearer = token('direct-outsider');
@@ -392,6 +421,9 @@ describe('ADR 1187 — a bound person\'s bearer-only direct request keeps its sh
     const now = await owner('/me/workspaces');
     expect(now.body.active).toBe(ws);
     if (!now.body.selectionToken) throw new Error('No selection token for the active shared workspace');
+    // ADR 1360 — as in `sharedWorkspace` above: switch back, so a request with no
+    // token resolves personal, the premise these token-lane cases need.
+    expect((await owner(`/workspaces/${encodeURIComponent(home)}/switch`, {})).status).toBe(200);
     return { bearer, home, ws, selectionToken: now.body.selectionToken };
   }
 

@@ -1,6 +1,6 @@
 # ADR 0955 — Lifecycle journeys over email and SMS
 
-Status: Accepted (P0/P1/P2a/P2b/P3a/P4a/P4b-warm-up/P5 recovered; qualification pending; P3b, resume-review and test-then-winner open)
+Status: Accepted (P0/P1/P2a/P2b/P3a/P4a/P4b-warm-up/P5 recovered; qualification pending; P3b, resume-review and test-then-winner open) · **Addition 2026-12-22: accepted, phases open** (broadcast tests provider and domain setup)
 
 Date: 2026-10-19. Program: Campaign Studio (ADRs 0941–0962), Tier 2 — channels.
 Net-new feature planned with `/feature-refinement`; not a MyndHyve port.
@@ -670,3 +670,146 @@ message-segment-calculator (`SegmentedMessage`, `EncodedChar`, `textUtils`,
 `UnicodeToGSM`); ECMA-402 Segmenter. The1422 decision packet records direct links.
 New real-helper/parity, mounted HTTP and store/node-admission tests are authored in
 proposal1426; **none has executed**. No local build, test or provider call was made.
+
+---
+
+## Addition 2026-12-22 — broadcast tests, provider choice and the domain guide
+
+> Append the text below to `docs/adr/0955-*.md`, after its last correction. It unblocks P3b and adds
+> phases P6 and P7. It also needs one line in ADR 1266's open questions (see D11).
+
+### Addition 2026-12-22 — phases P3b, P6 and P7 (Campaign Studio LIF-13, LIF-06, LIF-07)
+
+Status of this addition: Accepted (2026-12-22, user direction: build all planned work).
+Requirements: LIF-06 (R1), LIF-07 (R1), LIF-13 (R2).
+
+#### What exists, checked on `f3d6e28813`
+
+| Seam | Where |
+|---|---|
+| Experiment engine, adapters | `host/experiments/adapters.ts:65` `registerExperimentSurface`; registered by cms, funnels and journeys, not email |
+| Arm for a contact outside a run | `host/experiments/contactAssign.ts:42` `assignContactArm`, with a frozen `epoch` |
+| Agreed `email.campaign` contract | ADR 0949, "Correction 2026-10-20 (P3b build)", item 1 |
+| Promotion decision | `host/experiments/decide.ts`, `promote.ts` (ADR 0950 P0 to P2 built) |
+| Approval pin and send pin | `emailService.ts:99` `CampaignApprovalPin`, `CampaignSendPin`; `sendApproval.ts` |
+| Scheduled send | `scheduledSends.ts`, `scheduledSendSweep.ts` (ADR 1257) |
+| Extra drafted subject lines | `sequencePlan.ts` `subjectLines` |
+| Provider order | `host/emailAdapter.ts:311` `emailSendProviders`, `:320` `resolveEmailProvider`; provider status route `email/routes.ts:255` |
+| Timed-out sends | ADR 1266, built: `unknown`, settled from the provider |
+| SPF and DMARC check | `email/senderAuth.ts` `checkSenderDomain`; DKIM is stated as not checked |
+| Bounce webhook screen, health card | FE `EmailBounceWebhookCard.tsx`, `EmailSendingHealthCard.tsx` |
+| Set-up check | `email/clientSetupCheck.ts` (ADR 1278) |
+
+ADR 0955 P3b was blocked on the engine. The engine has shipped, so the block is gone.
+
+#### D9 — A broadcast can be tested (P3b)
+
+`Campaign.test?: { experimentId; variants: Variant[]; samplePct; holdHours; epoch }`, where
+`Variant = { variantId, templateId, templateVersion, contentHash, subject?, sendAtLocal? }`, 2 to 4
+variants. The kind is one of `subject`, `content`, `send-time`. One test changes one thing.
+
+- **Approval.** The pin becomes the variant-set pin of D6. Editing any variant, the sample or the hold
+  time reopens the review. One approval covers the sample and the winner, since the approver sees every
+  variant and the rule that picks. A winner outside the approved set cannot be sent.
+- **Assignment.** The sample is chosen by the engine's one bucketing function. The arm comes from
+  `assignContactArm` with the epoch frozen at approval, so each batch, resume and warm-up day agrees.
+- **Measure.** Clicks per person. Opens are shown but never decide. The page states the smallest difference
+  the sample can detect and refuses to start "send the winner" when it is under 100 people per variant.
+  A smaller list may still split all of its people and report without picking.
+- **Winner.** After `holdHours` (2 to 72), the scheduled-send sweep asks the ADR 0950 decision. A clear winner
+  goes to the rest. **No clear winner, a guardrail breach or an unreadable result holds the rest** and tells
+  the campaign's owner, who picks an approved variant or sends the control. Nothing is chosen silently.
+- **Send time.** Variants are local hours. They use the recipient-local path of ADR 1257, and quiet hours
+  still apply. The "winner" is a recommendation for the next campaign, since the time has passed for this one.
+- The email page offers the drafted subject lines as variants.
+
+Sends keep the idempotency key `cmp:<campaign>:g<generation>:<contact>`, with no variant in it. So a
+person can receive one variant only, even after a re-weight. `SendLog.variantId` records which.
+
+Adapter `email.campaign` is registered from `features/email/experimentSurface.ts`, as `cms` and
+`funnels` do. No route family is added: `/experiments` lists it, and the campaign page links to it.
+
+#### D10 — A client can choose its provider (P6)
+
+`EmailSettings` (`email:settings`) gains `providers?: { marketing?: ProviderId; transactional?: ProviderId;
+backup?: ProviderId }`. The email settings card shows connected providers and, for each purpose, which will
+be used and why: this client's choice, the operator's default or the first connected.
+
+**A chosen provider is a pin, not a preference.** If it is not connected, the send fails as
+`email_not_connected` and names it. Falling to another account would send from an unprepared domain and
+split the reputation data. `resolveEmailProvider` reads the choice, so campaigns, chains and bookings agree.
+
+#### D11 — Backup only when nothing can have been sent
+
+If `backup` is set, one try is made on it when the first provider gives a **definite** non-send: connection
+refused, DNS failure, 401, 403, 429 or 503 before acceptance. Never after a timeout, a dropped connection
+after the body was written, or any 2xx; those stay `unknown` under ADR 1266. The ledger row is claimed under
+a provider-neutral key before the first call and records which provider accepted. Today the ledger
+key includes the provider (`ledgerKey`), so a new prefix is used only when a backup is set, and
+the old key is also checked. The backup must pass the same checks: sender domain, bounce webhook seen,
+unsubscribe. Otherwise it is not used, and the card says so. Ten fallbacks in 10 minutes notify an admin once.
+
+ADR 1266 line to add: "Failover (LIF-06) is ADR 0955 D11. It never applies to an unconfirmed send."
+
+#### D12 — The domain guide (P7)
+
+A "Set up your sending domain" panel on `/email` lists the DNS records and their live state:
+
+| Record | Source of the wanted value | Check |
+|---|---|---|
+| SPF | per provider, one static table with a documentation link | `checkSenderDomain` |
+| DKIM | the provider's domain API, through the connection | the provider's answer |
+| DMARC | a safe start: `v=DMARC1; p=none`, with the report address left for the person | `checkSenderDomain` |
+| Return path | the provider's API, when it has one | the provider's answer |
+
+`email/domainAuth.ts` has one function per provider with one result:
+`{ status: 'verified' | 'pending' | 'failed' | 'unknown'; records; checkedAt }`. SendGrid and Postmark are
+built. SES and SMTP answer `unknown` with a manual checklist, because the SES connection is SMTP
+credentials and cannot read the account. `unknown` is never shown as passed. Answers are cached for one hour
+and refreshed by a button limited to 6 a minute. If an SPF record exists, the guide shows the merged
+record, since two SPF records break both. The `email.sender-auth` rule also refuses DKIM `failed`, not
+`unknown` or `pending`. The app never changes DNS.
+
+`email/clientSetupCheck.ts` reports DKIM and bounce-webhook state from the same reads, so the set-up page
+and this panel cannot disagree.
+
+> **Correction, 2026-12-22: SendGrid is the only provider read live.** Postmark's Domains API needs an
+> account token (`X-Postmark-Account-Token`; its docs say the request "requires account level privileges").
+> This host stores only the server token (`host/emailAdapter.ts:253`), which is not documented to read domains.
+> Postmark therefore answers `unknown` with the manual checklist, like SES and SMTP, until an account-token
+> connection exists. That is a new credential, so it is a user decision. A Postmark `DKIMVerified: true` would
+> also not prove the record is still there: the docs say it stays true after the record is removed. A SendGrid
+> key that may only send mail answers 401 or 403; that is `unknown`, never `failed`.
+> Source: <https://postmarkapp.com/developer/api/domains-api>.
+
+#### Authorization, erasure, replay, RFC
+
+- Settings and domain reads: `workspace:write` and `workspace:read` on the client. Provider credentials stay in the broker.
+- Tests store variant ids and counts. `SendLog` erasure and merge already cover the person.
+- A replay or fork sends nothing: broadcasts are not runs, and chain sends are served from the record.
+- RFC verdict: none. No new toggle: tests need `experiments` and `email`; scheduled winners need `email.scheduled-sends`.
+
+#### Alternatives
+
+- **Variants as separate campaigns.** Rejected: two approvals and people who get both.
+- **Trying a second provider after a timeout.** Rejected: that is how a person gets two copies.
+- **Automatic winner on opens.** Rejected: opens are inflated by mail clients.
+
+#### Phases (one PR each)
+
+| Phase | Scope | Acceptance | Tests to extend, and the sabotage |
+|---|---|---|---|
+| P3b-1 | D9 model, variant-set pin, adapter, split send, results | Two subjects reach two fair groups; an edit reopens review; no one gets both | `email-campaign-send.test.ts`, `adr1154-d8-email-send-on-approval.test.ts`, `adr0949-p3b-journey-split.test.ts`. Put the variant in the idempotency key and re-weight: the "one copy" case goes red |
+| P3b-2 | D9 winner through the sweep, screens | The winner goes to the rest once; no winner holds and tells the owner | same, plus FE `sendReview.test.tsx`. Default to variant A on no winner: the hold case goes red |
+| P6 | D10, D11 | A client's pin is used by each lane; a timeout never tries the backup | `email-ses-postmark-routing.test.ts`, `email-adapter.test.ts`, `email-send-fork-idempotency.test.ts`. Treat a timeout as definite: the "no second provider" case goes red |
+| P7 | D12 | Records and states show per provider; SES says "check by hand" | `adr0955-p4-deliverability.test.ts`, FE `sendingHealth.test.tsx`. Map `unknown` to verified: the SES case goes red |
+
+ADR-1293 (LIF-01, in progress) changes the content hash, the send pin and `EmailPage.tsx`; all four phases start
+after it lands. the ADR 0942 addition (email send policy) changes `assertSendAllowed`; the winner send calls that same check, so either
+order works. P3b uses the engine as it is after ADR-1290 (#7282). P6 needs one live check per provider with a test
+account, which a person must supply; until then the card says "backup not yet tested".
+
+#### Open questions, with the default taken
+
+1. Default sample and hold? **20 % and 4 hours**, both editable before approval.
+2. Is the backup on by default? **No.** A person sets it.

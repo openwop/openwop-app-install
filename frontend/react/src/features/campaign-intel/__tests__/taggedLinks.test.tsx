@@ -40,8 +40,11 @@ vi.mock('../../../ui/confirm.js', () => ({ confirm: h.confirm }));
 vi.mock('../../../ui/copyToClipboard.js', () => ({ copyToClipboard: h.copy }));
 vi.mock('../MultiTouchSection.js', () => ({ MultiTouchSection: () => null }));
 vi.mock('../ReconciliationSection.js', () => ({ ReconciliationSection: () => null }));
+vi.mock('../CustomerCohortsSection.js', () => ({ CustomerCohortsSection: () => null }));
 vi.mock('../AdMapSection.js', () => ({ AdMapSection: () => null }));
 vi.mock('../ReallocationPlansPanel.js', () => ({ ReallocationPlansPanel: () => null }));
+vi.mock('../SavedPredictionsPanel.js', () => ({ SavedPredictionsPanel: () => null }));
+vi.mock('../AdvicePanel.js', () => ({ AdvicePanel: () => null }));
 vi.mock('../SpendCapsPanel.js', () => ({ SpendCapsPanel: () => null }));
 
 import { CampaignIntelError } from '../campaignIntelClient.js';

@@ -73,7 +73,7 @@ beforeAll(async () => {
   initHostExtPersistence(await openStorage('memory://'));
   reset = __resetHostExtPersistence;
   registerFeatureAgentTool({
-    contentTrust: 'trusted', effect: 'write',
+    contentTrust: 'trusted', contentOrigin: 'workspace', effect: 'write',
     def: { name: PROBE, description: 'ADR 1156 probe', inputSchema: { type: 'object' } },
     describeApproval: (input) => [{ group: 'Kitchen', text: `Move the oak table to ${String(input.to)}` }, 'Keep the lamp'],
     run: async (input: Record<string, unknown>) => {
@@ -83,7 +83,7 @@ beforeAll(async () => {
     },
   });
   registerFeatureAgentTool({
-    contentTrust: 'trusted', effect: 'write',
+    contentTrust: 'trusted', contentOrigin: 'workspace', effect: 'write',
     def: { name: THROWER, description: 'ADR 1156 throwing describer', inputSchema: { type: 'object' } },
     describeApproval: () => { throw new Error('describer broke'); },
     run: async () => ({ content: 'ran' }),

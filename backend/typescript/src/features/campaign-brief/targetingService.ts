@@ -41,7 +41,7 @@ export interface TargetingPack {
 const packKey = (p: TargetingPack): string => `${p.tenantId}::${p.briefId}::${p.platform}`;
 const packs = new DurableCollection<TargetingPack>('campaign-brief:targeting-pack', (p) => `${p.tenantId}::${p.briefId}::${p.platform}`);
 declareCollection('campaign-brief:targeting-pack', { // ADR 1169 P2
-  owner: 'campaign-brief', description: 'A per platform targeting pack for a brief: audiences, interests, keywords, rationale, evidence refs and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the pack or its brief' }, references: [{ field: 'briefId', target: 'campaign-brief:brief', onDelete: 'cascade' }],
+  owner: 'campaign-brief', description: 'A per platform targeting pack for a brief: audiences, interests, keywords, rationale, evidence refs and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseCampaignBriefSubject', retention: { kind: 'permanent', reason: 'kept until a user deletes the pack or its brief' }, references: [{ field: 'briefId', target: 'campaign-brief:brief', onDelete: 'cascade' }],
 });
 
 /** Census wave F — subject erasure keeps the pack and tombstones its author. */

@@ -1,6 +1,6 @@
 # ADR 0951 — Consent-gated behavior analytics: heat maps, session replay, AI summaries
 
-Status: Accepted (P0/P1 source recovered; integration qualification pending; P2–P4 open). The P2 privacy amendment below was **approved by David on 2026-10-28; implementation and qualification pending**.
+Status: Accepted (P0/P1 source recovered; integration qualification pending; P2–P4 open). The P2 privacy amendment below was **approved by David on 2026-10-28; implementation and qualification pending**. · **Addition 2026-12-22: accepted, phases open** (behaviour maps findings and sharing)
 
 Date: 2026-10-19
 
@@ -1606,3 +1606,190 @@ Not built: comparison by traffic source (the read has no source filter); a
 statistical test of the difference; two custom date ranges; maps over a page
 screenshot.
 
+---
+
+## Addition: the open behaviour work (Campaign Studio) — 2026-12-22
+
+Status: Accepted (2026-12-22, user direction: build all planned work)
+
+Requirements: BEH-02 (R1, rest), BEH-04 (R3), BEH-07 (R2), BEH-10 (R2, rest), BEH-11 (R2),
+BEH-12 (R2), BEH-14 (R4), BEH-16 (R3), BEH-17 (R2), BEH-18 (R1, rest). BEH-01 (#7277), BEH-05
+(#7287), BEH-03, BEH-08 and BEH-09 are done or in flight and are not repeated.
+
+### Boundaries audit (`origin/main` `f3d6e28813`)
+
+| Reused | Where |
+|---|---|
+| Heat store, grid, caps, minimums | `analytics/heatStore.ts`: `recordHeat` (:264), `readHeatmap` (:344), `GRID` (:31), `MIN_MAP_VIEWS` (:416), `withholdSmallMap` (:428), `HEAT_ROW_FIELDS` (:77) |
+| Capture | `site/heatCapture.ts:94`; config route `capture-config` (`analytics/routes.ts:181`) |
+| Page layout under a map | `HeatLayout.tsx:30`, `HeatCompare.tsx`, `heatAttention.ts:23` |
+| Friction list | `frictionStore.ts` `readFriction`, `MIN_PROBLEM_VIEWS` (#7287) |
+| Visitor-keyed events with eraser, export and retention | `analytics:event` (`analyticsService.ts:110`), `deleteSubjectEvents` (:758), `exportSubjectAnalytics` (:834) |
+| Orders and forms as server-recorded conversions | `ORDER_PAID_EVENT`, `FORM_SUBMITTED_EVENT` (:101-102), both carrying the visitor key with consent |
+| Experiment drafts | `createDraft` (`experiments/experimentsService.ts:116`), `ExperimentRationale` (`host/experiments/types.ts`), route `POST …/experiments` (`experiments/routes.ts:110`) |
+| Analytics agent | `vendor.openwop-app.analytics.agents.insights`; `registerFeatureAgentTool` (`analytics/agentTools.ts:25`) |
+| Notes on a page section | comments on `cms_page` with an `element` anchor (`comments/commentsService.ts:267`) |
+| Client-facing sharing | client report links (`campaign-ops/reports/portalLinks.ts`), section registry `REPORT_SECTION_SOURCES` (`sectionSources.ts:163`) |
+| Seeded, stable bucketing | `bucketOf` (`host/variantAssignment.ts:51`) |
+
+### B1 — scroll and attention drawn on the page (BEH-02)
+
+`HeatLayout` already draws the page under the click map. The scroll and attention tabs use the
+same component: a band per 5% of page height, and a tint per section. The table stays as the
+accessible alternative. No server change.
+
+### B2 — a sampled pointer map, labelled weak (BEH-04)
+
+- `capture-config` adds `pointerPct` (default 2, range 0 to 5; 0 turns it off). It is an org
+  field on the existing `analytics:event-definition-settings` row.
+- The browser samples the pointer cell every 250 ms for mouse input only and sends totals per
+  cell at page end: `{ type: 'move', cells: [[cell, n]] }`, at most 200 cells.
+- **The server decides the sample.** It accepts `move` only when `bucketOf(sessionKey, orgId,
+  'heat-pointer')` falls under `pointerPct`. A client cannot opt itself in.
+- The heat row gains `pointer?: { views, cells }`, with its own view count as `fold` has. It
+  holds no order, path or time, so a route cannot be rebuilt.
+- The tab says: "Weak signal. Pointer position is not where people look." Minimum 30 sampled
+  views, so a page needs about 1,500 views at 2%. The page states the shortfall.
+
+### B3 — what converting visits had in common (BEH-07, BEH-16)
+
+Heat rows name nobody, so they cannot say whether a visit that saw a section later converted.
+The join needs visitor-keyed data, which is what `analytics:event` already is.
+
+- **One event per page view**, `type: 'event'`, reserved name `page.sections`, with a typed
+  field `sections: { page, version?, seen: string[], clicked: string[] }`, at most 40 ids each,
+  validated by `sectionKey` (`heatStore.ts:139`). Seen means half visible for one second.
+- It follows the same consent, eraser, export and purge as every other event. The generic
+  beacon refuses the reserved name unless the shape is exact.
+- **New sub-toggle `analytics.section-contribution`, OFF**, an `extraToggleDefaults` entry
+  AND-ed with `analytics`. *Why not `analytics.heatmaps`:* that toggle tells the client that
+  maps hold no visitor identifier. These rows do. Turning it on must be a separate choice.
+- **Read** `GET …/orgs/:orgId/section-contribution?page=&days=`, folded per request. For each
+  section: visits that saw it and converted, visits that did not see it and converted, the
+  difference with a 95% interval, and both counts. Conversion means a server-recorded form or
+  order in the same visit (30-minute rule), after the section was seen.
+- Always labelled "Visits that saw this section also converted more or less often. This does
+  not show that the section caused it." Sections near the top are seen by almost everyone; when
+  fewer than 30 visits did **not** see a section, the row says "no comparison possible".
+- **Value overlay.** The same visits, with order value net of recorded refunds, per currency in
+  minor units, as "value of visits that clicked here". Leads are shown as a count. A lead has
+  no money value until a deal has one, and then ADR-1296 reports it. Values of different
+  sections overlap and are never summed; the page says so.
+- Minimum: 100 visits and 10 conversions on the page, else `insufficient_data` with both
+  shortfalls.
+
+### B4 — findings: ranked by code, worded by the agent (BEH-11, BEH-18)
+
+`analytics/behaviorFindings.ts` builds findings from the reads above, the friction list, scroll
+drop and form analysis (ADR 1322):
+
+```
+{ findingId, page, version?, kind, section?, evidence: [{ measure, value, of, days }],
+  affectedViews, share, windowDays, computedAt }
+```
+
+- `findingId` is a hash of page, version, kind, section and window. **Nothing is stored.**
+- Rank is `affectedViews`, then share. At most three are returned. A finding needs at least 30
+  page views on the page and its own source's minimum.
+- `GET …/orgs/:orgId/findings?page=&days=` and the tool **`openwop:analytics.behavior-signals`**
+  (the id D5 above already names) call one function with one access predicate. The tool returns
+  counts and section labels only: no visitor key, no recording id, no form answer.
+- *Why a second tool id:* `openwop:analytics.query` has a different input (whole site) and is
+  granted to more agents. D5 already accepted this id.
+- Below the minimum the answer is `insufficient_data` with the shortfall, and the prompt
+  requires the agent to say that and stop. The three findings are drawn by the page from the
+  read, so they appear without any model call. The agent adds explanation in the one chat.
+- Section and page text is written by people, so it is fenced as untrusted in the tool output.
+- `agent-prompt-tool-ids` and a prompt parity case pin the prompt to the tool.
+
+### B5 — from a finding to a draft test in one action (BEH-12)
+
+"Draft a test" calls the existing `POST …/experiments` with the page as the surface, two arms
+that both point at the current page, and a `rationale` whose `evidence` is built by the server's
+finding: measure, counts, dates and page version. The person lands on the draft to edit the
+hypothesis and choose the changed version. No new route, store or findings table.
+
+- The draft cannot reach visitors: it is unlocked, and launching stays a human act.
+- The `cms.page` adapter refuses to launch when every arm serves the same content (409
+  `nothing_to_test`), so an unedited draft cannot run.
+- A finding on a page that is not a CMS page offers no button and says why.
+- An agent may only *propose*, through the experiments tool that EXP-16 owns (area
+  experiments-routing), passing the `findingId`. This addition adds no experiment tool. D5's
+  kanban card uses the existing `openwop:kanban.add-todo`.
+
+### B6 — reading pattern by a tested rule (BEH-14)
+
+No "F-pattern" label: that comes from eye tracking, which this product does not have. From
+attention by section, a pure function returns `top_heavy` (60% or more of attention in the first
+third of sections), `even`, `skips_ahead` (a later section gets more attention than two sections
+above it), or `unclear`. It needs 100 views and five sections. The thresholds are constants with
+fixture tests at each edge. It is shown as "Time on this page is mostly near the top".
+
+### B7 — export, share, notes (BEH-17)
+
+- **Export.** CSV of the table, and a PNG drawn from the same data on a canvas, both in the
+  browser. Each carries page, version, device, period, sample size and date. A withheld map has
+  no export. CSV cells that start with `=`, `+`, `-` or `@` are quoted as text.
+- **Share inside the team.** The view's filters go in the address. The person who opens it needs
+  the same access, so there is no new grant.
+- **Share with a client.** A `behavior` section kind in the client report registry: the page's
+  click, scroll and top findings, frozen in the snapshot like other sections. It uses the
+  existing links, expiry and withdrawal. No new public route.
+- **Notes.** The existing comments thread on the CMS page, anchored to a section, opened from
+  the map. Blog, pricing and catalog pages have no thread and say so.
+- Recordings are never exported or shared.
+
+### B8 — recordings: what can be added without changing the approved privacy rules (BEH-10)
+
+The P2 privacy amendment (approved 2026-10-28) stands. A recording does not store its page, its
+version or its problems.
+
+- The list gains filters on facts it already holds: date and length.
+- One real-browser test records a fixture page with card, password, health and marked fields
+  through the real recorder and player, then proves the stored bytes and the player hold none of
+  the typed text. It extends `e2e/ce12-smokes.spec.ts`.
+- Filters by page, version, device or problem, and links from a map to its recordings, stay
+  **not built**. See the open question.
+
+### Matrix
+
+| # | Dimension | Decision |
+|---|---|---|
+| 1 | Package | Extends `features/analytics`; one adapter check in `cms`; one section kind in `campaign-ops` |
+| 2 | Toggle | `analytics.heatmaps` for B1, B2, B6; new `analytics.section-contribution` (OFF) for B3; `analytics.session-replay` for B8 |
+| 3 | Workflow surface | `ctx.features.analytics.findings` (read) |
+| 4 | Node pack | `feature.analytics.nodes` gains `findings` |
+| 5 | AI chat | One tool, `openwop:analytics.behavior-signals`, pack-allowlisted, not default-on |
+| 6 | Agent pack | Analytics Insights gains the tool; prompt and version |
+| 7 | Public surface | Existing `/heat` and `/collect` lanes, same uniform answers |
+| 8 | RBAC | `workspace:read`; drafts need the experiments write scope; recordings keep `host:analytics:replay` |
+| 9 | Replay / fork | Findings are recorded node output; nothing re-reads on replay |
+| 10 | Frontend | `AnalyticsPage`; maps, findings and "Fix this page" are views on it |
+
+### RFC verdict
+
+None.
+
+### Phases (each one PR)
+
+| Phase | Scope | Accept when | Tests extended | Sabotage |
+|---|---|---|---|---|
+| P5 | B1, B6, B7 export and link | Scroll bands match the table; a withheld map cannot be exported | frontend `heatmapPanel`, `heatAttention` | Export a withheld map: red |
+| P6 | B4, B5 | Three findings at most; 29 views withhold and 30 show; the tool output has no key; the draft holds the evidence and cannot launch unchanged | backend `heatmap-minimum-sample`, `adr0951-p1-heatmaps`, `cms-page-experiments`, `adr0943-team-pack-suites`; frontend `behaviorCapture` | Drop the minimum: red. Remove the launch refusal: red |
+| P7 | B3 | A visit without consent adds nothing; an erased visitor changes the figures; order values never mix currencies | backend `analytics-route`, `subject-erasure-feature-stores`, `order-visit-source` | Count conversions made before the section was seen: red |
+| P8 | B7 client section and notes | A withdrawn report shows no map; notes need comment access | backend `adr0957-client-reports`; frontend `clientReportsSection` | Read live data in place of the snapshot: red |
+| P9 | B2 | An unsampled session's `move` is ignored; the row holds no order or time | backend `adr0951-p1-heatmaps`; frontend `heatCapture` | Trust the client's sample claim: red |
+| P10 | B8 | The browser test above passes | backend `adr0951-p2-replay-routes`; frontend `replayPanel`; e2e `ce12-smokes` | Unmask one field: red |
+
+P5 and P6 follow #7277 and #7287. P6 uses form findings when that ADR's P1 is in; it works
+without them. P5, P7, P8, P9 and P10 are independent of each other but share `heatStore.ts`,
+`routes.ts` and `HeatmapPanel.tsx`, so run them one after another.
+
+### Open questions
+
+1. **(User only)** May a recording store which page it covers, its version, device, and the
+   problems found in it? Default: **leave as is**. BEH-10's page filters and map links, and
+   BEH-05's linked recordings, stay unbuilt until the user decides.
+2. **(User and legal)** Recording in each region still needs the legal review recorded above.
+   Default: the toggle stays off.
+3. Should section contribution be on for any client by default? Default: no.

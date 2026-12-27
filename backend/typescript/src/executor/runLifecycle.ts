@@ -120,8 +120,8 @@ export function isDeadlineAbort(signal: AbortSignal | undefined): boolean {
  */
 export function armRunAbort(runId: string, deadlineAtMs?: number): AbortSignal {
   // The previous segment's controller is REPLACED in the map but left alive, its
-  // own deadline timer included: on the unfenced resume path
-  // (`acquireExecutionClaim` → `resume-wait-elapsed`) the previous body can still
+  // own deadline timer included: when the fence could not be consulted
+  // (`acquireExecutionClaim` → `error`) the previous body can still
   // have nodes in flight, and those must keep their deadline (grade-code M2).
   // What must not happen — and did (`RRWF-2`) — is a NEW segment being handed
   // that old, possibly already-aborted signal.

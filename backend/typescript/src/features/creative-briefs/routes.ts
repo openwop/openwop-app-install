@@ -16,7 +16,8 @@ import { OpenwopError } from '../../types.js';
 import { authorizeOrgScope, optionalString } from '../featureRoute.js';
 import { renderMarkdownToPdf } from '../documents/render.js';
 import { purgeLinksForResource } from '../sharing/sharingService.js';
-import { getAsset as getMediaAsset } from '../media/mediaService.js';
+import { readAssetAs } from '../media/mediaService.js';
+import { callerSubject } from '../../host/requestSubject.js';
 import {
   listBriefs, getBrief, createBrief, updateBrief, transitionBrief, deleteBrief,
   listVersions, diffVersions, assembleMoodBoard, validateBriefContent, mergeBriefContent, extractBriefContent,
@@ -91,11 +92,13 @@ type Scope = 'workspace:read' | 'workspace:write' | 'host:members:manage';
 
 /** Resolve the mood board's asset ids → display names via the media service.
  *  Deleted / foreign ids simply don't resolve, so they drop from any render
- *  (CB-CODE-6 / CS-DATA-10 — no dead `masset:` ids on an export). */
-export async function resolveMoodBoardNames(b: CreativeBrief): Promise<Map<string, string>> {
+ *  (CB-CODE-6 / CS-DATA-10 — no dead `masset:` ids on an export). ADR 1211 D5.1 —
+ *  neither does a private project's file for a `subject` who cannot open the project;
+ *  `undefined` is the public page, whose reader is nobody. */
+export async function resolveMoodBoardNames(b: CreativeBrief, subject: string | undefined): Promise<Map<string, string>> {
   const names = new Map<string, string>();
   for (const item of b.moodBoard) {
-    const a = await getMediaAsset(b.tenantId, b.orgId, item.mediaAssetId);
+    const a = await readAssetAs(b.tenantId, b.orgId, item.mediaAssetId, subject);
     if (a) names.set(item.mediaAssetId, a.name);
   }
   return names;
@@ -153,7 +156,7 @@ export function briefToMarkdown(b: CreativeBrief, opts: { moodBoardNames: Readon
 /** The SHARED/public projection (CB-CODE-6) — resolvable asset names only, no
  *  internal notes. The sharing resolver's one entry point. */
 export async function briefToSharedMarkdown(b: CreativeBrief): Promise<string> {
-  return briefToMarkdown(b, { moodBoardNames: await resolveMoodBoardNames(b), audience: 'shared' });
+  return briefToMarkdown(b, { moodBoardNames: await resolveMoodBoardNames(b, undefined), audience: 'shared' });
 }
 
 export function registerCreativeBriefsRoutes(deps: RouteDeps): void {
@@ -319,7 +322,7 @@ export function registerCreativeBriefsRoutes(deps: RouteDeps): void {
         ...(optionalString(body.useCase) ? { useCase: optionalString(body.useCase) } : {}),
         ...(Array.isArray(body.personaIds) ? { personaIds: body.personaIds.filter((x): x is string => typeof x === 'string') } : {}),
         ...(typeof body.limit === 'number' ? { limit: body.limit } : {}),
-      });
+      }, callerSubject(req));
       // CB-CODE-1 — assembly demoted an approved brief → purge its share links,
       // exactly like the PATCH content-edit flow above.
       if (before?.status === 'approved' && b.status !== 'approved') {
@@ -339,7 +342,7 @@ export function registerCreativeBriefsRoutes(deps: RouteDeps): void {
       const asked = (req.body as { audience?: unknown } | undefined)?.audience;
       const audience = asked === undefined || asked === null ? 'internal' : BRIEF_PDF_AUDIENCES.find((a) => a === asked);
       if (!audience) throw new OpenwopError('validation_error', `audience must be one of: ${BRIEF_PDF_AUDIENCES.join(', ')}.`, 400, { field: 'audience' });
-      const pdf = await renderMarkdownToPdf(briefToMarkdown(b, { moodBoardNames: await resolveMoodBoardNames(b), audience, includeTitle: false }), { title: b.title });
+      const pdf = await renderMarkdownToPdf(briefToMarkdown(b, { moodBoardNames: await resolveMoodBoardNames(b, callerSubject(req)), audience, includeTitle: false }), { title: b.title });
       res.setHeader('content-type', 'application/pdf');
       res.setHeader('content-disposition', `attachment; filename="${b.title.replace(/[^\w.-]+/g, '_').slice(0, 80)}${audience === 'internal' ? '' : `_${audience}`}.pdf"`);
       res.send(pdf);
@@ -373,13 +376,13 @@ export function registerCreativeBriefsRoutes(deps: RouteDeps): void {
         ...(body.animate !== undefined ? { animate: body.animate } : {}),
       };
       if (Array.isArray(body.templateIds)) {
-        const result = await renderVariantsForBrief(tenantId, orgId, user.userId, { ...common, templateIds: body.templateIds });
+        const result = await renderVariantsForBrief(tenantId, orgId, user.userId, { ...common, templateIds: body.templateIds, subject: callerSubject(req) });
         res.status(201).json(result);
         return;
       }
       const templateId = optionalString(body.templateId);
       if (!templateId) throw new OpenwopError('validation_error', 'Provide `templateId` (one render) or `templateIds` (variant fan-out).', 400, { field: 'templateId' });
-      const render = await renderForBrief(tenantId, orgId, user.userId, { ...common, templateId });
+      const render = await renderForBrief(tenantId, orgId, user.userId, { ...common, templateId, subject: callerSubject(req) });
       res.status(201).json(render);
     } catch (err) { next(err); }
   });

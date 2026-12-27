@@ -75,7 +75,9 @@ export interface CampaignLinks {
    *  absent until then, and an absent section renders no row. */
   funnels?: LinkSection<{ funnelId: string; state: LinkState; name?: string; status?: string }>;
   project: LinkSection<{ projectId: string }>;
-  assets: LinkSection<{ assetId: string; state: LinkState; name?: string }>;
+  /** `unavailable`: deleted, or a private project's file this reader cannot open. One answer
+   *  for both, so it never says which. */
+  assets: LinkSection<{ assetId: string; state: 'linked' | 'unavailable'; name?: string }>;
   runs: LinkSection<{ runId: string; workflowId: string; startedAt: string; role?: string; forkOf?: string; parentRunId?: string }>;
   emailSends: LinkSection<{ sendId: string; status: string; templateId: string; legacy?: true }>;
   adDispatches: LinkSection<{ platform: string; platformCampaignId: string; createdAt: string; legacy?: true }>;
@@ -100,16 +102,20 @@ export interface BriefRef { id: string; name: string; status: string; kernel?: M
 export interface OrgRef { orgId: string; name: string }
 
 export class FeatureDisabledError extends Error {}
+/** A refused call, with the server's `details` (`client/planLimit` reads them). */
+export class CampaignStudioError extends Error {
+  constructor(message: string, readonly details?: { reason?: string }) { super(message); }
+}
 
 const base = `${config.baseUrl}/host/openwop-app/campaign-orchestration`;
 const jsonHeaders = (): Record<string, string> => authedHeaders({ 'content-type': 'application/json' });
 
 async function asJson<T>(res: Response, ctx: string): Promise<T> {
   if (!res.ok) {
-    let detail = '';
-    try { detail = ((await res.json()) as { message?: string })?.message ?? ''; } catch { /* non-JSON */ }
+    const body = (await res.json().catch(() => null)) as { message?: string; details?: { reason?: string } } | null;
+    const detail = body?.message ?? '';
     if (res.status === 404 && /not enabled/i.test(detail)) throw new FeatureDisabledError(detail);
-    throw new Error(detail || `${ctx} returned ${res.status}`);
+    throw new CampaignStudioError(detail || `${ctx} returned ${res.status}`, body?.details);
   }
   return (await res.json()) as T;
 }
@@ -127,13 +133,13 @@ export async function createCampaignWithBrief(input: { orgId: string; name: stri
  *  under the parent. Refusals keep their status and reason for the caller. */
 export interface FollowUpResult { campaignId: string; briefId: string; parentCampaignId: string; resumed?: boolean }
 export class FollowUpError extends Error {
-  constructor(message: string, readonly status: number, readonly reason?: string) { super(message); }
+  constructor(message: string, readonly status: number, readonly reason?: string, readonly details?: { reason?: string }) { super(message); }
 }
 export async function startFollowUp(campaignId: string, name?: string): Promise<FollowUpResult> {
   const res = await fetch(`${base}/campaigns/${encodeURIComponent(campaignId)}/follow-up`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(name ? { name } : {}) }));
   if (!res.ok) {
     const body = (await res.json().catch(() => null)) as { message?: string; details?: { reason?: string } } | null;
-    throw new FollowUpError(body?.message || `startFollowUp returned ${res.status}`, res.status, body?.details?.reason);
+    throw new FollowUpError(body?.message || `startFollowUp returned ${res.status}`, res.status, body?.details?.reason, body?.details);
   }
   return (await res.json()) as FollowUpResult;
 }
@@ -222,6 +228,10 @@ export interface AdChange {
   budget?: { from?: number; to: number };
   delivery?: { from?: 'paused' | 'active'; to: 'paused' | 'active' };
   reason?: string;
+  /** ADR 0952 D10: `from` was recorded before the change, not derived. */
+  fromRecorded?: true;
+  /** ADR 0952 D10: logged as intended, with no result recorded. */
+  unconfirmed?: true;
 }
 export interface AdChangeHistory { changes: AdChange[]; truncated: boolean; campaignsNotRead: number }
 export async function listAdChanges(campaignId: string): Promise<AdChangeHistory> {

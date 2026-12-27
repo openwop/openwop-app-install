@@ -51,6 +51,7 @@ const HOST_EXPECTED_SILENT = [
   ['features/managed-tier-admin/FreeTierSettingsPage.tsx', 'success', 'the "Serving: …" banner describes the current setting'],
   ['features/heartbeat-admin/HeartbeatSettingsPage.tsx', 'success', 'a banner describing current settings'],
   ['workforces/WorkforcesGalleryPage.tsx', 'success', '`allClear` is standing status'],
+  ['features/campaign-ops/ClientSetupSection.tsx', 'success', '`setupAllDone` is standing status read from the setup checks on load (ADR 1278), not the outcome of an action'],
   // Same file also has an ANNOUNCED notice (the placed demo order) — this entry
   // covers only the `?paid` landing banner, which renders from a URL parameter,
   // so a refresh or back-navigation would re-announce a purchase already made.

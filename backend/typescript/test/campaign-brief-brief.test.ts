@@ -49,7 +49,7 @@ afterAll(async () => { await new Promise<void>((res) => server.close(() => res()
 /** The response bodies this file reads (each route fills a subset). */
 interface Body extends Partial<BriefValidationResult> { brief?: CampaignBrief; pendingKernelRunId?: string; briefs?: CampaignBrief[]; orgId?: string; user?: { userId: string } }
 interface Res<T = Body> { status: number; body: T }
-interface Client { get: (p: string) => Promise<Res>; post: (p: string, b?: unknown) => Promise<Res>; patch: (p: string, b?: unknown) => Promise<Res>; del: (p: string) => Promise<Res> }
+interface Client { get: (p: string) => Promise<Res>; post: (p: string, b?: unknown) => Promise<Res>; patch: (p: string, b?: unknown) => Promise<Res>; put: (p: string, b?: unknown) => Promise<Res>; del: (p: string) => Promise<Res> }
 function client(): Client {
   let cookie = '';
   const call = async (method: string, path: string, body?: unknown): Promise<Res> => {
@@ -58,7 +58,7 @@ function client(): Client {
     const out = (res.status === 204 ? {} : await res.json().catch(() => ({}))) as Body;
     return { status: res.status, body: out };
   };
-  return { get: (p) => call('GET', p), post: (p, b) => call('POST', p, b), patch: (p, b) => call('PATCH', p, b), del: (p) => call('DELETE', p) };
+  return { get: (p) => call('GET', p), post: (p, b) => call('POST', p, b), patch: (p, b) => call('PATCH', p, b), put: (p, b) => call('PUT', p, b), del: (p) => call('DELETE', p) };
 }
 
 const uniqEmail = (): string => `cb-${Date.now()}-${n++}@acme.test`;
@@ -74,11 +74,11 @@ async function ownerWithOrg(): Promise<{ owner: Client; orgId: string }> {
 const B = '/host/openwop-app/campaign-brief/briefs';
 
 describe('campaign-brief briefs — CRUD + validate', () => {
-  it('creates a brief seeded with all five channels disabled', async () => {
+  it('creates a brief seeded with all six channels disabled', async () => {
     const { owner, orgId } = await ownerWithOrg();
     const r = await owner.post(B, { orgId, name: 'Q4 Launch', productName: 'FlashPick' });
     expect(r.status, JSON.stringify(r.body)).toBe(201);
-    expect(r.body.brief!.channels).toHaveLength(5);
+    expect(r.body.brief!.channels).toHaveLength(6);
     expect(r.body.brief!.channels.every((c) => c.enabled === false)).toBe(true);
     expect(r.body.brief!.status).toBe('draft');
   });
@@ -198,6 +198,63 @@ describe('campaign-brief briefs — isolation', () => {
   });
 });
 
+// CMP-06 (ADR 1274 D2) — the core message written by hand: the same closed-world
+// write as a generated one, holding only while the brief and its core are the ones
+// the person edited. Write access in the brief's org; host-set fields are the host's.
+describe('CMP-06 — the core message edited by hand', () => {
+  const CORE = {
+    headline: 'Pick twice as fast', supportingStatement: 'One robot per aisle.', proofPoints: ['Ships in a week'],
+    primaryCta: 'Book a demo', secondaryCta: '', tone: 'plain',
+    objections: [{ objection: 'Too expensive', response: 'It pays back in three months.' }, { objection: '', response: 'dropped: no objection' }],
+    editedBy: 'forged', sourceDocIds: ['forged-doc'], generatedAt: '2000-01-01T00:00:00.000Z',
+  };
+
+  it('writes the core under both preconditions; a stale one, a missing field or a viewer is refused', async () => {
+    const tenantId = `cb-core-${Date.now()}-${n++}`;
+    const owner = client();
+    const who = await owner.post('/host/openwop-app/test/login', { email: uniqEmail(), tenantId });
+    const ownerId = who.body.user!.userId;
+    const org = await createOrg({ tenantId, createdBy: ownerId, name: 'Acme', ownerSubject: ownerId });
+    const id = (await owner.post(B, { orgId: org.orgId, name: 'Core', productName: 'FlashPick' })).body.brief!.id;
+    const K = `${B}/${id}/kernel`;
+
+    const first = await owner.put(K, { kernel: CORE, expectedVersion: 1, expectedKernelAt: null });
+    expect(first.status, JSON.stringify(first.body)).toBe(200);
+    const k1 = first.body.brief!.kernel!;
+    expect(k1.headline).toBe('Pick twice as fast');
+    expect(k1.objections).toEqual([{ objection: 'Too expensive', response: 'It pays back in three months.' }]);
+    // Host-set, whatever the body said.
+    expect(k1.editedBy).toBe(ownerId);
+    expect(k1.sourceDocIds).toEqual([]);
+    expect(k1.generatedAt).not.toBe('2000-01-01T00:00:00.000Z');
+    expect(first.body.brief!.kernelStale).toBe(false);
+
+    // A second editor still holding "no core" loses; one holding k1 wins.
+    const stale = await owner.put(K, { kernel: { ...CORE, headline: 'Lost' }, expectedVersion: 1, expectedKernelAt: null });
+    expect(stale.status).toBe(409);
+    expect((await owner.put(K, { kernel: { ...CORE, headline: 'Old brief' }, expectedVersion: 99, expectedKernelAt: k1.generatedAt })).status).toBe(409);
+    const second = await owner.put(K, { kernel: { ...CORE, headline: 'Pick three times as fast' }, expectedVersion: 1, expectedKernelAt: k1.generatedAt });
+    expect(second.status).toBe(200);
+    expect(second.body.brief!.kernel!.headline).toBe('Pick three times as fast');
+
+    // Closed-world: a core with no headline is the kernel write's typed 422 (ADR 1020);
+    // a body naming no version is a 400.
+    expect((await owner.put(K, { kernel: { ...CORE, headline: '' }, expectedVersion: 1, expectedKernelAt: second.body.brief!.kernel!.generatedAt })).status).toBe(422);
+    expect((await owner.put(K, { kernel: CORE, expectedKernelAt: null })).status).toBe(400);
+
+    // Write access in the brief's org: a viewer reads the brief but cannot write the core.
+    const viewer = client();
+    const v = await viewer.post('/host/openwop-app/test/login', { email: uniqEmail(), tenantId });
+    await createMember({ orgId: org.orgId, tenantId, displayName: 'Viewer', subject: v.body.user!.userId, roles: ['viewer'] });
+    expect((await viewer.get(`${B}/${id}`)).status, 'positive control: the viewer reads').toBe(200);
+    expect([403, 404]).toContain((await viewer.put(K, { kernel: CORE, expectedVersion: 1, expectedKernelAt: second.body.brief!.kernel!.generatedAt })).status);
+    const stranger = client();
+    await stranger.post('/host/openwop-app/test/login', { email: uniqEmail(), tenantId });
+    expect((await stranger.put(K, { kernel: CORE, expectedVersion: 1, expectedKernelAt: null })).status).toBe(404);
+    expect((await owner.get(`${B}/${id}`)).body.brief!.kernel!.headline).toBe('Pick three times as fast');
+  });
+});
+
 describe('ADR 1020 D8 — a kernel waiting for approval is reported while its run waits', () => {
   it('GET reports pendingKernelRunId only while the marked run is still waiting-approval', async () => {
     const { owner, orgId } = await ownerWithOrg();
@@ -256,6 +313,20 @@ describe('ADR 1272 — start a brief from a source', () => {
     expect((r.body as unknown as { personas: Array<{ name: string; orgId: string }> }).personas).toEqual([expect.objectContaining({ name: 'Owner-baker', orgId })]);
     // The brief moved on: the same apply again is stale.
     expect((await owner.post(`${B}/${id}/seeds/apply`, { runId: `seeds-${id}`, version: 1, personas: [0] })).status).toBe(409);
+  });
+
+  it('a run its AI provider failed names the provider, from the run\'s own setting', async () => {
+    const { owner, tenantId, id } = await ownerBrief();
+    const at = new Date().toISOString();
+    const failed = (n: number, code: string, ai = { provider: 'google', model: 'gemini-3.5-flash' }) => storage.insertRun({ runId: `seeds-p${n}-${id}`, workflowId: BRIEF_SEEDS_WORKFLOW_ID, tenantId, status: 'failed', inputs: null, metadata: { campaignBrief: { briefId: id, kind: 'seeds' } }, configurable: { ai }, error: { code, message: 'x' }, createdAt: new Date(Date.parse(at) + n).toISOString(), updatedAt: at });
+    const error = async () => ((await owner.get(`${B}/${id}/seeds`)).body as unknown as { lastRun: { error: Record<string, unknown> } }).lastRun.error;
+    await failed(1, 'provider_timed_out');
+    expect(await error()).toEqual({ code: 'provider_timed_out', message: 'x', provider: expect.stringMatching(/^Google/) });
+    await failed(2, 'generation_empty');
+    expect(await error()).toEqual({ code: 'generation_empty', message: 'x' });
+    // The free tier's catalog label is "Try it free": no name, so the page uses its unnamed text.
+    await failed(3, 'provider_unavailable', { provider: 'openwop-free', model: 'auto' });
+    expect(await error()).toEqual({ code: 'provider_unavailable', message: 'x' });
   });
 
   it('a viewer can read the proposals but cannot start or apply them', async () => {

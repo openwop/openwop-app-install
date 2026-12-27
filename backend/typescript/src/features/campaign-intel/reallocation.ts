@@ -44,6 +44,7 @@ import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { createLogger } from '../../observability/logger.js';
+import { recordedIdentity } from '../../host/approvalIdentity.js';
 import { createCampaignSpendApproval, getApproval, type ApprovalPolicy, type PendingApproval } from '../../host/approvalService.js';
 import { authorizeBudgetOps, dispatchBelongsToOrg, listTenantDispatchRecords, type AdPlatform, type AdsAdapter, type UpdateBudgetResult } from '../../host/adsAdapter.js';
 import { listRecords } from '../campaign-connectors/performanceService.js';
@@ -126,7 +127,7 @@ export interface ReallocationPlan {
 
 const plans = new DurableCollection<ReallocationPlan>('campaign-intel:realloc-plan', (p) => `${p.tenantId}::${p.orgId}::${p.planId}`);
 declareCollection('campaign-intel:realloc-plan', { // ADR 1169 P2
-  owner: 'campaign-intel', description: 'A budget reallocation plan of an org: source, ops, dropped ops, plan hash, status, approval, results, approval binding, outside agent note and the proposing and withdrawing users', tenantKey: 'id-prefix', pii: ['createdBy', 'withdrawnBy', 'approvalBinding'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'at most 200 plans per org: the oldest terminal plans past that are deleted, and open plans are never trimmed' },
+  owner: 'campaign-intel', description: 'A budget reallocation plan of an org: source, ops, dropped ops, plan hash, status, approval, results, approval binding, outside agent note and the proposing and withdrawing users', tenantKey: 'id-prefix', pii: ['createdBy', 'withdrawnBy', 'approvalBinding'], erasure: 'eraser', eraser: 'eraseCampaignIntelSubject', retention: { kind: 'permanent', reason: 'at most 200 plans per org: the oldest terminal plans past that are deleted, and open plans are never trimmed' },
 });
 const planKey = (tenantId: string, orgId: string, planId: string): string => `${tenantId}::${orgId}::${planId}`;
 const sha = (v: unknown): string => createHash('sha256').update(JSON.stringify(v)).digest('hex');
@@ -481,12 +482,13 @@ async function closeRejected(plan: ReallocationPlan, approval: PendingApproval):
 
 async function isPlanRequester(plan: ReallocationPlan, approval: PendingApproval, decidedBy: string): Promise<boolean> {
   const { isAutonomyRequester } = await import('../../host/autonomyPolicy/index.js');
+  const who = await recordedIdentity(plan.tenantId, decidedBy);
   const requesters = new Set([
     ...(plan.createdBy ? [plan.createdBy] : []),
     ...(approval.submitters ?? []), ...(approval.submitterCauses ?? []),
   ]);
   for (const requester of requesters) {
-    if (await isAutonomyRequester({ tenantId: plan.tenantId, metadata: { actingUserId: requester } }, [decidedBy])) return true;
+    if (await isAutonomyRequester({ tenantId: plan.tenantId, metadata: { actingUserId: requester } }, [who])) return true;
   }
   return false;
 }

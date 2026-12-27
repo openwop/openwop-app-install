@@ -279,6 +279,20 @@ describe('resolver: anonymous persisted lane', () => {
     expect(await resolveSecret('R0', { tenantId: 'anon:cap' })).toBe('v2');
   });
 
+  it('ANS-2: concurrent first writes cannot leave the tenant over the cap', async () => {
+    lane(true);
+    const t = { tenantId: 'anon:race' };
+    for (let i = 0; i < ANON_LANE_MAX_REFS - 1; i++) await setSecret(`R${i}`, 'v', t);
+    const results = await Promise.allSettled(['X1', 'X2', 'X3'].map((ref) => setSecret(ref, 'v', t)));
+    const refs = await storage.listTenantSecretRefs('anon:race');
+    expect(refs.length).toBeLessThanOrEqual(ANON_LANE_MAX_REFS);
+    ['X1', 'X2', 'X3'].forEach((ref, i) => {
+      // A refused write left no row behind; an accepted one is stored.
+      expect(refs.includes(ref), ref).toBe(results[i]!.status === 'fulfilled');
+    });
+    for (const r of results) if (r.status === 'rejected') expect(r.reason).toMatchObject({ code: 'validation_error' });
+  });
+
   it('fold with KMS: carries refs the user lacks, keeps the user\'s own (destination wins), leaves no anon row to re-key', async () => {
     lane(true);
     configureKmsClient(createLocalAesKmsClient(randomBytes(32), 'test/local-aes'));

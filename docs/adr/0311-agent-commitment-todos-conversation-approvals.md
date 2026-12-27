@@ -68,7 +68,10 @@ default-deny → Capability Firewall → executor):
 - Input `{ title, detail?, dueAtISO? }` (dueAt requires an explicit timezone
   offset — the GC-R3 rule).
 - Fail-closed floor: `actingUserId` (human-initiated turn) + `agentProfileId`
-  (a specific agent to own the todo) — the ADR 0308 pattern.
+  (a specific agent to own the todo) — the ADR 0308 pattern. *(ADDED 2026-12-23: and
+  the acting user holds `workspace:write`, the board routes' rule (ADR 0774 D5), read
+  through `hasWorkflowScope`. The run lane now passes the run's `personalTenant`, so the
+  owner of a personal workspace is still served.)*
 - Board = `ensureSubjectBoard(tenantId, {kind:'agent', id: agentProfileId})`;
   column = `todo` (the heartbeat contract). Card: `source:'agent'`,
   `sourceLabel` = persona, `createdBy` = the acting user, deterministic

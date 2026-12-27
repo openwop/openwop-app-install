@@ -19,7 +19,7 @@ import { tombstoneSubjectFields } from '../../host/subjectFieldTombstone.js';
 const personaKey = (p: Persona): string => `${p.tenantId}::${p.id}`;
 const personas = new DurableCollection<Persona>('campaign-brief:persona', (p) => `${p.tenantId}::${p.id}`);
 declareCollection('campaign-brief:persona', { // ADR 1169 P2
-  owner: 'campaign-brief', description: 'An audience persona of an org: name, role, buyer stage, pain points, objections, goals, proof needs, the words they use, audience notes, optional brand and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the persona; briefs that list it keep the id' },
+  owner: 'campaign-brief', description: 'An audience persona of an org: name, role, buyer stage, pain points, objections, goals, proof needs, the words they use, audience notes, optional brand and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseCampaignBriefSubject', retention: { kind: 'permanent', reason: 'kept until a user deletes the persona; briefs that list it keep the id' },
 });
 
 /** Census wave F — subject erasure keeps the persona and tombstones its author. */

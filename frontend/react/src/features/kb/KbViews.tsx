@@ -10,7 +10,7 @@
 import { Button } from '../../ui/Button.js';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
-import { FileTextIcon, PencilIcon, RotateCwIcon, TrashIcon } from '../../ui/icons/index.js';
+import { FileTextIcon, LockIcon, PencilIcon, RotateCwIcon, TrashIcon } from '../../ui/icons/index.js';
 import { formatDate } from '../../i18n/format.js';
 import type { KbDocument } from './kbClient.js';
 import { LabelChips } from './DocumentLabelFields.js';
@@ -83,6 +83,8 @@ function DocumentChips({ d, t, usedIn }: { d: KbDocument; t: TFunction; usedIn?:
       <span className="chip chip--muted" {...(d.source.kind === 'url' && d.source.url ? { title: d.source.url } : {})}>{t(SOURCE_KEY[d.source.kind])}</span>
       <LabelChips labels={d} />
       <DateChips dates={d} nowMs={Date.now()} />
+      {/* ADR 1285 (KNO-13) — a document only some roles may read. */}
+      {d.restrictedTo !== undefined ? <span className="chip chip--muted" data-testid="doc-restricted-chip"><LockIcon size={12} aria-hidden /> {t('accessRestrictedChip')}</span> : null}
       {/* KNO-12 — only a known, non-zero count: an unread or zero count adds no chip. */}
       {typeof usedIn === 'number' && usedIn > 0 ? <span className="chip chip--accent" data-testid="doc-used-in-chip">{t('usedInChip', { count: usedIn })}</span> : null}
     </>

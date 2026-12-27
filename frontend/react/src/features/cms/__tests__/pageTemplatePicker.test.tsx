@@ -35,6 +35,8 @@ describe('PAG-06 — PageTemplatePicker', () => {
     expect(listPageTemplates).toHaveBeenCalledWith('org:1');
     const list = screen.getByRole('list', { name: 'Sections in T b' });
     expect(within(list).getAllByRole('listitem').map((li) => li.textContent)).toEqual(['Hero: [b headline]', 'FAQ: Questions', 'Call to action']);
+    // The card draws the page: one picture a section, in order, and nothing for a screen reader.
+    expect(screen.getAllByTestId('template-card')[1]!.querySelectorAll('.cms-tpl-strip[aria-hidden="true"] > .cms-sk')).toHaveLength(3);
     fireEvent.click(screen.getByRole('button', { name: 'Use the T b template' }));
     expect(onUse.mock.calls).toEqual([[LIB.templates[1]]]);
   });

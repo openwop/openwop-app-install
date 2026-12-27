@@ -30,7 +30,12 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import {
   __resetEmailStore, createTemplate, createCampaign, sendCampaign, sendTestEmail, listSends, setEmailSender, deleteSubjectSends,
+  setCampaignTest, liveApprovalPin, samePin, getCampaign, updateTemplate, type SendLog,
 } from '../src/features/email/emailService.js';
+import { submitForReview } from '../src/features/email/sendApproval.js';
+import { experimentSurface } from '../src/host/experiments/adapters.js';
+import type { Experiment } from '../src/host/experiments/types.js';
+import { DurableCollection } from '../src/host/hostExtPersistence.js';
 import { createContact, __resetCrmStore } from '../src/features/crm/contactsService.js';
 import { __resetConsentStore } from '../src/features/consent/consentService.js';
 import { createSecretConnection } from '../src/features/connections/connectionsService.js';
@@ -734,3 +739,110 @@ describe('B5 — an unreadable suppression store refuses the send WITHOUT a term
 });
 
 afterAll(() => { delete process.env.OPENWOP_EMAIL_LINK_BASE_URL; });
+
+// ADR 0955 D9 (P3b-1a, LIF-13): a broadcast test is set on a draft, its variants are
+// part of what is approved, and it cannot send until the split send ships.
+// Red when: a test is accepted on a campaign in review; the control is not the
+// campaign's template; a test changes two things; an edit to a variant's template
+// leaves the approved pin standing or the review open; a campaign approved before
+// this change compares differently; a tested campaign sends only its control; the
+// adapter takes arms that are not the variants, launches, or counts a send row with
+// no variant as a unit.
+describe('ADR 0955 D9 — a broadcast test (model, pin and adapter)', () => {
+  const T = 'tTest';
+  let delivered: string[] = [];
+  const provider = { id: 'test-transport', send: async (m: { to: string }) => { delivered.push(m.to); } };
+  beforeEach(async () => {
+    await __resetEmailStore(); await __resetCrmStore(); await __resetConsentStore();
+    delivered = [];
+    await setEmailSender(T, 'o1', { senderAddress: 'sender@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u1');
+  });
+  async function draft(): Promise<{ campaignId: string; a: string; b: string }> {
+    await createContact({ tenantId: T, name: 'A', email: 'a@x.com', stage: 'lead' });
+    const a = (await createTemplate({ tenantId: T, orgId: 'o1', name: 'A', subject: 'Hello', body: 'Body A', createdBy: 'u1' })).templateId;
+    const b = (await createTemplate({ tenantId: T, orgId: 'o1', name: 'B', subject: 'Hi', body: 'Body B', createdBy: 'u1' })).templateId;
+    const cmp = await createCampaign({ tenantId: T, orgId: 'o1', templateId: a, stage: 'lead', createdBy: 'u1' });
+    return { campaignId: cmp.campaignId, a, b };
+  }
+  const subjectTest = (a: string) => ({ kind: 'subject', samplePct: 20, holdHours: 4, variants: [{ variantId: 'a', templateId: a, subject: 'Hello' }, { variantId: 'b', templateId: a, subject: 'Last chance' }] });
+  const code = async (p: Promise<unknown>): Promise<string> => p.then(() => 'ok', (e: { details?: { field?: string; reason?: string } }) => e.details?.reason ?? e.details?.field ?? 'error');
+
+  it('validates one change per test, the control first, 2 to 4 variants, the sample and the hold', async () => {
+    const { campaignId, a, b } = await draft();
+    const set = (body: unknown) => code(setCampaignTest(T, 'o1', campaignId, body));
+    expect(await set(subjectTest(a))).toBe('ok');
+    expect(await set({ ...subjectTest(a), variants: [{ variantId: 'a', templateId: b, subject: 'x' }, { variantId: 'b', templateId: b, subject: 'y' }] })).toBe('test.variants[0].templateId');
+    expect(await set({ ...subjectTest(a), variants: [{ variantId: 'a', templateId: a, subject: 'x' }, { variantId: 'b', templateId: b, subject: 'y' }] })).toBe('test.variants');
+    expect(await set({ kind: 'content', samplePct: 20, holdHours: 4, variants: [{ variantId: 'a', templateId: a }, { variantId: 'b', templateId: b }] })).toBe('ok');
+    expect(await set({ kind: 'content', samplePct: 20, holdHours: 4, variants: [{ variantId: 'a', templateId: a }, { variantId: 'b', templateId: b, subject: 'x' }] })).toBe('test.variants[1].subject');
+    expect(await set({ kind: 'send-time', samplePct: 20, holdHours: 4, variants: [{ variantId: 'a', templateId: a, sendAtLocal: '09:00' }, { variantId: 'b', templateId: a, sendAtLocal: '18:30' }] })).toBe('ok');
+    expect(await set({ ...subjectTest(a), variants: ['a', 'b', 'c', 'd', 'e'].map((id) => ({ variantId: id, templateId: a, subject: id })) })).toBe('test.variants');
+    expect(await set({ ...subjectTest(a), samplePct: 0 })).toBe('test.samplePct');
+    expect(await set({ ...subjectTest(a), holdHours: 1 })).toBe('test.holdHours');
+    expect(await set({ ...subjectTest(a), variants: [{ variantId: 'a', templateId: a, subject: 'x' }, { variantId: 'b', templateId: 'tpl-none', subject: 'y' }] })).toBe('test.variants');
+    // Every variant's template must be in THIS workspace: one that exists only in
+    // another workspace of the tenant, or nowhere, is refused on its own field.
+    const elsewhere = (await createTemplate({ tenantId: T, orgId: 'o2', name: 'X', subject: 'Other', body: 'Other org', createdBy: 'u1' })).templateId;
+    expect(await set({ kind: 'content', samplePct: 20, holdHours: 4, variants: [{ variantId: 'a', templateId: a }, { variantId: 'b', templateId: elsewhere }] })).toBe('test.variants[1].templateId');
+    expect(await set({ kind: 'content', samplePct: 20, holdHours: 4, variants: [{ variantId: 'a', templateId: a }, { variantId: 'b', templateId: 'tpl-none' }] })).toBe('test.variants[1].templateId');
+    expect(await set(null)).toBe('ok');
+    expect((await getCampaign(T, 'o1', campaignId))?.test).toBeUndefined();
+  });
+
+  it("the variants are in the approved pin; an edit to a variant's template moves it and closes the review", async () => {
+    const { campaignId, a, b } = await draft();
+    const plain = await liveApprovalPin(T, 'o1', (await getCampaign(T, 'o1', campaignId))!);
+    expect(plain).not.toHaveProperty('test');
+    // A pin approved before this change carries no `test`; it still matches.
+    expect(samePin(plain, { ...plain! })).toBe(true);
+    await setCampaignTest(T, 'o1', campaignId, { kind: 'content', samplePct: 20, holdHours: 4, variants: [{ variantId: 'a', templateId: a }, { variantId: 'b', templateId: b }] });
+    const pinned = await liveApprovalPin(T, 'o1', (await getCampaign(T, 'o1', campaignId))!);
+    expect(pinned?.test?.variants.map((v) => [v.variantId, v.templateId, v.templateVersion])).toEqual([['a', a, 1], ['b', b, 1]]);
+    expect(samePin(plain, pinned)).toBe(false);
+    // A stored pin can come back with its keys in another order (jsonb, a
+    // normalizer): it is the same approval. A reorder of the ARMS is not.
+    const t0 = pinned!.test!;
+    const reKeyed = { ...pinned!, test: { variants: t0.variants.map((v) => Object.fromEntries(Object.entries(v).reverse()) as typeof v), holdHours: t0.holdHours, samplePct: t0.samplePct, kind: t0.kind } };
+    expect(JSON.stringify(reKeyed.test)).not.toBe(JSON.stringify(t0));
+    expect(samePin(pinned, reKeyed)).toBe(true);
+    expect(samePin(pinned, { ...pinned!, test: { ...t0, variants: [...t0.variants].reverse() } })).toBe(false);
+    expect(samePin(pinned, { ...pinned!, test: { ...t0, samplePct: 21 } })).toBe(false);
+    await submitForReview(T, 'o1', campaignId, 'u1');
+    expect((await getCampaign(T, 'o1', campaignId))?.status).toBe('in_review');
+    expect(await code(setCampaignTest(T, 'o1', campaignId, null))).toBe('campaign_not_draft');
+    await updateTemplate(T, 'o1', b, { body: 'Body B, edited' });
+    const after = await getCampaign(T, 'o1', campaignId);
+    expect(after?.status).toBe('draft');
+    expect(samePin(pinned, await liveApprovalPin(T, 'o1', after!))).toBe(false);
+  });
+
+  it('a tested campaign does not send until the split send ships: a typed refusal, nothing delivered', async () => {
+    const { campaignId, a } = await draft();
+    await setCampaignTest(T, 'o1', campaignId, subjectTest(a));
+    expect(await code(sendCampaign(T, 'o1', campaignId, { provider }))).toBe('email_test_not_available');
+    expect(delivered).toEqual([]);
+    expect(await listSends(T, campaignId)).toEqual([]);
+  });
+
+  it('the email.campaign adapter takes exactly the variants, does not launch yet, and counts only variant sends', async () => {
+    const { campaignId, a } = await draft();
+    const adapter = experimentSurface('email.campaign')!;
+    expect(adapter.unit).toBe('contact');
+    const arm = (key: string) => ({ key, ref: null, weight: 50 });
+    expect(await code(adapter.validateTarget(T, 'o1', campaignId, [arm('a'), arm('b')]))).toBe('campaign_has_no_test');
+    await setCampaignTest(T, 'o1', campaignId, subjectTest(a));
+    expect(await code(adapter.validateTarget(T, 'o1', campaignId, [arm('a'), arm('b')]))).toBe('ok');
+    expect(await code(adapter.validateTarget(T, 'o1', campaignId, [arm('b'), arm('a')]))).toBe('arms');
+    expect(await code(adapter.validateTarget(T, 'o2', campaignId, [arm('a'), arm('b')]))).toBe('surface.ref');
+    const exp = { ...({} as Experiment), tenantId: T, orgId: 'o1', experimentId: 'exp:1', arms: [arm('a'), arm('b')], surface: { kind: 'email.campaign', ref: campaignId } };
+    expect(await code(adapter.launch(exp, 'u1'))).toBe('email_test_not_available');
+    const logs = new DurableCollection<SendLog>('email:sendlog', (s) => s.sendId, undefined, (s) => s.tenantId);
+    const row = (sendId: string, contactId: string, ts: string, over: Partial<SendLog> = {}): SendLog => ({ sendId, tenantId: T, campaignId, contactId, status: 'sent', ts, ...over });
+    await logs.put(row('s1', 'c1', '2026-12-01T10:00:00Z', { variantId: 'b' }));
+    await logs.put(row('s2', 'c1', '2026-12-02T10:00:00Z', { variantId: 'b' }));
+    await logs.put(row('s3', 'c2', '2026-12-01T11:00:00Z'));
+    await logs.put(row('s4', 'c3', '2026-12-01T12:00:00Z', { variantId: 'a', status: 'failed' }));
+    const seen = await adapter.observe(exp);
+    expect(seen.units.map((u) => [u.arm, u.firstExposureAt, u.converted])).toEqual([['b', '2026-12-01T10:00:00Z', false]]);
+  });
+});

@@ -30,7 +30,7 @@ import {
 
 const store = new DurableCollection<StoredMenuConfig>('navigation-settings:config', (s) => s.id);
 declareCollection('navigation-settings:config', { // ADR 1169 P2
-  owner: 'navigation-settings', description: 'One navigation menu layer: the workspace default or one user personalization of item overrides and headers, with the user who last saved it', tenantKey: 'id-prefix', pii: ['subject', 'id', 'updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per workspace and per personalizing user, overwritten in place; a user layer is deleted by subject erasure' },
+  owner: 'navigation-settings', description: 'One navigation menu layer: the workspace default or one user personalization of item overrides and headers, with the user who last saved it', tenantKey: 'id-prefix', pii: ['subject', 'id', 'updatedBy'], erasure: 'eraser', eraser: 'eraseNavigationSettingsSubject', retention: { kind: 'permanent', reason: 'one row per workspace and per personalizing user, overwritten in place; a user layer is deleted by subject erasure' },
 });
 
 // Defensive caps — a menu config is small by nature; these bound abuse/DoS.

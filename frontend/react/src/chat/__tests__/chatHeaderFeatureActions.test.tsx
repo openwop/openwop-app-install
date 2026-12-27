@@ -13,8 +13,8 @@
  * render without passing `context` → the context case reds; list a menu entry
  * without the visibility filter or without `when` → the menu cases red.
  */
-import { describe, it, expect, vi, afterEach } from 'vitest';
-import { act, cleanup, render, renderHook, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,7 +26,20 @@ vi.mock('../../featureToggles/FeatureAccessContext.js', async (orig) => ({
   useFeatureLocked: () => (id?: string) => !!id && !access.off.has(id) && access.locked.has(id),
 }));
 
+// ADR 1284 compact-header cases (folded from chatHeaderCompact.test.tsx, test-file cap).
+// The BYOK card reads the provider catalog; its own tests cover it. Here it is a
+// marker for "the model zone is on screen".
+vi.mock('../../byok/ConfiguredProviderCard.js', () => ({
+  ConfiguredProviderCard: () => <span data-testid="provider-card">Provider card</span>,
+}));
+const getProject = vi.hoisted(() => vi.fn());
+vi.mock('../../features/projects/projectsClient.js', () => ({ getProject }));
+
+
 const { ChatHeaderFeatureActions, useChatHeaderMenuActions } = await import('../ChatHeaderFeatureActions.js');
+const { ChatHeader } = await import('../ChatHeader.js');
+const { resetConversationSubjectNames, useConversationSubjectName } = await import('../lib/useConversationSubjectName.js');
+
 const { featureChatHeaderActions, loadFeatureExtensions } = await import('../../features/featureExtensions.js');
 
 const ACTIONS = [
@@ -105,6 +118,123 @@ describe('chat header feature actions (chatHeaderActions slot)', () => {
       const btn = await screen.findByRole('button', { name: 'dialog s-7' });
       act(() => { btn.click(); });
       expect(h.result.current.dialog).toBeNull();
+    });
+  });
+});
+
+describe('ChatHeader on a phone (ADR 1284)', () => {
+  /** Stub matchMedia so `(max-width: 599px)` matches when `compact`. */
+  function setWindow(compact: boolean): void {
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: (query: string) => ({
+        matches: compact && query === '(max-width: 599px)',
+        media: query,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+      }),
+    });
+  }
+
+  const SESSION = {
+    id: 's-1',
+    title: 'Open items',
+    createdAt: '2026-12-21T00:00:00.000Z',
+    messages: [{ id: 'm1', role: 'user' as const, content: 'What is still open before install?' }],
+  };
+  const CONFIG = { provider: 'anthropic', model: 'claude-sonnet-5-5', credentialRef: 'ref-1' } as unknown as Parameters<typeof ChatHeader>[0]['config'];
+
+  function mount(extra: Partial<Parameters<typeof ChatHeader>[0]> = {}) {
+    const onNewChat = vi.fn();
+    render(
+      <ChatHeader
+        config={CONFIG}
+        onOpenSettings={() => undefined}
+        onRemoveKey={() => undefined}
+        onNewChat={onNewChat}
+        onBranch={() => undefined}
+        session={SESSION as unknown as Parameters<typeof ChatHeader>[0]['session']}
+        modelSwitcher={<select aria-label="Model for this message"><option>Default</option></select>}
+        onToggleRail={() => undefined}
+        agentName="Voga"
+        subjectName="Bellhaven Cottage"
+        {...extra}
+      />,
+    );
+    return { onNewChat };
+  }
+
+  beforeEach(() => { resetConversationSubjectNames(); getProject.mockReset(); });
+  afterEach(() => { cleanup(); Reflect.deleteProperty(window, 'matchMedia'); });
+
+  describe('compact chat header (ADR 1284)', () => {
+    it('leads with the agent as a heading and the subject under it', () => {
+      setWindow(true);
+      mount();
+      expect(screen.getByRole('heading', { name: 'Voga' })).toBeTruthy();
+      expect(screen.getByText('Bellhaven Cottage')).toBeTruthy();
+      // The model zone is not inline on a phone.
+      expect(screen.queryByTestId('provider-card')).toBeNull();
+      expect(screen.queryByRole('combobox', { name: 'Model for this message' })).toBeNull();
+    });
+
+    it('labels its icon buttons, and New chat starts a new conversation', () => {
+      setWindow(true);
+      const { onNewChat } = mount();
+      fireEvent.click(screen.getByRole('button', { name: 'New chat' }));
+      expect(onNewChat).toHaveBeenCalledOnce();
+      expect(screen.getByRole('button', { name: 'More actions' })).toBeTruthy();
+      // The rail toggle stays: on a phone it is the way to the conversation list.
+      expect(screen.getByRole('button', { name: 'Open chat tools' })).toBeTruthy();
+    });
+
+    it('reaches the model controls through ⋮ More as a real menu item', async () => {
+      setWindow(true);
+      mount();
+      fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
+      const item = await screen.findByRole('menuitem', { name: 'Model and cost' });
+      // The other ⋮ actions are still there.
+      expect(screen.getByRole('menuitem', { name: 'Branch' })).toBeTruthy();
+      fireEvent.click(item);
+      const dialog = await screen.findByRole('dialog', { name: 'Model for this chat' });
+      expect(dialog.querySelector('[data-testid="provider-card"]')).toBeTruthy();
+      expect(screen.getByRole('combobox', { name: 'Model for this message' })).toBeTruthy();
+    });
+
+    it('keeps the wide header unchanged above the compact class', () => {
+      setWindow(false);
+      mount();
+      expect(screen.getByTestId('provider-card')).toBeTruthy();
+      expect(screen.getByRole('combobox', { name: 'Model for this message' })).toBeTruthy();
+      expect(screen.queryByRole('heading', { name: 'Voga' })).toBeNull();
+      // The text New chat button, not the icon.
+      expect(screen.getByRole('button', { name: 'New chat' }).textContent).toBe('New chat');
+    });
+  });
+
+  describe('useConversationSubjectName (ADR 1284)', () => {
+    function Probe(props: { subject?: { kind: string; id: string }; client?: { name: string }; enabled: boolean }): JSX.Element {
+      return <span data-testid="subject">{useConversationSubjectName(props.subject, props.client, props.enabled) ?? '—'}</span>;
+    }
+
+    it('names a project subject from the reader’s own project read', async () => {
+      getProject.mockResolvedValue({ id: 'p1', name: 'Bellhaven Cottage' });
+      render(<Probe subject={{ kind: 'project', id: 'p1' }} enabled />);
+      await waitFor(() => expect(screen.getByTestId('subject').textContent).toBe('Bellhaven Cottage'));
+      expect(getProject).toHaveBeenCalledWith('p1');
+    });
+
+    it('shows no raw id when the project cannot be read, and reads nothing while not compact', async () => {
+      getProject.mockRejectedValue(new Error('getProject failed (403)'));
+      render(<Probe subject={{ kind: 'project', id: 'p2' }} enabled />);
+      await act(async () => { await Promise.resolve(); });
+      expect(screen.getByTestId('subject').textContent).toBe('—');
+      cleanup();
+      getProject.mockClear();
+      render(<Probe subject={{ kind: 'project', id: 'p3' }} client={{ name: 'The Hales' }} enabled={false} />);
+      expect(getProject).not.toHaveBeenCalled();
+      expect(screen.getByTestId('subject').textContent).toBe('The Hales');
     });
   });
 });

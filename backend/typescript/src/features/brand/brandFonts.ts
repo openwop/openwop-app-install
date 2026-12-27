@@ -40,7 +40,7 @@ export interface BrandFont {
 
 const fonts = new DurableCollection<BrandFont>('brand:font', (f) => `${f.tenantId}:${f.brandId}:${f.role}`);
 declareCollection('brand:font', { // ADR 1169 P2
-  owner: 'brand', description: 'A custom TTF/OTF face uploaded for one brand role (sans or serif): its family name, bytes, hash and the redistribution-license attestation', tenantKey: 'id-prefix', pii: ['attestedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept while the brand uses the font; deleted with the font or the brand' }, references: [{ field: 'brandId', target: 'brand:brand', onDelete: 'cascade' }],
+  owner: 'brand', description: 'A custom TTF/OTF face uploaded for one brand role (sans or serif): its family name, bytes, hash and the redistribution-license attestation', tenantKey: 'id-prefix', pii: ['attestedBy'], erasure: 'eraser', eraser: 'eraseBrandSubject', retention: { kind: 'permanent', reason: 'kept while the brand uses the font; deleted with the font or the brand' }, references: [{ field: 'brandId', target: 'brand:brand', onDelete: 'cascade' }],
 });
 
 const key = (tenantId: string, brandId: string, role: BrandFontRole): string => `${tenantId}:${brandId}:${role}`;

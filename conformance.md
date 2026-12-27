@@ -546,11 +546,24 @@ before every gate, as RFC 0256 requires. After them this host checks, in order:
 6. the ADR 0102 permission guardrail (`refused` when enforcing);
 7. the capability firewall: the trust and combination gate (`refused` /
    `held`);
-8. the repeat guard (`suppressed-repeat`);
-9. the single-use approval claim (`refused` if lost);
-10. dispatch, recorded as `executed`.
+8. the untrusted-write hold, phase 2b (`held`, or `refused` with no approver);
+9. the repeat guard (`suppressed-repeat`);
+10. the single-use approval claim (`refused` if lost);
+11. dispatch, recorded as `executed`.
 
 A clarification ask that is accepted ends the turn (`ended-turn`).
+
+> **CORRECTED 2026-12-21 (phase 2b, ADR 1009 P2):** the paragraph below
+> describes phase 2a. The bit is no longer coarse: only OUTSIDE content marks
+> the run and the turn (a tool whose `contentOrigin` is not `workspace`, a
+> provider web search, an imported document, a run started across the
+> boundary). The fixture's `conformance_read` is outside when the script sets
+> `readTrust: "untrusted"`. A write (or unlabelled) call after outside content
+> is held for the run's creator, decided only in that person's signed-in
+> session. A run no person started refuses the call. A refusal of a token or
+> API-key decision is `403`, `error: "forbidden"`,
+> `details.reason: "approval_requires_session"` (registered code; the reason is
+> readable, never a bare code).
 
 **Trust (§C).** The untrusted bit is coarse: after any tool output, the run is
 marked untrusted (ADR 1009). Content-level `contentTrust` claims are not read,
@@ -594,7 +607,314 @@ A major-2 log carries the codemap's `agent.tool-called` and
 - The "no `agent.toolCalled`" halves of the inline-text and unknown-name legs
   pass vacuously. Their admission halves are real.
 
+**Local results, phase 2b** (suite **2.51.1**, advert flipped on for the
+measurement only, one leg per run, 2026-12-21):
+
+| Scenario / leg | Result |
+|---|---|
+| admission-order · all five legs | pass |
+| tool-clarification · ask after the earlier call returns | pass (2.51.1 reads the v2 event names) |
+| tool-clarification · bounded by `limits.clarificationRounds` | inapplicable |
+| trust-approver · held after an untrusted read | **FAIL**: the call is refused, not held, and the run completes |
+| trust-approver · second principal, token path, bound person | blocked (depend on the held leg) |
+
+**Why the held leg fails, and why that is the decided behaviour.** The suite
+starts the run with `OPENWOP_API_KEY`, which this harness sets to an env key
+(`OPENWOP_API_KEYS`). No person stands behind an env key, so the run has no
+approver, and under the user's 2026-12-21 rule 3 the held call is refused and
+the run goes on rather than waiting for nobody. The leg passes only when the run
+is started by a PERSON's credential (a signed-in session or that person's
+`owk_` key) and decided in that person's session. The harness now mints two
+people of the suite's tenant and passes their sessions as
+`OPENWOP_TEST_BOUND_APPROVER_HEADERS` and `OPENWOP_TEST_SECOND_PRINCIPAL_HEADERS`
+(read from suite 2.51.2), and mints that same person's `owk_` key as
+`OPENWOP_TEST_BOUND_CREATOR_API_KEY`, with which suite 2.51.3 creates and reads
+every trust-approver run; without it, those legs record `blocked`.
+`aiProviders.toolAdmission` stays **unadvertised** until trust-approver passes
+on a suite that reads the key (not yet measured).
+
+**Local results, phase 2c** (suite **2.51.3**, advert flipped on for the
+measurement only, one leg per run, 2026-12-22). The harness now supplies
+`OPENWOP_TEST_BOUND_CREATOR_API_KEY` (a person's `owk_` key) and, because this
+boot is bearer-only, `OPENWOP_TEST_SECOND_PRINCIPAL_API_KEY` (another person's
+key) instead of session headers.
+
+| Scenario / leg | Result |
+|---|---|
+| admission-order · truncated | pass |
+| admission-order · inline-text | pass |
+| admission-order · args-first | pass |
+| admission-order · unknown-name | pass |
+| admission-order · refusal | pass |
+| trust-approver · held after an untrusted read | pass |
+| trust-approver · another principal of the same tenant | pass |
+| trust-approver · interrupt token (emailed link) | pass |
+| trust-approver · the bound person releases the write | **blocked**: expected the run creator to release the write in a signed-in session; observed `403` to the creator's API key, and no session to present |
+| tool-clarification · ask after the earlier call returns | pass |
+| tool-clarification · bounded by `limits.clarificationRounds` | inapplicable |
+| tool-turn-replay | inapplicable (`toolHooks.turnReplay` not advertised) |
+| tool-turn-recovery · both legs | inapplicable (no `crashAfterDispatch` seam) |
+| provider-tool-suppressed | inapplicable (no `providerExecuted` seam) |
+
+**Why the bound-person leg is blocked here.** This host lets only the run's
+creator decide the hold, and only in a signed-in session (ADR 1009 P2b rule 4).
+The suite then needs `OPENWOP_TEST_BOUND_APPROVER_HEADERS`, a session of that
+person. The conformance boot sets `OPENWOP_AUTH_DISABLE_COOKIES=true` (so a
+request with no credential is a `401`, `auth.md` §3), and with that set the
+host does not read a session cookie at all. A session needs either cookies on in
+this boot or an OIDC bearer from an issuer the host trusts. The suite's OIDC
+issuer is its own synthetic harness, so the host cannot mint one. Until one of
+those changes, `aiProviders.toolAdmission` stays **unadvertised**.
+
+> **CORRECTED 2026-12-22 (#7269 review): "the host cannot mint one" was the
+> wrong obstacle, and auth was not the only one.** MEASURED locally, one leg per
+> run, with the harness standing up its own issuer at the suite's issuer URL and
+> presenting the bound person as an OIDC bearer (an OIDC bearer is a session lane
+> here, `auth.kind 'subject'`): all four trust-approver legs and all five
+> admission-order legs passed. Two things were needed besides the bearer:
+> - **Tenant.** The creator's `owk_` key must live in `default`, issued by the
+>   canonical user the host derives from the OIDC subject, with that user a
+>   member of `default` and a host-signed `x-openwop-workspace-selection` header
+>   beside the bearer. In the person's own tenant, the token leg's
+>   `readInterruptToken` seam answered 404 (the suite reads it with its own key).
+> - **Two fixture bugs** (#7269, `c30f04b087`), without which the bound leg fails
+>   on ANY approval path:
+>   - the approved `conformance_write` went through `ctx.http.safeFetch`, which
+>     refuses loopback, so it threw `destination blocked: 127.0.0.1` and never
+>     arrived. It now takes `assertEffectAllowed('network-egress')` and
+>     `guardedEgressFetch`;
+>   - the node re-executes on resume and re-programmed the mock from the start,
+>     so the run read, wrote and held again instead of completing. The script now
+>     loads once per run and node (`hasRunMockProgram`).
+>
+>   Each has a regression case in `test/adr1011-tool-admission-order.test.ts`,
+>   sabotage-witnessed (`ctx.http.safeFetch` restored reds the write case;
+>   `hasRunMockProgram` returning false reds the resume case).
+>
+> The harness cannot ship its own issuer: the host trusts one issuer URL with one
+> key cache, and two suite scenarios serve their own issuer on that port
+> (MEASURED: `v2-oidc-id-token-audience` went `blocked` after its 25 s port
+> wait). Suite 2.51.4 mints the bound person's token itself
+> (`OPENWOP_TEST_BOUND_OIDC_SUB`), which the next phase adopts.
+>
+> **What `guardedEgressFetch` reaches, precisely:** any public `https` address;
+> a private or loopback address only as an exact origin listed in
+> `OPENWOP_WEBHOOK_ALLOW_ORIGINS` (this lane lists the receiver's). The certify
+> container sets `OPENWOP_WEBHOOK_ALLOW_PRIVATE=true`
+> (`scripts/release-conformance.sh`), so there it reaches any private address
+> and plain `http` too. It is not "only the listed origins".
+
+> **CORRECTED 2026-12-22:** the phase 2b paragraph above says "the harness now
+> mints two people of the suite's tenant and passes their sessions". It did not.
+> That block sat behind `OPENWOP_AUTH_DISABLE_COOKIES !== 'true'`, which this
+> boot sets, so it never ran (MEASURED: the 2.51.3 held leg first reported "the
+> host refused, rather than held, the write of a run created with the suite's
+> key", the no-key branch). Phase 2c moves the key minting out of that guard.
+
 **Lane note.** One full `--filter "RFC 0256"` run sees `EADDRINUSE` on the
 pinned receiver port from the second receiver-using leg on. The lane pins
 `OPENWOP_WEBHOOK_RECEIVER_PORT`, and the scenario holds each leg's receiver
 until `afterAll`. Each leg passes when run alone.
+
+> **CORRECTED 2026-12-22 (phase 2d):** not seen on suite 2.51.4. One
+> `--filter "RFC 0256|v2-oidc-id-token-audience|v2-lane-exp-only-bound"` run
+> and the full lane both ran every trust-approver leg with zero `EADDRINUSE`
+> (MEASURED, `OPENWOP_REQUIRE_BEHAVIOR=true`). Kept for the record; re-measure
+> before citing either way.
+
+**Phase 2d — `aiProviders.toolAdmission` ADVERTISED** (suite **2.51.4**,
+2026-12-22). Suite 2.51.4 mints the bound person's ID token itself, on its own
+harness issuer at `OPENWOP_TEST_OIDC_ISSUER_URL`, when
+`OPENWOP_TEST_BOUND_OIDC_SUB` names the subject. The harness
+(`conformance/run.ts`) runs no issuer. It:
+- sets `OPENWOP_TEST_BOUND_OIDC_SUB`;
+- resolves the canonical user the host derives from that subject and issues
+  `OPENWOP_TEST_BOUND_CREATOR_API_KEY` in `default` with `createdBy` = that user;
+- makes the person a member of `default` and puts a host-signed
+  `x-openwop-workspace-selection` for `default` in
+  `OPENWOP_TEST_BOUND_APPROVER_HEADERS` (the suite merges its `Authorization`
+  over it).
+
+The oidc lane's `issuers[]` is `[OPENWOP_OIDC_ISSUER]`, which this boot sets to
+`OPENWOP_TEST_OIDC_ISSUER_URL`, so the suite's harness claim holds. On an
+unknown `kid` the host's verifier re-fetches the issuer's JWKS with no cooldown
+(`middleware/oidcVerifier.ts` `resolveKey`), which the three OIDC files need.
+
+One leg per run, `toolAdmissionAdvertised()` returning true:
+
+| Scenario / leg | Result |
+|---|---|
+| trust-approver · held after an untrusted read | pass |
+| trust-approver · another principal of the same tenant | pass |
+| trust-approver · interrupt token (emailed link) | pass |
+| trust-approver · the bound person releases the write | pass |
+| admission-order · truncated, inline-text, args-first, unknown-name, refusal | pass (5/5) |
+| tool-clarification · ask after the earlier call returns | pass |
+| tool-clarification · bounded by `limits.clarificationRounds` | inapplicable (`limits.clarificationRounds` is 5; the leg drives at most 4) |
+| `v2-oidc-id-token-audience` | pass |
+| `v2-lane-exp-only-bound` | pass (all four tests) |
+| bound leg + both OIDC files, one run | pass (all three issuers shared the port) |
+
+With `OPENWOP_REQUIRE_BEHAVIOR=true`: the RFC 0256 + OIDC subset records
+`executed-pass` for `0256.admission-order`, `0256.trust-approver` and
+`0256.clarification`, and for both OIDC scenarios. `0256.turn-replay`,
+`0256.turn-recovery` and `0256.provider-tool-suppressed` stay `inapplicable`
+(not advertised). The full lane passes 246/246 files (822 executed-pass,
+390 inapplicable, 35 skipped).
+
+So `toolAdmissionAdvertised()` returns `untrustedWriteHoldEnabled()`. The
+operator's kill switch (`OPENWOP_UNTRUSTED_WRITE_HOLD=off`) lets a held write
+run, so the advert and the `conformance-tool-turn` fixture are withdrawn with it.
+
+**Egress, precisely.** The fixture's `conformance_write` goes through
+`guardedEgressFetch`. That reaches any public `https` address, and a private
+or loopback address only as an exact origin in `OPENWOP_WEBHOOK_ALLOW_ORIGINS`
+(this lane lists the receiver's). The certify container sets
+`OPENWOP_WEBHOOK_ALLOW_PRIVATE=true` (`scripts/release-conformance.sh`), so
+there it reaches any private address and plain `http` as well.
+
+**Phase 2e — the provider-executed seam is declared** (suite 2.51.4,
+2026-12-22). RFC 0256 §F asks a host to list every tool the AI provider runs
+inside its own call in the effect-seam manifest. Here those are the web search
+and grounding a request hands to Anthropic, OpenAI or Google with `webSearch`
+(ADR 1012), and the conformance mock's `provider-tool` round. Both sit under the
+existing `provider.native-web-search` row, which now carries
+`providerExecuted: true` (`host/effectSeamManifest.ts`).
+
+MEASURED before the change: a `mode: replay` fork of a `provider-tool` turn
+FAILED. The fixture's mock rounds were never recorded, so the fork dispatched
+the round again and the guard refused its egress, which ended the node. The
+suppression held (no second arrival) but the fork did not complete, which
+`v2-provider-tool-suppressed` requires. A mock round whose program is RUN-scoped
+(ADR 0967, which only the conformance fixtures use) now takes the replay lane a
+real provider's round takes: recorded live, served on the fork. A node-keyed
+mock program stays unrecorded, because those are RFC 0041 §B divergence
+injections that must reach the mock.
+
+| Scenario / leg | Result |
+|---|---|
+| `v2-provider-tool-suppressed` | pass (1 arrival, 0 on the fork, the fork completes) |
+| `v2-effect-seam-manifest` | pass (both tests) |
+| `v2-effect-seam-no-refire` | pass |
+
+Found while building this phase: the effect-seam drift test
+(`test/effect-seam-manifest.test.ts`) was red from phase 2c on, because the
+fixture's guarded write had no `SEAM_CALL_SITES` entry. The fix (the call site
+classified under `webhook.delivery`, the guarded egress dispatcher it posts
+through) landed on #7269 itself, so this phase does not carry it.
+
+**Phase 2f — the replay half of `toolHooks.turnReplay`, built and NOT
+advertised** (suite 2.51.4, 2026-12-22). What RFC 0256 §D asks of a replay is
+built (`host/replayToolResults.ts`):
+- tool results are recorded before the next model round, and served on a
+  `mode: replay` fork without running the tool (ADR 1002 D4, unchanged);
+- the fixture's model rounds are recorded and served too (phase 2e);
+- a record that fails to write now FAILS THE NODE
+  (`tool_result_record_failed`) unless the tool's `replayPolicy` is
+  `deterministic`. A tool with no declared policy counts as non-deterministic
+  (RFC 0256 G3). Before, a lost record was logged and the turn went on. This
+  applies to every agent run, not only the fixture;
+- a result over the 1 MB record cap is recorded as its sha256 and size with a
+  truncation marker, and is a miss on a replay. Before, nothing was recorded.
+
+The facet's description also covers same-attempt RECOVERY (ADR 1011 P2), which
+is not built, and this lane serves the seams profile, so the advert would run
+`v2-tool-turn-recovery` too. MEASURED with `turnReplayAdvertised()` flipped
+locally, one leg per run:
+
+| Scenario / leg | Result |
+|---|---|
+| `v2-tool-turn-replay` | pass |
+| tool-turn-recovery · non-deterministic write in doubt | FAIL (`status completed, no code`: `crashAfterDispatch` is ignored) |
+| tool-turn-recovery · deterministic call in doubt re-runs | pass, vacuously: no crash happens, so the turn completes with one write |
+| `v2-provider-tool-suppressed` | pass |
+
+So `toolHooks` stays unadvertised (`host/toolAdmission.ts`
+`turnReplayAdvertised()` returns false; `routes/discovery.ts` emits the family
+with `turnReplay` only when it is true, and never `prePostEvents` or
+`perToolAuthorization`). The advert waits for ADR 1011 P2.
+
+> **CORRECTED 2026-12-22 (phase 2g):** the advert no longer waits. ADR 1011 P2 is
+> built and both recovery legs pass for real; see phase 2g below.
+
+**Phase 2g — same-attempt recovery, and `toolHooks.turnReplay` ADVERTISED**
+(suite 2.51.5, 2026-12-22). ADR 1011 P2 is built, per the user's decisions:
+- Recovery applies ONLY to a lease reclaim. The orphan lane passes
+  `reclaimRecovery`; the executor reads the run's log before it starts a node,
+  and a node whose last `node.started` has no terminal event and no open
+  interrupt, at the attempt this execution would use, re-enters with
+  `RunEffectContext.recovery`. A HITL, pause or approval resume, a retry and a
+  loop revisit are unchanged (live).
+- On recovery, this run's own recorded model rounds (`viaReplayLane`) and tool
+  results (the replay guard) are served, at the same attempt and ordinal. A
+  served call runs nothing; the loop emits the one `agent.toolCalled` the log
+  carries, because the cut-off execution's buffered agent events were never
+  written. The first call with no usable record is the one call in doubt: it
+  re-runs when its `replayPolicy` is `deterministic` or `idempotent`, and
+  otherwise the node fails `tool_outcome_unknown`, non-retryable.
+- The genuinely read-only builtins are labelled `deterministic`:
+  `openwop:schema.lookup`, `openwop:knowledge.search`, the knowledge retrievers
+  and the pure compute-node tools. Web research and HTTP fetch (reads that
+  leave the host), every write, and every MCP tool stay unlabelled, which is
+  non-deterministic.
+- Every decision is logged as `turn_recovery_decision`, with `decision`
+  (`served`, `re-ran`, `tool_outcome_unknown`, `live`), a fixed `reasonCode`
+  (`turn_recovery_*`) and `replayPolicy`; the re-entry itself as
+  `turn_recovery_reentry`.
+- `OPENWOP_TURN_RECOVERY=off` is the kill switch; it also withdraws the advert.
+
+The crash is the fixture's `crashAfterDispatch` seam, simulated in process
+under the seams profile. openwop ruled (2026-12-22; fixture text in 2.51.6)
+that this satisfies the contract on three conditions. How each is met:
+
+| Condition | How | Witness |
+|---|---|---|
+| 1. Nothing carries over | The cut-off `execute` dies with its loop, transcript and closures; the recovering execution loads a FRESH mock program, which the served rounds move on (`advanceRunMockProgram`). It reads only the invocation log. | Sabotage: keeping the cut-off mock program reds the rerun leg |
+| 2. It stops dead | The seam marks the lease lost and throws `LeaseLostError` after the dispatch and before the record: the guard records no control-flow throw, the loop rethrows, the executor abandons with no terminal event (`node_stopped_lease_lost`, `run_abandoned_lease_lost`). | `test/adr1002-…` asserts no record for the call in doubt; sabotage: recording the `LeaseLostError` reds that case and the in-doubt leg |
+| 3. The ordinary reclaim path | The seam leaves the lease expired. The orphan lane (`sweepOrphanedRuns` → `executeRun`, `reclaimRecovery`) reclaims the run after its grace window. Nothing re-dispatches it from the seam. | Sabotage: the orphan lane without `reclaimRecovery` reds the in-doubt leg |
+
+The in-process lane did not run the orphan lane at all: `createApp` starts no
+run-dispatch daemon, only `main()` does. `conformance/run.ts` now drives
+`sweepOrphanedRuns` at the daemon's cadence (30 s), as it already drives the
+webhook drain. The certify container runs the real `main()`.
+
+MEASURED with `turnReplayAdvertised()` true, one leg per run:
+
+| Scenario / leg | Result |
+|---|---|
+| `v2-tool-turn-replay` | executed-pass |
+| tool-turn-recovery · non-deterministic write in doubt | executed-pass (crash after the write at 23:35:24; reclaimed 23:37:36; round 0 served, read served, round 1 served, write `tool_outcome_unknown`; 134 s) |
+| tool-turn-recovery · deterministic call in doubt re-runs | executed-pass (crash after the read; reclaimed; round 0 served, read `re-ran`, write and the final round live; 145 s) |
+| `v2-provider-tool-suppressed` | executed-pass |
+| `v2-tool-clarification` · ask | executed-pass |
+| `v2-tool-clarification` · rounds bound (2.51.5 drives limits up to 8; ours is 5) | executed-pass |
+
+Before the orphan lane was driven, both recovery legs went `blocked` ("the run
+did not settle within 240000 ms") after a real crash and abandonment, which is
+how the missing daemon was found.
+
+So `toolHooks.turnReplay` is advertised (`turnReplayAdvertised()` =
+`turnRecoveryEnabled()`), pinned in both states by
+`test/conformance-fixture-advert-gating.test.ts`.
+
+> **CORRECTED 2026-12-22 (review of #7362; suite 2.51.6):** two changes after
+> the review.
+> - **A node outliving its abandoned execution stays fenced.** The orphan lane
+>   cleared this process's lost-lease mark once no `executeRun` of the run was in
+>   flight, but the abandon path does not wait for in-flight node tasks, so a slow
+>   node could have its only fence removed and write beside the recovering
+>   execution. Each node task now counts until it settles, and the decision is
+>   `releaseLostLeaseForReclaim` (`none`, `cleared`, `deferred`). Witness: the
+>   case in `test/adr0585-p0-lease-heartbeat-behavioural.test.ts`, red when a
+>   node task stops counting and when the release stops deferring.
+> - **Pinned to 2.51.6.** It changes text only: the fixture's
+>   `crashAfterDispatch` description and `fixtures.md` now say when an
+>   in-process simulation is allowed. All six legs above re-ran on 2.51.6, one
+>   per run, and are executed-pass. The write-in-doubt leg crashed after the
+>   write at 02:29:02Z and was reclaimed at 02:31:15Z: round 0, the read and
+>   round 1 were served, and the write was `tool_outcome_unknown` (133 s). The
+>   read-re-runs leg crashed after the read at 02:31:38Z and was reclaimed at
+>   02:34:06Z: round 0 was served and the read re-ran (149 s).
+>   The full lane with `OPENWOP_REQUIRE_BEHAVIOR=true` on 2.51.6 passed: 246/246
+>   files and 986/986 tests, exit 0. Ledger: 830 executed-pass, 382 inapplicable,
+>   35 skipped, 0 blocked, and every RFC 0256 requirement executed-pass.

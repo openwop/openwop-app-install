@@ -5,9 +5,9 @@
  * feature reuses server-side).
  */
 import { Button } from '../../ui/Button.js';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Link } from 'react-router-dom';
+import { useSearchParams, Link } from 'react-router-dom';
 import { PageHeader } from '../../ui/PageHeader.js';
 import { Notice } from '../../ui/Notice.js';
 import { StateCard } from '../../ui/StateCard.js';
@@ -24,6 +24,7 @@ import {
   createRelationship,
   deleteEntity,
   deleteEntityType,
+  FieldChangeError,
   deleteRelationship,
   exportUrl,
   importEntities,
@@ -50,8 +51,11 @@ import {
   type Term,
 } from './entitiesClient.js';
 import { TaxonomyPanel } from './TaxonomyPanel.js';
+import { proseRoundTrips } from '../cms/proseDoc.js';
 
-const FIELD_TYPES: EntityFieldType[] = ['string', 'number', 'boolean', 'date', 'enum', 'reference', 'media'];
+const FIELD_TYPES: EntityFieldType[] = ['string', 'longText', 'number', 'boolean', 'date', 'enum', 'reference', 'media'];
+
+const isTextField = (type: EntityFieldType): boolean => type === 'string' || type === 'longText';
 
 interface DraftField {
   key: string;
@@ -65,11 +69,13 @@ interface DraftField {
    *  then hid every stored `"Red, dark"` value). */
   storedOptions?: string[];
   refEntityType: string; // reference only
-  /** ADR 0406 — string fields only (the seam enforces). */
+  /** ADR 0406 — string and long text fields only (the seam enforces). */
   localizable: boolean;
+  /** ADR 1367 D2 — string only; blank = 120. */
+  maxLength: string;
 }
 
-const emptyField = (): DraftField => ({ key: '', label: '', type: 'string', required: false, options: '', refEntityType: '', localizable: false });
+const emptyField = (): DraftField => ({ key: '', label: '', type: 'string', required: false, options: '', refEntityType: '', localizable: false, maxLength: '' });
 
 /** Open the field editor on an existing type: one draft row per stored field. */
 const draftOf = (spec: EntityFieldSpec): DraftField => ({
@@ -81,6 +87,7 @@ const draftOf = (spec: EntityFieldSpec): DraftField => ({
   ...(spec.options ? { storedOptions: spec.options } : {}),
   refEntityType: spec.refEntityType ?? '',
   localizable: spec.localizable === true,
+  maxLength: spec.maxLength === undefined ? '' : String(spec.maxLength),
 });
 
 /** The enum options a draft row will save. */
@@ -93,14 +100,15 @@ function optionsOf(f: DraftField): string[] {
 const normKey = (k: string): string => k.trim().toLowerCase();
 
 function toSpecInput(f: DraftField): {
-  key: string; label?: string; type: EntityFieldType; required: boolean; options?: string[]; refEntityType?: string; localizable?: boolean;
+  key: string; label?: string; type: EntityFieldType; required: boolean; options?: string[]; refEntityType?: string; localizable?: boolean; maxLength?: number;
 } {
   return {
     key: f.key.trim(),
     ...(f.label.trim() ? { label: f.label.trim() } : {}),
     type: f.type,
     required: f.required,
-    ...(f.type === 'string' && f.localizable ? { localizable: true } : {}),
+    ...(isTextField(f.type) && f.localizable ? { localizable: true } : {}),
+    ...(f.type === 'string' && f.maxLength.trim() ? { maxLength: Number(f.maxLength) } : {}),
     ...(f.type === 'enum'
       ? { options: optionsOf(f) }
       : {}),
@@ -110,16 +118,36 @@ function toSpecInput(f: DraftField): {
 
 /** Schema-driven input for one field of the selected type. `refOptions` feeds a
  *  `reference` field's target-entity select (first page of the target type). */
+const InlineRichEditor = lazy(() => import('../cms/InlineRichEditor.js'));
+const LONG_TEXT_MAX = 20_000;
+function LongTextInput({ id, value, label, onChange }: { id: string; value: string; label: string; onChange: (v: string) => void }): JSX.Element {
+  const { t } = useTranslation('entities');
+  const [full, setFull] = useState(false);
+  // Text the box would rewrite is edited as written, for as long as this field is open.
+  const [asWritten] = useState(() => !proseRoundTrips(value));
+  if (asWritten) return <textarea id={id} className="ui-input" rows={8} maxLength={LONG_TEXT_MAX} aria-label={label} value={value} onChange={(e) => onChange(e.target.value)} />;
+  return (
+    <>
+      <InlineRichEditor value={value} max={LONG_TEXT_MAX} label={label} onText={(v) => { setFull(false); onChange(v); }} onFull={() => setFull(true)} />
+      <p role="status" className="u-fs-12 muted u-m-0">{full ? t('longTextFull', { max: LONG_TEXT_MAX }) : ''}</p>
+    </>
+  );
+}
+
 function FieldInput(props: {
   spec: EntityFieldSpec;
+  /** What a screen reader calls it, when that is more than the field's own label. */
+  label?: string;
+  /** Absent = the main form's own id for this field. */
+  id?: string;
+  placeholder?: string;
   value: string;
   onChange: (v: string) => void;
   refOptions?: Array<{ id: string; label: string }>;
   yesLabel: string;
   noLabel: string;
 }): JSX.Element {
-  const { spec, value, onChange, refOptions, yesLabel, noLabel } = props;
-  const id = `ent-f-${spec.key}`;
+  const { spec, value, onChange, refOptions, yesLabel, noLabel, placeholder, label, id = `ent-f-${spec.key}` } = props;
   if (spec.type === 'reference') {
     // The stored value must ALWAYS be a selectable option — a target beyond the
     // loaded page would otherwise render "" and be silently cleared on save
@@ -155,12 +183,22 @@ function FieldInput(props: {
       </select>
     );
   }
+  if (spec.type === 'longText') {
+    // ADR 1367 D5 — the page editor's own rich text box. Until it has loaded, the plain
+    // text can be read and edited.
+    return (
+      <Suspense fallback={<textarea id={id} className="ui-input" rows={8} value={value} placeholder={placeholder} onChange={(e) => onChange(e.target.value)} />}>
+        <LongTextInput id={id} value={value} label={label ?? spec.label} onChange={onChange} />
+      </Suspense>
+    );
+  }
   return (
     <input
       id={id}
       className="ui-input"
       type={spec.type === 'number' ? 'number' : spec.type === 'date' ? 'date' : 'text'}
       value={value}
+      placeholder={placeholder}
       onChange={(e) => onChange(e.target.value)}
     />
   );
@@ -183,7 +221,9 @@ export function EntitiesPage(): JSX.Element {
   const access = useFeatureAccess('entities');
   const [types, setTypes] = useState<EntityType[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [selected, setSelected] = useState<string | null>(null);
+  // ADR 1367 D5 — a page's list section links to the records it shows: `?type=<name>`.
+  const [params] = useSearchParams();
+  const [selected, setSelected] = useState<string | null>(params.get('type'));
   const [rows, setRows] = useState<EntityRow[] | null>(null);
   const [nextCursor, setNextCursor] = useState<string | undefined>(undefined);
   const [busy, setBusy] = useState(false);
@@ -412,13 +452,34 @@ export function EntitiesPage(): JSX.Element {
         return spec.type === 'enum' && (spec.options ?? []).some((o) => !optionsOf(next).includes(o));
       })
       .map((spec) => spec.label || spec.key);
-    if (affected.length > 0) {
-      const ok = await confirm({ title: t('schemaChangeTitle'), body: t('schemaChangeBody', { fields: affected.join(', ') }) });
-      if (!ok) return;
-    }
+    const hides = affected.length > 0 ? t('schemaChangeBody', { fields: affected.join(', ') }) : '';
     setBusy(true);
     try {
-      await updateEntityType(editingTypeName, { fields: kept.map(toSpecInput) });
+      // ADR 1367 D4 — the server counts what the change breaks and refuses until that count
+      // is sent back. If it moved while the person read it, they are asked again.
+      const fields = kept.map(toSpecInput);
+      let count: number | undefined;
+      for (let asked = false; ;) {
+        try {
+          await updateEntityType(editingTypeName, { fields, ...(count !== undefined ? { confirm: count } : {}) });
+          break;
+        } catch (err) {
+          if (!(err instanceof FieldChangeError)) throw err;
+          const { confirm: now, records, pages, pageTitles } = err.impact;
+          const ok = await confirm({
+            title: t('schemaChangeTitle'),
+            body: [
+              asked ? t('schemaUseMoved') : '',
+              t('schemaUseCounts', { records, pages }),
+              pageTitles.length > 0 ? t('schemaUsePages', { titles: pageTitles.join(', ') }) : '',
+              hides,
+            ].filter(Boolean).join(' '),
+          });
+          if (!ok) return;
+          asked = true;
+          count = now;
+        }
+      }
       toast.success(t('fieldsSaved'));
       closeTypeForm();
       await refreshTypes();
@@ -613,7 +674,9 @@ export function EntitiesPage(): JSX.Element {
       header: s.label,
       render: (row: EntityRow) => {
         const v = row.values[s.key];
-        return v === undefined ? <span className="muted">—</span> : String(v);
+        if (v === undefined) return <span className="muted">—</span>;
+        const text = String(v);
+        return s.type === 'longText' && text.length > 80 ? `${text.slice(0, 80).trimEnd()}…` : text;
       },
     }));
     const all: DataColumn<EntityRow>[] = [
@@ -792,6 +855,18 @@ export function EntitiesPage(): JSX.Element {
                     {t('fieldRequired')}
                   </label>
                   {f.type === 'string' ? (
+                    <input
+                      className="ui-input"
+                      type="number"
+                      min={1}
+                      max={500}
+                      placeholder={t('fieldMaxLengthPh')}
+                      aria-label={t('fieldMaxLengthPh')}
+                      value={f.maxLength}
+                      onChange={(e) => setDraftFields((d) => d.map((x, j) => (j === i ? { ...x, maxLength: e.target.value } : x)))}
+                    />
+                  ) : null}
+                  {isTextField(f.type) ? (
                     <label className="u-text-sm u-flex u-items-center u-gap-1">
                       <input
                         type="checkbox"
@@ -936,6 +1011,7 @@ export function EntitiesPage(): JSX.Element {
 
               {showEntityForm ? (
                 <form
+                  key={editingId ?? 'new'}
                   className="surface-form u-mb-3 u-p-3"
                   onSubmit={(e) => {
                     e.preventDefault();
@@ -1010,17 +1086,20 @@ export function EntitiesPage(): JSX.Element {
                           {selectedType.fields.filter((s) => s.localizable === true).map((s) => (
                             <div key={`${loc}:${s.key}`} className="u-mb-1">
                               <label className="u-fs-12 muted" htmlFor={`loc-${loc}-${s.key}`}>{s.label} ({loc})</label>
-                              <input
+                              <FieldInput
+                                spec={s}
                                 id={`loc-${loc}-${s.key}`}
-                                className="ui-input"
+                                label={`${s.label} (${loc})`}
                                 value={formLocalizations[loc]?.[s.key] ?? ''}
                                 placeholder={formValues[s.key] ?? ''}
-                                onChange={(e) =>
+                                onChange={(v) =>
                                   setFormLocalizations((prev) => ({
                                     ...prev,
-                                    [loc]: { ...(prev[loc] ?? {}), [s.key]: e.target.value },
+                                    [loc]: { ...(prev[loc] ?? {}), [s.key]: v },
                                   }))
                                 }
+                                yesLabel={t('boolYes')}
+                                noLabel={t('boolNo')}
                               />
                             </div>
                           ))}
@@ -1124,7 +1203,7 @@ export function EntitiesPage(): JSX.Element {
               <div className="u-flex u-gap-2 u-items-center u-mb-2 u-flex-wrap">
                 <select className="ui-input" aria-label={t('filterFieldPh')} value={filterKey} onChange={(e) => setFilterKey(e.target.value)}>
                   <option value="">{t('filterFieldPh')}</option>
-                  {selectedType.fields.map((s) => (
+                  {selectedType.fields.filter((s) => s.type !== 'longText').map((s) => (
                     <option key={s.key} value={s.key}>{s.label}</option>
                   ))}
                 </select>

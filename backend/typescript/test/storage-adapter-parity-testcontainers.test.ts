@@ -25,7 +25,7 @@
  *     lane on a Docker-less machine skipped every case green — the H59 class).
  *     It also overrides `OPENWOP_SKIP_TESTCONTAINERS`.
  *   - Flag unset: probe for Docker and, when absent, skip LOUDLY (a console
- *     warning naming the flag), the way `pgvector-live.test.ts` does.
+ *     warning naming the flag), the way `pgvector-postgres-live.test.ts` does.
  *
  * Boot cost: pulling postgres:16-alpine on first run is ~80 MB / 30s.
  * Subsequent runs hit the local image cache.

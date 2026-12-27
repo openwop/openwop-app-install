@@ -1,6 +1,6 @@
 # ADR 0948 — Funnel builder and blueprints
 
-Status: Accepted (P0 implemented; P0b/P1a/P1b/P3a/P4a/P6a integrated onto main and validated 2026-10-26, see § Integration correction; P2 lead-magnet implemented 2026-10-26, see § P2; P2c implemented 2026-10-26, see § P2c; the tripwire blueprint implemented 2026-10-26, see § Tripwire; P3b, P4b, P5, P6b NOT implemented)
+Status: Accepted (P0 implemented; P0b/P1a/P1b/P3a/P4a/P6a integrated onto main and validated 2026-10-26, see § Integration correction; P2 lead-magnet implemented 2026-10-26, see § P2; P2c implemented 2026-10-26, see § P2c; the tripwire blueprint implemented 2026-10-26, see § Tripwire; P3b, P4b, P5, P6b NOT implemented) · **Additions 2026-12-22: accepted, phases open** (bank check on one click offers; booking verdict domain and brief package)
 
 **Date:** 2026-10-19
 **Program:** Campaign Studio (ADRs 0941–0962), Tier 1. Plan/PRD: the program brief
@@ -903,3 +903,230 @@ route visitors whose link carries the tag. Step events recorded before this carr
 **Not covered:** a visitor who refused or has not answered the consent question loses the
 tags on the trip to the payment page, so a UTM rule on a checkout step takes its default
 route for them.
+
+---
+
+## P2d (2026-12-22) — a bank check on a one-click offer completes instead of failing
+
+Status: Accepted (2026-12-22, user direction: build all planned work). Campaign Studio
+**COM-04** (one-click upsell and downsell) and **COM-05** (saved-card consent and strong
+customer authentication).
+
+### What exists
+
+Order bumps start unticked and are checked on the server (COM-03, done). The saved-card box
+is unticked. One decision per step, the 2-hour window, per-step idempotency keys and the
+unknown-charge path are shipped (P2c). Offers need `OPENWOP_COMMERCE_OFFSESSION_ENABLED`.
+
+Two gaps remain. A bank that asks the buyer to confirm (`requires_action`) is treated as a
+decline (P2c, architect Q4), so many European buyers can never accept an offer. And an owner
+is not told when the switch is off: the offer steps are simply skipped.
+
+### Decision
+
+**D-P2d-1 — finish on Stripe's own page, not with Stripe.js.** On `requires_action` for a
+claimed funnel step:
+
+1. Cancel the challenged payment intent with a new helper, `cancelStripePaymentIntent`, in
+   the one Stripe client. If Stripe says it already succeeded, follow the paid path. If the
+   answer is unknown, keep the step `charging` and stop, as P2c does for an unknown charge.
+   **Nothing else opens until the first intent is known to be dead.**
+2. Keep the same child order and its stock hold (`extendReservationForSca`), and keep the
+   decision `charging`.
+3. Open `createStripeOrderCheckoutSession(settlement.charge, …)` for that child with the saved
+   customer, the child's own amount and `feeBaseMinor`. The idempotency key is
+   `oneclick-auth:<parent>:<funnel>:<step>`. The helper needs an optional key input, because
+   its platform lane sends none today and its Connect key is per order.
+4. Answer `202 { orderId, authenticateUrl }`. The viewer says "Your bank needs you to confirm
+   this payment", shows the amount again, and offers **Continue to your bank** and **No
+   thanks**. It never redirects by itself: the buyer agreed to one click, and this is a new
+   step.
+
+The webhook marks the child paid by intent metadata, exactly as now, and settles the step
+`accepted`. The return URL is not proof. **No thanks**, or a cancelled page, expires the
+session at Stripe first (`expireStripeCheckoutSession`, shared with
+ADR 1331), then cancels the child and settles `declined`. If the
+session turns out paid, the step is `accepted`. If the buyer disappears, the stock hold and
+offer window end the step as today.
+
+The non-funnel one-click route returns the same `authenticateUrl` and stops returning a
+`clientSecret`, which no screen in this repo uses. The secret then never leaves the server.
+
+**D-P2d-2 — the owner sees the truth.** The funnel read gains `offerPayments: { ready,
+reason }` with `off_session_disabled | demo_lane | connect_*`. The editor shows it on every
+upsell and downsell step: "Buyers will skip this offer: one-click payments are off on this
+host." Publishing is allowed, because the funnel still works, but it is a listed warning. A
+workspace owner cannot flip the operator's switch and is told who can.
+
+**D-P2d-3 — buyers can see and withdraw consent.** The checkout names the store, says the card
+is kept only for offers right after this purchase, and says when it stops. The saved
+reference is deleted when the offer window ends or the buyer ends the offers, not only on
+erasure. "Remove my saved card" sits on the order page and proves itself with the order's
+token.
+
+### Boundaries, safety and RFC
+
+Extends `features/commerce/routes.ts` (one-click route), `features/funnels/offerDecisions.ts`
+and the funnel viewer. No new store, toggle, route family, agent tool or webhook. The charge
+gate ratchet keeps one caller file per creator. A fork cannot charge (`assertEffectAllowed`).
+Row changes to the 0948 matrix: only public surface and frontend. RFC verdict: none.
+
+**Payments review required** for P2d-1 and P2d-3: review lane payments area with a sabotage
+witness, plus Stripe's current docs on cancelling and expiring. The reviewer proves that one
+offer step can take money at most once under a lost response, a double click and a late
+webhook. **No live charge and no change to the operator switch without the user's go.**
+
+### Phases
+
+| Phase | One PR | Done when | Tests to extend, and the sabotage |
+|---|---|---|---|
+| P2d-1 | Bank confirmation through the hosted page | A challenged offer can be completed or refused, and is paid once | `adr0948-p2c-money-steps.test.ts`, `commerce-one-click.test.ts`, `adr0877-charge-gate-ratchet.test.ts`, `funnelMoneySteps.test.tsx`. Sabotage: open the page without cancelling the intent; the lost-response case goes red |
+| P2d-2 | Offer readiness in the editor | Switch off shows the reason on each offer step | `funnel-structure-check.test.ts`, `structureProblems.test.tsx`. Sabotage: always answer ready; the switch-off case goes red |
+| P2d-3 | Short-lived saved card and removal | The reference is gone after the window or on request | `commerce-one-click.test.ts`, `commerce-erase-actors.test.ts`. Sabotage: skip the delete; the after-window case goes red |
+
+Overlaps: PR 7277 and PR 7282 change the funnel viewer and funnel stats. Land after them.
+
+Open questions, with defaults: Stripe.js on the page? **No**; it adds a third-party script to
+every public funnel. A second downsell after a bank check fails? **Yes**, by the normal
+routing, and it asks again.
+
+---
+
+## Addition 2026-12-22 — booking step, application verdict, own-domain funnels and fuller drafts
+
+> Append the text below to `docs/adr/0948-funnel-builder-and-blueprints.md`, after its last
+> section. It settles P4b and P6b, replaces the P3b row, and adds P7 and P8.
+
+### Addition 2026-12-22 — phases P4b, P6b, P7 and P8 (Campaign Studio FUN-02, FUN-03, FUN-08)
+
+Status of this addition: Accepted (2026-12-22, user direction: build all planned work).
+Requirements: FUN-02 (R2), FUN-03 (R1, the own-domain half), FUN-08 (R2).
+
+#### What exists, checked on `f3d6e28813` (paths under `backend/typescript/src/`)
+
+| Seam | Where |
+|---|---|
+| Step kinds; kinds whose outcome the server decides | `features/funnels/funnelsService.ts:51`, `:56` |
+| Server outcome reader; an application returns none | `features/funnels/stepOutcome.ts:27` |
+| Booking links and slot claim | `features/crm/entities/bookingLinks.ts:175`, `:203`; `features/crm/bookingService.ts:144` (`availableSlots`), `:383` (`claimSlot`), `:61` (`bookingEnabled`) |
+| Lead grade by rules, with a band | `features/crm/leadIntel/leadStore.ts:242` (`getLeadGrade`), `:147` (`getLeadProfile`) |
+| Blueprint start and its checks | `features/funnels/generateService.ts:60`; `blueprints.ts` |
+| Page composer, step result nodes | `packs/feature.funnels.nodes` (`compose-step-page`, `step-result`, `collect-steps`) |
+| Own-domain documents | `middleware/customDomain.ts:72` (`documentRewrite`), `:107` (`formPostRewrite`) |
+| Own-domain switch for funnels, off | `CUSTOM_DOMAIN_FUNNELS_SERVED` in `funnelsService.ts`; `funnelPublicUrl` `:459` |
+| Server-drawn page and its form | `features/publishing/prerenderService.ts`; `features/forms/siteForm.ts` |
+
+**P6b is no longer blocked by ADR 0906**, which is implemented (its status line,
+2026-12-19). ADR 0940 decides which deployment owns an edge; it does not change this code.
+
+#### D11 — Booking step (P7, FUN-02)
+
+`FUNNEL_STEP_KINDS` gains `booking`, with `FunnelStep.booking?: { bookingLinkId: string }`,
+checked in the same org at save and published at publish time. The viewer shows the step's
+page and, below it, the existing slot picker of `PublicBookingPage.tsx`, moved to a shared
+component. The booking goes to the existing public booking route: one claim path, one
+confirmation mail, one cancel link.
+
+The booking request carries `context: { funnelId, stepId }`, stored on the booking. The
+funnel outcome is the server's: `booking` joins `SERVER_OUTCOME_KINDS`; the viewer sends the
+booking id it was given, and `resolveServerOutcome` answers `accepted` when that booking is
+confirmed, is on this step's link and names this funnel and step. Otherwise there is no
+outcome. "Skip for now" follows the step order. An id alone shows nothing about a booking.
+`carryOffers` (`:683`) must carry `booking` too, or an older editor deletes it.
+
+#### D12 — Application verdict (P4b, FUN-02)
+
+`FunnelStep.application` gains `acceptBands?: Band[]`. The outcome is `accepted` when the
+applicant's **rule-based** grade is in that list, `declined` when it is not, and none when
+there is no current grade. The reader checks, in this order, as the webinar arm does: the
+submission is on this step's form, carries this funnel and step, is not held, has a contact,
+and that contact is a lead of this org. It reads `getLeadGrade`. It never reads an AI
+assessment, which by ADR 0954 D4 is not a decision.
+
+Grading takes seconds after the submit. The viewer asks again for up to 10 seconds, then
+follows the step order, and the page says "We will reply by email." A verdict that arrives
+later applies when the visitor returns. The page never shows a band, a score or the word
+"rejected". A `declined` branch must lead to a step that is useful to that person; the
+structure check warns when a declined path ends at once.
+
+`acceptBands` needs `crm.lead-intelligence` and ADR 0954 P9 (`onArrival`), or no grade
+appears. Publish names the missing setting.
+
+#### D13 — A funnel on the client's domain (P6b, FUN-03)
+
+`documentRewrite` maps `/fn/:slug` and `/fn/:slug/:step` to
+`/public/:orgId/funnels/:slug/prerender[/:step]`. The page is drawn by the same prerender
+as other pages, with canonical and share tags on the bound host. Then
+`CUSTOM_DOMAIN_FUNNELS_SERVED` becomes true and `funnelPublicUrl` returns that address.
+
+- The page works without script: "Continue" is a link to `/fn/:slug/next?from=…`, answered
+  with a 303, and the step's form posts to its page through `formPostRewrite`. The two
+  handlers call the same resolver as the JSON routes. They do not re-implement it.
+- **Money and booking steps stay on the platform address.** The checkout, the offer
+  capability in headers and the slot picker need the application. The link there is a full
+  https link that carries the tags, not the visitor key. A visitor who consented on the
+  client's domain is asked again on the platform domain. The editor says so before publish.
+- Rules, step tests and stats behave the same, because both doors share the resolver and the
+  consent read. The org pin of the middleware is unchanged.
+
+#### D14 — A fuller draft from a brief (P8, FUN-08; replaces P3b)
+
+Three chains join the funnels chain pack: `funnels.blueprint.webinar`,
+`funnels.blueprint.application` (used for consultation and B2B demo) and
+`funnels.blueprint.launch`. They reuse the `funnels.step.*` sub-chains and add
+`funnels.step.webinar`, `funnels.step.application` and `funnels.step.booking`.
+
+Each blueprint, the two existing ones included, may also draft:
+- **the form**: new node `feature.forms.nodes.create-draft-form` (side effect), closed-world
+  over field kinds, id derived from the run and node, status draft;
+- **follow-up emails**: `email` drafts through `feature.email.nodes`, new node
+  `create-draft-template` with the same id rule. A draft is never scheduled or sent;
+- **the gift file**: a document draft through the documents feature. A person finishes it
+  and picks it in the form's delivery panel (ADR 1325 D4).
+
+The run ends with one list of everything it made, each with a link and a state. Nothing is
+published or sent, and each part keeps its own approval. The Funnels page gets "Create from
+a brief", which calls the existing generate route, so chat is no longer the only way in.
+If one part fails, the funnel and the other parts stay, and the list names the failure.
+
+#### Matrix, in short
+
+Package: funnels, forms, email, crm and publishing, each in its own files. Toggle: none new.
+Workflow surface: `ctx.features.forms` and `.email` gain a draft-only create. Node packs: two
+nodes. Chain pack: minor version. Chat: `openwop:funnels.generate` lists the new blueprints.
+Agent pack: Funnel Architect allowlist unchanged. Public: own-domain funnel paths. RBAC:
+`workspace:write` on the org. Replay: ids from the run, so a replay creates nothing twice;
+these nodes are side effects and are not re-executed. Frontend: step editors, brief dialog.
+
+**RFC verdict:** none. Host routes, host records and packs of existing kinds (RFC 0013).
+
+**Erasure:** a booking's context holds two ids and dies with the booking. Drafts by a run
+follow their own stores' erasers.
+
+#### Phases (each one PR)
+
+- **P7 booking step.** `funnelsService.ts`, `stepOutcome.ts`, `bookingService.ts`, viewer,
+  editor, four locales. Tests: `adr0948-p4a-webinar-application.test.ts`,
+  `crm-booking.test.ts`. Sabotage: accept a booking of another funnel.
+- **P4b application verdict (after ADR 0954 P9).** `stepOutcome.ts`, `funnelsService.ts`,
+  editor. Tests: `adr0948-p4a-webinar-application.test.ts`. Sabotage: skip the held check;
+  read the assessment instead of the grade.
+- **P6b own domain.** `customDomain.ts`, funnel prerender route, `funnelPublicUrl`. Tests:
+  `adr0948-p6a-primary-hostname.test.ts`, `custom-domain-form.test.ts`. Accept: a bound
+  domain serves an opt-in funnel with script off; another org's slug is a 404. Sabotage:
+  drop the org check in the rewrite.
+- **P8a form and email draft nodes; P8b the three blueprints; P8c the brief dialog and the
+  browser check.** Tests: `adr0948-p2-lead-magnet.test.ts`, `adr0948-tripwire.test.ts`,
+  `adr0948-p3a-generate.test.ts`, `funnels-packs.test.ts`. Sabotage: random ids in a create
+  node; publish inside a blueprint.
+
+#### Overlaps
+
+Area pages edits `documentRewrite` too: rebase P6b on its prefix table. Area crm (booking
+reminders) edits `bookingService.ts`. Area crm-lifecycle owns sending journeys; a blueprint
+only drafts mail.
+
+#### Open questions, with the default taken
+
+1. Money steps on the client's domain? Not now. They need the visitor app on that host.
+2. Does an ungraded applicant count as declined? No. Unknown is unknown.

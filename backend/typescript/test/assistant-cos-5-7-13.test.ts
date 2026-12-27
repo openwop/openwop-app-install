@@ -30,7 +30,7 @@ import type { AddressInfo } from 'node:net';
 import http from 'node:http';
 import { createApp } from '../src/index.js';
 import { __clearToggleStore } from '../src/host/featureToggles/service.js';
-import { getJob, resetScheduling } from '../src/host/schedulingService.js';
+import { getJob, registerJob, resetScheduling } from '../src/host/schedulingService.js';
 import { DurableCollection } from '../src/host/hostExtPersistence.js';
 import {
   __resetAssistantStore,
@@ -39,7 +39,7 @@ import {
   listStakeholders,
 } from '../src/features/assistant/assistantService.js';
 import { listPendingActions, enqueuePendingAction } from '../src/host/actionQueue/store.js';
-import { enableLoop, disableLoop } from '../src/features/assistant/loops.js';
+import { enableLoop, disableLoop, listLoopStatuses } from '../src/features/assistant/loops.js';
 
 let BASE: string;
 let server: http.Server;
@@ -134,6 +134,23 @@ describe('COS-5 — enableLoop validates the cron at the composition owner', () 
     });
     expect(enable.status).toBe(200);
     expect(enable.body.enabled).toBe(true);
+  });
+});
+
+describe('a loop reads and changes only its own tenant\'s job', () => {
+  beforeEach(async () => { await resetScheduling(); });
+
+  it('another tenant\'s job under the loop id is not shown, enabled or disabled', async () => {
+    const jobId = 'assistant:morning-briefing:default';
+    expect((await registerJob({ jobId, tenantId: 'someone-else', cronExpr: '0 3 * * *', enabled: false })).ok).toBe(true);
+    await expect(enableLoop('default', 'morning-briefing', {})).rejects.toMatchObject({ code: 'conflict' });
+    expect((await getJob(jobId))?.enabled).toBe(false);
+
+    await resetScheduling();
+    expect((await registerJob({ jobId, tenantId: 'someone-else', cronExpr: '0 3 * * *' })).ok).toBe(true);
+    expect((await listLoopStatuses('default')).find((l) => l.loopId === 'morning-briefing')?.enabled).toBe(false);
+    expect(await disableLoop('default', 'morning-briefing')).toBeNull();
+    expect((await getJob(jobId))?.enabled).toBe(true);
   });
 });
 

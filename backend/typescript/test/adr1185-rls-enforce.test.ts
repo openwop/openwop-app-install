@@ -391,7 +391,15 @@ describe('the storage wrapper', () => {
     for (const m of Object.keys(STORAGE_METHOD_SCOPE)) impl[m] = async (): Promise<null> => { ran.push(m); return null; };
     const base: Storage = Object.assign(Object.create(null), impl);
     const wrapped = scopeStorageMethods(base);
-    const all = ['runs', 'dispatch_outbox', 'idempotent_response', 'workspace_files', 'chat_sessions'];
+    // Bind every table a classified method names, not only rollout group 1. The
+    // wrapper calls straight through when none of a method's tables is bound, so a
+    // group-1-only set made this probe unable to refuse a tenant-arg method on a
+    // later group's table (ADR 1219 P4's `mediaBytes*` on `media_bytes`, which
+    // reddened main on 2026-12-25). Binding what each method declares tests the
+    // refusal it will have once its table is bound.
+    const group1 = ['runs', 'dispatch_outbox', 'idempotent_response', 'workspace_files', 'chat_sessions'];
+    const declaredTables = Object.values(STORAGE_METHOD_SCOPE).flatMap((e) => (e.tables === 'every-tenant-table' ? [] : [...e.tables]));
+    const all = [...new Set([...group1, ...declaredTables])];
     setRlsRuntimeTables({ bind: all, enforced: all });
     const args = [{ tenantId: 'org:any' }, 'x', 'y'];
     for (const m of Object.keys(STORAGE_METHOD_SCOPE)) {

@@ -112,8 +112,19 @@ let heartbeat: NodeJS.Timeout | null = null;
 function ensureHeartbeat(): void {
   if (heartbeat) return;
   // ADR 0650 — it writes presence rows, so it enters the seat under the named contract.
-  heartbeat = setInterval(() => { void runUnderWorkerContract(() => beat(), { job: 'claude-code-terminal-heartbeat' }); }, HEARTBEAT_MS);
+  heartbeat = setInterval(() => { void runHeartbeatTick(); }, HEARTBEAT_MS);
   heartbeat.unref();
+}
+
+/** One timer tick. It never rejects: an unhandled rejection shuts the server down
+ *  (`index.ts`). A device whose key could not be read stays connected until the next
+ *  tick, 30 s later, which asks again. */
+async function runHeartbeatTick(): Promise<void> {
+  try {
+    await runUnderWorkerContract(() => beat(), { job: 'claude-code-terminal-heartbeat' });
+  } catch (err) {
+    log.warn('claude_code_heartbeat_failed', { error: err instanceof Error ? err.message : String(err) });
+  }
 }
 
 async function beat(): Promise<void> {
@@ -131,7 +142,7 @@ async function beat(): Promise<void> {
 }
 
 /** Test seam: run one heartbeat now instead of waiting `HEARTBEAT_MS`. */
-export const __runTerminalHeartbeatForTest = (): Promise<void> => beat();
+export const __runTerminalHeartbeatForTest = (): Promise<void> => runHeartbeatTick();
 
 const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_PAYLOAD });
 

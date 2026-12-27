@@ -14,9 +14,10 @@
  *   - the helpers (`scripts/lib/publish-evidence-helpers.mjs`);
  *   - the script's argument + config parsing (`--print-config`).
  */
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -388,5 +389,330 @@ describe('publish-evidence.sh — arguments and config, without touching anythin
     expect(https.status).toBe(2);
     expect(https.stderr).toMatch(/must be gs:\/\//);
     expect(run(['--print-config'], join(dir, 'does-not-exist')).status).toBe(2);
+  });
+});
+
+describe('ADR 1372 — the cert side service: teardown rail, env derivation, sign gate', () => {
+  const SH = join(ROOT, 'scripts', 'cert-side.sh');
+  const work = mkdtempSync(join(tmpdir(), 'cert-side-'));
+  afterAll(() => rmSync(work, { recursive: true, force: true }));
+  const envFile = join(work, 'deploy.env');
+  writeFileSync(envFile, 'OPENWOP_DEPLOY_PROJECT=p-test\nOPENWOP_DEPLOY_ACCOUNT=nobody@example.invalid\nOPENWOP_BUNDLE_SIGNING_KEY_ID=k\n');
+  const sh = (...a: string[]) => spawnSync('bash', [SH, ...a], { encoding: 'utf8', env: { ...process.env, OPENWOP_DEPLOY_ENV: envFile } });
+
+  it('teardown refuses every prod name, and every name it manages passes its own rail', () => {
+    for (const prod of ['openwop-app-backend', 'openwop-app-pg', 'openwop-session-secret', 'openwop-conformance-api-key', 'openwop-app-bundle-signing-key', '']) {
+      const r = sh('guard', prod);
+      expect(r.status, `guard ${prod}`).not.toBe(0);
+      expect(r.stderr).toMatch(/refusing to touch/);
+    }
+    const names = sh('names').stdout.trim().split('\n');
+    expect(names).toContain('openwop-app-cert-side');
+    expect(names).toContain('openwop-app-cert-pg');
+    for (const n of names) expect(sh('guard', n).status, n).toBe(0);
+    // Every delete in `down` is preceded by the rail on the same name.
+    const src = readFileSync(SH, 'utf8');
+    const down = src.split('cmd_down() {')[1]!.split('\n}')[0]!;
+    expect(down.match(/guard_name/g)?.length).toBeGreaterThanOrEqual(4);
+    // No credential on argv, and nothing written inside the repo.
+    expect(src).not.toMatch(/--password "\$/);
+    expect(src).not.toMatch(/-H "Authorization: Bearer \$\(/);
+    expect(src).not.toMatch(/--operator-key/);
+    expect(src).toMatch(/^umask 077/m);
+    expect(src).toMatch(/OUT_DIR="\$\{OPENWOP_CERT_OUT_DIR:-\$HOME\//);
+  });
+
+  describe('teardown behaviour, with gcloud and curl stubbed on PATH', () => {
+    const stub = (): { dir: string; env: NodeJS.ProcessEnv; log: () => string } => {
+      const dir = mkdtempSync(join(work, 'stub-'));
+      const bin = join(dir, 'bin'); const state = join(dir, 'state');
+      for (const d of [bin, state]) spawnSync('mkdir', ['-p', d]);
+      // The real signing key the preflight matches against prod's discovery.
+      const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+      const der = publicKey.export({ type: 'spki', format: 'der' });
+      const raw = der.subarray(der.length - 32).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      writeFileSync(join(dir, 'signing.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }) as string);
+      writeFileSync(join(dir, 'discovery.json'), JSON.stringify({ signingKeys: [{ keyId: 'k', alg: 'ed25519', publicKey: raw }] }));
+      writeFileSync(join(dir, 'discovery-other.json'), JSON.stringify({ signingKeys: [{ keyId: 'k', alg: 'ed25519', publicKey: 'WVhUJ8jHoQf9g9b8VPsfMS6kiOjUSbGdjbIAiemOVq4' }] }));
+      writeFileSync(join(bin, 'cloudflared'), '#!/bin/bash\necho "cloudflared version 2026.1.0"\n', { mode: 0o755 });
+      writeFileSync(join(bin, 'gcloud'), `#!/bin/bash
+echo "gcloud $*" >> "$LOG"
+case "$*" in
+  "auth print-access-token"*) echo TOKEN-SECRET-123;;
+  "secrets versions access"*) cat "$DIR/signing.pem";;
+  "run services describe openwop-app-backend"*"value(status.url)"*) echo https://prod.example;;
+  "run services describe openwop-app-backend"*) printf '%s' '{"spec":{"template":{"spec":{"containers":[{"image":"gcr.io/x/y@sha256:NEWEST-AT-ZERO"}]}}},"status":{"traffic":[{"revisionName":"r-new","percent":0},{"revisionName":"r-serving","percent":100}]}}';;
+  "run revisions describe r-serving"*) printf '%s' '{"metadata":{"name":"r-serving"},"spec":{"containers":[{"image":"gcr.io/x/y@sha256:SERVING","env":[{"name":"OPENWOP_BUNDLE_SIGNING_KEYS","value":"[{}]"},{"name":"OPENWOP_OIDC_ISSUER","value":"https://i"}]}]}}';;
+  "run services describe openwop-app-cert-side"*) [ -f "$STATE/run" ] && echo https://side.example || exit 1;;
+  "run deploy openwop-app-cert-side"*) touch "$STATE/run";;
+  "sql instances describe"*) [ -f "$STATE/sql" ];;
+  "sql instances create"*) touch "$STATE/sql";;
+  "sql instances delete"*) rm -f "$STATE/sql";;
+  "iam service-accounts describe"*) [ -f "$STATE/sa" ];;
+  "iam service-accounts create"*) touch "$STATE/sa";;
+  "iam service-accounts delete"*) rm -f "$STATE/sa";;
+  "secrets describe"*) exit 1;;
+  "secrets create"*) [ -z "$FAIL_SECRETS" ];;
+  # Real gcloud reads --data-file=- to EOF. A stub that exits first races the
+  # writer: put_secret's printf takes EPIPE and pipefail fails \`up\` under load.
+  "secrets versions add"*) cat > /dev/null;;
+esac
+`, { mode: 0o755 });
+      writeFileSync(join(bin, 'curl'), `#!/bin/bash
+echo "curl $*" >> "$LOG"
+o=""; w=""; ref=""; prev=""
+for a in "$@"; do [ "$prev" = -o ] && o="$a"; [ "$prev" = -w ] && w=1; [ "$a" = "Referer: https://app.openwop.dev/" ] && ref=1; prev="$a"; done
+out() { if [ -n "$o" ]; then printf '%s' "$1" > "$o"; else printf '%s' "$1"; fi; }
+case "$*" in
+  # The browser key: refused (403) without the SPA's Referer, as Google does.
+  *accounts:signInWithPassword*)
+    if [ -n "$ref" ]; then out '{"error":{"code":400,"message":"INVALID_LOGIN_CREDENTIALS"}}'; printf 400
+    else out '{"error":{"code":403,"message":"Permission denied on the service."}}'; printf 403; fi;;
+  */.well-known/openwop*) cat "$DIR/\${DISCOVERY:-discovery.json}";;
+  *accounts:lookup*) if [ -n "$w" ]; then printf 200; else echo '{"users":[{"localId":"L1"}]}'; fi;;
+  *accounts:update*) [ -n "$FAIL_ACCT" ] && exit 7; echo '{}';;
+  */readiness*)
+    o=""; prev=""; for a in "$@"; do [ "$prev" = -o ] && o="$a"; prev="$a"; done
+    [ -n "$o" ] && [ -n "$READY_BODY" ] && printf '%s' "$READY_BODY" > "$o"
+    printf '%s' "\${READY_CODE:-200}";;
+esac
+exit 0
+`, { mode: 0o755 });
+      const log = join(dir, 'log');
+      writeFileSync(log, '');
+      return { dir, log: () => readFileSync(log, 'utf8'), env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, LOG: log, STATE: state, DIR: dir, HOME: dir, TMPDIR: dir, OPENWOP_DEPLOY_ENV: envFile } };
+    };
+    const run = (env: NodeJS.ProcessEnv, ...a: string[]) => spawnSync('bash', [SH, ...a], { encoding: 'utf8', env, timeout: 60_000 });
+
+    it('an up that fails after creating resources deletes the Cloud SQL instance, and no token reaches argv', () => {
+      const t = stub();
+      const r = run({ ...t.env, FAIL_SECRETS: '1' }, 'up');
+      expect(r.status, r.stderr).not.toBe(0);
+      expect(t.log()).toContain('gcloud sql instances create openwop-app-cert-pg');
+      expect(r.stderr).toMatch(/up failed .* tearing down/);
+      expect(t.log()).toContain('gcloud sql instances delete openwop-app-cert-pg');
+      expect(t.log()).toContain('gcloud iam service-accounts delete');
+      expect(t.log()).not.toContain('TOKEN-SECRET-123');
+    });
+
+    it('up deploys the digest prod SERVES, not the newest revision sitting at 0% traffic', () => {
+      const t = stub();
+      const r = run(t.env, 'up');
+      expect(r.status, r.stderr).toBe(0);
+      expect(t.log()).toMatch(/gcloud run deploy openwop-app-cert-side --image gcr\.io\/x\/y@sha256:SERVING /);
+      expect(t.log()).not.toContain('NEWEST-AT-ZERO');
+      expect(t.log()).not.toContain('TOKEN-SECRET-123');
+    });
+
+    it('up accepts the managed-tier-only 503 the side copy produces by design, and says the side copy has no managed tier', () => {
+      const t = stub();
+      const body = JSON.stringify({ status: 'degraded', checks: { managedProviders: [{ providerId: 'openwop-free', ready: false, detail: 'no server-held key for minimax — add it' }], config: { ok: true }, storage: { ok: true }, webSearch: { configured: false } } });
+      const r = run({ ...t.env, READY_CODE: '503', READY_BODY: body }, 'up');
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout).toMatch(/readiness 503 accepted: the side copy has NO managed tier \(openwop-free/);
+      expect(r.stdout).toMatch(/NOTE: the side copy has no managed/);
+      const bad = JSON.stringify({ status: 'degraded', checks: { managedProviders: [], config: { ok: false, error: 'x' }, storage: { ok: true } } });
+      const t2 = stub();
+      const r2 = spawnSync('bash', [SH, 'up'], { encoding: 'utf8', env: { ...t2.env, READY_CODE: '503', READY_BODY: bad, OPENWOP_CERT_READY_TRIES: '1' }, timeout: 60_000 });
+      expect(r2.status).not.toBe(0);
+      expect(r2.stderr).toMatch(/never became ready \(last 503: readiness 503: config check failing\)/);
+      expect(t2.log()).toContain('gcloud sql instances delete openwop-app-cert-pg');
+    });
+
+    it('preflight: up checks the browser sign-in (with the SPA Referer) and the signing key BEFORE creating anything', () => {
+      const t = stub();
+      const r = run(t.env, 'up');
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout).toMatch(/web-key sign-in: accepted with Referer https:\/\/app\.openwop\.dev\//);
+      expect(r.stdout).toMatch(/signing key: matches kid k on prod's discovery/);
+      const log = t.log();
+      expect(log.indexOf('accounts:signInWithPassword')).toBeGreaterThan(-1);
+      expect(log.indexOf('accounts:signInWithPassword')).toBeLessThan(log.indexOf('gcloud iam service-accounts create'));
+      expect(log).not.toContain('TOKEN-SECRET-123');
+    });
+
+    it('preflight: a signing key that does not match prod\'s discovery stops up before anything is created', () => {
+      const t = stub();
+      const r = run({ ...t.env, DISCOVERY: 'discovery-other.json' }, 'up');
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toMatch(/preflight: the signing key does not match prod's discovery/);
+      expect(t.log()).not.toContain('gcloud iam service-accounts create');
+      expect(t.log()).not.toContain('gcloud sql instances create');
+      expect(r.stderr).not.toMatch(/tearing down/);
+    });
+
+    it('a down whose account step fails at the network level (curl exit 7) still deletes everything that bills', () => {
+      const t = stub();
+      writeFileSync(join(t.env.STATE!, 'sql'), ''); writeFileSync(join(t.env.STATE!, 'sa'), '');
+      const r = run({ ...t.env, FAIL_ACCT: '1' }, 'down');
+      expect(r.status).not.toBe(0); // the failure is reported…
+      expect(r.stderr).toMatch(/still enabled/);
+      expect(t.log()).toContain('gcloud sql instances delete openwop-app-cert-pg'); // …and the paid resources are gone anyway
+      expect(t.log()).toContain('gcloud iam service-accounts delete');
+      expect(t.log()).toMatch(/accounts:update/);
+      expect(t.log()).not.toContain('TOKEN-SECRET-123');
+    });
+  });
+
+  it('the env is derived from prod: secret refs and billing dropped, a distinct host name, and a harness/mock/private-egress key refused', async () => {
+    const m = await import(lib('cert-side-env.mjs')) as { deriveEnv(s: unknown, n: string): Record<string, string>; NEVER_NAMES: Set<string>; BENIGN: Set<string>; SET: Record<string, unknown>; SEAM_SHAPE: RegExp };
+    const prod = (extra: Record<string, string> = {}) => ({ spec: { template: { spec: { containers: [{ env: [
+      { name: 'OPENWOP_OIDC_ISSUER', value: 'https://securetoken.google.com/p' },
+      { name: 'OPENWOP_BUNDLE_SIGNING_KEYS', value: '[{"keyId":"k"}]' },
+      { name: 'OPENWOP_STORAGE_DSN', valueFrom: { secretKeyRef: { name: 'openwop-storage-dsn' } } },
+      { name: 'OPENWOP_BILLING_PLAN_PRICES', value: '{}' },
+      { name: 'OPENWOP_SUPERADMIN_TENANTS', value: 'user:x' },
+      { name: 'OPENWOP_DEMO_MODE', value: 'true' },
+      ...Object.entries(extra).map(([name, value]) => ({ name, value })),
+    ] }] } } } });
+    const env = m.deriveEnv(prod(), 'openwop-app-cert-side');
+    expect(env.OPENWOP_SERVICE_NAME).toBe('openwop-app-cert-side');
+    expect(env.OPENWOP_SERVICE_NAME).not.toBe('openwop-workflow-engine');
+    expect(env.OPENWOP_OIDC_ISSUER).toBe('https://securetoken.google.com/p');
+    expect(env.OPENWOP_DEMO_MODE).toBe('false');
+    for (const gone of ['OPENWOP_STORAGE_DSN', 'OPENWOP_BILLING_PLAN_PRICES', 'OPENWOP_SUPERADMIN_TENANTS']) expect(env[gone], gone).toBeUndefined();
+    for (const bad of [...m.NEVER_NAMES, 'OPENWOP_TEST_SOMETHING_NEW', 'OPENWOP_FOO_MOCK']) {
+      expect(() => m.deriveEnv(prod({ [bad]: 'true' }), 'openwop-app-cert-side'), bad).toThrow(/refusing/);
+    }
+    // NEVER is built from the backend: every seam-shaped env name the source reads is
+    // classified (never carried, a deliberate seam the side service sets, or benign).
+    const found = new Set<string>();
+    const walk = (dir: string): void => {
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        const p = join(dir, e.name);
+        if (e.isDirectory()) walk(p);
+        else if (e.name.endsWith('.ts')) for (const n of readFileSync(p, 'utf8').match(/\bOPENWOP_[A-Z0-9_]*[A-Z0-9]\b/g) ?? []) if (m.SEAM_SHAPE.test(n)) found.add(n);
+      }
+    };
+    walk(join(ROOT, 'backend', 'typescript', 'src'));
+    expect(found.size).toBeGreaterThan(10);
+    const unclassified = [...found].filter((n) => !m.NEVER_NAMES.has(n) && !m.BENIGN.has(n) && !(n in m.SET));
+    expect(unclassified, 'classify each in scripts/lib/cert-side-env.mjs').toEqual([]);
+  });
+
+  it('driver: the web-key sign-in carries the SPA Referer, and no side-service request carries a Referer or Origin', async () => {
+    // One local server plays Identity Toolkit (a browser key: 403 without the SPA's
+    // Referer) and the side service (whose CSRF guard refuses a cookie request
+    // carrying a foreign Referer or Origin).
+    const seen: Array<{ path: string; referer?: string; origin?: string }> = [];
+    const sessions = new Map<string, string>();
+    const server = createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => { body += String(c); });
+      req.on('end', () => {
+        const path = new URL(req.url ?? '/', 'http://x').pathname;
+        seen.push({ path, referer: req.headers.referer, origin: req.headers.origin });
+        const send = (code: number, obj: unknown, headers: Record<string, string> = {}): void => { res.writeHead(code, { 'content-type': 'application/json', ...headers }); res.end(JSON.stringify(obj)); };
+        const b = (body ? JSON.parse(body) : {}) as { email?: string };
+        const cookie = /__session=([^;]+)/.exec(req.headers.cookie ?? '')?.[1];
+        const auth = req.headers.authorization ?? '';
+        if (path.endsWith('/accounts:signInWithPassword')) { // Identity Toolkit's own path, not the OpenWOP wire
+          return req.headers.referer === 'https://app.openwop.dev/'
+            ? send(200, { idToken: `id:${b.email}`, localId: `uid-${String(b.email).split('@')[0]}` })
+            : send(403, { error: { code: 403, message: 'Permission denied on the service.' } });
+        }
+        if (path.endsWith('/accounts:lookup') || path.endsWith('/accounts')) return send(200, {});
+        if (path === '/host/openwop-app/workspaces/default/ensure-root') return send(201, { created: true });
+        if (path === '/host/openwop-app/me/workspaces') {
+          if (auth.startsWith('Bearer id:')) { const c = `c-${auth.slice('Bearer id:'.length)}`; sessions.set(c, 'personal'); return send(200, { active: 'personal' }, { 'set-cookie': `__session=${c}; Path=/; HttpOnly; Secure` }); }
+          return cookie && sessions.has(cookie) ? send(200, { active: sessions.get(cookie), selectionToken: 'sel' }) : send(401, {});
+        }
+        if (path === '/host/openwop-app/orgs/default/members') return send(201, {});
+        if (path === '/host/openwop-app/workspaces/default/switch') { if (!cookie) return send(401, {}); sessions.set(cookie, 'default'); return send(200, {}); }
+        if (path === '/host/openwop-app/developer-keys') {
+          if (cookie) { const email = cookie.slice(2); return send(201, { token: `owk_${email}`, key: { keyId: `k-${email}`, tenantId: 'default', createdBy: `oidc:uid-${email.split('@')[0]}` } }); }
+          return send(201, { token: 'owk_low', key: { keyId: 'k-low' } });
+        }
+        return send(404, {});
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    const addr = server.address();
+    const origin = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`;
+    const out = join(work, `bound-${Math.random()}.env`);
+    try {
+      const { code, stdout, stderr } = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+        const c = spawn('node', [join(ROOT, 'scripts', 'cert-side-driver.mjs'), '--base', origin, '--firebase-api-key', 'web-key',
+          '--emails', 'cert-approver@openwop-cert.invalid,cert-second@openwop-cert.invalid', '--out', out,
+          '--set-passwords', 'p-test', '--admin-token-cmd', 'echo admin-token'],
+        { env: { ...process.env, OPENWOP_CERT_OPERATOR_KEY: 'op-key', OPENWOP_CERT_IDT_ORIGIN: origin } });
+        let so = ''; let se = '';
+        c.stdout.on('data', (d) => { so += String(d); }); c.stderr.on('data', (d) => { se += String(d); });
+        c.on('close', (cd) => resolve({ code: cd, stdout: so, stderr: se }));
+      });
+      expect(code, stderr).toBe(0);
+      expect(stdout).toMatch(/carry Referer https:\/\/app\.openwop\.dev\//);
+      const signIns = seen.filter((x) => x.path.endsWith('/accounts:signInWithPassword'));
+      expect(signIns).toHaveLength(2);
+      for (const x of signIns) expect(x.referer).toBe('https://app.openwop.dev/');
+      const side = seen.filter((x) => x.path.startsWith('/host/'));
+      expect(side.length).toBeGreaterThanOrEqual(10);
+      for (const x of side) { expect(x.referer, x.path).toBeUndefined(); expect(x.origin, x.path).toBeUndefined(); }
+      expect(readFileSync(out, 'utf8')).toMatch(/OPENWOP_TEST_LOW_SCOPE_KEY='owk_low'/);
+    } finally {
+      server.close();
+    }
+  });
+
+  describe('readiness: a 503 is accepted only as the keyless managed tier (allow-list)', () => {
+    type V = { ready: boolean; managedKeyless: string[]; reason: string };
+    const verdict = async (code: string, checks: Record<string, unknown> | undefined): Promise<V> =>
+      (await import(lib('cert-side-readiness.mjs')) as { readinessVerdict(c: string, b: unknown): V }).readinessVerdict(code, checks === undefined ? { status: 'degraded' } : { status: 'degraded', checks });
+    const keyless = { providerId: 'openwop-free', ready: false, detail: 'no server-held key for minimax — add the managed:openwop-free key in Access → Connections (Host-global), or set MINIMAX_API_KEY and restart' };
+    const base = (): Record<string, unknown> => ({ managedProviders: [keyless], config: { ok: true }, storage: { ok: true }, webSearch: { configured: false, source: null }, registryPacks: [], chainPacks: [] });
+
+    it('readiness: a managed-only 503 (no server-held key) is ready, and names the keyless tier', async () => {
+      const v = await verdict('503', base());
+      expect(v.ready, v.reason).toBe(true);
+      expect(v.managedKeyless).toEqual(['openwop-free']);
+      expect((await verdict('200', undefined)).ready).toBe(true);
+    });
+    it('readiness: a 503 with the config check failing is refused', async () => {
+      const v = await verdict('503', { ...base(), config: { ok: false, error: 'OPENWOP_SESSION_SECRET missing' } });
+      expect(v.ready).toBe(false);
+      expect(v.reason).toMatch(/config/);
+    });
+    it('readiness: a 503 with the storage check failing is refused', async () => {
+      const v = await verdict('503', { ...base(), storage: { ok: false, error: 'connect ECONNREFUSED' } });
+      expect(v.ready).toBe(false);
+      expect(v.reason).toMatch(/storage/);
+    });
+    it('readiness: a managed provider failing for a reason other than a missing key is refused', async () => {
+      const v = await verdict('503', { ...base(), managedProviders: [keyless, { providerId: 'openwop-free@x', ready: false, detail: 'managed-provider store not configured (configureManagedProvider was not called)' }] });
+      expect(v.ready).toBe(false);
+      expect(v.reason).toMatch(/another reason/);
+    });
+    it('readiness: an unrecognised extra check is refused, and so is a 503 with nothing failing or no checks', async () => {
+      const v = await verdict('503', { ...base(), queueDepth: { ok: false } });
+      expect(v.ready).toBe(false);
+      expect(v.reason).toMatch(/unrecognised check "queueDepth"/);
+      expect((await verdict('503', { ...base(), managedProviders: [] })).ready).toBe(false);
+      expect((await verdict('503', undefined)).ready).toBe(false);
+      expect((await verdict('500', base())).ready).toBe(false);
+    });
+  });
+
+  it('the sign gate passes only a clean served-host bundle with the side service\'s own name', () => {
+    const r256 = ['admission-order', 'clarification', 'provider-tool-suppressed', 'trust-approver', 'turn-recovery', 'turn-replay'];
+    const bundle = (o: { host?: Record<string, unknown>; extra?: Array<{ id: string; result: string }>; fail0256?: boolean } = {}) => ({
+      host: { name: 'openwop-app-cert-side', vendor: 'openwop-app', version: '1', build: { kind: 'image-digest', id: 'sha256:abc' }, ...(o.host ?? {}) },
+      results: { requirements: [
+        ...r256.map((x, i) => ({ id: `openwop.requirement.0256.${x}`, result: o.fail0256 && i === 3 ? 'executed-fail' : 'executed-pass' })),
+        { id: 'openwop.requirement.other', result: 'inapplicable' },
+        ...(o.extra ?? []),
+      ] },
+      claimedProfiles: [],
+    });
+    const gate = (b: unknown, prodName = 'openwop-workflow-engine') => { const f = join(work, `b-${Math.random()}.json`); writeFileSync(f, JSON.stringify(b)); return spawnSync('node', [join(ROOT, 'scripts', 'lib', 'cert-side-analyze.mjs'), f, '--expect-name', 'openwop-app-cert-side', '--prod-name', prodName], { encoding: 'utf8' }).status; };
+    expect(gate(bundle())).toBe(0);
+    expect(gate(bundle({ host: { deployment: 'anything-else' } }))).not.toBe(0); // allow-list: no deployment at all
+    expect(gate(bundle({ host: { name: 'some-other-name' } }))).not.toBe(0);
+    expect(gate(bundle(), 'openwop-app-cert-side')).not.toBe(0); // prod's live name equals ours
+    expect(gate(bundle({ extra: [{ id: 'openwop.requirement.x', result: 'executed-fail' }] }))).not.toBe(0);
+    expect(gate(bundle({ host: { deployment: 'colocated-companion' } }))).not.toBe(0);
+    expect(gate(bundle({ host: { name: 'openwop-workflow-engine' } }))).not.toBe(0);
+    expect(gate(bundle({ host: { build: { kind: 'commit', id: 'abc' } } }))).not.toBe(0);
+    expect(gate(bundle({ extra: [{ id: 'openwop.requirement.x', result: 'blocked' }] }))).not.toBe(0);
+    expect(gate(bundle({ fail0256: true }))).not.toBe(0);
   });
 });

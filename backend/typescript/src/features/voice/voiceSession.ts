@@ -45,7 +45,7 @@ const sessions = new DurableCollection<VoiceSession>(
   (s) => s.tenantId,
 );
 declareCollection('voice:session', { // ADR 1169 P2
-  owner: 'voice', description: 'A live walkie voice session bound to a conversation: agent, opener subject, current stream handle, status and turn count', tenantKey: 'indexed', pii: ['subject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no age-out: a call that is never closed keeps its row until the opener is erased or the tenant is torn down' },
+  owner: 'voice', description: 'A live walkie voice session bound to a conversation: agent, opener subject, current stream handle, status and turn count', tenantKey: 'indexed', pii: ['subject'], erasure: 'eraser', eraser: 'eraseSubjectVoiceSessions', retention: { kind: 'permanent', reason: 'no age-out: a call that is never closed keeps its row until the opener is erased or the tenant is torn down' },
   references: [{ field: 'agentId', target: 'roster', onDelete: 'keep' }, { field: 'conversationId', target: 'chat:conversation', onDelete: 'keep' }],
 });
 

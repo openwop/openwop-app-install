@@ -18,7 +18,7 @@ export const UNSAVED_COPY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 /** A copy larger than this is not kept: browser storage is small and shared. */
 export const UNSAVED_COPY_MAX_CHARS = 400_000;
 
-export type UnsavedContent = Pick<Page, 'title' | 'slug' | 'sections' | 'tags' | 'kind' | 'category' | 'authorId'>;
+export type UnsavedContent = Pick<Page, 'title' | 'slug' | 'sections' | 'tags' | 'kind' | 'category' | 'authorId' | 'siteNav'>;
 
 export interface UnsavedCopy {
   /** The page version the changes were made on. */
@@ -28,6 +28,8 @@ export interface UnsavedCopy {
   content: UnsavedContent;
   /** The search and social record, only when IT had unsaved changes. */
   seo: PageSeo | null;
+  /** The record those search and social changes were made on. Absent in copies kept before it was recorded. */
+  seoBase?: PageSeo | null;
 }
 
 const KEY = (orgId: string, pageId: string): string => `cms-unsaved:${orgId}:${pageId}`;
@@ -71,7 +73,7 @@ export function readUnsavedCopy(orgId: string, pageId: string, now: number): Uns
       && typeof c.title === 'string' && typeof c.slug === 'string' && Array.isArray(c.sections)
       && (v.seo === null || (typeof v.seo === 'object' && v.seo !== undefined))
     ) {
-      return { baseVersion: v.baseVersion, at: v.at, content: c, seo: v.seo ?? null };
+      return { baseVersion: v.baseVersion, at: v.at, content: c, seo: v.seo ?? null, ...(v.seoBase && typeof v.seoBase === 'object' ? { seoBase: v.seoBase } : {}) };
     }
   } catch { /* malformed: removed below */ }
   dropUnsavedCopy(orgId, pageId);

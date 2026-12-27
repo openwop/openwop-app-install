@@ -45,6 +45,9 @@ interface ProviderConfig {
   id: string;
   label: string;
   models: readonly ProviderModel[];
+  /** Ids that were once in `models` and were removed. Read by the UI, which shows a
+   *  saved one as retired. Never dispatched differently: the saved choice is kept. */
+  retiredModels?: ReadonlyArray<{ id: string; label: string }>;
   /** LICENSING tier for this provider's native search results — whether they may
    *  be stored as durable citations. A provider fact (it comes from the vendor's
    *  terms), not a model fact. See `host/webSearchCapability.ts`. */

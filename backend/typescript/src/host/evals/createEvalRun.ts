@@ -19,7 +19,7 @@
  */
 import type { Request } from 'express';
 import { randomUUID } from 'node:crypto';
-import { OpenwopError } from '../../types.js';
+import { OpenwopError, type RunRecord } from '../../types.js';
 import type { Storage } from '../../storage/storage.js';
 import type { HostAdapterSuite } from '../index.js';
 import { buildRunRecord } from '../runDispatch.js';
@@ -31,6 +31,7 @@ import { servingVersion } from '../agentServing.js';
 import { mockProviderEnabled } from '../../aiProviders/aiProvidersHost.js';
 import { tenantEvalJudge } from '../workflowEvalJudge.js';
 import { requestOrigin } from '../requestOrigin.js';
+import { runUserReader } from '../runClientAccess.js';
 import { evalWorkflowId, IMPLEMENTED_MODES, MAX_TASKS_PER_SUITE, MAX_TRIALS, getEvalSuite, lockEvalSuite, suiteDigest, suiteFeatures, suiteRef, unlockEvalSuite, type AgentEvalSuite, type EvalMode, type StoredEvalSuite } from './suiteStore.js';
 import { resolvePackSuite } from './packSuites.js';
 import { agentStorageId } from '../../executor/agentIdAliases.js';
@@ -105,6 +106,9 @@ export interface CreateEvalRunInput {
   /** RFC 0252 (ADR 0984) — reads a `fixtureRuns` source as THIS caller may (the
    *  run read's scope, tenant and payload checks). Absent ⇒ every source is refused. */
   readSourceRun?: SourceRunReader;
+  /** ADR 1121 / 1133 — may THIS request open a run (the `/runs` handler passes
+   *  `runClientReader`)? Absent (an in-host caller) ⇒ the rule for `caller.actingUserId`. */
+  mayReadRun?: (run: RunRecord) => Promise<boolean>;
 }
 
 export interface CreateEvalRunResponse {
@@ -221,7 +225,8 @@ export async function createAgentEvalRun(input: CreateEvalRunInput): Promise<Cre
   // graded the SAME suiteId (review L3 — pairing across suites is meaningless;
   // EVD-3 / EVAL-4 — a baseline with no summary produced no verdict).
   // ADR 0983 D3 (RFC 0251 §C) — every unusable value is ONE refusal, never echoing
-  // the id: unknown, foreign or malformed (`storedRunId` → null), not an eval run,
+  // the id: unknown, foreign or malformed (`storedRunId` → null), for a client or
+  // private project the caller may not read (ADR 1121 / 1133), not an eval run,
   // another suite, not completed. A foreign run must read exactly as an unknown id,
   // or `scoreDelta` would leak its aggregate.
   // Architect finding: compare the summary's suiteId, never `suiteRef` — a fixture
@@ -232,7 +237,8 @@ export async function createAgentEvalRun(input: CreateEvalRunInput): Promise<Cre
     const id = typeof baselineIn === 'string' ? storedRunId(baselineIn, tenantId) : null;
     const base = id ? await storage.getRun(id) : null;
     const baseSummary = base?.metadata?.evalSummary as { suiteId?: unknown } | undefined;
-    if (!base || base.tenantId !== tenantId || !isAgentEvalRun(base) || base.status !== 'completed' || !baseSummary || baseSummary.suiteId !== suite.suiteId) {
+    if (!base || base.tenantId !== tenantId || !isAgentEvalRun(base) || base.status !== 'completed' || !baseSummary || baseSummary.suiteId !== suite.suiteId
+      || !(await (input.mayReadRun ?? ((r: RunRecord) => runUserReader(r)(caller.actingUserId)))(base))) {
       bad(rootBaseline !== undefined ? 'baselineRunId' : 'configurable.baselineRunId', 'The baseline run cannot be used.', 'baseline_unusable');
     }
     baselineRunId = base.runId;

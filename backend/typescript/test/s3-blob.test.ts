@@ -26,11 +26,20 @@
  * Re-graded in wave 114: also red when `put` drops the caller's AbortSignal
  * (ADR 0951 P2.5) or the presigned URL is signed for a TTL other than the one
  * requested (`X-Amz-Expires`).
+ *
+ * ADR 1219 D8 (BLOB-11) — the Azure adapter's legs at the end run against a fake
+ * Blob service that recomputes every SharedKey and SAS signature from a string
+ * to sign built HERE from Microsoft's documented layout, not by the module.
+ * Red when: the tenant root is dropped; a header or query value leaves the
+ * signed string; 404 is not found:false; the SAS is not read-only or names
+ * another blob; the boot guard is removed.
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import type { BlobSurface } from '../src/host/inMemorySurfaces.js';
 import { createS3Blob, registerS3BlobAdapter, type S3Config } from '../src/host/blob/s3Blob.js';
 import { _resetSurfaceAdaptersForTesting, hasAdapter } from '../src/host/surfaceBackends.js';
+import { createHmac } from 'node:crypto';
+import { createAzureBlob, registerAzureBlobAdapter, verifyAzureBlobBackend, type AzureConfig } from '../src/host/blob/azureBlob.js';
 
 interface FakeS3Options {
   /** Answer GET with a `content-length` header that declares this many bytes
@@ -188,5 +197,150 @@ describe('registerS3BlobAdapter boot guard', () => {
     process.env.OPENWOP_BLOB_S3_SECRET_ACCESS_KEY = 'secret';
     expect(() => registerS3BlobAdapter()).not.toThrow();
     expect(hasAdapter('blob', 's3')).toBe(true);
+  });
+});
+
+// ── ADR 1219 D8 — Azure Blob (SharedKey + service SAS) ─────────────────────────
+const AZ_KEY = Buffer.from('test-account-key-0123456789').toString('base64');
+const AZ: AzureConfig = { account: 'acct', container: 'media', key: AZ_KEY, endpoint: 'https://acct.blob.core.windows.net', keyPrefix: '', presignTtlSeconds: 300 };
+const hmac = (str: string): string => createHmac('sha256', Buffer.from(AZ_KEY, 'base64')).update(str, 'utf8').digest('base64');
+
+/** Microsoft's SharedKey layout, written out here independently of the module. */
+function expectedSharedKey(method: string, url: URL, h: Headers): string {
+  const xms = [...h.keys()].filter((k) => k.startsWith('x-ms-')).sort().map((k) => `${k}:${h.get(k)}\n`).join('');
+  const q = [...new Set([...url.searchParams.keys()].map((k) => k.toLowerCase()))].sort()
+    .map((k) => `\n${k}:${url.searchParams.getAll(k).sort().join(',')}`).join('');
+  const len = h.get('content-length');
+  const lines = [method, '', '', len && len !== '0' ? len : '', '', h.get('content-type') ?? '', '', '', '', '', '', ''];
+  return `${lines.join('\n')}\n${xms}/acct${url.pathname}${q}`;
+}
+
+function makeFakeAzure() {
+  const store = new Map<string, { body: Buffer; type: string }>();
+  const seen: string[] = [];
+  const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const h = new Headers(init?.headers);
+    const method = init?.method ?? 'GET';
+    const name = decodeURIComponent(url.pathname.replace(/^\/media\//, ''));
+    if (url.searchParams.has('sig')) {
+      // A SAS read: recompute the signature over the documented 2020-12-06+ layout.
+      const p = url.searchParams;
+      const sts = ['r', '', p.get('se'), `/blob/acct/media/${name}`, '', '', p.get('spr') ?? '', p.get('sv'), 'b', '', '', '', '', '', '', ''].join('\n');
+      if (p.get('sp') !== 'r' || p.get('sr') !== 'b' || p.get('sig') !== hmac(sts)) return new Response('bad sas', { status: 403 });
+      const o = store.get(name);
+      return o ? new Response(o.body, { status: 200 }) : new Response(null, { status: 404 });
+    }
+    seen.push(`${method} ${url.pathname}${url.search}`);
+    const auth = h.get('authorization');
+    if (auth !== `SharedKey acct:${hmac(expectedSharedKey(method, url, h))}`) return new Response('bad signature', { status: 403 });
+    if (h.get('x-ms-version') !== '2021-08-06' || !h.get('x-ms-date')) return new Response('no version/date', { status: 400 });
+    if (url.searchParams.get('comp') === 'list') {
+      const prefix = url.searchParams.get('prefix') ?? '';
+      const names = [...store.keys()].filter((k) => k.startsWith(prefix)).sort();
+      const max = Number(url.searchParams.get('maxresults'));
+      const from = Number(url.searchParams.get('marker') || 0);
+      const page = names.slice(from, from + max);
+      const next = from + max < names.length ? String(from + max) : '';
+      const xml = `<?xml version="1.0"?><EnumerationResults><Blobs>${page.map((n) => `<Blob><Name>${n.replace(/&/g, '&amp;')}</Name><Properties><Content-Length>${store.get(n)!.body.byteLength}</Content-Length></Properties></Blob>`).join('')}</Blobs><NextMarker>${next}</NextMarker></EnumerationResults>`;
+      return new Response(xml, { status: 200 });
+    }
+    if (method === 'PUT') {
+      if (h.get('x-ms-blob-type') !== 'BlockBlob') return new Response(null, { status: 400 });
+      store.set(name, { body: Buffer.from(init!.body as Uint8Array), type: h.get('content-type') ?? '' });
+      return new Response(null, { status: 201 });
+    }
+    const o = store.get(name);
+    if (method === 'DELETE') { if (!o) return new Response(null, { status: 404 }); store.delete(name); return new Response(null, { status: 202 }); }
+    if (!o) return new Response(null, { status: 404 });
+    if (method === 'HEAD') return new Response(null, { status: 200 });
+    const r = h.get('x-ms-range')?.match(/^bytes=(\d+)-(\d+)$/);
+    if (r) return new Response(o.body.subarray(Number(r[1]), Number(r[2]) + 1), { status: 206 });
+    return new Response(o.body, { status: 200, headers: { 'content-type': o.type } });
+  }) as typeof fetch;
+  return { fetchFn, store, seen };
+}
+
+const azFor = (tenantId: string, fetchFn: typeof fetch): BlobSurface =>
+  createAzureBlob({ tenantId }, { fetch: fetchFn, config: AZ, now: () => new Date('2026-12-23T10:00:00Z') });
+
+describe('ADR 1219 D8 — Azure blob surface', () => {
+  it('put/get round-trip under the tenant root, signed; another tenant reads found:false', async () => {
+    const az = makeFakeAzure();
+    const a = azFor('user:a', az.fetchFn);
+    await a.put({ key: 'img/1.png', contentBase64: Buffer.from('hello & bye').toString('base64'), contentType: 'image/png' });
+    expect([...az.store.keys()]).toEqual(['tenants/user%3Aa/img/1.png']);
+    const got = asFound(await a.get({ key: 'img/1.png' }));
+    expect(text(got)).toBe('hello & bye');
+    expect(got.contentType).toBe('image/png');
+    expect(await azFor('user:b', az.fetchFn).get({ key: 'img/1.png' })).toEqual({ found: false });
+  });
+
+  it('ranged read sends a signed x-ms-range and returns only that slice', async () => {
+    const az = makeFakeAzure();
+    const a = azFor('t1', az.fetchFn);
+    await a.put({ key: 'k', contentBase64: Buffer.from('0123456789').toString('base64') });
+    const r = await (a as unknown as { getRange(x: { key: string; start: number; length: number }): Promise<{ found: boolean; bytes?: Buffer }> })
+      .getRange({ key: 'k', start: 2, length: 3 });
+    expect(r.bytes?.toString()).toBe('234');
+  });
+
+  it('lists only under the tenant root, strips it, pages by the marker; delete is idempotent', async () => {
+    const az = makeFakeAzure();
+    const a = azFor('t1', az.fetchFn);
+    for (const k of ['x/1', 'x/2', 'x/3']) await a.put({ key: k, contentBase64: 'AA==' });
+    await azFor('t2', az.fetchFn).put({ key: 'x/9', contentBase64: 'AA==' });
+    const p1 = await a.list({ prefix: 'x/', limit: 2 }) as { entries: Array<{ key: string }>; nextCursor?: string };
+    expect(p1.entries.map((e) => e.key)).toEqual(['x/1', 'x/2']);
+    const p2 = await a.list({ prefix: 'x/', limit: 2, cursor: p1.nextCursor }) as { entries: Array<{ key: string }>; nextCursor?: string };
+    expect(p2.entries.map((e) => e.key)).toEqual(['x/3']);
+    expect(p2.nextCursor).toBeUndefined();
+    expect(await a.delete({ key: 'x/1' })).toEqual({ ok: true, deleted: true });
+    expect(await a.delete({ key: 'x/1' })).toEqual({ ok: true, deleted: true });
+  });
+
+  it('presign mints a read-only SAS for that one blob that the service accepts; absent → found:false', async () => {
+    const az = makeFakeAzure();
+    const a = azFor('t1', az.fetchFn);
+    await a.put({ key: 'doc.pdf', contentBase64: Buffer.from('pdf').toString('base64') });
+    const signed = await a.presign({ key: 'doc.pdf', expiresInSeconds: 120 }) as { url: string; expiresInSeconds: number };
+    expect(signed.expiresInSeconds).toBe(120);
+    const u = new URL(signed.url);
+    expect(u.searchParams.get('sp')).toBe('r');
+    expect(u.searchParams.get('se')).toBe('2026-12-23T10:02:00Z');
+    expect(u.searchParams.get('spr')).toBe('https');
+    expect(await (await az.fetchFn(signed.url)).text()).toBe('pdf');
+    // The same SAS does not open another blob.
+    await a.put({ key: 'other', contentBase64: 'AA==' });
+    expect((await az.fetchFn(signed.url.replace('doc.pdf', 'other'))).status).toBe(403);
+    expect(await a.presign({ key: 'missing' })).toEqual({ found: false });
+  });
+
+  it('the boot round trip passes and cleans up', async () => {
+    const az = makeFakeAzure();
+    process.env.OPENWOP_SURFACE_BLOB = 'azure';
+    try {
+      await verifyAzureBlobBackend({ fetch: az.fetchFn, config: AZ });
+    } finally { delete process.env.OPENWOP_SURFACE_BLOB; }
+    expect(az.store.size).toBe(0);
+    expect(az.seen.some((l) => l.startsWith('PUT '))).toBe(true);
+  });
+});
+
+describe('ADR 1219 D8 — registerAzureBlobAdapter boot guard', () => {
+  const AZ_ENV = ['OPENWOP_SURFACE_BLOB', 'OPENWOP_BLOB_AZURE_ACCOUNT', 'OPENWOP_BLOB_AZURE_CONTAINER', 'OPENWOP_BLOB_AZURE_KEY'] as const;
+  afterEach(() => {
+    _resetSurfaceAdaptersForTesting();
+    for (const k of AZ_ENV) delete process.env[k];
+  });
+
+  it('fails fast when blob=azure but config is missing, naming what is missing; registers when complete', () => {
+    process.env.OPENWOP_SURFACE_BLOB = 'azure';
+    process.env.OPENWOP_BLOB_AZURE_ACCOUNT = 'acct';
+    expect(() => registerAzureBlobAdapter()).toThrow(/OPENWOP_BLOB_AZURE_CONTAINER, OPENWOP_BLOB_AZURE_KEY/);
+    process.env.OPENWOP_BLOB_AZURE_CONTAINER = 'media';
+    process.env.OPENWOP_BLOB_AZURE_KEY = AZ_KEY;
+    expect(() => registerAzureBlobAdapter()).not.toThrow();
+    expect(hasAdapter('blob', 'azure')).toBe(true);
   });
 });

@@ -67,6 +67,14 @@ revoked later, still opens to the #5933 "can no longer be opened here" card, whi
 is honest. The inbox list does not load each row's run to re-filter it: that is a
 run read per row on the hottest notification path.
 
+> **CORRECTED 2026-12-22 — the SLA escalation was outside D1.** The first request and
+> the reminder made the cut; the escalation then read the approvers' delegates and the
+> `escalateTo` roles afresh and told them without it (`host/approvalSla.ts` `escalate`).
+> The escalation of a run's gate now makes the same cut, and goes to the operators when
+> nobody is left. The escalation of an approval ROW still tells a delegate without
+> asking whether they may see the row. It is not covered here: some row kinds are
+> private to one person, so their fallback to the operators needs its own rule.
+
 ## Consequences
 
 - An agency member is no longer asked about another client's step. The operators
@@ -111,3 +119,4 @@ throwing-check case red.
 | Phase | Commit | Tests |
 |---|---|---|
 | D1–D3 | `d3/request-fanout-client-floor` | `adr1140-request-recipients-client-floor` 5/5, three sabotages red |
+| Escalation (correction above) | `fix/cs-review-client-scope` | same file: the two escalation cases |

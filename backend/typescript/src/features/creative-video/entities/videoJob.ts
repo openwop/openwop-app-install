@@ -16,6 +16,7 @@ import { DurableCollection } from '../../../host/hostExtPersistence.js';
 import { declareCollection } from '../../../host/dataCatalog.js';
 import type { VideoReservation } from '../../../aiProviders/mediaBudget.js';
 import type { LikenessConsentSnapshot } from '../likenessConsent.js';
+import type { MediaOwnerSubject } from '../../media/mediaService.js';
 
 export type VideoJobStatus = 'submitting' | 'processing' | 'downloading' | 'completed' | 'failed';
 /** avatar = HeyGen-class script→avatar; t2v = frontier text→video (ADR 0404 P4);
@@ -28,6 +29,9 @@ export interface VideoJob {
   tenantId: string;
   orgId: string;
   requestHash: string;
+  /** ADR 1211 D5.1 — the hash of the same request with no project and no `apart`, kept only
+   *  when `requestHash` differs from it: the request finds its row after its still moved. */
+  requestKey?: string;
   kind: VideoJobKind;
   provider: string; // 'heygen' | the t2v provider
   /** Model id when the provider exposes a choice (t2v) — part of the request hash. */
@@ -48,6 +52,9 @@ export interface VideoJob {
   sourceAssetId?: string;
   sourceSha256?: string;
   productId?: string;
+  /** ADR 1211 D5.1 — the project the still belongs to: the finished video joins it, and
+   *  only someone who can open the project's files sees the job. */
+  ownerSubject?: MediaOwnerSubject;
   /** ADR 1051 D2 — what was asked of a frontier model (t2v/i2v), resolved
    *  against the model table. A REQUEST, not a measurement of the result. */
   requested?: { model: string; ratio: string; durationSec: number };
@@ -78,7 +85,7 @@ function isVideoJob(v: unknown): VideoJob | null {
 
 const jobs = new DurableCollection<VideoJob>('creative-video:job', (j) => j.jobId, isVideoJob, (j) => j.tenantId);
 declareCollection('creative-video:job', { // ADR 1169 P2
-  owner: 'creative-video', description: 'An AI video generation job keyed by its request hash: kind, provider and model, status, provider job id, the produced asset, prompt snippet and hash, source still, reservation, connection, the likeness consent snapshot and the creating and submitting users', tenantKey: 'indexed', pii: ['createdBy', 'submitterUserId', 'likenessConsent.attestedBy', 'promptSnippet'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the replay anchor and spend record of a generation; no age-out is registered' }, references: [{ field: 'assetId', target: 'media:asset', onDelete: 'keep' }, { field: 'sourceAssetId', target: 'media:asset', onDelete: 'keep' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
+  owner: 'creative-video', description: 'An AI video generation job keyed by its request hash: kind, provider and model, status, provider job id, the produced asset, prompt snippet and hash, source still, reservation, connection, the likeness consent snapshot and the creating and submitting users', tenantKey: 'indexed', pii: ['createdBy', 'submitterUserId', 'likenessConsent.attestedBy', 'promptSnippet'], erasure: 'eraser', eraser: 'eraseCreativeVideoSubject', retention: { kind: 'permanent', reason: 'the replay anchor and spend record of a generation; no age-out is registered' }, references: [{ field: 'assetId', target: 'media:asset', onDelete: 'keep' }, { field: 'sourceAssetId', target: 'media:asset', onDelete: 'keep' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }, { field: 'ownerSubject.id', target: 'projects:project', onDelete: 'keep' }],
 });
 
 /** Fork-stable request hash — the SUBMIT dedup key. Inputs only; NO run/node ids.
@@ -88,12 +95,17 @@ declareCollection('creative-video:job', { // ADR 1169 P2
  *  (ADR 0404 grade-data CV-1). `model` + t2v params are included so the SAME prompt
  *  on a DIFFERENT model is a distinct job, never a collision that returns the first
  *  model's asset or under-charges (ADR 0404 P4). */
-export function requestHashFor(input: { provider: string; orgId?: string; kind?: VideoJobKind; model?: string; script: string; avatarId?: string; voiceId?: string; width?: number; height?: number; durationSec?: number; ratio?: string; sourceSha256?: string }): string {
+export function requestHashFor(input: { provider: string; orgId?: string; kind?: VideoJobKind; model?: string; script: string; avatarId?: string; voiceId?: string; width?: number; height?: number; durationSec?: number; ratio?: string; sourceSha256?: string; ownerProjectId?: string; apart?: number }): string {
   const canonical = JSON.stringify({
     p: input.provider, o: input.orgId ?? '', k: input.kind ?? 'avatar', m: input.model ?? '', s: input.script,
     a: input.avatarId ?? '', v: input.voiceId ?? '', w: input.width ?? 0, h: input.height ?? 0, d: input.durationSec ?? 0,
     // ADR 0945 D7 — only when present, so every pre-existing avatar/t2v hash is unchanged.
     ...(input.sourceSha256 ? { i: input.sourceSha256 } : {}),
+    // ADR 1211 D5.1 — the same picture in a project and outside it makes two videos: one
+    // shared job would hand its video to someone who cannot open it.
+    ...(input.ownerProjectId ? { pr: input.ownerProjectId } : {}),
+    // The same request again, when the row under the plain hash went to another project.
+    ...(input.apart ? { n: input.apart } : {}),
     // ADR 1051 D9 — the RESOLVED ratio (t2v/i2v always carry one now): two
     // requests that differ only in ratio are two jobs, never one shared asset.
     ...(input.ratio ? { r: input.ratio } : {}),
@@ -125,7 +137,7 @@ export type ClaimResult = { outcome: 'claimed'; job: VideoJob } | { outcome: 'ex
 
 /** Insert-if-absent CAS on the job row — the SUBMIT-once gate. Returns `claimed`
  *  (this caller must submit) or `exists` (a concurrent/prior caller owns it). */
-export async function claimJob(input: { tenantId: string; orgId: string; requestHash: string; kind: VideoJobKind; provider: string; model?: string; createdBy: string }): Promise<ClaimResult> {
+export async function claimJob(input: Pick<VideoJob, 'tenantId' | 'orgId' | 'requestHash' | 'requestKey' | 'kind' | 'provider' | 'model' | 'createdBy' | 'ownerSubject' | 'sourceAssetId' | 'sourceSha256' | 'productId'>): Promise<ClaimResult> {
   const jobId = jobIdFor(input.tenantId, input.requestHash);
   const existing = await jobs.get(jobId);
   if (existing) return { outcome: 'exists', job: existing };
@@ -133,6 +145,10 @@ export async function claimJob(input: { tenantId: string; orgId: string; request
   const row: VideoJob = {
     jobId, tenantId: input.tenantId, orgId: input.orgId, requestHash: input.requestHash,
     kind: input.kind, provider: input.provider, ...(input.model ? { model: input.model } : {}),
+    ...(input.ownerSubject ? { ownerSubject: input.ownerSubject } : {}),
+    ...(input.requestKey ? { requestKey: input.requestKey } : {}),
+    ...(input.sourceAssetId ? { sourceAssetId: input.sourceAssetId, sourceSha256: input.sourceSha256 } : {}),
+    ...(input.productId ? { productId: input.productId } : {}),
     status: 'submitting', createdBy: input.createdBy, createdAt: now, updatedAt: now,
   };
   const won = await jobs.compareAndSwap(null, row);

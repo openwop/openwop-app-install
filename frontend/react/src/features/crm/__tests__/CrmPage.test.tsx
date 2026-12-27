@@ -33,6 +33,8 @@ import { MemoryRouter } from 'react-router-dom';
 // app no longer returns.
 import type * as CrmClient from '../crmClient.js';
 import type * as OrgClient from '../crmOrgClient.js';
+import type * as LeadClient from '../leadClient.js';
+import type { Lead } from '../leadClient.js';
 import type { Contact } from '../crmClient.js';
 import type { Deal, Pipeline, Task } from '../crmOrgClient.js';
 import { makeFeatureAccess } from '../../../featureToggles/__testing__/makeFeatureAccess.js';
@@ -131,7 +133,17 @@ vi.mock('../crmOrgClient.js', () => ({
   moveDeal: vi.fn(), setTaskStatus: vi.fn(),
 }));
 
+const listLeads = vi.hoisted(() => vi.fn<typeof LeadClient.listLeads>());
+const explainLeadGrade = vi.hoisted(() => vi.fn<typeof LeadClient.explainLeadGrade>());
+const getLeadRouting = vi.hoisted(() => vi.fn<typeof LeadClient.getLeadRouting>());
+const gradeLeadAgain = vi.hoisted(() => vi.fn<typeof LeadClient.gradeLeadAgain>());
+vi.mock('../leadClient.js', async (orig) => ({ ...(await orig<typeof LeadClient>()), listLeads, explainLeadGrade, getLeadRouting, gradeLeadAgain }));
+vi.mock('../useCrmOrgAccess.js', () => ({ useCrmOrgAccess: () => ({ canWrite: true, failed: false, retry: () => undefined }) }));
+vi.mock('../../../orgs/orgMembers.js', async (orig) => ({ ...(await orig<object>()), loadOrgMembers: async () => [{ subject: 'u1', displayName: 'Robin Park' }] }));
+
 import { CrmPage } from '../CrmPage.js';
+import { listOrgs } from '../crmOrgClient.js';
+import { CrmRequestError } from '../crmRequestError.js';
 
 const renderPage = () => render(<MemoryRouter><CrmPage /></MemoryRouter>);
 
@@ -495,5 +507,118 @@ describe('ADR 0768 D5 — the feature assistant Pocket', () => {
     renderPage();
     expect(await screen.findByText(/CRM is not enabled/i)).toBeTruthy();
     expect(screen.queryByTestId('pocket')).toBeNull();
+  });
+});
+
+describe('ADR 0954 D10 — the lead queue (CRM-04)', () => {
+  const lead = (contactId: string, name: string, over: Partial<Lead> = {}): Lead => ({
+    contactId, orgId: 'o2', source: 'form', status: 'working', owner: 'u1', assignedRoutingEpoch: 1, contact: { name },
+    response: { state: 'waiting', dueAt: '2099-01-01T00:00:00.000Z' }, grade: null, ...over,
+  });
+  // The server's order: overdue first, whatever the grade says.
+  const LEADS = [
+    lead('c7', 'Late Lee', { response: { state: 'overdue', dueAt: '2026-01-01T00:00:00.000Z' }, grade: { band: 'E', score: 2, modelId: 'v0', modelVersion: 0, truncated: false } }),
+    lead('c8', 'Next Noor', { grade: { band: 'A', score: 120, modelId: 'v0', modelVersion: 0, truncated: false } }),
+    { contactId: 'c9', orgId: 'o2', source: 'form', status: 'new', contact: { name: 'Open Oke' }, response: { state: 'unassigned' }, grade: null } satisfies Lead,
+  ];
+  const at = (search: string) => render(<MemoryRouter initialEntries={[`/crm${search}`]}><CrmPage /></MemoryRouter>);
+  // The link's own text: the cell also holds DataTable's phone label, which only CSS hides or sets apart.
+  const rowNames = (): Array<string | null> => screen.getAllByRole('rowheader').flatMap((c) => [...c.querySelectorAll('a[id^="lead-row-"]')]).map((a) => a.textContent);
+
+  beforeEach(() => {
+    setAccess({ enabled: true });
+    vi.mocked(listOrgs).mockResolvedValue([{ orgId: 'o1', name: 'Org One' }, { orgId: 'o2', name: 'Org Two' }]);
+    listLeads.mockResolvedValue({ leads: LEADS, capped: [], limit: 100 });
+    getLeadRouting.mockResolvedValue({ chosen: 'u1', strategy: 'named', policyVersion: 3, decidedAt: '2026-01-01T00:00:00.000Z', skipped: [] });
+    explainLeadGrade.mockResolvedValue({
+      projection: { band: 'E', score: 2, modelId: 'fast', modelVersion: 4, computedAt: '2026-01-01T00:00:00.000Z', parts: { 'funnel.view': { raw: 2, weighted: 2 } } },
+      stale: true, signals: [{ signalId: 'funnel.view', label: 'Funnel step views', weight: 1 }, { signalId: 'commerce.paid-order', label: 'Paid orders', weight: 20 }],
+      criteria: [{ criterionId: 'budget', label: 'Budget agreed', answer: 'yes', met: true }],
+    });
+  });
+
+  it('a notice link opens that lead, for that client only, with why it has its grade', async () => {
+    at('?tab=leads&client=o2&lead=c7');
+    const card = await screen.findByTestId('lead-grade-card');
+    await waitFor(() => expect(card.textContent).toContain('E, score 2'));
+    expect(listLeads.mock.calls.map(([org]) => org)).toEqual(['o2']); // never the first client's queue
+    expect(explainLeadGrade).toHaveBeenCalledWith('o2', 'c7');
+    expect((screen.getByLabelText('Organization') as HTMLSelectElement).value).toBe('o2');
+    const heading = screen.getByRole('heading', { level: 2, name: 'Late Lee' });
+    await waitFor(() => expect(document.activeElement).toBe(heading));
+    expect(card.textContent).toContain('Model fast, version 4');
+    expect(card.textContent).toContain('This lead has changed since it was graded.');
+    expect(card.textContent).toContain('Budget agreed yes · Met');
+    await waitFor(() => expect(card.textContent).toContain('Assigned to Robin Park'));
+    // A signal the grade did not record is unknown, not zero.
+    expect(screen.getByRole('rowheader', { name: 'Paid orders' }).closest('tr')?.textContent).toBe('Paid ordersNot reportedNot reported');
+  });
+
+  it('keeps the server’s order, overdue first, and filters', async () => {
+    at('?tab=leads&client=o2');
+    await screen.findByText('Late Lee');
+    expect(rowNames()).toEqual(['Late Lee', 'Next Noor', 'Open Oke']);
+    fireEvent.click(screen.getByRole('button', { name: /Unassigned/ }));
+    await waitFor(() => expect(rowNames()).toEqual(['Open Oke']));
+    fireEvent.click(screen.getByRole('button', { name: /Overdue/ }));
+    await waitFor(() => expect(rowNames()).toEqual(['Late Lee']));
+    expect(screen.queryByText(/more leads than are listed/)).toBeNull();
+  });
+
+  it('a capped queue says so, counts are not totals, and a linked lead past the limit is asked for', async () => {
+    listLeads.mockResolvedValue({ leads: LEADS, capped: ['unassigned'], limit: 1 });
+    at('?tab=leads&client=o2&lead=c7');
+    expect(await screen.findByText(/more leads than are listed/)).toBeTruthy();
+    expect(listLeads.mock.calls).toEqual([['o2', 'c7']]);
+    expect(screen.getByRole('button', { name: /Unassigned/ }).textContent).toContain('1+');
+    expect(screen.getByRole('button', { name: /All leads/ }).textContent).toContain('3+');
+    expect(screen.getByRole('button', { name: /Overdue/ }).textContent).not.toContain('+');
+    // A lead that is not there even when asked for: one more read, then the notice.
+    cleanup();
+    listLeads.mockClear();
+    at('?tab=leads&client=o2&lead=gone');
+    await waitFor(() => expect(listLeads).toHaveBeenCalledTimes(2));
+    await screen.findByText('Late Lee');
+    expect(listLeads.mock.calls).toEqual([['o2', 'gone'], ['o2', 'gone']]);
+  });
+
+  it('a client the caller does not have shows no queue at all', async () => {
+    at('?tab=leads&client=o-other&lead=c7');
+    expect(await screen.findByText('No lead queue here')).toBeTruthy();
+    expect(listLeads).not.toHaveBeenCalled();
+  });
+
+  it('a failed read is a failure with a retry; a refused client says so; neither is an empty queue', async () => {
+    listLeads.mockRejectedValueOnce(new CrmRequestError('boom', 500));
+    at('?tab=leads&client=o2');
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('Late Lee')).toBeTruthy();
+    cleanup();
+    listLeads.mockRejectedValueOnce(new CrmRequestError('no', 404));
+    at('?tab=leads&client=o2');
+    expect(await screen.findByText('No lead queue here')).toBeTruthy();
+    expect(screen.queryByText('No leads for this client yet')).toBeNull();
+  });
+
+  it('Grade again starts a run and links to it; the old grade stays until the run ends', async () => {
+    gradeLeadAgain.mockResolvedValue({ runId: 'run-9' });
+    at('?tab=leads&client=o2&lead=c7');
+    const card = await screen.findByTestId('lead-grade-card');
+    await waitFor(() => expect(card.textContent).toContain('E, score 2'));
+    fireEvent.click(screen.getByRole('button', { name: 'Grade again' }));
+    expect((await screen.findByRole('link', { name: 'View run' })).getAttribute('href')).toBe('/runs/run-9');
+    expect(gradeLeadAgain).toHaveBeenCalledWith('o2', 'c7');
+    expect(card.textContent).toContain('E, score 2');
+  });
+
+  it('with lead intelligence off there is no Leads tab, and its address says why', async () => {
+    access.useFeatureAccess.mockImplementation((id: string) => makeFeatureAccess({ loading: false, enabled: id === 'crm' }));
+    at('');
+    await screen.findByText('Ada Lovelace');
+    expect(screen.queryByRole('tab', { name: 'Leads' })).toBeNull();
+    cleanup();
+    at('?tab=leads&client=o2');
+    expect(await screen.findByText('Lead intelligence is off')).toBeTruthy();
+    expect(listLeads).not.toHaveBeenCalled();
   });
 });

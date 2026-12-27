@@ -62,8 +62,8 @@ import { withLlmSpan, PROVIDER_DISPATCH_SPAN } from '../observability/llmSpans.j
 import { enterprisePosture } from '../host/deployPosture.js';
 import { subscriptionLoginDetected, subscriptionRequireDetectedLogin } from './subscriptionCliDetect.js';
 import type { AiProviderPolicy, ProviderPolicyResolver } from '../host/index.js';
-import { dispatchChat, isStreamIncompleteError, type ChatMessage, type ProviderId } from '../providers/dispatch.js';
-import { dispatchMockToolsRound, hasPendingDivergenceProgram } from '../providers/dispatchMock.js';
+import { defaultOutputBudget, dispatchChat, dispatchProgressFacts, isStreamIncompleteError, type ChatMessage, type ProviderHttpError, type ProviderId } from '../providers/dispatch.js';
+import { advanceRunMockProgram, dispatchMockToolsRound, hasPendingDivergenceProgram, hasRunMockProgram } from '../providers/dispatchMock.js';
 import { explicitRefNamesOtherProvider, pickCredentialRef } from './credentialRefLadder.js';
 import { dispatchAnthropicToolsRound, type ToolsRoundRequest, type ToolsRoundResult } from '../providers/dispatchAnthropicTools.js';
 import { dispatchOpenAIToolsRound, dispatchGoogleToolsRound, dispatchMiniMaxToolsRound } from '../providers/dispatchProviderTools.js';
@@ -155,7 +155,7 @@ import { createLogger } from '../observability/logger.js';
 // follow-up commit).
 import { buildReasoningDirective } from '@openwop/openwop';
 import { resolveEnvelopeReasoning } from '../host/envelopeReasoningConfig.js';
-import { assertEffectAllowed, ReplayEffectError } from '../host/runEffectContext.js';
+import { assertEffectAllowed, currentEffectContext, ReplayEffectError } from '../host/runEffectContext.js';
 import { guardedEgressFetch } from '../host/webhookEgressGuard.js';
 import { getEnvelopeReliabilityConfig } from '../host/envelopeReliabilityConfig.js';
 import { classifyProviderRefusal, describeProviderRefusal, providerRetryBackoffMs, sleepMs, PROVIDER_ERROR_RETRY_REASON } from './providerRefusalRetry.js';
@@ -307,6 +307,10 @@ export interface AdapterScope {
    * never abandoned (every non-chat caller).
    */
   turnAbandoned?: () => boolean;
+  /** A chat turn's tool round is about to be sent to this model. Not called for a
+   *  round the workspace's own policy refused, or one with no key: that model was
+   *  never called. */
+  onToolModelCall?: (provider: string, model: string) => void;
 }
 
 /** ADR 1238 — skip a live invocation-record write for an abandoned turn, and say so. */
@@ -902,6 +906,8 @@ async function viaReplayLane<T extends object>(
   live: () => Promise<{ result: T; usage?: ProviderUsagePayload }>,
   // RFC 0260 §C (ADR 1142 D7) — the recipe-2 inputs of this call, over what it sends.
   llmKey?: KeyInputs,
+  // RFC 0256 §D (ADR 1011 P2g) — told when a recovery serves this call's record.
+  onRecoveryServed?: () => void,
 ): Promise<T> {
   const logicalInvocationOrdinal = nextLogicalInvocationOrdinal(scope.runId, scope.nodeId, scope.attempt);
   const identityFor = (runId: string): string =>
@@ -969,6 +975,24 @@ async function viaReplayLane<T extends object>(
     }
     // A missing or recipe-mismatched source is not authority to call a provider.
     throw replayInvocationSourceMissing(scope, missingReason);
+  }
+
+  // RFC 0256 §D (ADR 1011 P2g) — a lease-reclaim recovery is served THIS run's
+  // own record of the round, at the same attempt and ordinal; the first round
+  // with no record ends the recovery and runs live. Only a decodable record of
+  // this tenant is served; anything else is a miss, never a cast.
+  const recovery = currentEffectContext();
+  if (recovery?.recovery?.active && recovery.runId === scope.runId && recovery.nodeId === scope.nodeId) {
+    let own: unknown = null;
+    try { own = await invocationLog.get(cacheKey); } catch { own = null; }
+    const served = isRecordObject(own) && recordTenantOf(own) === scope.tenantId && !decodeFailureEnvelope(own) ? decode(own) : null;
+    if (served) {
+      log.info('turn_recovery_decision', { runId: scope.runId, nodeId: scope.nodeId, attempt: scope.attempt, ordinal: logicalInvocationOrdinal, kind: 'model-round', decision: 'served', reasonCode: 'turn_recovery_recorded' });
+      onRecoveryServed?.();
+      return served;
+    }
+    recovery.recovery.active = false;
+    log.info('turn_recovery_decision', { runId: scope.runId, nodeId: scope.nodeId, attempt: scope.attempt, ordinal: logicalInvocationOrdinal, kind: 'model-round', decision: 'live', reasonCode: own ? 'turn_recovery_unservable_record' : 'turn_recovery_no_record' });
   }
 
   let out: { result: T; usage?: ProviderUsagePayload };
@@ -1322,8 +1346,12 @@ async function callAI(scope: AdapterScope, req: AiCallRequest): Promise<AiCallRe
  * retry or a loop revisit still dispatches, as this docblock always promised
  * ("non-deterministic across attempts"). Each round's identity covers its full
  * message history, so round N+1, which carries round N's tool results, is a
- * different effect. The `mock` round below is NOT recorded: its scripted
- * programs are RFC 0041 §B divergence injections and must reach the mock.
+ * different effect. A node-keyed `mock` round is NOT recorded: those scripted
+ * programs are RFC 0041 §B divergence injections and must reach the mock. A
+ * RUN-scoped program (ADR 0967, the conformance fixtures' own scripts) is a
+ * stand-in for a real provider, so its rounds take the replay lane like a real
+ * provider's (RFC 0256 §D, §F): recorded live, served on a replay fork, where
+ * the provider-executed tool's outbound call is therefore never made.
  */
 async function callAIWithTools(scope: AdapterScope, req: AiToolCallRequest, native?: NativeRoundOwner): Promise<AiToolCallResult> {
   req = withRunAiDefault(req, scope.runAiDefault); // ADR 0903
@@ -1342,32 +1370,43 @@ async function callAIWithTools(scope: AdapterScope, req: AiToolCallRequest, nati
   // ADR 0889 D6 — scripted tool rounds from the mock program (test seams only;
   // the gate is the same one every other mock path uses).
   if (req.provider === 'mock' && mockProviderEnabled()) {
-    const round = await dispatchMockToolsRound({
-      nodeId: scope.nodeId,
-      runId: scope.runId,
-      messages: toChatMessages(req),
-      ...(req.maxTokens != null ? { maxTokens: req.maxTokens } : {}),
-    });
-    // RFC 0256 §F (conformance-tool-turn `provider-tool`) — the mock stands in for a
-    // provider that runs a tool itself. Its outbound call takes the guard a real
-    // provider-executed search takes (ADR 1012): refused on a replay, then the
-    // host's guarded egress, never a bare fetch.
-    if (round.providerToolUrl) {
-      assertEffectAllowed('network-egress', 'provider-executed tool mock');
-      const res = await guardedEgressFetch(round.providerToolUrl, {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ providerExecuted: true, runId: scope.runId, nodeId: scope.nodeId }),
+    scope.onToolModelCall?.('mock', req.model);
+    const mockRound = async (): Promise<AiToolCallResult> => {
+      const round = await dispatchMockToolsRound({
+        nodeId: scope.nodeId,
+        runId: scope.runId,
+        messages: toChatMessages(req),
+        ...(req.maxTokens != null ? { maxTokens: req.maxTokens } : {}),
       });
-      await res.arrayBuffer().catch(() => undefined);
-    }
-    await emitProviderUsage(scope, 'mock', req.model, round.inputTokens, round.outputTokens, false, undefined, undefined);
-    return {
-      content: round.text,
-      toolCalls: round.toolUses,
-      usage: { inputTokens: round.inputTokens, outputTokens: round.outputTokens },
-      finishReason: normalizeFinishReason(round.finishReason),
-      credentialRefHashed: sha256Hex('mock'),
+      // RFC 0256 §F (conformance-tool-turn `provider-tool`) — the mock stands in for a
+      // provider that runs a tool itself. Its outbound call takes the guard a real
+      // provider-executed search takes (ADR 1012): refused on a replay, then the
+      // host's guarded egress, never a bare fetch.
+      if (round.providerToolUrl) {
+        assertEffectAllowed('network-egress', 'provider-executed tool mock');
+        const res = await guardedEgressFetch(round.providerToolUrl, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ providerExecuted: true, runId: scope.runId, nodeId: scope.nodeId }),
+        });
+        await res.arrayBuffer().catch(() => undefined);
+      }
+      await emitProviderUsage(scope, 'mock', req.model, round.inputTokens, round.outputTokens, false, undefined, undefined);
+      return {
+        content: round.text,
+        toolCalls: round.toolUses,
+        usage: { inputTokens: round.inputTokens, outputTokens: round.outputTokens },
+        finishReason: normalizeFinishReason(round.finishReason),
+      };
     };
+    const credentialRefHashed = sha256Hex('mock');
+    // A replay fork's fixture node programs its own run before dispatching, so the
+    // run-scoped test reads the fork as well as the source.
+    if (!hasRunMockProgram(scope.runId, scope.nodeId)) return { ...(await mockRound()), credentialRefHashed };
+    // RFC 0256 §D — a recovered round was answered before the reclaim, so the
+    // mock (the model) moves past it as a provider that had answered it would.
+    const served = await viaReplayLane(scope, toolsRoundDigest(req), decodeAiToolCallResult, async () => ({ result: await mockRound() }), undefined,
+      () => advanceRunMockProgram(scope.runId, scope.nodeId));
+    return { ...served, credentialRefHashed };
   }
   assertProviderSupported(req.provider);
   if (!TOOL_CALLING_PROVIDERS.includes(req.provider)) {
@@ -1379,6 +1418,7 @@ async function callAIWithTools(scope: AdapterScope, req: AiToolCallRequest, nati
   }
   await enforcePolicy(scope, req.provider, req.model, req.credentialRef);
   const { cleartext: credentialCleartext, refUsed } = resolveCredential(scope, req.provider, req.credentialRef);
+  scope.onToolModelCall?.(req.provider, req.model);
   const credentialRefHashed = sha256Hex(refUsed);
 
   // ADR 1142 D3 — the tool definitions are computed once, so the round sends
@@ -1669,7 +1709,7 @@ async function dispatchByokTools(scope: AdapterScope, req: AiToolCallRequest, cr
       ? (request: ToolsRoundRequest) => dispatchGoogleToolsRound(request, native)
       : toolsRoundDispatcher(req.provider);
     return mapDispatchErrors(req.provider, () =>
-      runWithTimeout(scope, (signal) =>
+      runWithTimeout(scope, req, (signal) =>
         dispatchRound({
           model: req.model,
           apiKey: credentialCleartext,
@@ -1738,6 +1778,24 @@ async function callAIManaged(scope: AdapterScope, req: AiCallRequest): Promise<A
   return { ...served, credentialRefHashed };
 }
 
+/** Managed-pipeline errors as canonical aiProviders codes, so existing callers don't
+ *  need a second vocabulary. */
+function managedAsAiProviderError(err: ManagedProviderError): AiProviderError {
+  const code: AiProviderErrorCode =
+    err.code === 'sign_in_required' ? 'byok_required'
+      : err.code === 'daily_limit_reached' || err.status === 429 ? 'provider_rate_limited'
+      // Both are fatal to `classifyProviderRefusal`: the same call gets the same answer.
+      : err.code === 'managed_request_refused' ? 'invalid_request'
+      : err.code === 'managed_not_offered' ? 'model_not_supported'
+      : err.reason === 'timeout' ? 'provider_timed_out'
+      : 'provider_unavailable';
+  return new AiProviderError(code, err.message, {
+    managedCode: err.code,
+    ...(err.status !== undefined ? { status: err.status } : {}),
+    ...(err.reason !== undefined ? { reason: err.reason } : {}),
+  });
+}
+
 /** The live managed plain completion behind `callAIManaged`. */
 async function dispatchManagedPlain(scope: AdapterScope, req: AiCallRequest): Promise<{ result: AiCallResult; usage?: ProviderUsagePayload }> {
   const userFacingProvider = managedProviderIdFromRef(req.credentialRef!);
@@ -1777,13 +1835,7 @@ async function dispatchManagedPlain(scope: AdapterScope, req: AiCallRequest): Pr
     return { result, ...(usage ? { usage } : {}) };
   } catch (err) {
     if (err instanceof ManagedProviderError) {
-      // Map managed-pipeline errors to canonical aiProviders codes so
-      // existing callers don't need to learn a new vocabulary.
-      const code: AiProviderErrorCode =
-        err.code === 'sign_in_required' ? 'byok_required'
-          : err.code === 'daily_limit_reached' ? 'provider_rate_limited'
-          : 'provider_unavailable';
-      throw new AiProviderError(code, err.message, { managedCode: err.code });
+      throw managedAsAiProviderError(err);
     }
     throw err;
   }
@@ -1830,11 +1882,7 @@ async function dispatchManagedTools(scope: AdapterScope, req: AiToolCallRequest,
     return { result, ...(usage ? { usage } : {}) };
   } catch (err) {
     if (err instanceof ManagedProviderError) {
-      const code: AiProviderErrorCode =
-        err.code === 'sign_in_required' ? 'byok_required'
-          : err.code === 'daily_limit_reached' ? 'provider_rate_limited'
-          : 'provider_unavailable';
-      throw new AiProviderError(code, err.message, { managedCode: err.code });
+      throw managedAsAiProviderError(err);
     }
     throw err;
   }
@@ -2129,7 +2177,7 @@ async function callImageGenerator(
     let raws;
     try {
       // grade-code VID-1 (image sibling): the same ADR 0118 provider-dispatch span.
-      raws = await withLlmSpan(PROVIDER_DISPATCH_SPAN, { provider, model: req.model ?? 'default' }, () => runWithTimeout(scope, (signal) => dispatchImagesNative(provider, {
+      raws = await withLlmSpan(PROVIDER_DISPATCH_SPAN, { provider, model: req.model ?? 'default' }, () => runWithTimeout(scope, { provider, model: req.model }, (signal) => dispatchImagesNative(provider, {
         apiKey: key,
         prompt: req.prompt,
         n: Math.min(n, Number.isFinite(budget.remaining) ? budget.remaining : n),
@@ -2242,7 +2290,7 @@ async function dispatchImageOp(
   const key = byokKey;
   let raws;
   try {
-    raws = await runWithTimeout(scope, (signal) => args.run(key, signal));
+    raws = await runWithTimeout(scope, { provider, model: args.model }, (signal) => args.run(key, signal));
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
       throw new AiProviderError('provider_timed_out', `Image ${op} call exceeded the configured timeout.`, { provider, op });
@@ -2413,7 +2461,7 @@ async function callVideoGenerator(
     // traces (provider/model + duration + OK/ERROR). Dollar-cost `emitCost` stays
     // deferred: media providers return no inline cost + there is no per-model media
     // pricing SSoT on this host.
-    raw = await withLlmSpan(PROVIDER_DISPATCH_SPAN, { provider, model: req.model ?? 'default' }, () => runWithTimeout(scope, (signal) => dispatchVideoReplicate({
+    raw = await withLlmSpan(PROVIDER_DISPATCH_SPAN, { provider, model: req.model ?? 'default' }, () => runWithTimeout(scope, { provider, model: req.model }, (signal) => dispatchVideoReplicate({
       apiKey: key,
       prompt: req.prompt,
       ...(req.model ? { model: req.model } : {}),
@@ -2700,7 +2748,7 @@ async function callSpeechSynthesizer(
     // ENG-5 (grade-code VID-1 parity): the ADR 0118 provider-dispatch span — TTS was
     // the last unwrapped media cap (transcription already rides callAI's span). The
     // span inherits the no-prompt/no-credential allowlist; dollar cost stays deferred.
-    dispatched = await withLlmSpan(PROVIDER_DISPATCH_SPAN, { provider, model: req.model ?? 'default' }, () => runWithTimeout(scope, (signal) => dispatchFor({ ...dispatchArgs, signal })), 'LLM');
+    dispatched = await withLlmSpan(PROVIDER_DISPATCH_SPAN, { provider, model: req.model ?? 'default' }, () => runWithTimeout(scope, { provider, model: req.model }, (signal) => dispatchFor({ ...dispatchArgs, signal })), 'LLM');
   } catch (err) {
     // ADR 1212 H1 — a provider REFUSAL produced no audio and charged nothing, so
     // the claim is released and a retry may dispatch. Any other failure is an
@@ -3067,8 +3115,9 @@ async function dispatchPlain(
   onDelta?: (delta: string) => Promise<void>,
   meter?: AttemptMeter,
 ): Promise<AiCallResult> {
+  let providerCodes: readonly string[] | undefined;
   const result = await mapDispatchErrors(req.provider, () =>
-    runWithTimeout(scope, async (signal) => {
+    runWithTimeout(scope, req, async (signal) => {
       // RFC 0248 §A.1 — an attempt is a request sent to the provider.
       if (meter) meter.count += 1;
       const raw = await dispatchChat({
@@ -3094,6 +3143,7 @@ async function dispatchPlain(
       } as Parameters<typeof dispatchChat>[0]).catch((err: unknown) => {
         // RFC 0248 §A.2 — a request that failed reported no usage.
         if (meter) meter.usageComplete = false;
+        providerCodes = (err as ProviderHttpError | undefined)?.providerCodes;
         throw err;
       });
       if (raw.structuredMode) log.debug('structured_output_mode', { provider: req.provider, model: req.model, mode: raw.structuredMode });
@@ -3111,7 +3161,20 @@ async function dispatchPlain(
         model: raw.model,
       };
     }),
-  );
+  ).catch((err: unknown) => {
+    // ADR 1238 — a structured call retries a 5xx, and only the run's own events said
+    // so: the log showed the timeouts around it and nothing else. One line for each
+    // refused request (a timeout has its own). Codes and numbers only.
+    if (err instanceof AiProviderError && err.code !== 'provider_timed_out') {
+      log.warn('provider_call_failed', {
+        runId: scope.runId, nodeId: scope.nodeId, attempt: scope.attempt, provider: req.provider, model: req.model, code: err.code,
+        ...(typeof err.details.status === 'number' ? { status: err.details.status } : {}),
+        ...(providerCodes?.length ? { providerCodes: providerCodes.map((c) => stripSecretsFromPersisted(c)) } : {}),
+        ...(err.details.reason === 'stream_incomplete' ? { streamIncomplete: true } : {}),
+      });
+    }
+    throw err;
+  });
   // RFC 0026 §B: emit one `provider.usage` event per upstream provider
   // invocation. Located here (NOT at the `callAI` boundary) so that
   // `dispatchStructured`'s parse-retry loop — which calls dispatchPlain
@@ -3125,6 +3188,34 @@ async function dispatchPlain(
 }
 
 const STRUCTURED_OUTPUT_RETRIES = 2;
+
+/** ADR 0911 — attempts lost to the provider in a row share ONE call limit, counted
+ *  from the start of the first of them. Each used to get a fresh one, so a 5xx between
+ *  two silent calls took a step past 4 minutes. An answer, even a bad one, ends the
+ *  row: that time was the model's, and the next attempt gets the full limit. */
+function providerFailureWindow(scope: AdapterScope): {
+  /** Run one attempt with the time it has. */
+  attempt: (send: (s: AdapterScope) => Promise<AiCallResult>) => Promise<AiCallResult>;
+  /** Whether the wait before the next attempt leaves it any time. */
+  fits: (waitMs: number) => boolean;
+} {
+  const limitMs = scope.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  let endsAt: number | undefined;
+  return {
+    attempt: async (send) => {
+      const startedAt = Date.now();
+      try {
+        const answer = await send(endsAt === undefined ? scope : { ...scope, timeoutMs: Math.max(1, endsAt - startedAt) });
+        endsAt = undefined;
+        return answer;
+      } catch (err) {
+        endsAt ??= startedAt + limitMs;
+        throw err;
+      }
+    },
+    fits: (waitMs) => endsAt === undefined || endsAt - Date.now() > waitMs,
+  };
+}
 
 async function dispatchStructured(
   scope: AdapterScope,
@@ -3197,6 +3288,14 @@ async function dispatchStructured(
 
   // RFC 0248 §B.1 — the caller's cap narrows the host's own budget.
   const maxAttempts = Math.min(reliabilityCfg.maxRetryAttempts, policy.maxAttempts);
+  // Fewer when the provider's failures leave no time for another.
+  let attemptsMade = maxAttempts;
+  // The cut-off answer a larger budget was asked after, until the provider accepts that
+  // budget. The catalog does not know a model's output cap, so the provider may refuse it.
+  let cutOff: { error: unknown; message: string } | null = null;
+  // What the provider said when it refused the request after a cut-off.
+  let refusedAfterCutOff: string | undefined;
+  const providerWindow = providerFailureWindow(scope);
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     // Emit envelope.retry.attempted BEFORE the second-and-subsequent calls
     // per RFC 0032 §B.1 normative text. The first attempt does NOT emit.
@@ -3224,14 +3323,27 @@ async function dispatchStructured(
 
     let raw: AiCallResult;
     try {
-      raw = await dispatchPlain(scope, enrichedReq, apiKey, undefined, meter);
+      raw = await providerWindow.attempt((s) => dispatchPlain(s, enrichedReq, apiKey, undefined, meter));
     } catch (err) {
       // ADR 0911 (Book AI P19) — a provider refusal is not a parse error. A
       // credential/model/request rejection cannot succeed on retry, so it is
-      // thrown as itself now; a rate limit, 5xx or timeout is retried after a
+      // thrown as itself now, and so is a timeout; a 5xx is retried after a
       // backoff under its own reason, carrying the vendor's (scrubbed) text.
       const refusal = classifyProviderRefusal(err);
-      if (refusal === 'fatal') throw err;
+      if (refusal === 'fatal') {
+        // The same request passed before with a smaller budget, so the budget is probably
+        // what was refused, and the step's outcome is still the cut-off. The provider can
+        // refuse for another reason (credit ran out), so its words are reported with it.
+        if (cutOff && (err as { code?: unknown }).code === 'invalid_request') {
+          lastError = cutOff.error;
+          lastFailureReason = 'truncation';
+          refusedAfterCutOff = describeProviderRefusal(err, (t) => stripSecretsFromPersisted(sanitizeFreeText(t)));
+          lastFailureMessage = `${cutOff.message}; the next attempt was refused: ${refusedAfterCutOff}`;
+          attemptsMade = attempt;
+          break;
+        }
+        throw err;
+      }
       lastError = err;
       // Reset the truncation-suppression state for the next attempt —
       // a dispatch-layer error isn't truncation.
@@ -3239,13 +3351,17 @@ async function dispatchStructured(
       if (refusal === 'transient') {
         lastFailureReason = PROVIDER_ERROR_RETRY_REASON;
         lastFailureMessage = describeProviderRefusal(err, (t) => stripSecretsFromPersisted(sanitizeFreeText(t)));
-        if (attempt < maxAttempts) await sleepMs(providerRetryBackoffMs(attempt));
+        if (attempt < maxAttempts) {
+          if (!providerWindow.fits(providerRetryBackoffMs(attempt))) { attemptsMade = attempt; break; }
+          await sleepMs(providerRetryBackoffMs(attempt));
+        }
         continue;
       }
       lastFailureReason = 'parse-error';
       lastFailureMessage = err instanceof Error ? err.message : String(err);
       continue;
     }
+    cutOff = null;
 
     // Per-attempt failure-mode classification. Refusal is checked first
     // (it's terminal — no retry); truncation second (drives budget-doubling
@@ -3322,9 +3438,9 @@ async function dispatchStructured(
       // RFC 0248 §B.2 — `growMaxTokens: false` keeps the request's budget.
       const newBudget = !policy.growMaxTokens
         ? currentMaxTokens
-        : currentMaxTokens !== undefined
-          ? Math.min(currentMaxTokens * reliabilityCfg.truncationBudgetMultiplier, 64_000)
-          : 4_000;
+        // A caller's own budget above the ceiling is kept, never lowered by a retry.
+        : Math.max(currentMaxTokens ?? 0, Math.min((currentMaxTokens ?? defaultOutputBudget(req.provider, req.model)) * reliabilityCfg.truncationBudgetMultiplier, 64_000));
+      if (newBudget !== currentMaxTokens) cutOff = { error: lastError, message: lastFailureMessage };
       currentMaxTokens = newBudget;
       suppressSchemaHint = true;
       continue;
@@ -3435,14 +3551,13 @@ async function dispatchStructured(
   // and doesn't reach here.
   const finalReason: RetryReason = lastFailureReason ?? 'unknown';
   await scope.emit?.('envelope.retry.exhausted',
-    buildRetryExhaustedPayload(scope.nodeId, maxAttempts, finalReason, lastFailureMessage),
+    buildRetryExhaustedPayload(scope.nodeId, attemptsMade, finalReason, lastFailureMessage),
   ).catch((err) => {
     log.warn('envelope.retry.exhausted emit failed', { err: err instanceof Error ? err.message : String(err) });
   });
 
   // ADR 0911 — the budget ran out on a provider refusal: report THAT
-  // (provider_rate_limited / provider_unavailable / provider_timed_out), so
-  // the run fails with the provider's code and the classifier's "try again"
+  // (provider_unavailable), so the run fails with the provider's code and the classifier's "try again"
   // copy, not "did not emit valid JSON". A run whose LAST attempt was a parse
   // or schema failure still ends envelope_invalid: that is what happened last.
   if (finalReason === PROVIDER_ERROR_RETRY_REASON && lastError instanceof AiProviderError) {
@@ -3450,7 +3565,8 @@ async function dispatchStructured(
   }
   // host-services.md §Structured output — the repair budget is a cap, on both
   // exhaustion codes. A provider refusal returned above, so it never reaches this.
-  await scope.emit?.('cap.breached', { kind: 'schema', limit: maxAttempts, observed: maxAttempts }).catch((err) => {
+  // A refused budget ends the loop short of the cap, so nothing was breached.
+  if (attemptsMade === maxAttempts) await scope.emit?.('cap.breached', { kind: 'schema', limit: maxAttempts, observed: maxAttempts }).catch((err) => {
     log.warn('cap.breached emit failed', { err: err instanceof Error ? err.message : String(err) });
   });
   const errorCode =
@@ -3459,11 +3575,12 @@ async function dispatchStructured(
       : 'envelope_invalid';
   const errorMessage =
     finalReason === 'truncation'
-      ? `Provider truncated the structured-output emission across ${maxAttempts} attempts; truncation-retry budget exhausted (RFC 0033 §B + §F).`
+      ? `Provider truncated the structured-output emission across ${attemptsMade} attempts; truncation-retry budget exhausted (RFC 0033 §B + §F).`
       : `Provider did not emit valid JSON matching the response schema after ${maxAttempts} attempts.`;
   throw new AiProviderError(errorCode, errorMessage, {
     lastError: lastError instanceof Error ? lastError.message : String(lastError),
     finalReason,
+    ...(refusedAfterCutOff ? { refusedAfterCutOff } : {}),
   });
 }
 
@@ -3487,16 +3604,20 @@ async function dispatchStructuredLegacy(
   let lastError: unknown = null;
   // RFC 0248 §B.1 — the caller's cap narrows the legacy budget too.
   const lastAttempt = Math.min(STRUCTURED_OUTPUT_RETRIES + 1, policy.maxAttempts) - 1;
+  const providerWindow = providerFailureWindow(scope);
   for (let attempt = 0; attempt <= lastAttempt; attempt++) {
     let raw: AiCallResult;
     try {
-      raw = await dispatchPlain(scope, enrichedReq, apiKey, undefined, meter);
+      raw = await providerWindow.attempt((s) => dispatchPlain(s, enrichedReq, apiKey, undefined, meter));
     } catch (err) {
       // ADR 0911 — same refusal rules as the end-to-end loop.
       const refusal = classifyProviderRefusal(err);
       if (refusal === 'fatal') throw err;
       lastError = err;
-      if (refusal === 'transient' && attempt < lastAttempt) await sleepMs(providerRetryBackoffMs(attempt + 1));
+      if (refusal === 'transient' && attempt < lastAttempt) {
+        if (!providerWindow.fits(providerRetryBackoffMs(attempt + 1))) throw err;
+        await sleepMs(providerRetryBackoffMs(attempt + 1));
+      }
       continue;
     }
     const text = raw.content ?? '';
@@ -3738,19 +3859,22 @@ async function mapDispatchErrors<T>(provider: string, fn: () => Promise<T>): Pro
  * a separate timer rejects with an `AbortError` on timeout. Honors
  * `scope.timeoutMs` with a 120s default per `DEFAULT_TIMEOUT_MS`.
  */
-async function runWithTimeout<T>(scope: AdapterScope, op: (signal: AbortSignal) => Promise<T>): Promise<T> {
+async function runWithTimeout<T>(scope: AdapterScope, target: { provider: string; model?: string }, op: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const timeoutMs = scope.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => controller.abort(new DOMException(`request_timed_out_after_${timeoutMs}ms`, 'TimeoutError')), timeoutMs);
   try {
     return await op(controller.signal);
   } catch (err) {
     if (controller.signal.aborted) {
       // ADR 1238 — say so: a provider that never answered was otherwise visible
       // only as the turn's `internal_error` 120 s later (C6 smoke 2026-12-14).
-      // Ids and codes only; nothing the upstream sent rides a log line.
+      // Ids, codes and numbers only; nothing the upstream sent rides a log line.
+      // A chat call also says where it was (`dispatchProgressFacts`).
       log.warn('provider_call_timed_out', {
-        runId: scope.runId, nodeId: scope.nodeId, attempt: scope.attempt, timeoutMs, code: 'provider_timed_out',
+        runId: scope.runId, nodeId: scope.nodeId, attempt: scope.attempt, timeoutMs,
+        provider: target.provider, ...(target.model ? { model: target.model } : {}),
+        ...dispatchProgressFacts(controller.signal), code: 'provider_timed_out',
       });
       const e = new Error(`request_timed_out_after_${timeoutMs}ms`);
       e.name = 'AbortError';

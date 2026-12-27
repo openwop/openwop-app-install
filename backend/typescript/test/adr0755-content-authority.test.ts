@@ -128,7 +128,7 @@ describe('ADR 0755 — content admin authority on real members', () => {
   it('WIT-CNT-5: an editor cannot publish (admin tier) — red if the publish gate is removed', async () => {
     const r = await call('POST', '/content/pages', { key: EDITOR, body: { ...draft('ed-pub'), status: 'published' } });
     expect(r.status, JSON.stringify(r.json)).toBe(403);
-    expect(r.json.details?.requiredScope).toBe('host:members:manage');
+    expect(r.json.details?.requiredScope).toBe('host:content:publish');
   });
 
   it('WIT-CNT-3: a sub-org admin who is a root viewer can neither author nor publish at the root', async () => {
@@ -247,7 +247,7 @@ describe('ADR 0755 — content admin authority on real members', () => {
     expect((await call('POST', '/content/pages', { key: TENANT_ENV_KEY, body: { ...draft('del-ed-live'), status: 'published' } })).status).toBe(201);
     const r = await call('DELETE', '/content/pages/del-ed-live', { key: EDITOR });
     expect(r.status).toBe(403);
-    expect(r.json.details?.requiredScope).toBe('host:members:manage');
+    expect(r.json.details?.requiredScope).toBe('host:content:publish');
     expect(await getPage(TENANT, TENANT, 'del-ed-live')).not.toBeNull();
   });
 

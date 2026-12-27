@@ -20,6 +20,23 @@ import { createHash, randomBytes } from 'node:crypto';
 
 export const ANALYTICS_EVENTS_PREFIX = 'analytics/events/';
 
+/** ADR 1226 D3 — the daily rollups, beside the events, tenant first too:
+ *  `analytics/rollups/tenant=<encoded>/day=YYYY-MM-DD/<rollup>.parquet`. */
+export const ANALYTICS_ROLLUPS_PREFIX = 'analytics/rollups/';
+
+/**
+ * ADR 1226 D3 — every root a tenant's analytics files live under. Tenant
+ * teardown deletes the tenant's prefix under EACH of these, and
+ * `test/adr1192-analytics-parquet.test.ts` holds this list equal to the
+ * `analytics/` prefixes this module defines, so a third root cannot be added
+ * without the purge reaching it.
+ */
+export const ANALYTICS_ROOTS: readonly string[] = [ANALYTICS_EVENTS_PREFIX, ANALYTICS_ROLLUPS_PREFIX];
+
+/** ADR 1226 D3 — the three daily rollups, one file each per (tenant, day). */
+export const ROLLUP_NAMES = ['event_counts_daily', 'run_outcomes_daily', 'run_cost_daily'] as const;
+export type RollupName = typeof ROLLUP_NAMES[number];
+
 /** The widest date range one query may cover (inclusive days). */
 export const ANALYTICS_MAX_RANGE_DAYS = 366;
 
@@ -91,6 +108,41 @@ export class AnalyticsRangeError extends Error {
 /** Every file of one tenant lives under this prefix (trailing slash). */
 export function tenantPrefix(tenantId: string): string {
   return `${ANALYTICS_EVENTS_PREFIX}tenant=${encodeTenantSegment(tenantId)}/`;
+}
+
+/** ADR 1226 D3 — the tenant's prefix under every analytics root (the purge list). */
+export function tenantPrefixes(tenantId: string): string[] {
+  const seg = encodeTenantSegment(tenantId);
+  return ANALYTICS_ROOTS.map((root) => `${root}tenant=${seg}/`);
+}
+
+/** ADR 1226 D3 — the rollup directory of one (tenant, day). */
+export function rollupDayPrefix(day: string, tenantId: string): string {
+  if (!parseDay(day)) throw new Error(`analytics: not a day: ${day}`);
+  return `${ANALYTICS_ROLLUPS_PREFIX}tenant=${encodeTenantSegment(tenantId)}/day=${day}/`;
+}
+
+/** ADR 1226 D3 — the FIXED key of one rollup file: a rebuild overwrites it. */
+export function rollupFileKey(day: string, tenantId: string, rollup: RollupName): string {
+  return `${rollupDayPrefix(day, tenantId)}${rollup}.parquet`;
+}
+
+/**
+ * ADR 1226 D3 — the marker a finished build leaves: the fingerprint of the part
+ * files it read. A day is rebuilt when its part files no longer match the
+ * marker (a late export, a re-export, an erasure rewrite), so no clock or
+ * database bookkeeping decides it. Written after the three rollups.
+ */
+export function rollupMarkerKey(day: string, tenantId: string, fingerprint: string): string {
+  if (!/^[0-9a-f]{16}$/.test(fingerprint)) throw new Error(`analytics: not a rollup fingerprint: ${fingerprint}`);
+  return `${rollupDayPrefix(day, tenantId)}built-${fingerprint}.json`;
+}
+
+/** The fingerprint of a day's part files: their keys and sizes, order-free. */
+export function partFilesFingerprint(files: ReadonlyArray<{ key: string; sizeBytes: number | null }>): string {
+  const h = createHash('sha256');
+  for (const f of [...files].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))) h.update(f.key).update('\u0000').update(String(f.sizeBytes ?? -1)).update('\u0000');
+  return h.digest('hex').slice(0, 16);
 }
 
 /** The directory (key prefix, trailing slash) of one (tenant, day) partition. */

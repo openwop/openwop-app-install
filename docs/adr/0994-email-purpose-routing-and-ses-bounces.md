@@ -184,7 +184,8 @@ and the two bounce webhooks.
 - [ ] A per-workspace override of the purpose preference (in the email
       settings), for a workspace that wants campaigns on Postmark Broadcast
       rather than SES. Not needed for MyndHyve.
-- [ ] Booking and e-signature emails call a stub `activeProvider()` that never
+- [x] Booking and e-signature emails call a stub `activeProvider()` that never
       sends (`features/email/emailService.ts:364`). Separate from this ADR.
+      Closed: e-signature by #6135, bookings on 2026-12-22 (ADR 0402 correction note).
 - [ ] Routing Firebase Auth's verification and reset emails through Postmark
       (Firebase custom SMTP). Separate; Firebase sends them today.

@@ -21,6 +21,7 @@ import {
   BOUNCE_PROVIDERS, listBounceWebhooks, removeBounceWebhook, saveBounceWebhook,
   type BounceProvider, type BounceWebhook,
 } from './emailClient.js';
+import { EmailApiError } from './emailErrors.js';
 
 /** The full address a provider must be given. The API base may be relative. */
 export function ingestUrl(ingestPath: string): string {
@@ -31,6 +32,7 @@ export function EmailBounceWebhookCard({ orgId, id }: { orgId: string; id: strin
   const { t } = useTranslation('email');
   const [rows, setRows] = useState<BounceWebhook[] | null>(null);
   const [failed, setFailed] = useState(false);
+  const [adminOnly, setAdminOnly] = useState(false);
   const [provider, setProvider] = useState<BounceProvider>('sendgrid');
   const [secret, setSecret] = useState('');
   const [busy, setBusy] = useState(false);
@@ -38,10 +40,15 @@ export function EmailBounceWebhookCard({ orgId, id }: { orgId: string; id: strin
 
   const load = useCallback(() => {
     const mine = ++seq.current;
-    setFailed(false);
+    setFailed(false); setAdminOnly(false);
     listBounceWebhooks(orgId).then(
       (next) => { if (seq.current === mine) setRows(next); },
-      () => { if (seq.current === mine) setFailed(true); },
+      (e: unknown) => {
+        if (seq.current !== mine) return;
+        // Webhooks take the admin tier (ADR 0755): trying again does not help an editor.
+        if (e instanceof EmailApiError && e.status === 403) setAdminOnly(true);
+        else setFailed(true);
+      },
     );
   }, [orgId]);
   useEffect(() => {
@@ -70,6 +77,13 @@ export function EmailBounceWebhookCard({ orgId, id }: { orgId: string; id: strin
     try { await navigator.clipboard.writeText(url); toast.success(t('bounceCopied')); }
     catch { toast.error(t('bounceCopyFailed')); }
   };
+
+  if (adminOnly) return (
+    <div id={id} className="u-grid u-gap-2">
+      <p className="muted u-fs-13 u-m-0">{t('bounceLede')}</p>
+      <Notice variant="info">{t('bounceAdminOnly')}</Notice>
+    </div>
+  );
 
   return (
     <div id={id} className="u-grid u-gap-2">

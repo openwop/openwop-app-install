@@ -28,6 +28,7 @@ import { rewriteRowsWithCas } from '../../host/subjectActorReattribution.js';
 import { subjectEraserRowGuard, type SubjectEraseReport } from '../../host/subjectErasure.js';
 import type { SubjectExportSections } from '../../host/subjectExport.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 
 export type PromptVisibility = 'private' | 'org' | 'shared';
 
@@ -78,7 +79,7 @@ export interface PromptEntryView extends PromptLibraryEntry {
 const entryKey = (tenantId: string, orgId: string, entryId: string): string => `${tenantId}:${orgId}:${entryId}`;
 const entries = new DurableCollection<PromptLibraryEntry>('prompts:entry', (e) => entryKey(e.tenantId, e.orgId, e.entryId), undefined, (e) => e.tenantId);
 declareCollection('prompts:entry', { // ADR 1169 P2
-  owner: 'prompts', description: 'A prompt library entry of an org: name, description, tags, a template binding or published body version, visibility, revision and the creating and last editing users', tenantKey: 'indexed', pii: ['createdBy', 'updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until its owner deletes it; a private entry is deleted with its creator by the subject eraser' },
+  owner: 'prompts', description: 'A prompt library entry of an org: name, description, tags, a template binding or published body version, visibility, revision and the creating and last editing users', tenantKey: 'indexed', pii: ['createdBy', 'updatedBy'], erasure: 'eraser', eraser: 'eraseSubjectPromptEntries', retention: { kind: 'permanent', reason: 'kept until its owner deletes it; a private entry is deleted with its creator by the subject eraser' },
   references: [{ field: 'promptRef', target: 'proposal-installed-prompts', onDelete: 'keep' }],
 });
 const bodies = new DurableCollection<EntryBodyVersion>(
@@ -88,7 +89,7 @@ const bodies = new DurableCollection<EntryBodyVersion>(
   (b) => b.tenantId,
 );
 declareCollection('prompts:entry-version', { // ADR 1169 P2
-  owner: 'prompts', description: 'One published body version of a prompt library entry: kind, text and variables', tenantKey: 'indexed', pii: ['text', 'variables'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept while its entry exists; deleted with the entry' },
+  owner: 'prompts', description: 'One published body version of a prompt library entry: kind, text and variables', tenantKey: 'indexed', pii: ['text', 'variables'], erasure: 'eraser', eraser: 'eraseSubjectPromptEntries', retention: { kind: 'permanent', reason: 'kept while its entry exists; deleted with the entry' },
   references: [{ field: 'entryId', target: 'prompts:entry', onDelete: 'cascade' }],
 });
 // CHAN-F19 follow-up C (ADR 0464 §9) — a private prompt body; deleted with the subject's private entry by eraseSubjectPromptEntries.
@@ -604,4 +605,12 @@ export async function publishedBodyOf(e: PromptLibraryEntry): Promise<Pick<Entry
   if (e.bodyVersion === undefined) return null;
   const b = await resolveEntryBody(e);
   return b ? { kind: b.kind, text: b.text, ...(b.variables ? { variables: b.variables } : {}) } : null;
+}
+
+/** ADR 1227 P5 (ADR 0820 §7) — the workspace's prompt library entries and every published body version, read only. */
+export async function exportPromptsData(tenantId: string): Promise<FeatureDataSections> {
+  return {
+    entries: (await entries.listForTenantIndexed(tenantId)).filter((e) => e.tenantId === tenantId),
+    versions: (await bodies.listForTenantIndexed(tenantId)).filter((b) => b.tenantId === tenantId),
+  };
 }

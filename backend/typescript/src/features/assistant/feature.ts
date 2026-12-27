@@ -38,7 +38,8 @@
 import type { BackendFeature } from '../types.js';
 import { registerAssistantRoutes } from './routes.js';
 import { buildAssistantSurface } from './surface.js';
-import { onLoopRunTerminal, registerAssistantLoopWorkflows } from './loops.js';
+import { LOOP_JOB_PREFIX, onLoopRunTerminal, registerAssistantLoopWorkflows } from './loops.js';
+import { registerDerivedScheduledJobIds } from '../../host/scheduledJobFireGates.js';
 import { onAnyRunTerminal } from '../../executor/runLifecycle.js';
 import { registerAssistantActionExecutions } from './actionExecution.js';
 import { registerAssistantApprovalOwner } from './capability.js';
@@ -63,6 +64,8 @@ export const assistantFeature: BackendFeature = {
     // ADR 0023 §12 T2 — the loop workflow definitions enter the catalog at
     // boot (tenant-agnostic; activation is the per-tenant scheduler job).
     registerAssistantLoopWorkflows();
+    // A loop's job stays editable in the agent's Schedules tab; only its id is ours to mint.
+    registerDerivedScheduledJobIds('assistant-loops', (jobId) => jobId.startsWith(LOOP_JOB_PREFIX));
     // ADR 0023 §12 T4/T6 — the single approval loop. Core-shrink S10 (ADR 1241
     // P5): the queue and its approval wiring are host substrate now
     // (`host/actionQueue/`, registered at host boot). The assistant registers

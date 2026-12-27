@@ -16,15 +16,22 @@ import type { BackendFeature } from '../types.js';
 import { registerAnalyticsRoutes } from './routes.js';
 import { buildAnalyticsSurface } from './surface.js';
 import { registerAnalyticsAgentTools } from './agentTools.js';
+import { registerAnalyticsClientSetupCheck } from './clientSetupCheck.js';
+import { onFormDeleted } from '../../host/formLifecycle.js';
+import { deleteFormBehavior } from './formBehavior.js';
 
 export const analyticsFeature: BackendFeature = {
   id: 'analytics',
   registerRoutes: (deps) => {
     registerAnalyticsRoutes(deps);
+    // ADR 1278 (PLT-01) — this feature's area of the client guided setup.
+    registerAnalyticsClientSetupCheck();
     // CFP-1 — the Analytics Insights agent's real summary read tool. Process-wide
     // + inert until the pack allowlists the id; per-tenant toggle honesty lives
     // inside the tool's run().
     registerAnalyticsAgentTools();
+    // ADR 1322 D1 — a form's analysis counts go with the form.
+    onFormDeleted('analytics-form-behavior', async ({ tenantId, orgId, formId }) => { await deleteFormBehavior(tenantId, orgId, formId); });
   },
   // Face 2 (ADR 0014): `ctx.features.analytics` — a thin read surface (query) that
   // backs the feature.analytics.nodes pack.
@@ -62,7 +69,7 @@ export const analyticsFeature: BackendFeature = {
     // sub-toggle: AND-gated with `analytics` in code, no dependsOn.
     id: 'analytics.heatmaps',
     label: 'Heat maps',
-    description: 'Aggregate click, scroll and attention maps for public pages. Counts only, with no visitor identifier; recorded only where the visitor allowed analytics.',
+    description: 'Aggregate click, scroll and attention maps for public pages, and form analysis (where people slow down or leave each form field, never what they type). Counts only, with no visitor identifier; recorded only where the visitor allowed analytics.',
     category: 'CRM',
     status: 'off',
     bucketUnit: 'tenant',

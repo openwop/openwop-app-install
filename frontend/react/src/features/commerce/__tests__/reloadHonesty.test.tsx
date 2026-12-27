@@ -30,6 +30,7 @@ const api = vi.hoisted(() => ({
   listOrgs: vi.fn<typeof CC.listOrgs>(), listProductsPage: vi.fn<typeof CC.listProductsPage>(), listOrdersPage: vi.fn<typeof CC.listOrdersPage>(),
   listQuotes: vi.fn<typeof CC.listQuotes>(), listProductFields: vi.fn<typeof CC.listProductFields>(), listPriceLists: vi.fn<typeof CC.listPriceLists>(),
   listCoupons: vi.fn<typeof CC.listCoupons>(), getPaymentsReadiness: vi.fn<typeof CC.getPaymentsReadiness>(),
+  commerceSummary: vi.fn<typeof CC.commerceSummary>(),
 }));
 import { makeFeatureAccess } from '../../../featureToggles/__testing__/makeFeatureAccess.js';
 vi.mock('../commerceClient.js', async (orig) => {
@@ -59,6 +60,7 @@ beforeEach(() => {
   api.listPriceLists.mockResolvedValue([]);
   api.listCoupons.mockResolvedValue([]);
   api.getPaymentsReadiness.mockResolvedValue({ settlement: 'platform', connectAvailable: false }); // ADR 0877 D6
+  api.commerceSummary.mockRejectedValue(new Error('summary_500'));
 });
 afterEach(cleanup);
 
@@ -154,5 +156,30 @@ describe('coupons — a failed read is not an empty catalog', () => {
     await openPricing();
     expect(await screen.findByText('No coupons yet.')).toBeTruthy();
     expect(screen.queryByText(/failed read, not an empty catalog/i)).toBeNull();
+  });
+});
+
+describe('Store board — the sales figures lead, above the tabs', () => {
+  // Red when: the figures stay inside the Reports tab, the band shows the wrong
+  // money, or a failed summary read is silent (or shouts with a second Retry).
+  it('shows the figures above the tabs on the landing tab, and one quiet line when the read fails', async () => {
+    api.listProductsPage.mockResolvedValue({ products: [] } as unknown as ProductPage);
+    api.commerceSummary.mockResolvedValue({
+      gmv: 1250, netRevenue: 1100, currency: 'USD', aov: 125,
+      byCurrency: [{ currency: 'USD', gmv: 1250, netRevenue: 1100, aov: 125, paidOrders: 10, couponUsage: [], topProducts: [] }],
+      orderCounts: { pending: 0, paid: 7, fulfilled: 3, refunded: 0, cancelled: 0 } as unknown as CC.CommerceSummary['orderCounts'],
+      topProducts: [], couponUsage: [], lowStock: [],
+    } as unknown as CC.CommerceSummary);
+    render(<MemoryRouter><CommercePage /></MemoryRouter>);
+    const band = await screen.findByTestId('store-figures');
+    const tablist = screen.getByRole('tablist');
+    expect(band.compareDocumentPosition(tablist) & Node.DOCUMENT_POSITION_FOLLOWING, 'figures come before the tabs').toBeTruthy();
+    expect(band.textContent).toContain('$1,100');
+    expect(band.textContent).toContain('Paid orders');
+    cleanup();
+    api.commerceSummary.mockRejectedValue(new Error('summary_500'));
+    render(<MemoryRouter><CommercePage /></MemoryRouter>);
+    expect(await screen.findByText(/Sales figures could not be loaded/)).toBeTruthy();
+    expect(screen.queryByTestId('store-figures')).toBeNull();
   });
 });

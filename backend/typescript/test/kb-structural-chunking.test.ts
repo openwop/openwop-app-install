@@ -12,6 +12,10 @@
  * `curPath`, or the hybrid hit's `headingPath` projection each reds its case.
  * "is deterministic" is an honest ceiling (a pure function; no sabotage short of
  * injecting randomness). `CHUNKER_VERSION`'s signature fold is NOT pinned here.
+ *
+ * ADR 1283 (KNO-03) — `extractStructure` reads the same markdown the chunker splits on
+ * (headings, tables, pages) plus the statements that carry a figure; `applyCorrections`
+ * replaces exact passages and moves page boundaries with the text.
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import { mkdtempSync } from 'node:fs';
@@ -21,6 +25,7 @@ import { initInMemorySurfaces } from '../src/host/inMemorySurfaces.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { openStorage } from '../src/storage/index.js';
 import { chunkStructured, chunkText, createCollection, ingestDocument, search } from '../src/features/kb/kbService.js';
+import { CorrectionError, STRUCTURE_LIMITS, applyCorrections, extractStructure, parseEdits } from '../src/features/kb/documentStructure.js';
 
 const HEADED = [
   '# Onboarding',
@@ -95,5 +100,62 @@ describe('headingPath end-to-end (ADR 0398 P1)', () => {
     const top = hits.find((h) => h.text.includes('buddy assignment'));
     expect(top).toBeTruthy();
     expect(top!.headingPath).toEqual(['Onboarding', 'First Week']);
+  });
+});
+
+describe('KNO-03 — extractStructure', () => {
+  const P1 = '# Plans\n## Starter\nThe starter plan costs $49 per month. It suits small teams.\n';
+  const P2 = '## Results\n| Region | Growth |\n|---|---|\n| North | 12% |\n| South | 8% |\nAfter launch on 3 March, sign-ups doubled. We opened 40 stores in 2025.\n';
+  it('headings, tables and figure-bearing statements, each with its page and the heading above it', () => {
+    const out = extractStructure(P1 + P2, [0, P1.length]);
+    expect(out.pages).toBe(2);
+    expect(out.headings.map((h) => [h.level, h.text, h.page, h.offset])).toEqual([[1, 'Plans', 1, 0], [2, 'Starter', 1, 8], [2, 'Results', 2, P1.length]]);
+    expect(out.tables).toEqual([{ offset: P1.length + 11, page: 2, heading: 'Results', rows: [['Region', 'Growth'], ['North', '12%'], ['South', '8%']], truncated: false }]);
+    expect(out.facts.map((f) => [f.text, f.kinds, f.page, f.heading])).toEqual([
+      ['The starter plan costs $49 per month.', ['money'], 1, 'Starter'],
+      ['After launch on 3 March, sign-ups doubled.', ['date'], 2, 'Results'],
+      ['We opened 40 stores in 2025.', ['date'], 2, 'Results'],
+    ]);
+    // Offsets point at the statement in the text, so the reader can open it there.
+    for (const f of out.facts) expect((P1 + P2).slice(f.offset, f.offset + f.text.length)).toBe(f.text);
+    expect(out.truncated).toBeNull();
+  });
+  it('no pages ⇒ no page fields; a decimal or a percent does not split a sentence; short or figure-free text is not a fact', () => {
+    const out = extractStructure('Growth was 3.5% last year, up from 2.1%. Ok 5. Nothing to see here at all.\nRevenue: 4 million euros in Q3.');
+    expect(out.pages).toBe(0);
+    expect(out.facts.map((f) => [f.text, f.kinds, 'page' in f])).toEqual([
+      ['Growth was 3.5% last year, up from 2.1%.', ['percent'], false],
+      ['Revenue: 4 million euros in Q3.', ['money'], false],
+    ]);
+  });
+  it('caps each list and says by how much', () => {
+    const many = Array.from({ length: STRUCTURE_LIMITS.facts + 7 }, (_, i) => `Item ${i} costs ${i + 1} dollars.`).join(' ');
+    const out = extractStructure(many);
+    expect(out.facts).toHaveLength(STRUCTURE_LIMITS.facts);
+    expect(out.truncated).toEqual({ headings: 0, tables: 0, facts: STRUCTURE_LIMITS.facts + 7 });
+    const rows = Array.from({ length: STRUCTURE_LIMITS.tableRows + 3 }, (_, i) => `| r${i} |`).join('\n');
+    const t = extractStructure(`| h |\n|---|\n${rows}\n`).tables[0]!;
+    expect([t.rows.length, t.truncated]).toEqual([STRUCTURE_LIMITS.tableRows, true]);
+  });
+});
+
+describe('KNO-03 — applyCorrections', () => {
+  const TEXT = 'aaaa|bbbb|cccc'; // pages start at 0, 5, 10
+  it('pages after an edit shift by its length change; a boundary inside a replaced passage moves to its end', () => {
+    expect(applyCorrections(TEXT, [0, 5, 10], [{ find: 'bbbb', replace: 'BB' }])).toEqual({ text: 'aaaa|BB|cccc', pageOffsets: [0, 5, 8] });
+    expect(applyCorrections(TEXT, [0, 5, 10], [{ find: 'aa|bb', replace: 'X' }])).toEqual({ text: 'aaXbb|cccc', pageOffsets: [0, 3, 6] });
+    // A page whose whole text is removed merges into the page before.
+    expect(applyCorrections(TEXT, [0, 5, 10], [{ find: '|bbbb|', replace: '' }])).toEqual({ text: 'aaaacccc', pageOffsets: [0, 4] });
+    expect(applyCorrections('one two', undefined, [{ find: 'two', replace: '2' }])).toEqual({ text: 'one 2' });
+  });
+  it('edits apply in order; each passage must occur exactly once when it applies', () => {
+    expect(applyCorrections('a1 b1', undefined, [{ find: 'a1', replace: 'b1x' }, { find: 'b1x', replace: 'c' }]).text).toBe('c b1');
+    const reason = (f: () => unknown): [string, number] => { try { f(); } catch (e) { if (e instanceof CorrectionError) return [e.reason, e.index]; } return ['none', -9]; };
+    expect(reason(() => applyCorrections('x y x', undefined, [{ find: 'x', replace: 'z' }]))).toEqual(['ambiguous', 0]);
+    expect(reason(() => applyCorrections('x y', undefined, [{ find: 'y', replace: 'w' }, { find: 'q', replace: 'z' }]))).toEqual(['not_found', 1]);
+    expect(reason(() => parseEdits([{ find: 'a', replace: 'a' }]))).toEqual(['invalid', 0]);
+    expect(reason(() => parseEdits('nope'))).toEqual(['invalid', -1]);
+    expect(reason(() => parseEdits(Array.from({ length: 51 }, () => ({ find: 'a', replace: 'b' }))))).toEqual(['invalid', -1]);
+    expect(reason(() => parseEdits([{ find: 'a', replace: 3 }]))).toEqual(['invalid', 0]);
   });
 });

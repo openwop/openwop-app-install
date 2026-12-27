@@ -34,6 +34,7 @@ const WRITERS: Record<string, string> = {
   'features/email/bounceWebhooks.ts': 'owned: emailWebhook',
   'features/priority-matrix/federationService.ts': 'owned: pmPeer',
   'routes/compatEndpoints.ts': 'owned: compatKey',
+  'byok/orgKeys.ts': 'owned: orgKey',
   'routes/byok.ts': 'the Keys lane',
   'routes/adminVault.ts': 'the superadmin vault',
   'index.ts': 'boot: conformance canary',
@@ -102,6 +103,7 @@ describe('ADR 0779 D2 — owned ref namespaces', () => {
   it('systemOwnedRefOwner reads prefixes, not substrings', () => {
     expect(systemOwnedRefOwner('connection:abc')).toBe('connections');
     expect(systemOwnedRefOwner('connection-inbound:abc')).toBe('connections (inbound webhooks)');
+    expect(systemOwnedRefOwner('org-key:0123abcd:google')).toBe("an organization's own keys");
     expect(systemOwnedRefOwner('byok:google')).toBeNull();
     expect(systemOwnedRefOwner('my-connection:abc')).toBeNull();
     expect(systemOwnedRefOwner('auth:workload-identity-subject-salt')).toBeNull();

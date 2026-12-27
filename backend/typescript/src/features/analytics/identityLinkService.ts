@@ -43,7 +43,7 @@ const MAX_KEY = 1024;
 
 const links = new DurableCollection<IdentityLink>('analytics:identity-link', (l) => l.key);
 declareCollection('analytics:identity-link', { // ADR 1169 P2
-  owner: 'analytics', description: 'The deterministic link from one anonymous analytics session key to a CRM contact id, with its source (form submit or email click)', tenantKey: 'id-prefix', pii: ['sessionKey', 'contactId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges links older than it' },
+  owner: 'analytics', description: 'The deterministic link from one anonymous analytics session key to a CRM contact id, with its source (form submit or email click)', tenantKey: 'id-prefix', pii: ['sessionKey', 'contactId'], erasure: 'eraser', eraser: 'identityLinkEraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges links older than it' },
 });
 
 const keyOf = (tenantId: string, sessionKey: string): string => `${tenantId}::${sessionKey}`;

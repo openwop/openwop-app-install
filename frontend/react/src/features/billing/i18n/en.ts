@@ -129,6 +129,7 @@ export const messages = {
   trialBillingOffBody: 'This site does not sell plans yet, so there is no trial to start. The pricing page lists what is available.',
   trialForbiddenTitle: 'You cannot start a trial in this workspace',
   trialForbiddenBody: 'Only a workspace owner or admin can start a trial or buy a plan for {{workspace}}. Ask one of them, or switch to your personal workspace.',
+  trialForbiddenNoSwitchBody: 'Only a workspace owner or admin can start a trial or buy a plan for {{workspace}}. Ask one of them.',
   trialThisWorkspace: 'this workspace',
   trialUsePersonal: 'Use my personal workspace',
   trialNotForSaleTitle: '{{name}} is not for sale here',

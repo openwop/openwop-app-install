@@ -271,6 +271,9 @@ export const ORG_CARRYING_EVENT_TYPES: readonly string[] = [
   'host.webinar.registered', 'host.webinar.attended', 'host.webinar.no-show',
   'host.crm.deal.created', 'host.crm.deal.updated', 'host.crm.deal.deleted', 'host.crm.deal.stage-changed', 'host.crm.deal.won', 'host.crm.deal.lost',
   'host.crm.contact.converted',
+  // ADR 1366 D7 — every CMS page and release event names its org (`recordCmsAction`, `releaseService.record`).
+  'host.cms.page.submitted', 'host.cms.page.published', 'host.cms.page.rejected', 'host.cms.page.archived', 'host.cms.page.unpublished', 'host.cms.page.restored',
+  'host.cms.release.submitted', 'host.cms.release.published',
 ];
 const ORG_CARRYING_SPELLINGS: ReadonlySet<string> = new Set(ORG_CARRYING_EVENT_TYPES.flatMap((t) => [...hostEventTypeSpellings(t)]));
 export function eventTypeCarriesOrg(eventType: string): boolean {

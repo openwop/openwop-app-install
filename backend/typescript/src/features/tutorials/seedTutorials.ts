@@ -282,7 +282,8 @@ export const SEED_TUTORIALS: SeededTutorial[] = [
     "estimatedMinutes": 5,
     "difficulty": "beginner",
     "surfaces": [
-      "/campaign-studio"
+      "/campaign-studio",
+      "/campaign-brief"
     ],
     "phases": [
       {
@@ -321,7 +322,7 @@ export const SEED_TUTORIALS: SeededTutorial[] = [
         ]
       }
     ],
-    "seedVersion": "1.5.0"
+    "seedVersion": "1.6.0"
   },
   {
     "id": "campaign-studio-review-to-results",

@@ -66,7 +66,7 @@ const LIMITS = {
 
 const boards = new DurableCollection<AdvisoryBoard>('advisory:board', (b) => `${b.tenantId}:${b.boardId}`);
 declareCollection('advisory:board', { // ADR 1169 P2
-  owner: 'advisory-board', description: 'An advisory board: name, handle, ordered advisor roster ids, moderator, context refs, shared-knowledge kinds, visibility, persona kind with its living-persona acknowledgement, turn policy and the creating user', tenantKey: 'id-prefix', pii: ['createdBy', 'livingPersonaAckBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the owner deletes the board' },
+  owner: 'advisory-board', description: 'An advisory board: name, handle, ordered advisor roster ids, moderator, context refs, shared-knowledge kinds, visibility, persona kind with its living-persona acknowledgement, turn policy and the creating user', tenantKey: 'id-prefix', pii: ['createdBy', 'livingPersonaAckBy'], erasure: 'eraser', eraser: 'eraseAdvisoryBoardSubject', retention: { kind: 'permanent', reason: 'kept until the owner deletes the board' },
   references: [{ field: 'advisors', target: 'roster', onDelete: 'unlink' }, { field: 'moderatorRosterId', target: 'roster', onDelete: 'unlink' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }, { field: 'contextRefs', target: 'strategy:record', onDelete: 'keep' }, { field: 'contextRefs', target: 'projects:project', onDelete: 'keep' }],
 });
 

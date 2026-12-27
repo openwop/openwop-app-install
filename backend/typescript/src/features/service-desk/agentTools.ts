@@ -68,7 +68,7 @@ const typedError = (code: string, message: string): { content: string; isError: 
 
 export function registerServiceDeskAgentTools(): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'outside',
     effect: 'read',
     def: {
       name: SD_LIST_TOOL_ID,
@@ -98,7 +98,7 @@ export function registerServiceDeskAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'outside',
     effect: 'read',
     def: {
       name: SD_GET_TOOL_ID,
@@ -117,7 +117,7 @@ export function registerServiceDeskAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: SD_DRAFT_TOOL_ID,
@@ -165,7 +165,7 @@ export function registerServiceDeskAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: SD_STATUS_TOOL_ID,

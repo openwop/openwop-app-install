@@ -44,7 +44,7 @@ vi.mock('../../../client/useEffectiveAccess.js', async (importOriginal) => {
   return { ...orig, useOrgEffectiveAccess: (): EffectiveAccess => access };
 });
 
-import { CommentsPanel } from '../CommentsPanel.js';
+import { CommentsPanel, type CommentsPanelPins } from '../CommentsPanel.js';
 import type { Comment, ThreadViewer } from '../commentsClient.js';
 import type { EffectiveAccess, OrgMember } from '../../../client/accessClient.js';
 
@@ -61,7 +61,7 @@ const row = (id: string, authorId: string, over: Partial<Comment> = {}): Comment
 });
 const ME: ThreadViewer = { userId: 'user_me', canWrite: true, canModerate: false };
 
-function view(): void { render(<CommentsPanel orgId="org_1" resourceType="cms_page" resourceId="p1" />); }
+function view(pins: CommentsPanelPins = {}): void { render(<CommentsPanel orgId="org_1" resourceType="cms_page" resourceId="p1" {...pins} />); }
 
 beforeEach(() => {
   for (const f of Object.values(api)) f.mockReset();
@@ -169,5 +169,56 @@ describe('CM2UX-1 / CM2UX-8', () => {
     fireEvent.change(await screen.findByRole('textbox', { name: /new comment/i }), { target: { value: 'hi' } });
     fireEvent.click(screen.getByRole('button', { name: /^comment$/i }));
     await waitFor(() => expect(toasts.error).toHaveBeenCalledWith(expect.stringContaining('no longer in this organization')));
+  });
+});
+
+// ADR-1317 D6 (PAG-16) — the optional pin props. Every case above mounts without them.
+describe('ADR-1317 D6 — pins', () => {
+  const anchor = { subjectVersion: '4', target: { kind: 'element' as const, sectionId: 'sec:a' } };
+
+  it('pins a new thread, never a reply, and names the section on the box', async () => {
+    api.readThread.mockResolvedValue({ comments: [row('c1', 'user_dana', { anchor })], viewer: ME });
+    api.postComment.mockResolvedValue(row('c9', 'user_me'));
+    view({ anchor, composerLabel: 'Add a comment on Hero' });
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Add a comment on Hero' }), { target: { value: 'shorter' } });
+    fireEvent.click(screen.getByRole('button', { name: /^comment$/i }));
+    await waitFor(() => expect(api.postComment).toHaveBeenCalledWith('org_1', { resourceType: 'cms_page', resourceId: 'p1', body: 'shorter', anchor }));
+    await waitFor(() => expect(api.readThread).toHaveBeenCalledTimes(2));
+    fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'Reply' }), { target: { value: 'agreed' } });
+    fireEvent.click(screen.getAllByRole('button', { name: 'Reply' }).at(-1)!);
+    await waitFor(() => expect(api.postComment).toHaveBeenLastCalledWith('org_1', { resourceType: 'cms_page', resourceId: 'p1', body: 'agreed', parentId: 'c1' }));
+  });
+
+  it('lists only the filtered threads with their replies, and hands the whole thread back', async () => {
+    const all = [row('c1', 'user_dana', { anchor }), row('r1', 'user_lee', { parentId: 'c1' }), row('c2', 'user_dana')];
+    api.readThread.mockResolvedValue({ comments: all, viewer: ME });
+    const onThread = vi.fn();
+    view({ filter: (c) => c.anchor !== undefined, onThread });
+    await screen.findByText('body c1');
+    expect(screen.getByText('body r1')).toBeTruthy();
+    expect(screen.queryByText('body c2')).toBeNull();
+    expect(onThread).toHaveBeenCalledTimes(1);
+    expect(onThread).toHaveBeenCalledWith(all);
+  });
+
+  it('a mount that does not know the sections still says a comment is pinned', async () => {
+    api.readThread.mockResolvedValue({ comments: [row('c1', 'user_dana', { anchor }), row('c2', 'user_dana')], viewer: ME });
+    view();
+    await screen.findByText('body c1');
+    expect(within(rowOf('body c1')).getByText('On a section of the page, version 4')).toBeTruthy();
+    expect(within(rowOf('body c2')).queryByText(/On a section/)).toBeNull();
+  });
+
+  it('a section that left the page gets its own copy, and the typed text stays', async () => {
+    const { CommentsHttpError } = await import('../commentsClient.js');
+    api.readThread.mockResolvedValue({ comments: [], viewer: ME });
+    api.postComment.mockRejectedValue(new CommentsHttpError('x', 400, 'validation_error', 'anchor'));
+    view({ anchor });
+    const box = await screen.findByRole('textbox', { name: /new comment/i });
+    fireEvent.change(box, { target: { value: 'hi' } });
+    fireEvent.click(screen.getByRole('button', { name: /^comment$/i }));
+    await waitFor(() => expect(toasts.error).toHaveBeenCalledWith(expect.stringContaining('no longer on the page')));
+    expect((box as HTMLTextAreaElement).value).toBe('hi');
   });
 });

@@ -96,8 +96,9 @@ export function EmbeddedChatPanel({
    *  tools default to it. `label` replaces `contextLabel` ONLY once the server
    *  accepts the binding (it checks the caller may read the entity).
    *  ADR 1040 D4 — `kind` is any REGISTERED focus kind (`canvas`, or a
-   *  feature's `<featureId>.<entity>`); the server refuses an unregistered one. */
-  focus?: { kind: string; id: string; label: ReactNode };
+   *  feature's `<featureId>.<entity>`); the server refuses an unregistered one.
+   *  ADR 1368 D2 — `part` names what was chosen inside it, for a kind that reads parts. */
+  focus?: { kind: string; id: string; part?: string; label: ReactNode };
   /** ADR 1040 D1 — save the conversation (listed, reopenable, stamped with this
    *  agent). Default false: the embed stays ephemeral. */
   persist?: boolean;

@@ -61,6 +61,11 @@ allowlist is a gate that tolerates what it never mentions.
 | `host.users.user.deactivated` | 17 files via `USER_DEACTIVATED_EVENT`; same |
 | `host.forms.submission.created` | **handed back** to `openwop-1` (`180c`) — renaming it leaves `forms-intake-chain-execution` 4/9 red, five hypotheses falsified, cause unfound |
 
+> **Added 2026-12-24.** The same check now also validates every chain pack manifest against
+> the v2 schema the loader compiles. The loader refuses a whole pack on any finding, and a
+> description over 1,024 characters in #7341 would have taken five campaign channels down
+> with only the full suite to say so.
+
 ## Sabotage
 
 | sabotage | caught |

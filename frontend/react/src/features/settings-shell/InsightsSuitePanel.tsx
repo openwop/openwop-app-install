@@ -20,7 +20,7 @@ import { Notice, StateCard } from '../../ui/index.js';
 import { confirm } from '../../ui/confirm.js';
 import { toast } from '../../ui/toast.js';
 import {
-  getInsightsSuite, saveInsightsSuite, InsightsSuiteSaveError, type InsightsSuiteState,
+  getInsightsSuite, resumeInsightsSchedule, saveInsightsSuite, InsightsSuiteSaveError, type InsightsSuiteState,
 } from '../insights-suite/insightsSuiteClient.js';
 
 /** Cron weekday numbers, Monday first. */
@@ -186,7 +186,7 @@ export function InsightsSuitePanel(): JSX.Element {
         ...(businessUnit.trim() ? { businessUnit: businessUnit.trim() } : {}),
         ...(takingOver ? { takeOver: true } : {}),
       });
-      toast.success(enabled ? t('insights_saved') : t('insights_savedOff'));
+      toast.success(!enabled ? t('insights_savedOff') : savedCron && !state.scheduleArmed ? t('insights_savedOnly') : t('insights_saved'));
       load(true);
     } catch (e) {
       if (!(e instanceof InsightsSuiteSaveError)) { setFormError('insights_saveFailed'); return; }
@@ -197,6 +197,25 @@ export function InsightsSuitePanel(): JSX.Element {
       const field = e.field ? FIELD_OF[e.field] : undefined;
       if (field) showFieldErrors({ [field]: sentence ?? t('insights_errFieldRefused') }, e.field);
       else setFormError('insights_saveFailed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** The saved schedule, not what is in the form: unsaved edits stay unsaved. */
+  const onResume = async (): Promise<void> => {
+    setFormError(null);
+    setBusy(true);
+    try {
+      await resumeInsightsSchedule();
+      setState((s) => (s ? { ...s, scheduleArmed: true } : s));
+      toast.success(t('insights_resumed'));
+    } catch (e) {
+      const reason = e instanceof InsightsSuiteSaveError ? e.reason : undefined;
+      if (reason === 'principal_conflict') { setFormError('insights_errPrincipalConflict'); load(true); }
+      else if (e instanceof InsightsSuiteSaveError && e.status === 403) setFormError('insights_errNoPermission');
+      else if (reason === 'not_resumed') setFormError('insights_errNotResumed');
+      else { setFormError('insights_resumeFailed'); if (reason === 'changed') load(true); }
     } finally {
       setBusy(false);
     }
@@ -215,7 +234,12 @@ export function InsightsSuitePanel(): JSX.Element {
       {takingOver
         ? <Notice variant="warning"><span id="insights-runs-as">{readOnly ? t('insights_runsAsOtherReadOnly') : turningOff ? t('insights_runsAsOtherOff') : t('insights_runsAsOther')}</span></Notice>
         : savedCron ? <p className="u-label-sm u-text-muted">{t('insights_runsAsYou')}</p> : null}
-      {savedCron && !state.scheduleArmed ? <Notice variant="warning">{readOnly ? t('insights_notRunningReadOnly') : t('insights_notRunning')}</Notice> : null}
+      {savedCron && !state.scheduleArmed ? (
+        <Notice variant="warning">
+          {readOnly ? t('insights_notRunningReadOnly') : takingOver ? t('insights_notRunningOther') : t('insights_notRunning')}
+          {readOnly || takingOver ? null : <> <Button size="sm" disabled={busy} onClick={() => void onResume()}>{t('insights_resume')}</Button></>}
+        </Notice>
+      ) : null}
       {formError ? <Notice variant={formError === 'insights_reloadFailed' ? 'warning' : 'error'} announce={t(formError)}>{t(formError)}</Notice> : null}
 
       <label className="action-bar">

@@ -19,6 +19,7 @@ import type { LegacyResultHealth } from '../../host/experiments/legacyHealth.js'
 import { projectLegacyResults, type SignificanceWithheld } from '../../host/experiments/legacyProjection.js';
 import { foldDailyCells, readExperimentRollup, totalsByArm, writeExperimentRollup, type UnitObservation } from '../../host/experiments/rollup.js';
 import { createLogger } from '../../observability/logger.js';
+import { HEAT_SOURCES, type HeatSource } from '../../host/traffic/heatSource.js';
 import { collectedEventsRetainedSince, listCollectedEvents, type CollectedEvent } from '../cdp/collectService.js';
 import { listOrders } from '../commerce/commerceService.js';
 import { getFunnel, listFunnels, listFunnelScopes, type Funnel, type StepExperiment } from './funnelsService.js';
@@ -52,7 +53,27 @@ export interface FunnelStepDayStat {
    *  timed, so the counts sum to at most `completions`. Absent on rows written
    *  before this field (read as "not measured", never as zero seconds). */
   timeBuckets?: number[];
+  /** ADR 1322 D3 (ANL-04) — the cohort's views and completions by the device class
+   *  of each visitor's first view of the step, and by the one source word it arrived
+   *  from. Written on every rebuild ({} when no view carried one). A view without a
+   *  class or source is counted in `views` and in neither split, so the gap is "not
+   *  measured", never a word. Absent on rows written before ADR 1322 (all of their
+   *  views read as not measured). Revenue is never split: an order joins by step. */
+  byDevice?: Partial<Record<StepDevice, StepSplitCell>>;
+  bySource?: Partial<Record<StepSource, StepSplitCell>>;
 }
+
+/** ADR 1322 D3 — the three device classes and eight source words a step splits by.
+ *  The same closed sets the heat map uses; a stored event naming anything else is
+ *  not measured. */
+export const STEP_DEVICES = ['mobile', 'tablet', 'desktop'] as const;
+export type StepDevice = (typeof STEP_DEVICES)[number];
+export const STEP_SOURCES = HEAT_SOURCES;
+export type StepSource = HeatSource;
+export interface StepSplitCell { views: number; completions: number }
+export type StepSplitBy = 'device' | 'source';
+const isDevice = (v: unknown): v is StepDevice => typeof v === 'string' && (STEP_DEVICES as readonly string[]).includes(v);
+const isSource = (v: unknown): v is StepSource => typeof v === 'string' && (STEP_SOURCES as readonly string[]).includes(v);
 
 /** ANL-04 — upper bounds, in seconds, of the time-to-complete buckets; the last
  *  bucket is everything longer. Buckets, not a mean: one visitor who returns the
@@ -103,7 +124,7 @@ export interface FunnelDayStat {
 
 const stats = new DurableCollection<FunnelDayStat>('funnels:stat', (s) => s.statId, undefined, (s) => s.tenantId);
 declareCollection('funnels:stat', { // ADR 1169 P2
-  owner: 'funnels', description: 'One funnel day of derived per-step views, completions, unattributed completions, orders and revenue, rebuilt from events and orders', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'derived; rewritten on each rebuild, which drops days that recompute empty; a funnel delete deletes its days' }, references: [{ field: 'funnelId', target: 'funnels:funnel', onDelete: 'cascade' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
+  owner: 'funnels', description: 'One funnel day of derived per-step views, completions (also split by device class and source word), unattributed completions, orders and revenue, rebuilt from events and orders', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'derived; rewritten on each rebuild, which drops days that recompute empty; a funnel delete deletes its days' }, references: [{ field: 'funnelId', target: 'funnels:funnel', onDelete: 'cascade' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
 });
 
 /** How many recent CDP events one rebuild reads (newest-first). Demo-scale
@@ -112,7 +133,7 @@ declareCollection('funnels:stat', { // ADR 1169 P2
 const EVENT_WINDOW = 50_000;
 
 const day = (iso: string): string => iso.slice(0, 10);
-const blank = (): FunnelStepDayStat => ({ views: 0, completions: 0, unattributed: 0, revenue: 0, orders: 0, revenueByCurrency: {} });
+const blank = (): FunnelStepDayStat => ({ views: 0, completions: 0, unattributed: 0, revenue: 0, orders: 0, revenueByCurrency: {}, byDevice: {}, bySource: {} });
 
 /** ADR 1023 D4 — the order statuses in which money was received (net of refunds). */
 const REVENUE_STATUSES: ReadonlySet<string> = new Set(['paid', 'fulfilled', 'refunding', 'partially_refunded']);
@@ -153,11 +174,11 @@ export async function rebuildFunnelStats(tenantId: string, orgId: string): Promi
   //    submission — the GC-FRM-2 key — else per event) on its own day, and never
   //    part of a conversion rate.
   // Two passes, so the result never depends on event order or equal timestamps.
-  interface StepEvt { type: 'view' | 'complete'; funnelId: string; stepId: string; visitor: string; submissionId: string; eventId: string; day: string; atMs: number }
+  interface StepEvt { type: 'view' | 'complete'; funnelId: string; stepId: string; visitor: string; submissionId: string; eventId: string; day: string; atMs: number; device?: StepDevice; source?: StepSource }
   const evs: StepEvt[] = [];
   for (const evt of allEvents.slice(0, EVENT_WINDOW)) {
     if (evt.eventType !== 'funnel.step_viewed' && evt.eventType !== 'funnel.step_completed') continue;
-    const p = evt.payload as { orgId?: unknown; funnelId?: unknown; stepId?: unknown; submissionId?: unknown; visitor?: unknown };
+    const p = evt.payload as { orgId?: unknown; funnelId?: unknown; stepId?: unknown; submissionId?: unknown; visitor?: unknown; device?: unknown; source?: unknown };
     if (p.orgId !== orgId || typeof p.funnelId !== 'string' || typeof p.stepId !== 'string') continue;
     if (!byId.has(p.funnelId)) continue; // deleted funnel — tolerate, no row
     evs.push({
@@ -166,6 +187,8 @@ export async function rebuildFunnelStats(tenantId: string, orgId: string): Promi
       visitor: typeof p.visitor === 'string' ? p.visitor : '',
       submissionId: typeof p.submissionId === 'string' ? p.submissionId : '',
       eventId: evt.eventId, day: day(evt.at), atMs: Date.parse(evt.at),
+      ...(isDevice(p.device) ? { device: p.device } : {}),
+      ...(isSource(p.source) ? { source: p.source } : {}),
     });
   }
   const earliest = (m: Map<string, { funnelId: string; stepId: string; day: string }>, key: string, e: StepEvt): void => {
@@ -175,6 +198,24 @@ export async function rebuildFunnelStats(tenantId: string, orgId: string): Promi
   const firstView = new Map<string, { funnelId: string; stepId: string; day: string }>();
   for (const e of evs) if (e.type === 'view' && e.visitor) earliest(firstView, `${e.funnelId}|${e.stepId}|${e.visitor}`, e);
   for (const v of firstView.values()) touch(v.funnelId, v.day, v.stepId).views += 1;
+  // ADR 1322 D3 — the device and source of each visitor's first view, by the earliest
+  // instant then the event id, so the split never depends on event order.
+  const firstViewTag = new Map<string, { atMs: number; eventId: string; device?: StepDevice; source?: StepSource }>();
+  for (const e of evs) {
+    if (e.type !== 'view' || !e.visitor) continue;
+    const k = `${e.funnelId}|${e.stepId}|${e.visitor}`;
+    const at = Number.isFinite(e.atMs) ? e.atMs : Number.MAX_SAFE_INTEGER;
+    const prev = firstViewTag.get(k);
+    if (!prev || at < prev.atMs || (at === prev.atMs && e.eventId < prev.eventId)) {
+      firstViewTag.set(k, { atMs: at, eventId: e.eventId, ...(e.device ? { device: e.device } : {}), ...(e.source ? { source: e.source } : {}) });
+    }
+  }
+  const split = (cell: FunnelStepDayStat, k: string, field: keyof StepSplitCell): void => {
+    const tag = firstViewTag.get(k);
+    if (tag?.device) { const m = (cell.byDevice ??= {}); (m[tag.device] ??= { views: 0, completions: 0 })[field] += 1; }
+    if (tag?.source) { const m = (cell.bySource ??= {}); (m[tag.source] ??= { views: 0, completions: 0 })[field] += 1; }
+  };
+  for (const [k, v] of firstView) split(touch(v.funnelId, v.day, v.stepId), k, 'views');
   // ANL-04 — each visitor's earliest view and earliest completion INSTANT per step.
   // Kept apart from the day cohort above so the timing never depends on event order.
   const firstViewAt = new Map<string, number>();
@@ -197,6 +238,7 @@ export async function rebuildFunnelStats(tenantId: string, orgId: string): Promi
       completed.add(vkey);
       const cell = touch(view.funnelId, view.day, view.stepId);
       cell.completions += 1;
+      split(cell, vkey, 'completions');
       const viewedAt = firstViewAt.get(vkey);
       const doneAt = firstDoneAt.get(vkey);
       // A completion stamped before its view (clock skew, a view that arrived
@@ -218,7 +260,8 @@ export async function rebuildFunnelStats(tenantId: string, orgId: string): Promi
   // creates a `pending` order (with `funnelRef`) before any payment, so counting
   // every non-canceled order showed abandoned checkouts as revenue. A demo
   // checkout also stays `pending`: no money moved, so it counts nothing.
-  for (const order of await listOrders(tenantId, orgId)) {
+  const orders = await listOrders(tenantId, orgId);
+  for (const order of orders) {
     const ref = order.funnelRef;
     if (!ref || !REVENUE_STATUSES.has(order.status) || !byId.has(ref.funnelId)) continue;
     const cell = touch(ref.funnelId, day(order.createdAt), ref.stepId);
@@ -252,7 +295,7 @@ export async function rebuildFunnelStats(tenantId: string, orgId: string): Promi
   for (const f of funnels) {
     for (const step of f.steps) {
       const exp = await resolveStepExperiment(tenantId, orgId, f.funnelId, step.stepId, step.experiment);
-      if (exp) await rebuildStepExperimentRollup(tenantId, orgId, step.stepId, exp, allEvents, retainedSince);
+      if (exp) await rebuildStepExperimentRollup(tenantId, orgId, step.stepId, exp, allEvents, retainedSince, stepOrdersOf(orders, f.funnelId, step.stepId));
     }
   }
   return rows.size;
@@ -287,6 +330,27 @@ export const FUNNEL_STATS_PERIOD_DAYS = [7, 30, 90] as const;
 export type FunnelStatsPeriodDays = (typeof FUNNEL_STATS_PERIOD_DAYS)[number];
 
 /** The first UTC day of a period that ends today: 7 days is today and the six before. */
+/**
+ * ADR 1322 D3 — one step's views and completions for one device class or source
+ * word, over the given days, and how many views carried no such tag (rows from
+ * before ADR 1322, or a view with no user agent). Never a rate of the gap.
+ */
+export function stepSplitTotals(days: readonly FunnelDayStat[], by: StepSplitBy, value: string): { steps: Record<string, StepSplitCell>; notMeasuredViews: number } {
+  const steps: Record<string, StepSplitCell> = {};
+  let notMeasuredViews = 0;
+  for (const row of days) {
+    for (const [stepId, cell] of Object.entries(row.steps)) {
+      const m = (by === 'device' ? cell.byDevice : cell.bySource) as Record<string, StepSplitCell> | undefined;
+      const t = (steps[stepId] ??= { views: 0, completions: 0 });
+      const hit = m?.[value];
+      if (hit) { t.views += hit.views; t.completions += hit.completions; }
+      const tagged = m ? Object.values(m).reduce((n, c) => n + c.views, 0) : 0;
+      notMeasuredViews += Math.max(0, cell.views - tagged);
+    }
+  }
+  return { steps, notMeasuredViews };
+}
+
 export function funnelStatsSince(days: FunnelStatsPeriodDays, now: number = Date.now()): string {
   return new Date(now - (days - 1) * 86_400_000).toISOString().slice(0, 10);
 }
@@ -381,12 +445,28 @@ export function startFunnelStatsSweep(): { stop: () => void } | null {
 // ── Step-experiment results (Phase 4; ADR 0949 P1b — over the daily rollup,
 //    through the shared projection) ──────────────────────────────────────────
 
+/** ADR 1290 (EXP-02) — a paid order placed from one step: whose visit, and when it was paid. */
+export interface StepOrder { visitorKey: string; at: string }
+
+/** The paid orders (money received, as revenue counts it) placed from one funnel
+ *  step whose checkout carried the visitor's key, i.e. the visitor had allowed it. */
+export function stepOrdersOf(orders: ReadonlyArray<{ funnelRef?: { funnelId: string; stepId: string }; status: string; source?: { visitorKey: string }; paidAt?: string; createdAt: string }>, funnelId: string, stepId: string): StepOrder[] {
+  const out: StepOrder[] = [];
+  for (const o of orders) {
+    if (o.funnelRef?.funnelId !== funnelId || o.funnelRef.stepId !== stepId || !REVENUE_STATUSES.has(o.status) || !o.source?.visitorKey) continue;
+    out.push({ visitorKey: o.source.visitorKey, at: o.paidAt ?? o.createdAt });
+  }
+  return out;
+}
+
 /** Per-unit observations for one step experiment: a unit is a consented visitor
  *  stamped with this experiment. Its arm and cohort day come from its FIRST
- *  stamped view; it converts if a stamped completion exists. A completion with
- *  no stamped view is not counted (the legacy projection counted it, which could
- *  report more conversions than sessions). */
-export function stepExperimentUnits(events: readonly CollectedEvent[], stepId: string, experimentId: string): UnitObservation[] {
+ *  stamped view; it converts if a stamped completion exists, or (ADR 1290) if it
+ *  paid for an order placed from this step after that view: an offer step is
+ *  completed by buying, which emits no completion event. A completion with no
+ *  stamped view is not counted (the legacy projection counted it, which could
+ *  report more conversions than sessions), and neither is an order. */
+export function stepExperimentUnits(events: readonly CollectedEvent[], stepId: string, experimentId: string, paidOrders: readonly StepOrder[] = []): UnitObservation[] {
   const exposures = new Map<string, { arm: string; at: string }>();
   const converted = new Set<string>();
   for (const evt of events) {
@@ -398,6 +478,10 @@ export function stepExperimentUnits(events: readonly CollectedEvent[], stepId: s
     const seen = exposures.get(pl.visitor);
     if (!seen || evt.at < seen.at) exposures.set(pl.visitor, { arm: pl.experiment.variant, at: evt.at });
   }
+  for (const o of paidOrders) {
+    const seen = exposures.get(o.visitorKey);
+    if (seen && o.at >= seen.at) converted.add(o.visitorKey);
+  }
   return [...exposures].map(([unit, e]) => ({ arm: e.arm, firstExposureAt: e.at, converted: converted.has(unit) }));
 }
 
@@ -408,9 +492,9 @@ export function stepExperimentCoverage(exp: StepExperiment, retainedSince: strin
 
 export async function rebuildStepExperimentRollup(
   tenantId: string, orgId: string, stepId: string, exp: StepExperiment,
-  events: readonly CollectedEvent[], retainedSince: string | null,
+  events: readonly CollectedEvent[], retainedSince: string | null, paidOrders: readonly StepOrder[] = [],
 ): Promise<void> {
-  const cells = foldDailyCells(tenantId, orgId, exp.experimentId, stepExperimentUnits(events, stepId, exp.experimentId));
+  const cells = foldDailyCells(tenantId, orgId, exp.experimentId, stepExperimentUnits(events, stepId, exp.experimentId, paidOrders));
   await writeExperimentRollup(tenantId, orgId, exp.experimentId, cells,
     { coverage: stepExperimentCoverage(exp, retainedSince), sourceRetainedSince: retainedSince }, new Date().toISOString());
 }
@@ -453,7 +537,8 @@ export async function stepExperimentResults(tenantId: string, orgId: string, fun
   if (!exp) return null;
   // A read rebuilds this experiment's rollup (idempotent; the sweep keeps it warm).
   await rebuildStepExperimentRollup(tenantId, orgId, stepId, exp,
-    await listCollectedEvents(tenantId, Number.MAX_SAFE_INTEGER), await collectedEventsRetainedSince(tenantId));
+    await listCollectedEvents(tenantId, Number.MAX_SAFE_INTEGER), await collectedEventsRetainedSince(tenantId),
+    stepOrdersOf(await listOrders(tenantId, orgId), funnelId, stepId));
   const { cells, header } = await readExperimentRollup(tenantId, orgId, exp.experimentId);
   const totals = totalsByArm(cells);
   const projection = projectLegacyResults(

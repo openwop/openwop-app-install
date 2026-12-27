@@ -292,20 +292,23 @@ async function firePerRowRung(rung: Rung, approval: PendingApproval): Promise<vo
 async function escalate(
   tenantId: string, orgId: string | undefined, escalateTo: readonly string[] | undefined, approverRefs: readonly string[],
   delegationOff: boolean, title: string, target: { approvalId: string; actionUrl: string },
+  /** ADR 1140 — keeps only the people who can open what is escalated. A run's gate passes it. */
+  whoCanOpen: (userIds: readonly string[]) => Promise<readonly string[]> = async (ids) => ids,
 ): Promise<void> {
   if (escalateTo?.length) {
-    const recipients = await resolveNotificationRecipients({ approverRoleRefs: escalateTo }, { tenantId, ...(orgId ? { orgId } : {}) });
-    if (recipients?.length) {
+    const recipients = await whoCanOpen((await resolveNotificationRecipients({ approverRoleRefs: escalateTo }, { tenantId, ...(orgId ? { orgId } : {}) })) ?? []);
+    if (recipients.length) {
       await notifyRefs(tenantId, recipients, { type: 'approval.sla-escalated', priority: 'high', title: 'Escalated to you', message: `“${title}” passed its escalation deadline.`, approvalId: target.approvalId });
       return;
     }
   }
   if (!delegationOff) {
     const { byPrincipal } = await activeDelegations(tenantId);
-    const delegates = new Set<string>();
-    for (const ref of approverRefs) for (const d of byPrincipal.get(ref) ?? []) delegates.add(d);
-    if (delegates.size > 0) {
-      await notifyRefs(tenantId, [...delegates], { type: 'approval.sla-escalated', priority: 'high', title: 'Escalated to you (delegation)', message: `“${title}” passed its escalation deadline; you are an active delegate for an approver.`, approvalId: target.approvalId });
+    const active = new Set<string>();
+    for (const ref of approverRefs) for (const d of byPrincipal.get(ref) ?? []) active.add(d);
+    const delegates = await whoCanOpen([...active]);
+    if (delegates.length > 0) {
+      await notifyRefs(tenantId, delegates, { type: 'approval.sla-escalated', priority: 'high', title: 'Escalated to you (delegation)', message: `“${title}” passed its escalation deadline; you are an active delegate for an approver.`, approvalId: target.approvalId });
       return;
     }
   }
@@ -349,7 +352,9 @@ async function sweepAutonomyInterruptSla(now: Date): Promise<number> {
         await notifyRefs(run.tenantId, refs ?? [], { type: 'approval.sla-reminder', priority: 'high', title: 'Still awaiting your review', message: `“${title}” has been waiting since ${it.createdAt}.`, approvalId: target.approvalId });
         return;
       }
-      await escalate(run.tenantId, typeof orgId === 'string' ? orgId : undefined, data.autonomy?.escalateTo?.roleRefs, refs ?? [], data.allowDelegation === false, title, target);
+      await escalate(run.tenantId, typeof orgId === 'string' ? orgId : undefined, data.autonomy?.escalateTo?.roleRefs, refs ?? [], data.allowDelegation === false, title, target,
+        // ADR 1140 — `escalate` reads delegates and roles afresh, so the cut above does not cover them.
+        async (ids) => (await splitRunReaders(run, ids)).readers);
     }, { interruptId: it.interruptId });
   }
   return fires;
@@ -457,7 +462,7 @@ function rungTitle(approval: PendingApproval, redact: boolean): string {
 
 async function notifyRefs(
   tenantId: string,
-  refs: string[],
+  refs: readonly string[],
   n: { type: string; priority: 'high'; title: string; message: string; approvalId: string },
 ): Promise<void> {
   // ADR 0710 — the conditional spread below USED to be the whole story: absent

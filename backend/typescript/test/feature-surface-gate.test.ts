@@ -41,8 +41,13 @@ afterAll(async () => { await new Promise<void>((res) => server.close(() => res()
 // Invoke a surface's first method with empty args and return the thrown error
 // code (if any). The gate runs BEFORE the method body, so even a downstream
 // validation/not-found error proves the gate did NOT deny.
-const callFirstMethod = async (surface: FeatureSurface): Promise<string | undefined> => {
-  const fn = Object.values(surface)[0];
+// A method whose own body checks a sub-feature toggle (cms `createRelease` asks for
+// `cms-site-releases`) throws host_capability_disabled itself, which says nothing
+// about the gate; such a surface names a method with no check of its own.
+const PROBE_METHOD: Record<string, string> = { cms: 'findPages' };
+const callFirstMethod = async (surface: FeatureSurface, id?: string): Promise<string | undefined> => {
+  const named = id ? PROBE_METHOD[id] : undefined;
+  const fn = named ? surface[named] : Object.values(surface)[0];
   if (!fn) throw new Error('surface exposes no method');
   try {
     await fn({});
@@ -63,7 +68,7 @@ describe('feature-surface gate — always-on carve-out (ADR 0027)', () => {
       const surface = bundle.features[id];
       expect(surface, `always-on feature '${id}' must expose a surface`).toBeDefined();
       if (!surface) return;
-      const code = await callFirstMethod(surface);
+      const code = await callFirstMethod(surface, id);
       expect(code, `'${id}' surface must not be gate-denied`).not.toBe('host_capability_disabled');
       expect(code).not.toBe('host_capability_missing');
     },

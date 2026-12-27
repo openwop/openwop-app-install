@@ -29,7 +29,7 @@ function toolError(error: string, message: string): { content: string; isError: 
 
 export function registerTeamLedgerAgentTools(): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     // A shortened `outOfScope` list would tell the model it may do what the team
     // ruled out — the ADR 0604 H4 polarity. Never compacted.
@@ -72,7 +72,7 @@ export function registerTeamLedgerAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: TEAM_LEDGER_PROPOSE_TOOL_ID,

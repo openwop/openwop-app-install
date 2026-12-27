@@ -27,9 +27,10 @@
 import { demoAutoIngestSubscriptionId } from './triggerBridgeService.js';
 import { enterprisePosture } from './deployPosture.js';
 import { createRosterEntry, getRosterEntry, listRoster, type RosterEntry } from './rosterService.js';
-import { upsertAgentProfile, getAgentProfile, type AgentProfileInput } from './agentProfileService.js';
+import { createAgentProfileIfAbsent, getAgentProfile, type AgentProfileInput } from './agentProfileService.js';
 import { createBoard, createCard, listBoards, type KanbanBoard, type KanbanColumn, type KanbanCardSource } from './kanbanService.js';
 import { getJob, registerJob } from './schedulingService.js';
+import { registerDerivedScheduledJobIds } from './scheduledJobFireGates.js';
 import { isWorkTwinMockArchive } from './workflowTemplates.js';
 import { registerSubscription } from './triggerBridgeService.js';
 import { getChart, putChart, type OrgDepartment, type OrgMember } from './orgChartService.js';
@@ -316,6 +317,9 @@ async function seedAgentBoard(
   }
 }
 
+/** A seeded schedule's id is `<tenant>:host:<persona>:<slug>` (a roster id starts `host:`). */
+registerDerivedScheduledJobIds('example-data', (jobId) => /^.+:host:[^:]+:[^:]+$/.test(jobId));
+
 /** Register one of a persona's standing schedules (skips an out-of-range index).
  *
  *  ANONYMOUS tenants get their schedules seeded DISABLED: every anon visitor is
@@ -362,14 +366,13 @@ function profileInputFor(spec: SeedAgent): AgentProfileInput | undefined {
 }
 
 /** Persist the seeded profile for a member (keyed by `rosterId`), if one is
- *  authored. Idempotent create-or-replace via the durable `agent-profile`
- *  store — re-seeding the same persona overwrites identically (no duplicate
- *  row; the key is the rosterId). No-op when the spec has no profile. */
+ *  authored and the member has none. A member that already has a profile keeps it:
+ *  the create path also reaches a RENAMED demo agent, whose settings are the
+ *  user's by then. No-op when the spec has no profile. */
 async function seedAgentProfile(tenantId: string, spec: SeedAgent, rosterId: string): Promise<boolean> {
   const input = profileInputFor(spec);
   if (!input) return false;
-  await upsertAgentProfile(tenantId, rosterId, input);
-  return true;
+  return (await createAgentProfileIfAbsent(tenantId, rosterId, input)) !== null;
 }
 
 /** The persona's standing-workflow portfolio: the explicit `tmpl.*` ids authored

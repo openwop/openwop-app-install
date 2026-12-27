@@ -64,7 +64,7 @@ const proposals = new DurableCollection<ClientNoteProposal>(
   (p) => p.tenantId,
 );
 declareCollection('campaign-ops:client-note-proposal', { // ADR 1169 P2
-  owner: 'campaign-ops', description: 'An agent proposed client note: content, rationale, proposing run and node, status, the deciding user and the note it became', tenantKey: 'indexed', pii: ['decidedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the client memory is purged' },
+  owner: 'campaign-ops', description: 'An agent proposed client note: content, rationale, proposing run and node, status, the deciding user and the note it became', tenantKey: 'indexed', pii: ['decidedBy'], erasure: 'eraser', eraser: 'eraseCampaignOpsSubject', retention: { kind: 'permanent', reason: 'kept until the client memory is purged' },
 });
 // Census wave E (ADR 0464 §9): eraseClientNoteProposalDeciders re-attributes it; content and rationale are the agent's notes about the client org, kept (stated limit, ADR 0464 §9).
 declarePiiFields('campaign-ops:client-note-proposal', ['decidedBy'], { maskGloballyByFieldName: false });

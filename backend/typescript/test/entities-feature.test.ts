@@ -18,6 +18,8 @@ import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { getSetCookies } from './headerCookies.js';
 import { createApp } from '../src/index.js';
+import { updateEntityType } from '../src/host/contentKernel/entitiesService.js';
+import { createPage } from '../src/features/cms/cmsService.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 
@@ -173,6 +175,50 @@ describe('entities (ADR 0386 Phase 1)', () => {
     }), 400, 'validation_error', /^(refEntityType must be one of: |reference fields are not supported here\.)/);
   });
 
+  // ADR 1367 D4. Red when: the count is not asked for, any count is accepted, a page's own
+  // fields are not looked at, or a page's title is told to someone who may not read it.
+  it('a change of fields that breaks something needs the count that was shown', async () => {
+    const { c, tenantId } = await owner('ent-impact');
+    const fields = [
+      { key: 'name', label: 'Name', type: 'string', required: true }, { key: 'kind', label: 'Kind', type: 'enum', required: false, options: ['a', 'b'] },
+      { key: 'note', label: 'Note', type: 'string', required: false }, { key: 'spare', label: 'Spare', type: 'string', required: false },
+    ];
+    expect((await c.post(`${B}/types`, { name: 'stand', fields })).status).toBe(201);
+    for (const [entityId, values] of [['s1', { name: 'One', kind: 'a', note: 'x' }], ['s2', { name: 'Two', kind: 'b' }]] as const) {
+      expect((await c.post(`${B}/types/stand/entities`, { entityId, values })).status).toBe(201);
+    }
+    const made = await c.post('/host/openwop-app/orgs', { name: 'Stands' });
+    expect(made.status).toBe(201);
+    const org = (await made.json()) as { orgId: string };
+    await createPage({ tenantId, orgId: org.orgId, title: 'Our stands', slug: 'stands', createdBy: 'someone',
+      sections: [{ type: 'entityList', data: { tenantId, typeName: 'stand', titleField: 'name', metaFields: ['note'] } }] });
+    const save = (next: unknown[], confirm?: number): Promise<Response> => c.patch(`${B}/types/stand`, { fields: next, ...(confirm !== undefined ? { confirm } : {}) });
+    const ask = async (res: Response): Promise<Record<string, unknown>> => {
+      expect(res.status).toBe(409);
+      return ((await res.json()) as { details: Record<string, unknown> }).details;
+    };
+    // A new label, and a field nobody filled in or shows: nothing to ask.
+    expect((await save(fields.filter((f) => f.key !== 'spare').map((f) => (f.key === 'name' ? { ...f, label: 'Title' } : f)))).status).toBe(200);
+    const without = fields.filter((f) => f.key !== 'spare' && f.key !== 'note');
+    const shown = await ask(await save(without));
+    expect(shown).toMatchObject({ reason: 'confirm_field_change', confirm: 2, records: 1, pages: 1, fields: ['note'], pageTitles: ['Our stands'] });
+    // One more record with a note: the count they saw is no longer true.
+    expect((await c.post(`${B}/types/stand/entities`, { entityId: 's3', values: { name: 'Three', note: 'y' } })).status).toBe(201);
+    expect(await ask(await save(without, 2))).toMatchObject({ confirm: 3 });
+    expect((await save(without, 3)).status).toBe(200);
+    // A dropped choice counts the records that hold it; a field made required, those without it.
+    const kind = (extra: object): unknown[] => without.map((f) => (f.key === 'kind' ? { ...f, ...extra } : f));
+    expect(await ask(await save(kind({ options: ['a'] })))).toMatchObject({ records: 1, pages: 0 });
+    expect(await ask(await save(kind({ required: true })))).toMatchObject({ records: 1, pages: 0 });
+    // The total is told to anyone who may change the type; a title only to a reader of the page.
+    await expect(updateEntityType({ tenantId, name: 'stand', patch: { fields: without.slice(0, 1) }, actor: 'seed', confirmImpact: { count: undefined, mayRead: async () => false } }))
+      .rejects.toMatchObject({ details: { pages: 0, pageTitles: [] } });
+    await expect(updateEntityType({ tenantId, name: 'stand', patch: { fields: [{ ...without[0], key: 'other' }] }, actor: 'x', confirmImpact: { count: undefined, mayRead: async () => false } }))
+      .rejects.toMatchObject({ details: { pages: 1, pageTitles: [] } });
+    // The host's own seeds are not a person reading a count.
+    expect((await updateEntityType({ tenantId, name: 'stand', patch: { fields: without.slice(0, 1) }, actor: 'seed' }))?.fields).toHaveLength(1);
+  });
+
   it('entity CRUD: closed-world validation, idempotent create, patch + clear, pagination, delete', async () => {
     const { c } = await owner('ent-rows');
     await recipeType(c);
@@ -186,6 +232,13 @@ describe('entities (ADR 0386 Phase 1)', () => {
     // enum membership enforced
     await expectRefusal(await c.post(`${B}/types/recipe/entities`, { values: { title: 'X', cuisine: 'sushi' } }), 400, 'validation_error',
       'Custom field `cuisine` must be one of: italian, thai.');
+    // text over the limit is refused with its length, never cut; the limit itself fits
+    const long = await c.post(`${B}/types/recipe/entities`, { values: { title: 'x'.repeat(121) } });
+    expect(long.status).toBe(400);
+    expect(((await long.json()) as { details?: unknown }).details).toMatchObject({ reason: 'value_too_long', key: 'title', limit: 120, length: 121 });
+    const fits = await c.post(`${B}/types/recipe/entities`, { values: { title: 'y'.repeat(120) }, entityId: 'seed-long' });
+    expect(((await fits.json()) as { values: { title: string } }).values.title).toBe('y'.repeat(120));
+    expect((await c.del(`${B}/types/recipe/entities/seed-long`)).status).toBe(204);
 
     const created = await c.post(`${B}/types/recipe/entities`, {
       values: { title: 'Pad Thai', servings: 2, cuisine: 'thai' }, entityId: 'seed-1',

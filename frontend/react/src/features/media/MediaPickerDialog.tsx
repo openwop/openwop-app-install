@@ -15,6 +15,7 @@ import { StateCard } from '../../ui/StateCard.js';
 import { Skeleton } from '../../ui/Skeleton.js';
 import { toast } from '../../ui/toast.js';
 import { ImageIcon, PlusIcon, SearchIcon } from '../../ui/icons/index.js';
+import { withSizes } from './imageSizes.js';
 import { absoluteServeUrl, listAssets, uploadAsset, type MediaAsset } from './mediaClient.js';
 
 export function MediaPickerDialog({
@@ -53,7 +54,7 @@ export function MediaPickerDialog({
   const upload = useCallback(async (file: File) => {
     setBusy(true);
     try {
-      const asset = await uploadAsset(orgId, file);
+      const asset = await withSizes(orgId, await uploadAsset(orgId, file), file);
       toast.success(t('pickerUploaded', { name: asset.name }));
       onSelect(asset);
     } catch (e) {

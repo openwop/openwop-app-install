@@ -244,6 +244,39 @@ export async function assertBackfillsDone(
   if (pending.length > 0) throw new BackfillIncompleteError(pending, opts.finishOn);
 }
 
+export interface AssertShapeRetiredOptions {
+  /** The conversions that retire the old shape. */
+  ids: readonly string[];
+  /** A LIVE count of rows still in the old shape. The authority: a done-marker
+   *  can be stale (an old instance can write an old-shape row after it). */
+  countOldShape: () => Promise<number>;
+  /** ADR 1215 D4 — the required-stop release to name in the refusal. */
+  finishOn?: string;
+}
+
+/**
+ * ADR 1216 D2 — the one gate a removal calls before it drops an old data shape.
+ * Passes only when the live count of the old shape is zero AND each conversion
+ * is done, still not applicable, or was never registered on this install (no
+ * state row: the SQLite install that never had the shape). A non-zero count
+ * refuses whatever the markers say, naming every conversion when none is
+ * pending, because then the marker is the stale part.
+ */
+export async function assertShapeRetired(storage: Storage, opts: AssertShapeRetiredOptions): Promise<void> {
+  const pending: string[] = [];
+  for (const id of opts.ids) {
+    if ((await storage.getAppMeta(stateKey(id))) === null) continue;
+    const state = await readBackfillState(storage, id);
+    if (state.status === 'done') continue;
+    if (state.status === 'not-applicable' && (await stillNotApplicable(storage, id))) continue;
+    pending.push(id);
+  }
+  const old = await opts.countOldShape();
+  if (pending.length > 0 || old > 0) {
+    throw new BackfillIncompleteError(pending.length > 0 ? pending : [...opts.ids], opts.finishOn);
+  }
+}
+
 /**
  * ADR 1235 E1 (review) — predicates that answer correctly BEFORE the host has
  * booted, so the removal gate can ask them from a schema migration, which runs

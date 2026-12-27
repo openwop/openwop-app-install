@@ -290,6 +290,16 @@ tours (the `tmpl.*` pack path) are unchanged. This also answers "do manual
 tests become saved workflows" explicitly: yes — a tour IS a saved workflow;
 a *generated* one merely starts transient until approved.
 
+## Correction note: who a Tour Author draft is for (2026-12-23)
+
+`walkthroughs.register-draft` (Phase 6c) registers a draft only when a person is
+behind the turn, like `documents.draft` and the workflow author; otherwise it
+answers `acting_user_required`. That person must be able to change the workspace's
+workflows, the check the workflow author's save makes (ADR 0822 D1). Its drafts were
+already counted in the workspace's budget of unsaved AI drafts (`transientCapReached`,
+ADR 0369 OQ4, ADR 0595 §4). The tool now also keeps to that budget, with the same
+message as the other kinds.
+
 ## Open questions
 
 1. Step pacing for a "watch only" fast mode — prefetch next-step payloads vs

@@ -97,7 +97,7 @@ async function resolveWriteOrg(
 export function registerStrategyAgentTools(): void {
   // ── READ: the workspace's shared strategies (compact refs). ──────────────
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: STRATEGY_LIST_TOOL_ID,
@@ -123,7 +123,7 @@ export function registerStrategyAgentTools(): void {
 
   // ── READ: one strategy, RESOLVED (objectives + linked execution + health). ──
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: STRATEGY_GET_TOOL_ID,
@@ -156,7 +156,7 @@ export function registerStrategyAgentTools(): void {
 
   // ── READ: the strategy context packet for a consumer ref. ────────────────
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: STRATEGY_CONTEXT_TOOL_ID,
@@ -199,7 +199,7 @@ export function registerStrategyAgentTools(): void {
 
   // ── READ: per-strategy health rollup over the readable portfolio. ────────
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: STRATEGY_HEALTH_TOOL_ID,
@@ -223,7 +223,7 @@ export function registerStrategyAgentTools(): void {
   // ── ACTION: draft a board memo as a Document (the ONE write; strategy stays
   //    read-only). Persists through the Documents owner (ADR 0308 / ADR 0080). ──
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: STRATEGY_BOARD_MEMO_TOOL_ID,

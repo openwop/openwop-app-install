@@ -241,7 +241,7 @@ export async function offerContext(ctx) {
   // funnel step wrote and submitted a page from one (live, build 373d4863a).
   // Same refusal, same words. A brief with no kernel is still fine here.
   if (rawBrief.kernelStale === true) {
-    return invalid('kernel_stale', 'The brief changed after its messaging kernel was approved. Regenerate and approve the kernel before generating funnel pages.');
+    return invalid('kernel_stale', 'The brief changed after its core message was approved. Regenerate and approve it before generating funnel pages.');
   }
   const context = { brief: briefProjection(rawBrief) };
   const productId = text(i.productId, 120);

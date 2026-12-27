@@ -44,7 +44,7 @@ import { __putDispatchRecordForTests, makeAdsAdapter } from '../src/host/adsAdap
 import { getApproval } from '../src/host/approvalService.js';
 import { sweepApprovalSla } from '../src/host/approvalSla.js';
 import { sweepExpiredApprovalGates } from '../src/executor/approvalGateTimeout.js';
-import { getJob } from '../src/host/schedulingService.js';
+import { getJob, setJobEnabled } from '../src/host/schedulingService.js';
 import { getChainBackedWorkflow } from '../src/host/chainBackedWorkflows.js';
 import { insertRunWithStartContext } from '../src/host/runInsert.js';
 import { getNodeRegistry } from '../src/executor/nodeRegistry.js';
@@ -64,7 +64,8 @@ import {
 import type { WorkflowDefinition } from '../src/executor/types.js';
 import type { NotificationRecord, RunRecord } from '../src/types.js';
 import { nodes as orchestrationNodes } from '../../../packs/feature.campaign-orchestration.nodes/index.mjs';
-import { emitAutonomyNotice } from '../src/host/autonomyPolicy/index.js';
+import { emitAutonomyNotice, ensureDigestJob } from '../src/host/autonomyPolicy/index.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 const T = 'adr0942-p4';
 const GATE = 'feature.campaign-orchestration.nodes.autonomy-gate';
@@ -121,7 +122,7 @@ beforeAll(async () => {
     req.resume();
     if (platformFails) { res.writeHead(500, { 'content-type': 'application/json' }); res.end('{}'); return; }
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ results: [{ customer: { currencyCode: 'USD' }, resourceName: 'customers/1/campaignBudgets/1', campaign: { campaignBudget: 'customers/1/campaignBudgets/1' } }] }));
+    res.end(JSON.stringify({ results: [{ customer: { currencyCode: 'USD' }, resourceName: 'customers/1/campaignBudgets/1', campaign: { campaignBudget: 'customers/1/campaignBudgets/1' }, campaignBudget: { amountMicros: '10000000' } }] }));
   });
   await new Promise<void>((r) => platform.listen(0, '127.0.0.1', r));
   process.env.OPENWOP_GOOGLE_ADS_API_BASE = `http://127.0.0.1:${(platform.address() as AddressInfo).port}/google`;
@@ -228,7 +229,7 @@ describe('ADR 0942 D7 — the interrupt lane', () => {
     const [open] = await storage.listOpenInterrupts(run.runId);
     if (!open) throw new Error('expected a gate');
     expect(open.data).toMatchObject({ allowDelegation: false });
-    const refused = await resolveAndResume(storage, hostSuite, open.interruptId, { action: 'approve' }, { subjectRef: 'u-delegate' }).then(() => null, (e: unknown) => e);
+    const refused = await resolveAndResume(storage, hostSuite, open.interruptId, { action: 'approve' }, { decider: actor('u-delegate') }).then(() => null, (e: unknown) => e);
     expect(refused).toMatchObject({ httpStatus: 403, code: 'forbidden', message: 'You are not an eligible approver for this gate.' });
     // The gate is still open: the refusal recorded nothing.
     expect((await storage.getInterrupt(open.interruptId))?.resolvedAt).toBeFalsy();
@@ -239,7 +240,7 @@ describe('ADR 0942 D7 — the interrupt lane', () => {
     await executeRun(storage, run2, gateDef('wf.p4.gate3'));
     const [open2] = await storage.listOpenInterrupts(run2.runId);
     if (!open2) throw new Error('expected a gate');
-    await resolveAndResume(storage, hostSuite, open2.interruptId, { action: 'approve' }, { subjectRef: 'u-delegate' });
+    await resolveAndResume(storage, hostSuite, open2.interruptId, { action: 'approve' }, { decider: actor('u-delegate') });
     await __awaitRunResumeChainForTests(run2.runId);
     expect((await storage.getRun(run2.runId))?.status).toBe('completed');
   });
@@ -269,6 +270,11 @@ describe('ADR 0942 D7 — notify-after', () => {
     await applyPolicyChange({ tenantId: T, orgId, campaignId: campaign.id, input: { kind: 'custom', name: 'digest', basePreset: 'guarded@1', rules }, actor: 'u-owner', ...(expected ? { ifMatch: `${expected.policyId}@${expected.version}` } : { ifMatch: 'none' }), authorize: async () => undefined });
     expect(await getJob(digestJobId(T))).toMatchObject({ tenantId: T, workflowId: DIGEST_CHAIN_ID, enabled: true });
     expect(getChainBackedWorkflow(DIGEST_CHAIN_ID)).toBeTruthy();
+    // Every later policy save calls this again; it must not restart a paused digest.
+    await setJobEnabled(digestJobId(T), false);
+    await ensureDigestJob(T);
+    expect((await getJob(digestJobId(T)))?.enabled).toBe(false);
+    await setJobEnabled(digestJobId(T), true);
     const run = await campaignRun();
     for (const amount of [1_400, 1_500]) expect((await ads(run.runId).updateBudget({ platform: 'google', adAccountId: '1234567890', campaignId: '9', dailyBudgetMinor: amount })).outcome).toBe('updated');
     const tomorrow = new Date(Date.now() + 24 * 60 * MIN);

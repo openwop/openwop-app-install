@@ -16,6 +16,12 @@
  * tenant slice; `requireScope` stops refusing; an unknown role id or a `host:`
  * scope on a custom role is accepted; superadmin is projected into a preview;
  * `loadOrgOwned` stops checking the org's tenant.
+ *
+ * ADR 0942 D13 (Campaign Studio GOV-01): a custom role carrying `host:content:publish`
+ * publishes, schedules and takes down a page and still cannot add a member; an admin
+ * still does both; managing members implies both job rights. Red when the publish
+ * routes ask for `host:members:manage` again, when the two rights leave the admin
+ * list, or when the implication is dropped.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -33,6 +39,7 @@ import {
   createGroup,
   __resetAccessStores,
   BUILT_IN_ROLES,
+  withImpliedScopes,
 } from '../src/host/accessControlService.js';
 
 let server: http.Server;
@@ -297,6 +304,24 @@ describe('access-control host-extension — HTTP', () => {
     expect(eff.body.roles).toEqual([role.body.roleId]);
     expect(eff.body.scopes).toContain('runs:create'); // from the custom role
     expect(eff.body.scopes).not.toContain('artifacts:read'); // NOT in the custom role, no built-in role assigned
+  });
+
+  it('ADR 0942 D13: both job rights are delegable, held by admin and owner, and implied by managing members', async () => {
+    const org = await api<Org>('/host/openwop-app/orgs', { method: 'POST', body: JSON.stringify({ name: 'Publisher Co' }) });
+    const orgId = org.body.orgId;
+    const role = await api<{ roleId: string }>(`/host/openwop-app/orgs/${orgId}/roles`, {
+      method: 'POST', body: JSON.stringify({ name: 'Publisher', scopes: ['workspace:read', 'workspace:write', 'host:content:publish'] }),
+    });
+    expect(role.status).toBe(201);
+    // (The custom Publisher publishing over HTTP is in adr0748-cms-delete-live-tier:
+    // page routes need a signed-in user, which this file's bearer token is not.)
+
+    // Both rights are delegable and held by admin and owner; managing members implies them.
+    for (const r of ['admin', 'owner'] as const) expect(BUILT_IN_ROLES[r].scopes).toEqual(expect.arrayContaining(['host:content:publish', 'host:ads:spend']));
+    expect(BUILT_IN_ROLES.editor.scopes).not.toContain('host:content:publish');
+    expect(withImpliedScopes(['host:members:manage'])).toEqual(expect.arrayContaining(['host:content:publish', 'host:ads:spend']));
+    const spender = await api(`/host/openwop-app/orgs/${orgId}/roles`, { method: 'POST', body: JSON.stringify({ name: 'Spender', scopes: ['workspace:read', 'approvals:respond', 'host:ads:spend'] }) });
+    expect(spender.status).toBe(201);
   });
 
   it('404s a foreign/unknown orgId rather than leaking it', async () => {

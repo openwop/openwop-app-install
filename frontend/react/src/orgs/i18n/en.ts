@@ -126,6 +126,15 @@ export const messages = {
   newRoleAriaLabel: 'New custom role name',
   createRole: 'Create role',
   createRoleRequiresScope: 'Requires host:roles:manage',
+  roleStartersLabel: "Start from:",
+  roleStarterPublisher: "Publisher",
+  roleStarterReviewer: "Reviewer",
+  roleStarterDesigner: "Designer",
+  roleStarterSpender: "Spender",
+  scopeContentPublish: "Publish pages: publish, schedule, take down, roll back and approve pages",
+  scopeContentDesign: "Change how pages and sites look",
+  scopeAdsSpend: "Approve ad spend",
+  scopeCommentsWrite: "Comment and annotate",
   noCustomRolesYet: 'No custom roles yet.',
   deleteRoleAriaLabel: 'Delete role {{name}}',
   noScopes: 'no scopes',
@@ -137,7 +146,7 @@ export const messages = {
   roleLabelOwner: 'owner',
 
   // useOrgsController — confirm dialogs
-  confirmDeleteOrg: 'Delete organization "{{name}}" and all its teams + members? This can’t be undone.',
+  confirmDeleteOrg: 'Delete organization "{{name}}" with its teams, members, site style, page components and site releases? This can’t be undone.',
   confirmDeleteTeam: 'Delete team "{{name}}"?',
   confirmRemoveMember: 'Remove member "{{name}}"?',
   confirmDeleteGroup: 'Delete group "{{name}}"? Members keep their direct roles.',
@@ -247,4 +256,6 @@ export const messages = {
   // ADR 1034 — OrgAccessNotice
   accessReadFailed: 'We could not check what you can change here, so the manager controls are hidden for now.',
   accessReadRetry: 'Check again',
+  inviteWorkspaceOnly: "You signed in through this workspace's own sign-on, so you cannot invite people. Ask an owner or admin who signs in directly.",
+  errorWorkspaceOnlySession: "You signed in through this workspace's own sign-on, so you cannot give someone access that would outlast it. Ask an owner or admin who signs in directly.",
 } as const;

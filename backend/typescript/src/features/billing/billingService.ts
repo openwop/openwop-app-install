@@ -22,7 +22,7 @@ import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../host/retentionPurger.js';
 import { OpenwopError } from '../../types.js';
-import { fireSubscriptionInvoicePaid } from './subscriptionInvoiceHook.js';
+import { fireSubscriptionInvoicePaid, fireSubscriptionStateChanged } from './subscriptionInvoiceHook.js';
 import {
   createStripeCheckoutSession, getStripeCheckoutSession, getStripeSubscription,
   createStripeTenantCustomer, cancelStripeSubscription, isPermanentStripeReadError, isMissingStripeCustomerError, STRIPE_API_VERSION,
@@ -1849,7 +1849,17 @@ async function applySubscriptionEvent(tenantId: string, type: string, payload: S
   const isPlan = Boolean(tier) || meta.kind === 'plan' || existing.stripeSubscriptionId === subId;
   if (!isPlan) {
     log.info('stripe webhook: subscription is not this tenant\'s plan — plan row untouched', { tenantId, subscriptionId: subId });
-    return { status: 'ignored' };
+    // ADR-1328 D3 — it may be a commerce product subscription: hand its state to the owner.
+    const end = epoch(sub.current_period_end) ?? epoch(item0.current_period_end);
+    const endedAt = epoch(sub.ended_at);
+    const applied = await fireSubscriptionStateChanged({
+      tenantId, stripeSubscriptionId: subId, status,
+      ...(typeof sub.cancel_at_period_end === 'boolean' ? { cancelAtPeriodEnd: sub.cancel_at_period_end } : {}),
+      ...(end ? { currentPeriodEnd: end } : {}),
+      ...(endedAt ? { endedAt } : {}),
+      ...(syncedAtMs !== undefined ? { syncedAtMs } : {}),
+    });
+    return { status: applied ? 'applied' : 'ignored' };
   }
   // API-version resilience (R-1): `current_period_{start,end}` are top-level on
   // older versions but on the subscription ITEM in `2025-12-15.clover`; read both.
@@ -1983,7 +1993,8 @@ async function applyInvoiceEvent(tenantId: string, type: string, inv: StripeObj)
   // (money actually captured) advances a recurring order. ADR 0786 D3: the sub id now
   // comes from the clover `parent`, so this fires on live invoices at all.
   if (type === 'invoice.paid' && subId) {
-    await fireSubscriptionInvoicePaid({ tenantId, stripeSubscriptionId: subId, invoiceId: invoiceId ?? '' });
+    const invoiceCreatedAt = epoch(inv.created);
+    await fireSubscriptionInvoicePaid({ tenantId, stripeSubscriptionId: subId, invoiceId: invoiceId ?? '', ...(invoiceCreatedAt ? { invoiceCreatedAt } : {}) });
     applied = true;
   }
   return { status: applied ? 'applied' : 'ignored' };

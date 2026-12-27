@@ -25,7 +25,7 @@ export interface MemoryExtractionGrant {
 
 const grants = new DurableCollection<MemoryExtractionGrant>('memextract:grant', (g) => `${g.tenantId}:${g.subject}`);
 declareCollection('memextract:grant', { // ADR 1169 P2
-  owner: 'memory-auto-extract', description: 'The consent grant that lets chat auto-extract durable memory for one subject, with the principal who set it', tenantKey: 'id-prefix', pii: ['subject', 'grantedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per subject, overwritten on grant or revoke; deleted by subject erasure' },
+  owner: 'memory-auto-extract', description: 'The consent grant that lets chat auto-extract durable memory for one subject, with the principal who set it', tenantKey: 'id-prefix', pii: ['subject', 'grantedBy'], erasure: 'eraser', eraser: 'eraseExtractionGrants', retention: { kind: 'permanent', reason: 'one row per subject, overwritten on grant or revoke; deleted by subject erasure' },
 });
 
 /** Set (or clear) the extraction grant for a subject. Idempotent. */

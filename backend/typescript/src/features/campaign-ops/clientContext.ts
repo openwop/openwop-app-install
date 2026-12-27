@@ -106,7 +106,7 @@ const sourcesStore = new DurableCollection<ClientContextSources>(
   (s) => s.tenantId,
 );
 declareCollection('campaign-ops:client-context-sources', { // ADR 1169 P2
-  owner: 'campaign-ops', description: 'The designated knowledge collections of a client with the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per client, deleted when the client memory is purged' },
+  owner: 'campaign-ops', description: 'The designated knowledge collections of a client with the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', eraser: 'eraseCampaignOpsSubject', retention: { kind: 'permanent', reason: 'one row per client, deleted when the client memory is purged' },
 });
 // Census wave E (ADR 0464 §9): eraseClientContextSourceEditors re-attributes it.
 declarePiiFields('campaign-ops:client-context-sources', ['updatedBy'], { maskGloballyByFieldName: false });

@@ -150,7 +150,7 @@ export const cmsPageAdapter: DestinationAdapter = {
           expectedVersion: opts.expectedVersion,
           // The CMS's own status-dependent authority, decided on the row the CAS swaps.
           authorize: async (current) => {
-            await assertOrgScope(ctx.tenantId, ctx.actingUserId, asset.orgId, current.status === 'draft' ? 'workspace:write' : 'host:members:manage');
+            await assertOrgScope(ctx.tenantId, ctx.actingUserId, asset.orgId, current.status === 'draft' ? 'workspace:write' : 'host:content:publish');
           },
         },
       );

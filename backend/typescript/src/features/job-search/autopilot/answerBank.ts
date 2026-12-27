@@ -84,7 +84,7 @@ const answers = new DurableCollection<Answer>(
   (a) => a.tenantId,
 );
 declareCollection('job-search:answer', { // ADR 1169 P2
-  owner: 'job-search', description: 'One answer a person gave or confirmed to an application form question: question text, value, source, confirmation time and use count', tenantKey: 'indexed', pii: ['subjectId', 'questionText', 'value'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it since the answer was last used or confirmed' },
+  owner: 'job-search', description: 'One answer a person gave or confirmed to an application form question: question text, value, source, confirmation time and use count', tenantKey: 'indexed', pii: ['subjectId', 'questionText', 'value'], erasure: 'eraser', eraser: 'eraseSubjectAnswers', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it since the answer was last used or confirmed' },
 });
 
 /**

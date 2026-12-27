@@ -84,7 +84,7 @@ const reportLinks = new DurableCollection<ReportLinkRecord>(
   (r) => r.tenantId,
 );
 declareCollection('campaign-ops:report-link', { // ADR 1169 P2
-  owner: 'campaign-ops', description: 'The record of a client report link sent to one collaborator: grant, sending member and send time', tenantKey: 'indexed', pii: ['collaboratorId', 'createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'deleted when the link is dropped or its collaborator is erased' },
+  owner: 'campaign-ops', description: 'The record of a client report link sent to one collaborator: grant, sending member and send time', tenantKey: 'indexed', pii: ['collaboratorId', 'createdBy'], erasure: 'eraser', eraser: 'eraseCampaignOpsSubject', retention: { kind: 'permanent', reason: 'deleted when the link is dropped or its collaborator is erased' },
 });
 
 // Byte-identical to the sharing lane's own 404.

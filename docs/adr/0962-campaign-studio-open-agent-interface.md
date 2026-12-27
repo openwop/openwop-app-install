@@ -1,6 +1,6 @@
 # ADR 0962 — Campaign Studio open agent interface (MCP, A2A later)
 
-Status: Accepted (P0–P1 implemented; P2 partly implemented: request-change 2026-10-20, propose-budget-change 2026-11-19; P2 creative + experiment, P3–P4 open)
+Status: Accepted (P0–P1 implemented; P2 partly implemented: request-change 2026-10-20, propose-budget-change 2026-11-19; P2 creative + experiment, P3–P4 open) · **Addition 2026-12-22: accepted, phases open** (draft tools and docs)
 
 Date: 2026-10-19
 
@@ -449,3 +449,66 @@ public shell now loads only on public routes, retaining 1,095 bytes of entry
 budget headroom. Whole-slot peaks were 4.56 GiB backend and 3.27 GiB frontend,
 with no swap growth or resource stop. Full composed canonical CI remains
 required before merge; this qualification makes no production change.
+
+---
+
+## Addition — draft tools and public docs (2026-12-22, AGT-11)
+
+**Status:** accepted (user direction 2026-12-22: build all planned work). Not built.
+
+### What is true today
+
+Eight tools ship in `CAMPAIGN_MCP_READ_TOOLS` (`features/campaign-ops/mcpTools.ts:12`): six
+reads, `campaign_request_change` and `campaign_propose_budget_change`. D2's other three
+write tools are open, no tool creates a brief, and the user docs do not list any of them.
+
+### Decision
+
+1. **Four tools**, each a chain in the existing `campaign-studio-mcp` pack whose one backing
+   node calls `bindExternal(scope, clientId, 'request')` first, as
+   `mcpProposeBudgetChange` does (`externalRead.ts:367`):
+
+   | Tool | Calls | Leaves behind |
+   |---|---|---|
+   | `campaign_create_brief` | the service behind `openwop:campaign-brief.create-brief` | a draft brief |
+   | `campaign_draft_creative` | the campaign-channels generate workflow for one named channel | drafts in review state `draft` |
+   | `campaign_propose_experiment` | `createDraft` (`features/experiments/experimentsService.ts:116`) | a draft test, not locked |
+   | `campaign_brief_to_launch` | the autopilot start (the ADR 0961 addition) | a campaign that ends at "Ready to launch" |
+
+   All are tier `write` and approval `never`, for the reason recorded in `mcpTools.ts`: an
+   MCP confirmation would be the agent confirming itself.
+2. **What they return.** The id, the state, and a link to where a person continues. Never
+   "done". A tool that starts a run returns its id for `campaign_run_status`.
+3. **None publishes, launches, sends, spends, locks a test or approves.** The ratchet test
+   over tool names and their chains' node types is extended to the new chains.
+4. **Inputs are data.** Text goes through the length limits and `fenceUntrustedBlock` before
+   a model or a person reads it. The brief shows "Drafted by an outside agent" with the
+   client's claimed name marked as claimed (D6).
+5. **Limits.** Generation costs money, so `campaign_draft_creative` and
+   `campaign_brief_to_launch` are refused when the client's AI budget is spent or the client
+   is stopped (ADR 1300). At most 20 write calls an hour per
+   client and key; the refusal is `rate_limited`.
+6. **Same call twice.** `idempotencyKey` is optional. The same key and body return the first
+   result; the same key with another body is a conflict.
+7. **Docs.** One page in the app's docs, "Connect an outside agent": turning access on per
+   client, the key's scopes, each tool with inputs and an example, and what an agent can
+   never do. The tool table is **generated** from the tool list and the chain schemas by a
+   script, and a test fails when the page is out of date. It uses invented example data.
+
+**Access:** off until an admin sets the client's `externalAgents` to `request`, as today.
+**Erasure:** drafts are ordinary rows owned by the person behind the key. **Replay:** a
+backing node that writes has role `side-effect`, so a replay writes nothing. **RFC
+verdict:** host only. MCP tools are projected from workflows by the existing server. A2A
+stays out (D8).
+
+### Phases (each one PR)
+
+| Phase | Files | Done when | Tests to extend, and the sabotage |
+|---|---|---|---|
+| P2c | `campaign_create_brief`, `campaign_propose_experiment`: `mcpTools.ts`, `externalRead.ts` or a sibling `externalDraft.ts`, chain pack, node pack, version bumps | an MCP client leaves a draft of each; another client's id is not found; access `read` is refused | `adr0962-p1-mcp-read-tools.test.ts`, `adr0962-p2-budget-change.test.ts`. Skip `bindExternal`: red |
+| P2d | `campaign_draft_creative` with limits | drafts only; a spent budget or a stopped client refuses | `adr0962-p2-budget-change.test.ts`. Remove the budget check: red |
+| P3 | `campaign_brief_to_launch`, after the ADR 0961 addition P2c | the run stops at each human step; the MCP caller cannot answer one | `adr0962-p2-budget-change.test.ts`. Let the MCP lane resolve the gate: red |
+| P3b | docs generator and page | the page lists every tool; adding a tool without regenerating is red | the MCP tools test. Edit one description by hand: red |
+
+Overlap: `campaign-studio-mcp` pack version with any other MCP work; ADR-1296 may add a
+revenue read tool there.

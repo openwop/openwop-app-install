@@ -121,6 +121,16 @@ each repo whose main moved deploys automatically under the user's standing night
 > threshold changed. **Known blind spot:** `GET /runs/:id/events` has a JSON mode
 > the log cannot tell from its stream, so a slowdown of only that mode is missed.
 
+> **CORRECTED 2026-12-25 (user decision): p95 needs 100 requests and 5 minutes.**
+> It was judged from 20 requests, where p95 is the slowest one or two. Four deploys
+> were rolled back for p95 that day, on 98, 59, 51 and 28 requests that were not
+> streams (p95 507-542 ms). One of them, 1d86a591, then passed unchanged 34 minutes
+> later. On 20-99 requests only a p95 above 2,000 ms now breaches; a lesser one over
+> the limit prints a WARN note. That tier exists because 5 of 7 healthy windows
+> measured that day never reached 100 requests. The 5xx and error-log bars did not
+> move. **Cost:** a moderate slowdown (0.5-2 s) on a quiet day is reported, not
+> rolled back, and any slowdown stays live for at least 5 minutes.
+
 Any failure shifts traffic back to the kept previous revision by name (ADR 1166 D12), confirms
 the old commit is serving, and sends fix requests to the owners of the PRs in that deploy.
 

@@ -22,7 +22,7 @@ vi.mock('../PublicPreviewFrame.js', () => ({
   PublicPreviewFrame: ({ children }: { children: ReactNode }) => <div>{children}</div>,
 }));
 vi.mock('../../../featureToggles/FeatureAccessContext.js', () => ({
-  useFeatureAccess: () => makeFeatureAccess({ enabled: true, loading: false }),
+  useFeatureAccess: (id: string) => makeFeatureAccess({ enabled: id !== 'comments' }),
 }));
 const ui = vi.hoisted(() => {
   const page: Page = { pageId: 'p1', title: 'Old title', slug: 'p', status: 'draft', sections: [] as Section[], version: 1, updatedAt: '2026-01-01T00:00:00Z' };
@@ -44,6 +44,7 @@ vi.mock('../cmsClient.js', () => ({
   CmsApiError: class extends Error {},
   listOrgs: vi.fn(async () => [{ orgId: 'o1', name: 'Org One' }]),
   listPages: vi.fn(async () => [ui.page]),
+  getDesignPolicy: async () => ({ designersOnly: false, lockStructure: false, mayDesign: true, mayManage: true }),
   getLanguageSettings: vi.fn(async () => ({ baseLocale: 'en', supportedLocales: [], autoTranslateOnPublish: false })),
   putLanguageSettings: vi.fn(), getPageReview: vi.fn(async () => null), getPage: vi.fn(async () => ui.page),
   createPage: vi.fn(), deletePage: vi.fn(), savePage: ui.savePage, transition: ui.transition, translateSection: vi.fn(),
@@ -54,7 +55,7 @@ vi.mock('../cmsClient.js', () => ({
   listLocaleGrants: vi.fn(async () => []), putLocaleGrant: vi.fn(), setLocalePublish: vi.fn(), getTranslationStatus: vi.fn(async () => ({ locales: [], sections: {}, counts: {} })), confirmTranslationSource: vi.fn(),
 }));
 // ADR 0836 — the editor reads the caller's org access (admin tier): an admin here.
-vi.mock('../../../client/accessClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), listMembers: vi.fn(async () => []), getEffectiveAccess: vi.fn(async () => ({ roles: ['owner'], scopes: ['workspace:read', 'workspace:write', 'workspace:admin', 'host:members:manage'], basis: 'member' as const })) }));
+vi.mock('../../../client/accessClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), listMembers: vi.fn(async () => []), getEffectiveAccess: vi.fn(async () => ({ roles: ['owner'], scopes: ['workspace:read', 'workspace:write', 'workspace:admin', 'host:members:manage', 'host:content:publish'], basis: 'member' as const })) }));
 vi.mock('../../media/mediaClient.js', () => ({ listAssets: vi.fn(async () => []), uploadAsset: vi.fn(), absoluteServeUrl: (u: string) => u }));
 vi.mock('../../sharing/sharingClient.js', () => ({ createLink: vi.fn(), listLinks: vi.fn(async () => []), revokeLink: vi.fn(), sharedPageUrl: (t: string) => `/shared/${t}` }));
 // The Page tab reads and writes the page's search and social record.
@@ -62,6 +63,7 @@ vi.mock('../../publishing/publishingClient.js', () => ({ getSeo: vi.fn(async () 
 vi.mock('../../site/siteConfigClient.js', () => ({ getSiteConfig: vi.fn(async () => { throw new Error('forbidden'); }), putSiteConfig: vi.fn(), invalidateFrontPage: vi.fn() }));
 
 import { CmsPage } from '../CmsPage.js';
+import { getSeo } from '../../publishing/publishingClient.js';
 import { toast } from '../../../ui/toast.js';
 
 // The page is one shared object: each case starts from the draft the workflow cases expect.
@@ -286,6 +288,34 @@ describe('reopening a page that has a kept copy', () => {
     seed({ baseVersion: 2 });
     await openEditor();
     expect(within(await screen.findByTestId('unsaved-copy')).getByText('The page has been saved since (it is now version 4; these changes were made on version 2). Restoring puts the older changes on top of the newer page.')).toBeTruthy();
+  });
+
+  describe('with search settings that were saved since', () => {
+    const base = { metaTitle: 'Old meta', metaDescription: 'Old words', noindex: false, etag: 's1' };
+    const reopen = async (now: Partial<typeof base>): Promise<HTMLButtonElement> => {
+      vi.mocked(getSeo).mockResolvedValueOnce({ ...base, ...now, etag: 's2' });
+      seed({ content: content('Live title'), seo: { ...base, metaDescription: 'My words' }, seoBase: base });
+      await openEditor();
+      const restore = within(await screen.findByTestId('unsaved-copy')).getByRole<HTMLButtonElement>('button', { name: 'Restore the changes' });
+      await waitFor(() => expect(restore.disabled).toBe(false));
+      return restore;
+    };
+    const older = /^Someone saved the search settings after these changes were made/;
+
+    it('Restore puts back only the field changed here', async () => {
+      const restore = await reopen({ metaTitle: 'Their meta' });
+      expect(screen.queryByText(older)).toBeNull();
+      fireEvent.click(restore);
+      expect(await screen.findByDisplayValue('My words')).toBeTruthy();
+      // Kept again: their title (not shown in this editor) is still there, on the record it is now based on.
+      await settle();
+      expect(stored()).toMatchObject({ seo: { metaTitle: 'Their meta', metaDescription: 'My words' }, seoBase: { metaDescription: 'Old words', etag: 's2' } });
+    });
+
+    it('says so when both changed the same field', async () => {
+      await reopen({ metaDescription: 'Their words' });
+      expect(screen.getByText(older)).toBeTruthy();
+    });
   });
 
   it('new edits do not overwrite an unanswered offer', async () => {

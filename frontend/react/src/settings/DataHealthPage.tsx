@@ -23,7 +23,7 @@ import { SkeletonRows } from '../ui/Skeleton.js';
 import { StateCard } from '../ui/StateCard.js';
 import { DataTable, type DataColumn } from '../ui/DataTable.js';
 import { toast } from '../ui/toast.js';
-import { formatBytes, formatDateTime, formatList, formatNumber } from '../i18n/format.js';
+import { formatBytes, formatCurrency, formatDateTime, formatList, formatNumber } from '../i18n/format.js';
 import {
   getDataHealth,
   setConversionsPaused,
@@ -251,7 +251,9 @@ function tenantContextExtras(p: Record<string, unknown>, t: T): string {
   return `${sites ? ` ${t('dhTenantContextTopSites', { sites })}` : ''}`
     + `${after > 0 || nul > 0 ? ` ${t('dhTenantContextUnbound', { afterResponse: formatNumber(after), unbindable: formatNumber(nul) })}` : ''}`
     + `${aborted > 0 ? ` ${t('dhTenantContextAborted', { count: aborted })}` : ''}`
-    + `${foreign ? ` ${t('dhTenantContextForeignLatched', { sites: foreign })}` : ''}`;
+    + `${foreign ? ` ${t('dhTenantContextForeignLatched', { sites: foreign })}` : ''}`
+    // TXC-5 — the Cloud Run revision these per-instance counters belong to.
+    + `${typeof p.revision === 'string' && p.revision ? ` ${t('dhTenantContextRevision', { revision: p.revision })}` : ''}`;
 }
 
 /** ADR 1185 ISO-6: the app layer (6a), the BYOK global-row census, then the
@@ -350,10 +352,28 @@ function schemaNamespaces(p: Record<string, unknown>): string {
   return formatList(out, { type: 'unit' });
 }
 
+/** ADR 1220 D2 — the over-cap namespaces arrive indexed (`ns0`/`nsCount0`/`nsExempt0` …). */
+function valueCapNamespaces(p: Record<string, unknown>, exemptTag: string): string {
+  const out: string[] = [];
+  for (let i = 0; i < Number(p.topCount ?? 0); i += 1) {
+    const exempt = Number(p[`nsExempt${i}`] ?? 0) === 1 ? `, ${exemptTag}` : '';
+    out.push(`${String(p[`ns${i}`] ?? '')} (${n(p[`nsCount${i}`])}${exempt})`);
+  }
+  return formatList(out, { type: 'unit' });
+}
+
+/** ADR 1217 D3 — the undeclared namespaces arrive indexed (`ns0`…), at most
+ *  20; a longer list ends with an ellipsis. */
+function undeclaredNames(p: Record<string, unknown>): string {
+  const out: string[] = [];
+  for (let i = 0; i < Number(p.shown ?? 0); i += 1) out.push(String(p[`ns${i}`] ?? ''));
+  if (Number(p.count ?? 0) > out.length) out.push('…');
+  return formatList(out, { type: 'unit' });
+}
+
 /** ADR 1191: how many teardown compares finished, the stores the hand
  *  teardown touches that the catalog does not declare, and (TDW-4) the stores
  *  the walk cannot read. */
-
 function teardownExtras(p: Record<string, unknown>, t: T): string {
   return ` ${t('dhTeardownCompleteness', { complete: n(p.complete), incomplete: n(p.incomplete) })}`
     + `${Number(p.undeclared) > 0 ? ` ${t('dhTeardownUndeclared', { count: Number(p.undeclared) })}` : ''}`
@@ -414,7 +434,7 @@ function describe(c: DataHealthCheck, t: T): { label: string; detail: string; ac
   const fallback = { label: c.label, detail: c.detail, ...(c.action ? { action: c.action } : {}) };
   switch (`${c.id}/${c.code}`) {
     case 'database/postgres': return { label: t('dhDatabase'), detail: t('dhDatabasePostgres') };
-    case 'database/sqlite': return { label: t('dhDatabase'), detail: t('dhDatabaseSqlite'), action: t('dhDatabaseSqliteAction') };
+    case 'database/sqlite': return { label: t('dhDatabase'), detail: Number(p.memory ?? 0) > 0 ? t('dhDatabaseMemory') : t('dhDatabaseSqlite'), action: t('dhDatabaseSqliteAction') };
     case 'backups/unobservable': return { label: t('dhBackups'), detail: t('dhBackupsUnobservable'), action: t('dhBackupsUnobservableAction') };
     // ADR 1201 — still unobservable, now with the tier's targets and drill command.
     case 'backups/unobservable-targets': return {
@@ -524,8 +544,11 @@ function describe(c: DataHealthCheck, t: T): { label: string; detail: string; ac
     case 'media-bytes/in-database': return { label: t('dhMedia'), detail: t('dhMediaInDatabase', { count: Number(p.rows), kb: formatNumber(Number(p.kb)) }), action: t('dhMediaInDatabaseAction') };
     case 'media-bytes/target-blob': return { label: t('dhMedia'), detail: t('dhMediaTargetBlob') };
     case 'media-bytes/target-inline': return { label: t('dhMedia'), detail: t('dhMediaTargetInline'), action: t('dhMediaTargetInlineAction') };
+    case 'media-bytes/in-table': return { label: t('dhMedia'), detail: t('dhMediaInTable', { count: Number(p.rows), kb: formatNumber(Number(p.kb)) }), action: t('dhMediaInTableAction') };
     case 'tenant-keys/complete': return { label: t('dhTenantKeys'), detail: t('dhTenantKeysComplete') };
-    case 'tenant-keys/filling': return { label: t('dhTenantKeys'), detail: t('dhTenantKeysFilling', { count: Number(p.total) }) };
+    case 'tenant-keys/filling': return { label: t('dhTenantKeys'), detail: `${t('dhTenantKeysFilling', { count: Number(p.total) })}${Number(p.unfillable ?? 0) > 0 ? ` ${t('dhTenantKeysUnfillableMore', { count: Number(p.unfillable) })}` : ''}` };
+    // TK-W3-2 — rows whose run, session or relay device is gone: no conversion can fill them.
+    case 'tenant-keys/unfillable': return { label: t('dhTenantKeys'), detail: t('dhTenantKeysUnfillable', { count: Number(p.unfillable), tables: String(p.tables ?? '') }) };
     // grade KEY-2 — stored secrets sealed under a key this server no longer has.
     case 'secret-keys/complete': return { label: t('dhSecretKeys'), detail: Number(p.rows) === 0 ? t('dhSecretKeysNone') : t('dhSecretKeysComplete', { count: Number(p.rows) }) };
     // KEY-W4-1 — no stored secrets is its own code; an older backend sent complete with 0 rows.
@@ -574,6 +597,20 @@ function describe(c: DataHealthCheck, t: T): { label: string; detail: string; ac
       detail: [t('dhOrphansNoneMissing', { at: formatDateTime(String(p.at)) }), ...orphanCaveats(p, t)].join(' '),
       action: t('dhOrphansCrossTenantAction'),
     };
+    // ADR 1220 D5 / P10 — tenant-index entries against the rows' own tenant column. Never a warning.
+    case 'tenant-index-agreement/not-run': return { label: t('dhIndexAgreement'), detail: t('dhIndexAgreementNotRun') };
+    case 'tenant-index-agreement/unsupported': return { label: t('dhIndexAgreement'), detail: t('dhIndexAgreementUnsupported') };
+    case 'tenant-index-agreement/agree': return {
+      label: t('dhIndexAgreement'),
+      detail: t('dhIndexAgreementAgree', { collections: n(p.collections), at: formatDateTime(String(p.at)), since: formatDateTime(String(p.zeroSince)), days: n(p.cleanDays), gate: n(p.gateDays) }),
+    };
+    case 'tenant-index-agreement/differ': return {
+      label: t('dhIndexAgreement'),
+      detail: t('dhIndexAgreementDiffer', {
+        at: formatDateTime(String(p.at)), collections: n(p.collections), tenants: n(p.tenantsDiffering), missing: n(p.missingMarkers),
+        extra: n(p.extraMarkers), stray: n(p.strayMarkers), truncated: n(p.truncatedCollections), failed: n(p.failedCollections), gate: n(p.gateDays),
+      }),
+    };
     // ADR 1222 D2–D4 — the nightly run-child gauge, and how the cascade is enforced.
     case 'run-child-integrity/not-run': return { label: t('dhRunChildren'), detail: [t('dhRunChildrenNotRun'), runChildEnforcement(p, t)].join(' ') };
     case 'run-child-integrity/scanning': return {
@@ -590,6 +627,31 @@ function describe(c: DataHealthCheck, t: T): { label: string; detail: string; ac
       action: t('dhRunChildrenOrphansAction'),
     };
     case 'run-child-integrity/clean': return { label: t('dhRunChildren'), detail: [t('dhRunChildrenClean', { at: formatDateTime(String(p.at)) }), runChildEnforcement(p, t)].join(' ') };
+    // ADR 1226 D6 — the daily run-cost reconcile (stamps against their events).
+    case 'run-cost/not-run': return { label: t('dhRunCost'), detail: t('dhRunCostNotRun') };
+    case 'run-cost/unreadable': return { label: t('dhRunCost'), detail: t('dhRunCostUnreadable') };
+    case 'run-cost/clean': return { label: t('dhRunCost'), detail: t('dhRunCostClean', { count: Number(p.compared), day: String(p.day) }) };
+    case 'lock-fence/none': return { label: t('dhLockFence'), detail: t('dhLockFenceNone') };
+    case 'lock-fence/refused': return { label: t('dhLockFence'), detail: t('dhLockFenceRefused', { count: Number(p.refused) }), action: t('dhLockFenceRefusedAction') };
+    case 'run-cost/legacy-forks': return {
+      label: t('dhRunCost'),
+      detail: [t('dhRunCostClean', { count: Number(p.compared), day: String(p.day) }), t('dhRunCostLegacyForks', { count: Number(p.legacyForks) })].join(' '),
+    };
+    case 'run-cost/mismatch': return {
+      label: t('dhRunCost'),
+      detail: t('dhRunCostMismatch', { count: Number(p.mismatches), compared: n(p.compared), day: String(p.day), amount: formatCurrency(Number(p.maxDiffUsd), 'USD', { minimumFractionDigits: 6, maximumFractionDigits: 6 }) }),
+      action: t('dhRunCostMismatchAction'),
+    };
+    // ADR 1227 D7 — subject rights: exporters for every eraser, requests on time.
+    case 'subject-rights/clean': return { label: t('dhSubjectRights'), detail: t('dhSubjectRightsClean') };
+    case 'subject-rights/tenant-only': return { label: t('dhSubjectRights'), detail: [t('dhSubjectRightsClean'), t('dhSubjectRightsTenantOnly', { count: Number(p.tenantOnly) })].join(' ') };
+    case 'subject-rights/uncovered': return { label: t('dhSubjectRights'), detail: t('dhSubjectRightsUncovered', { count: Number(p.uncovered) }), action: t('dhSubjectRightsUncoveredAction') };
+    case 'subject-rights/requests-due': return {
+      label: t('dhSubjectRights'),
+      detail: [t('dhSubjectRightsOverdue', { count: Number(p.overdue) }), t('dhSubjectRightsDueSoon', { count: Number(p.dueSoon) })].join(' '),
+      action: t('dhSubjectRightsRequestsDueAction'),
+    };
+    case 'subject-rights/unreadable': return { label: t('dhSubjectRights'), detail: t('dhSubjectRightsUnreadable') };
     // ADR 1192 — the analytics tier (exporter + embedded engine).
     case 'analytics-export/off': return { label: t('dhAnalytics'), detail: t('dhAnalyticsOff', { count: Number(p.pending) }), action: t('dhAnalyticsOffAction') };
     case 'analytics-export/outbox-off': return { label: t('dhAnalytics'), detail: t('dhAnalyticsOutboxOff'), action: t('dhAnalyticsOutboxOffAction') };
@@ -678,6 +740,55 @@ function describe(c: DataHealthCheck, t: T): { label: string; detail: string; ac
     // declared but no write was checked yet, so nothing is proven (DATA-SCH-1).
     case 'collection-schemas/off': return { label: t('dhCollectionSchemas'), detail: t('dhCollectionSchemasOff'), action: t('dhCollectionSchemasOffAction') };
     case 'collection-schemas/none': return { label: t('dhCollectionSchemas'), detail: t('dhCollectionSchemasNone') };
+    // ADR 1217 D3 (WL-11) — an operator's own store: reported, never a warning.
+    // ADR 1225 D5 (VEC-10) — how a vector search runs here, and what embeds new collections.
+    case 'vector-search/ann': return { label: t('dhVectorSearch'), detail: t('dhVectorSearchAnn', { indexes: n(p.indexes) }) };
+    case 'vector-search/exact': return { label: t('dhVectorSearch'), detail: t('dhVectorSearchExact') };
+    case 'vector-search/indexed': return { label: t('dhVectorSearch'), detail: t('dhVectorSearchIndexed', { backend: String(p.backend ?? '') }) };
+    case 'vector-search/extension-missing': return { label: t('dhVectorSearch'), detail: t('dhVectorSearchExtensionMissing'), action: t('dhVectorSearchExtensionMissingAction') };
+    case 'vector-search/scan': return { label: t('dhVectorSearch'), detail: t('dhVectorSearchScan', { backend: String(p.backend ?? ''), rows: n(p.rows), warnRows: n(p.warnRows) }) };
+    case 'vector-search/scan-large': return {
+      label: t('dhVectorSearch'),
+      detail: t('dhVectorSearchScanLarge', {
+        backend: String(p.backend ?? ''), rows: n(p.rows), warnRows: n(p.warnRows), maxRows: n(p.maxRows),
+        limit: p.limit === 'enforce' ? t('dhVectorSearchLimitEnforce') : t('dhVectorSearchLimitWarn'),
+      }),
+      action: t('dhVectorSearchUsePgvector'),
+    };
+    case 'vector-search/process-local': return { label: t('dhVectorSearch'), detail: t('dhVectorSearchProcessLocal', { backend: String(p.backend ?? '') }), action: t('dhVectorSearchProcessLocalAction') };
+    case 'vector-search/unreadable': return { label: t('dhVectorSearch'), detail: t('dhVectorSearchUnreadable'), action: t('dhVectorSearchUnreadableAction') };
+    case 'search-embedder/operator': return { label: t('dhSearchEmbedder'), detail: t('dhSearchEmbedderOperator') };
+    case 'search-embedder/keyword': return { label: t('dhSearchEmbedder'), detail: t('dhSearchEmbedderKeyword') };
+    // ADR 1221 P2b — the daily retention-class report. Counts only; nothing is deleted.
+    case 'class-retention/not-run': return { label: t('dhClassRetention'), detail: t('dhClassRetentionNotRun') };
+    case 'class-retention/reported': return {
+      label: t('dhClassRetention'),
+      detail: t('dhClassRetentionReported', {
+        at: formatDateTime(String(p.at)), namespaces: n(p.namespaces), withExpired: n(p.withExpired),
+        expired: n(p.expired), heldKept: n(p.heldKept), unresolved: n(p.unresolved),
+      }),
+      // ADR 1221 D6 — the decision is made on the Data retention page.
+      action: t('dhClassRetentionReportedAction'),
+    };
+    case 'class-retention/holds-unreadable': return { label: t('dhClassRetention'), detail: t('dhClassRetentionHoldsUnreadable', { at: formatDateTime(String(p.at)) }), action: t('dhClassRetentionHoldsUnreadableAction') };
+    case 'undeclared-collections/none': return { label: t('dhUndeclaredCollections'), detail: t('dhUndeclaredCollectionsNone') };
+    case 'undeclared-collections/found': return {
+      label: t('dhUndeclaredCollections'),
+      detail: t('dhUndeclaredCollectionsFound', { count: n(p.count), names: undeclaredNames(p) }),
+      action: t('dhUndeclaredCollectionsFoundAction'),
+    };
+    // ADR 1220 D2 / P1 — over-cap writes on this process; attention only when enforce refused one.
+    case 'value-cap/off': return { label: t('dhValueCap'), detail: t('dhValueCapOff') };
+    case 'value-cap/clean': return { label: t('dhValueCap'), detail: t('dhValueCapClean', { since: formatDateTime(String(p.since)), cap: n(p.cap) }) };
+    case 'value-cap/over-cap': return {
+      label: t('dhValueCap'),
+      detail: t('dhValueCapOverCap', { since: formatDateTime(String(p.since)), count: n(p.overCap), cap: n(p.cap), namespaces: valueCapNamespaces(p, t('dhValueCapExemptTag')) }),
+    };
+    case 'value-cap/refused': return {
+      label: t('dhValueCap'),
+      detail: t('dhValueCapRefused', { since: formatDateTime(String(p.since)), count: n(p.refused), cap: n(p.cap), namespaces: valueCapNamespaces(p, t('dhValueCapExemptTag')) }),
+      action: t('dhValueCapRefusedAction'),
+    };
     case 'collection-schemas/unchecked': return {
       label: t('dhCollectionSchemas'),
       detail: t('dhCollectionSchemasUnchecked', { since: formatDateTime(String(p.since)), declared: n(p.declared) }),
@@ -830,7 +941,6 @@ function tierNameInline(tier: RecoveryTier | string, t: T): string {
   }
 }
 
-/** A duration in whole hours when it is one, else minutes. Plural-aware. */
 /** ADR 1218 D4 — a whole number of hours, pluralized. */
 function hoursText(h: unknown, t: T): string {
   return t('dhDurationHours', { count: Number(h) });
@@ -841,6 +951,7 @@ function drillCommand(p: Record<string, unknown>): string {
   return `scripts/restore-drill.sh --tier ${String(p.tier)}${p.pitr === 'on' || p.pitr === 'off' ? ` --pitr ${p.pitr}` : ''}`;
 }
 
+/** A duration in whole hours when it is one, else minutes. Plural-aware. */
 function minutes(min: number, t: T): string {
   return min >= 60 && min % 60 === 0 ? t('dhDurationHours', { count: min / 60 }) : t('dhDurationMinutes', { count: min });
 }
@@ -983,6 +1094,8 @@ function conversionName(j: DataConversion, t: T): string {
     case 'media-bytes-to-object-storage': return t('dhJobMediaBytes');
     case 'media-legacy-asset-rows': return t('dhJobMediaLegacyRows');
     case 'kv-json-copy': return t('dhJobKvJsonCopy');
+    case 'kv-expiry-stamp': return t('dhJobKvExpiryStamp');
+    case 'analytics-run-cost-history': return t('dhJobRunCostHistory');
     case 'secret-envelope': return t('dhJobSecretEnvelope');
     default: return j.description;
   }

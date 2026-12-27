@@ -50,13 +50,19 @@ const api = vi.hoisted(() => ({
   getOutboxSummary: vi.fn<Client['getOutboxSummary']>(), getKanbanWorkItemDeliverySummary: vi.fn<Client['getKanbanWorkItemDeliverySummary']>(), getSloSummary: vi.fn<Client['getSloSummary']>(),
   getAdmissionSummary: vi.fn<Client['getAdmissionSummary']>(),
   replayDlqMessage: vi.fn<Client['replayDlqMessage']>(),
+  getWebhookSummary: vi.fn<Client['getWebhookSummary']>(),
+  keepWebhook: vi.fn<Client['keepWebhook']>(), deleteWebhook: vi.fn<Client['deleteWebhook']>(),
 }));
+const confirmMock = vi.hoisted(() => vi.fn<(o: { title: string }) => Promise<boolean>>());
+vi.mock('../../../ui/confirm.js', async (importOriginal) => ({ ...(await importOriginal<Record<string, unknown>>()), confirm: confirmMock }));
+vi.mock('../../../client/accessClient.js', async (importOriginal) => ({ ...(await importOriginal<Record<string, unknown>>()), listOrgs: vi.fn(async () => []) }));
 vi.mock('../../../client/operationsClient.js', async (importOriginal) => {
   const orig = await importOriginal<Record<string, unknown>>();
   return { ...orig, ...api };
 });
 
 import { OperationsHubPage } from '../OperationsHubPage.js';
+import { OperationsWebhooksPage } from '../OperationsWebhooksPage.js';
 import { OperationsRequestError, type AdmissionSummary, type DlqSummary, type HealthSummary, type KanbanWorkItemDeliverySummary, type OutboxSummary, type SloSummary } from '../../../client/operationsClient.js';
 import { messages as en } from '../i18n/en.js';
 
@@ -387,5 +393,54 @@ describe('UX-OPS-3 — the web-search check is three-valued, and "unknown" is no
     await settled();
     expect(page().queryAllByText(new RegExp(en.webSearchAbsent))).toHaveLength(0);
     expect(page().queryAllByText(new RegExp(en.checkWebSearch))).toHaveLength(0);
+  });
+});
+
+describe('OperationsWebhooksPage: a webhook nobody is recorded for', () => {
+  it('asks the admin to review it, and says nothing on a webhook with a known registrant', async () => {
+    const row = { tenantId: 'ws:x', events: ['run.completed'], counts: { pending: 0, dead: 0, delivered: 1 }, recent: [] };
+    api.getWebhookSummary.mockResolvedValue({
+      webhooks: [
+        { ...row, subscriptionId: 'old', url: 'https://old.example.test/hook', unknownRegistrant: true },
+        { ...row, subscriptionId: 'new', url: 'https://new.example.test/hook' },
+        { ...row, subscriptionId: 'left', url: 'https://left.example.test/hook', formerRegistrant: true },
+      ],
+      triggerSubscriptions: [], fetchedAt: '2026-12-23T00:00:00.000Z', crossTenant: false,
+    });
+    render(<MemoryRouter><OperationsWebhooksPage /></MemoryRouter>);
+    const old = (await screen.findByText('https://old.example.test/hook')).closest('article')!;
+    const known = screen.getByText('https://new.example.test/hook').closest('article')!;
+    const text = 'Registered by an unknown member. Please review it.';
+    expect(within(old).getAllByText(text)).toHaveLength(1);
+    expect(within(known).queryByText(text)).toBeNull();
+    // Someone who has left is named as such, and nothing is asked of the admin.
+    const left = screen.getByText('https://left.example.test/hook').closest('article')!;
+    expect(within(left).getAllByText('Registered by a former member.')).toHaveLength(1);
+    expect(within(left).queryByText(text)).toBeNull();
+    expect(within(known).queryByText('Registered by a former member.')).toBeNull();
+  });
+
+  it('an admin keeps one, or deletes it after confirming; another workspace\'s row offers neither', async () => {
+    const row = { events: ['run.completed'], counts: { pending: 0, dead: 0, delivered: 1 }, recent: [], unknownRegistrant: true as const };
+    const mine = { ...row, tenantId: 'ws:x', subscriptionId: 'mine', url: 'https://mine.example.test/hook', canReview: true as const };
+    const theirs = { ...row, tenantId: 'ws:y', subscriptionId: 'theirs', url: 'https://theirs.example.test/hook' };
+    api.getWebhookSummary.mockResolvedValue({ webhooks: [mine, theirs], triggerSubscriptions: [], fetchedAt: '2026-12-23T00:00:00.000Z', crossTenant: true });
+    api.keepWebhook.mockReset().mockResolvedValue(undefined);
+    api.deleteWebhook.mockReset().mockResolvedValue(undefined);
+    render(<MemoryRouter><OperationsWebhooksPage /></MemoryRouter>);
+    const card = (await screen.findByText(mine.url)).closest('article')!;
+    const other = screen.getByText(theirs.url).closest('article')!;
+    expect(within(other).queryAllByRole('button')).toEqual([]);
+
+    fireEvent.click(within(card).getByRole('button', { name: 'Keep it' }));
+    await waitFor(() => expect(api.keepWebhook).toHaveBeenCalledWith('mine'));
+    await waitFor(() => expect(within(card).getByRole<HTMLButtonElement>('button', { name: 'Delete' }).disabled).toBe(false));
+
+    confirmMock.mockReset().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    fireEvent.click(within(card).getByRole('button', { name: 'Delete' }));
+    await waitFor(() => expect(confirmMock).toHaveBeenCalledTimes(1));
+    expect(api.deleteWebhook).not.toHaveBeenCalled();
+    fireEvent.click(within(card).getByRole('button', { name: 'Delete' }));
+    await waitFor(() => expect(api.deleteWebhook).toHaveBeenCalledWith('ws:x', 'mine'));
   });
 });

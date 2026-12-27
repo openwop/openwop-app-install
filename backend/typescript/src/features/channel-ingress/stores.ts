@@ -47,7 +47,7 @@ export interface ChannelSettings {
 }
 const settings = new DurableCollection<ChannelSettings>('channel-ingress:settings', (s) => s.laneKey, undefined, (s) => s.tenantId);
 declareCollection('channel-ingress:settings', { // ADR 1169 P2
-  owner: 'channel-ingress', description: 'The settings of one channel lane (a connection or a relay device): the answering agent, the bot handle for group mentions and the model routing', tenantKey: 'indexed', pii: ['botHandle'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the lane connection or relay device is revoked' }, references: [{ field: 'laneKey', target: 'connections:connection', onDelete: 'cascade', valuePrefix: 'conn:' }],
+  owner: 'channel-ingress', description: 'The settings of one channel lane (a connection or a relay device): the answering agent, the bot handle for group mentions and the model routing', tenantKey: 'indexed', pii: ['botHandle'], erasure: 'eraser', eraser: 'eraseChannelIngressSubject', retention: { kind: 'permanent', reason: 'kept until the lane connection or relay device is revoked' }, references: [{ field: 'laneKey', target: 'connections:connection', onDelete: 'cascade', valuePrefix: 'conn:' }],
 });
 export const getChannelSettings = (laneKey: string): Promise<ChannelSettings | null> => settings.get(laneKey);
 export const putChannelSettings = (s: ChannelSettings): Promise<void> => settings.put(s);
@@ -72,7 +72,7 @@ export interface ApprovedSender {
 }
 const senders = new DurableCollection<ApprovedSender>('channel-ingress:sender', (s) => s.key, undefined, (s) => s.tenantId);
 declareCollection('channel-ingress:sender', { // ADR 1169 P2
-  owner: 'channel-ingress', description: 'An approved sender on a channel lane: the platform sender id, the owner whose turns it runs as, an optional label and whether it is the owner own account', tenantKey: 'indexed', pii: ['senderId', 'ownerUserId', 'label'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the approval or the lane is revoked' }, references: [{ field: 'laneKey', target: 'connections:connection', onDelete: 'cascade', valuePrefix: 'conn:' }],
+  owner: 'channel-ingress', description: 'An approved sender on a channel lane: the platform sender id, the owner whose turns it runs as, an optional label and whether it is the owner own account', tenantKey: 'indexed', pii: ['senderId', 'ownerUserId', 'label'], erasure: 'eraser', eraser: 'eraseChannelIngressSubject', retention: { kind: 'permanent', reason: 'kept until the approval or the lane is revoked' }, references: [{ field: 'laneKey', target: 'connections:connection', onDelete: 'cascade', valuePrefix: 'conn:' }],
 });
 export const getApprovedSender = async (laneKey: string, senderId: string): Promise<ApprovedSender | null> =>
   (await readCompound(senders, [laneKey, senderId])).row;
@@ -115,7 +115,7 @@ export async function listApprovedSenders(tenantId: string, laneKey: string): Pr
 export interface PendingSender { key: string; tenantId: string; laneKey: string; senderId: string; chatId: string; firstSeenAt: string; lastSeenAt: string; count: number }
 const pending = new DurableCollection<PendingSender>('channel-ingress:pending', (s) => s.key, undefined, (s) => s.tenantId);
 declareCollection('channel-ingress:pending', { // ADR 1169 P2
-  owner: 'channel-ingress', description: 'A sender who wrote in on a channel lane and is not approved yet: sender and chat id, first and last seen, and a message count', tenantKey: 'indexed', pii: ['senderId', 'chatId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'capped at 100 per lane, least recently seen evicted; deleted on approve, dismiss or lane revoke' }, references: [{ field: 'laneKey', target: 'connections:connection', onDelete: 'cascade', valuePrefix: 'conn:' }],
+  owner: 'channel-ingress', description: 'A sender who wrote in on a channel lane and is not approved yet: sender and chat id, first and last seen, and a message count', tenantKey: 'indexed', pii: ['senderId', 'chatId'], erasure: 'eraser', eraser: 'eraseChannelIngressSubject', retention: { kind: 'permanent', reason: 'capped at 100 per lane, least recently seen evicted; deleted on approve, dismiss or lane revoke' }, references: [{ field: 'laneKey', target: 'connections:connection', onDelete: 'cascade', valuePrefix: 'conn:' }],
 });
 /** Security review M6 — at most this many pending rows per lane; the oldest is evicted. */
 export const PENDING_PER_LANE_CAP = 100;
@@ -164,7 +164,7 @@ export interface ChannelThread {
 }
 const threads = new DurableCollection<ChannelThread>('channel-ingress:thread', (t) => t.threadKey, undefined, (t) => t.tenantId);
 declareCollection('channel-ingress:thread', { // ADR 1169 P2
-  owner: 'channel-ingress', description: 'One external chat on a channel lane mapped to one main-chat conversation: lane, chat id, conversation, owner, scope and the conversation runs it opened', tenantKey: 'indexed', pii: ['ownerUserId', 'chatId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept when the lane is revoked; deleted with its conversation (ADR 1169 RI-9), by subject erasure or by tenant teardown' }, references: [{ field: 'conversationId', target: 'chat:conversation', onDelete: 'cascade' }],
+  owner: 'channel-ingress', description: 'One external chat on a channel lane mapped to one main-chat conversation: lane, chat id, conversation, owner, scope and the conversation runs it opened', tenantKey: 'indexed', pii: ['ownerUserId', 'chatId'], erasure: 'eraser', eraser: 'eraseChannelIngressSubject', retention: { kind: 'permanent', reason: 'kept when the lane is revoked; deleted with its conversation (ADR 1169 RI-9), by subject erasure or by tenant teardown' }, references: [{ field: 'conversationId', target: 'chat:conversation', onDelete: 'cascade' }],
 });
 /** Security review M4 — the owner is part of the thread's identity: when the
  *  approval moves to another person, their messages start a NEW thread and
@@ -179,7 +179,7 @@ export const threadKeyOf = (laneKey: string, chatId: string, ownerUserId: string
 interface ConversationMarker { key: string; tenantId: string; conversationId: string; threadKey: string }
 const conversationMarkers = new DurableCollection<ConversationMarker>('channel-ingress:conversation', (m) => m.key, undefined, (m) => m.tenantId);
 declareCollection('channel-ingress:conversation', { // ADR 1169 P2
-  owner: 'channel-ingress', description: 'The marker that a main-chat conversation is a channel thread, pointing at its thread', tenantKey: 'indexed', pii: ['conversationId', 'threadKey'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'deleted with its thread or its conversation (ADR 1169 RI-9)' }, references: [{ field: 'threadKey', target: 'channel-ingress:thread', onDelete: 'cascade' }, { field: 'conversationId', target: 'chat:conversation', onDelete: 'cascade' }],
+  owner: 'channel-ingress', description: 'The marker that a main-chat conversation is a channel thread, pointing at its thread', tenantKey: 'indexed', pii: ['conversationId', 'threadKey'], erasure: 'eraser', eraser: 'eraseChannelIngressSubject', retention: { kind: 'permanent', reason: 'deleted with its thread or its conversation (ADR 1169 RI-9)' }, references: [{ field: 'threadKey', target: 'channel-ingress:thread', onDelete: 'cascade' }, { field: 'conversationId', target: 'chat:conversation', onDelete: 'cascade' }],
 });
 // CHAN-F19 follow-up C (ADR 0464 §9) — pseudonymous: a thread hash and the subject's chat; deleted with the subject's thread by eraseChannelIngressSubject.
 declarePiiFields('channel-ingress:conversation', ['conversationId', 'threadKey'], { maskGloballyByFieldName: false });
@@ -199,7 +199,7 @@ export const deleteChannelConversationMarker = async (tenantId: string, conversa
 export interface SenderThreadRow { key: string; tenantId: string; laneKey: string; senderId: string; threadKey: string }
 const senderThreads = new DurableCollection<SenderThreadRow>('channel-ingress:sender-thread', (r) => r.key, undefined, (r) => r.tenantId);
 declareCollection('channel-ingress:sender-thread', { // ADR 1169 P2
-  owner: 'channel-ingress', description: 'The index of which sender wrote in which channel thread', tenantKey: 'indexed', pii: ['senderId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'uncapped; deleted with the sender by subject erasure or with its thread' }, references: [{ field: 'threadKey', target: 'channel-ingress:thread', onDelete: 'cascade' }],
+  owner: 'channel-ingress', description: 'The index of which sender wrote in which channel thread', tenantKey: 'indexed', pii: ['senderId'], erasure: 'eraser', eraser: 'eraseChannelIngressSubject', retention: { kind: 'permanent', reason: 'uncapped; deleted with the sender by subject erasure or with its thread' }, references: [{ field: 'threadKey', target: 'channel-ingress:thread', onDelete: 'cascade' }],
 });
 export async function recordSenderInThread(tenantId: string, laneKey: string, senderId: string, threadKey: string): Promise<void> {
   const { key, row } = await readCompound(senderThreads, [laneKey, senderId, threadKey]);
@@ -255,7 +255,7 @@ export interface PendingReply {
 }
 const replies = new DurableCollection<PendingReply>('channel-ingress:reply', (r) => r.exchangeKey, undefined, (r) => r.tenantId);
 declareCollection('channel-ingress:reply', { // ADR 1169 P2
-  owner: 'channel-ingress', description: 'A reply owed for one inbound channel message: lane, chat, sender, inbound message id, conversation and owner', tenantKey: 'indexed', pii: ['ownerUserId', 'chatId', 'senderId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'deleted once the reply is sent or given up; no time limit' },
+  owner: 'channel-ingress', description: 'A reply owed for one inbound channel message: lane, chat, sender, inbound message id, conversation and owner', tenantKey: 'indexed', pii: ['ownerUserId', 'chatId', 'senderId'], erasure: 'eraser', eraser: 'eraseChannelIngressSubject', retention: { kind: 'permanent', reason: 'deleted once the reply is sent or given up; no time limit' },
 });
 /** `chan-` + 40 hex: inside the chat message id grammar with room for a suffix. */
 /** Security review H1 — the chat and thread are part of the key: a platform message

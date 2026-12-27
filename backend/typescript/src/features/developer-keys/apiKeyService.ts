@@ -15,7 +15,7 @@ import { hashToken } from '../../host/capabilityToken.js';
 import { OpenwopError } from '../../types.js';
 import { getNotificationEmitter } from '../../notifications/emitter.js';
 import { appendAudit } from '../../host/auditChainService.js';
-import { erasedSubjectIssued, registerDelegationLookup, registerIssuerRemovedHandler, registerSubjectErasedHandler, registerSubjectRekeyedHandler, type ErasedSubject } from '../../host/delegatedSubject.js';
+import { erasedSubjectIssued, registerDelegationLookup, registerKeyIssuerLookup, registerIssuerRemovedHandler, registerSubjectErasedHandler, registerSubjectRekeyedHandler, type ErasedSubject } from '../../host/delegatedSubject.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import type { SubjectExportSections } from '../../host/subjectExport.js';
 import { tombstoneSubjectFields } from '../../host/subjectFieldTombstone.js';
@@ -124,7 +124,7 @@ export type ApiKeyPublic = Omit<ApiKeyRecord, 'tokenHash'>;
 
 const keys = new DurableCollection<ApiKeyRecord>('devkey:record', (k) => k.keyId, undefined, (k) => k.tenantId);
 declareCollection('devkey:record', { // ADR 1169 P2
-  owner: 'developer-keys', description: 'A developer API key: name, scopes, the issuing user, times, revocation, rotation links, a short hint and where it was last used from; the key itself is held only as a hash', tenantKey: 'indexed', pii: ['createdBy', 'name', 'lastUsedIp', 'lastUsedAgent'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept while active; a revoked or expired key is deleted after 90 days (OPENWOP_API_KEY_RETENTION_DAYS)' },
+  owner: 'developer-keys', description: 'A developer API key: name, scopes, the issuing user, times, revocation, rotation links, a short hint and where it was last used from; the key itself is held only as a hash', tenantKey: 'indexed', pii: ['createdBy', 'name', 'lastUsedIp', 'lastUsedAgent'], erasure: 'eraser', eraser: 'eraseDeveloperKeysForSubject', retention: { kind: 'permanent', reason: 'kept while active; a revoked or expired key is deleted after 90 days (OPENWOP_API_KEY_RETENTION_DAYS)' },
 });
 // grade-data (ADR 0448 OQ3): tenantId in content + a tenantOf secondary index
 // so a tenant purge reclaims these pointers (parity with orgs:invite-hashidx;
@@ -418,6 +418,11 @@ registerDelegationLookup(async (keyId) => {
   if (!rec || rec.revokedAt || isExpired(rec.expiresAt, Date.now())) return null;
   return { id: rec.keyId, issuer: rec.createdBy, tenantId: rec.tenantId, declaredScopes: rec.scopes };
 });
+// ADR 1355 — who issued a key a stored row names, dead or alive. Refuse direction only.
+registerKeyIssuerLookup(async (keyId) => {
+  const rec = await keys.get(keyId);
+  return rec ? { issuer: rec.createdBy, tenantId: rec.tenantId } : null;
+});
 
 /**
  * ADR 0795 D6 — revoke every live key `subject` issued in `tenantId`. Called
@@ -654,7 +659,7 @@ export interface TenantKeyPolicy {
 }
 const tenantPolicies = new DurableCollection<TenantKeyPolicy>('devkey:policy', (p) => p.tenantId, undefined, (p) => p.tenantId);
 declareCollection('devkey:policy', { // ADR 1169 P2
-  owner: 'developer-keys', description: 'The developer-key policy of a workspace: the kill switch, a lifetime cap and the admin who last changed it', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per workspace, kept until changed' },
+  owner: 'developer-keys', description: 'The developer-key policy of a workspace: the kill switch, a lifetime cap and the admin who last changed it', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', eraser: 'eraseDeveloperKeysForSubject', retention: { kind: 'permanent', reason: 'one row per workspace, kept until changed' },
 });
 // Census wave F — `updatedBy` is the admin who saved the policy.
 declarePiiFields('devkey:policy', ['updatedBy'], { maskGloballyByFieldName: false });

@@ -59,9 +59,16 @@ vi.mock('../../features/marketplace/marketplaceClient.js', () => ({
 }));
 
 let canBuy = true;
-vi.mock('../../lib/writeAccess.js', async (orig) => ({
+/** The permissions read: answered, still loading, or failed (`useEffectiveAccess`'s own shapes). */
+let permissions: 'ok' | 'loading' | 'failed' = 'ok';
+vi.mock('../../client/useEffectiveAccess.js', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
-  useScopeWriteAccess: () => canBuy,
+  useEffectiveAccessState: () => ({
+    access: permissions === 'ok'
+      ? { roles: [], scopes: canBuy ? ['host:billing:manage'] : ['workspace:write'], basis: 'member' }
+      : { roles: [], scopes: [], basis: 'none' },
+    resolved: permissions !== 'loading', failed: permissions === 'failed', retry: () => {},
+  }),
 }));
 
 const events: Array<{ name: string; ctx: Record<string, unknown> | undefined }> = [];
@@ -69,6 +76,7 @@ vi.mock('../../platform/telemetry.js', () => ({
   telemetry: { reportEvent: (name: string, ctx?: Record<string, unknown>) => { events.push({ name, ctx }); }, reportError() {}, reportMetric() {} },
 }));
 
+import { LockedLine } from '../LockedLine.js';
 import { LockedState } from '../LockedState.js';
 import { __resetLockedUpsellCacheForTest } from '../../features/marketplace/lockedUpsell.js';
 // ADR 0820 §7 — the lock page's export button read (its own tests: features/billing/__tests__/dataExport.test.tsx).
@@ -76,7 +84,7 @@ vi.mock('../../features/billing/dataExportClient.js', () => ({ listExportableFea
 
 const view = (featureId = 'crm') => render(<MemoryRouter><LockedState featureId={featureId} /></MemoryRouter>);
 beforeEach(() => {
-  forSale = true; purchasable = true; clientThrows = false; storeThrows = false; resolveNever = false; canBuy = true; events.length = 0;
+  forSale = true; purchasable = true; clientThrows = false; storeThrows = false; resolveNever = false; canBuy = true; permissions = 'ok'; events.length = 0;
   calls.catalog = 0; calls.store = 0; calls.pricing = 0;
   __resetLockedUpsellCacheForTest();
 });
@@ -104,6 +112,21 @@ describe('LockedState (ADR 0419)', () => {
     expect(await screen.findByText('Ask a workspace admin to add CRM Suite.')).toBeTruthy();
     expect(screen.queryByRole('link', { name: /^Add /i })).toBeNull();
     expect(screen.queryByRole('link', { name: 'Compare plans' })).toBeNull();
+  });
+
+  it('offers nothing to buy while the permissions are loading, and does not guess "ask an admin"', async () => {
+    permissions = 'loading';
+    view();
+    expect(await screen.findByText('Pipeline, contacts and deals.')).toBeTruthy();
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.queryByText(/Ask a workspace admin/)).toBeNull();
+  });
+
+  it('offers nothing to buy when the permissions could not be read', async () => {
+    permissions = 'failed';
+    view();
+    expect(await screen.findByText('Ask a workspace admin to add CRM Suite.')).toBeTruthy();
+    expect(screen.queryByRole('link')).toBeNull();
   });
 
   it('offers NO link and no price when the owning bundle is NOT for sale (DATA-419-2)', async () => {
@@ -177,5 +200,67 @@ describe('LockedState (ADR 0419)', () => {
     expect(events.filter((e) => e.name === 'app.entitlement.upsell_click')).toEqual([
       { name: 'app.entitlement.upsell_click', ctx: { feature: 'crm', bundle: 'crm', target: 'bundle' } },
     ]);
+  });
+});
+
+/** The same upsell as one line, for locked parts of a page (`FeatureGate`).
+ *  Sabotage: the link ungated by `canBuy`; one action per part, not per bundle. */
+describe('LockedLine', () => {
+  const line = (...parts: Array<[string, string]>) => render(
+    <MemoryRouter><LockedLine parts={parts.map(([featureId, label]) => ({ featureId, label }))} /></MemoryRouter>,
+  );
+
+  it('names the part and links a buyer to the bundle that sells it', async () => {
+    line(['crm', 'Deals']);
+    const link = await screen.findByRole('link', { name: 'Add CRM Suite' });
+    expect(link.getAttribute('href')).toBe('/marketplace/bundles?bundle=crm');
+    expect(screen.getByText('Not in your plan: Deals.')).toBeTruthy();
+    fireEvent.click(link);
+    expect(events.filter((e) => e.name === 'app.entitlement.upsell_click')).toEqual([
+      { name: 'app.entitlement.upsell_click', ctx: { feature: 'crm', bundle: 'crm', target: 'bundle' } },
+    ]);
+  });
+
+  it('someone who may not buy is told to ask an admin, with no link', async () => {
+    canBuy = false;
+    line(['crm', 'Deals']);
+    expect(await screen.findByText('Ask a workspace admin to add CRM Suite.')).toBeTruthy();
+    expect(screen.queryByRole('link')).toBeNull();
+  });
+
+  it('offers no link while the permissions are loading, or after they failed to load', async () => {
+    permissions = 'loading';
+    // The second part is in no bundle: its text is the signal that the store answered.
+    line(['crm', 'Deals'], ['chat', 'Chat']);
+    expect(await screen.findByText('Ask a workspace admin about it.')).toBeTruthy();
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.queryByText('Ask a workspace admin to add CRM Suite.')).toBeNull();
+    cleanup();
+    permissions = 'failed';
+    line(['crm', 'Deals']);
+    expect(await screen.findByText('Ask a workspace admin to add CRM Suite.')).toBeTruthy();
+    expect(screen.queryByRole('link')).toBeNull();
+  });
+
+  it('offers no link when the bundle is not for sale', async () => {
+    purchasable = false;
+    line(['crm', 'Deals']);
+    expect(await screen.findByText(/CRM Suite is not available to buy right now/)).toBeTruthy();
+    expect(screen.queryByRole('link')).toBeNull();
+  });
+
+  it('several parts are one line, with one action per bundle', async () => {
+    line(['crm', 'Deals'], ['crm', 'Contacts'], ['okrs', 'Goals']);
+    expect(await screen.findByRole('link', { name: 'Add Planning & Strategy' })).toBeTruthy();
+    expect(screen.getAllByRole('link', { name: 'Add CRM Suite' })).toHaveLength(1);
+    expect(screen.getByText('Not in your plan: Deals, Contacts, and Goals.')).toBeTruthy();
+  });
+
+  it('names the part at once, and still says who to ask when the store cannot be read', async () => {
+    clientThrows = true;
+    line(['crm', 'Deals']);
+    expect(await screen.findByText('Not in your plan: Deals.')).toBeTruthy();
+    expect(await screen.findByText('Ask a workspace admin about it.')).toBeTruthy();
+    expect(screen.queryByRole('link')).toBeNull();
   });
 });

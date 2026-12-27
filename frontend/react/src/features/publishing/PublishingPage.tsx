@@ -8,8 +8,9 @@
  * PUBLIC URLs (page / sitemap / feed) the org's site is served at.
  */
 import { CmsApiError } from '../cms/cmsClient.js';
+import { mergeSeo } from './mergeSeo.js';
 import { Button } from '../../ui/Button.js';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { PageHeader } from '../../ui/PageHeader.js';
@@ -25,11 +26,10 @@ import { useUnsavedChangesWarning } from '../../ui/useUnsavedChangesWarning.js';
 import { copyToClipboard } from '../../ui/copyToClipboard.js';
 import {
   feedUrl,
-  getSeo,
+  getSeoEntry,
   listMediaAssets,
   listOrgs,
   listPages,
-  publicPageUrl,
   putSeo,
   sitemapUrl,
   type CmsPageRef,
@@ -41,6 +41,7 @@ import { SYSTEM_SITE_ORG } from '../cms/siteOrg.js';
 import { getSiteConfig } from '../site/siteConfigClient.js';
 
 const EMPTY_SEO: PageSeo = { noindex: false };
+const seoKey = (orgId: string, pageId: string): string => `${orgId}/${pageId}`;
 
 /** Page status → a §5.3 chip variant (the status word rides alongside the
  *  color, so it is never the sole signal). */
@@ -65,9 +66,18 @@ export function PublishingPage(): JSX.Element {
   const [query, setQuery] = useState('');
   const [assets, setAssets] = useState<MediaAssetRef[]>([]);
   const [seo, setSeo] = useState<PageSeo>(EMPTY_SEO);
+  // The save replaces the page's whole SEO record, so it needs a read that succeeded.
+  const [seoRead, setSeoRead] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const [seoAttempt, setSeoAttempt] = useState(0);
+  /** The org + page the SEO form shows now, so a late save reply never fills another page's form.
+   *  `saved`: a save of it was answered since its read began, so that read is out of date.
+   *  `loaded`: what the read (or that save) put in the form. */
+  const openSeoRef = useRef<{ key: string; saved: boolean; loaded: PageSeo | null }>({ key: '', saved: false, loaded: null });
   // The loaded/last-saved SEO baseline — `seo` diverges on edit, matches again
   // on page-select and after a successful save. UX CONT-6.
   const [savedSeo, setSavedSeo] = useState<PageSeo>(EMPTY_SEO);
+  /** ADR 1349 — the open page's visitable address (null: none yet). */
+  const [address, setAddress] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // The deployment's public site lives in the reserved `host-site` scope,
@@ -153,23 +163,45 @@ export function PublishingPage(): JSX.Element {
   // fetch: a rail click, a browser Back, and an inbound deep link are now the
   // same event — a change of `?page=` — so all three load identically.
   useEffect(() => {
-    if (!orgId || !selected) { setSeo(EMPTY_SEO); setSavedSeo(EMPTY_SEO); return undefined; }
+    const open: typeof openSeoRef.current = { key: selected ? seoKey(orgId, selected.pageId) : '', saved: false, loaded: null };
+    openSeoRef.current = open;
+    if (!orgId || !selected) { setSeo(EMPTY_SEO); setSavedSeo(EMPTY_SEO); setAddress(null); return undefined; }
     let active = true;
-    setSeo(EMPTY_SEO); setSavedSeo(EMPTY_SEO);
-    void getSeo(orgId, selected.pageId)
-      .then((s) => { if (active) { setSeo(s ?? EMPTY_SEO); setSavedSeo(s ?? EMPTY_SEO); } })
-      .catch((e) => { if (active) setError(e instanceof Error ? e.message : t('loadSeoFailed')); });
+    setSeoRead('loading');
+    setSeo(EMPTY_SEO); setSavedSeo(EMPTY_SEO); setAddress(null);
+    void getSeoEntry(orgId, selected.pageId)
+      .then(({ seo: s, address: a }) => {
+        if (!active) return;
+        setAddress(a);
+        if (!open.saved) { open.loaded = s ?? EMPTY_SEO; setSeo(open.loaded); setSavedSeo(open.loaded); }
+        setSeoRead('ready');
+      })
+      .catch(() => { if (active) setSeoRead('failed'); });
     return () => { active = false; };
-  }, [orgId, selected, t]);
+  }, [orgId, selected, seoAttempt]);
 
   const save = useCallback(async () => {
     if (!selected) return;
     setBusy(true);
-    try { const next = await putSeo(orgId, selected.pageId, seo); setSeo(next); setSavedSeo(next); toast.success(t('seoSaved')); }
+    const started = openSeoRef.current;
+    try {
+      const next = await putSeo(orgId, selected.pageId, seo, savedSeo.etag);
+      const open = openSeoRef.current;
+      if (open.key === seoKey(orgId, selected.pageId)) {
+        // Keep what was typed since: compared with what was sent or, if the page was opened again, with what that loaded.
+        const base = open === started ? seo : open.loaded;
+        open.saved = true; open.loaded = next;
+        setSeo((cur) => mergeSeo(cur, base ?? cur, next).value); setSavedSeo(next);
+      }
+      toast.success(t('seoSaved'));
+    }
     // ADR 0836 D6 — the live-tier refusal gets its own copy, not the raw envelope text.
-    catch (e) { toast.error(e instanceof CmsApiError && e.details?.reason === 'live_tier' ? t('seoLiveTier') : e instanceof Error ? e.message : t('saveFailed')); }
+    catch (e) {
+      const reason = e instanceof CmsApiError ? e.details?.reason : undefined;
+      toast.error(reason === 'live_tier' ? t('seoLiveTier') : reason === 'stale_write' ? t('seoChanged') : e instanceof Error ? e.message : t('saveFailed'));
+    }
     finally { setBusy(false); }
-  }, [orgId, selected, seo, t]);
+  }, [orgId, selected, seo, savedSeo.etag, t]);
 
   // Dirty while the SEO form diverges from the loaded/saved baseline. UX CONT-6.
   const dirty = selected !== null && JSON.stringify(seo) !== JSON.stringify(savedSeo);
@@ -251,11 +283,19 @@ export function PublishingPage(): JSX.Element {
               <div className="u-flex u-gap-2 u-items-center u-wrap">
                 <h2 className="u-fs-16 u-m-0">{selected.title}</h2>
                 <span className={statusChipClass(selected.status)}>{t(`status_${selected.status}`)}</span>
-                {selected.status === 'published' ? (
-                  <Button variant="quiet" className="u-ml-auto" onClick={() => copy(publicPageUrl(orgId, selected.slug))}>{t('copyPublicUrl')}</Button>
-                ) : <span className="u-label-sm u-ml-auto">{t('publishToGoLive')}</span>}
+                {selected.status !== 'published' ? <span className="u-label-sm u-ml-auto">{t('publishToGoLive')}</span>
+                  : address ? (
+                    <Button variant="quiet" className="u-ml-auto" onClick={() => copy(address)}>{t('copyPublicUrl')}</Button>
+                  ) : seoRead === 'ready' ? <span className="u-label-sm u-ml-auto">{t('noPageAddress')}</span> : null}
               </div>
 
+              {seoRead === 'failed' ? (
+                <Notice variant="error" announce={t('loadSeoFailed')}>
+                  {t('loadSeoFailed')}{' '}
+                  <Button variant="quiet" size="sm" onClick={() => setSeoAttempt((n) => n + 1)}>{t('common:retry')}</Button>
+                </Notice>
+              ) : (
+              <>
               <label className="u-label-sm">{t('metaTitle')}
                 <input value={seo.metaTitle ?? ''} onChange={(e) => set({ metaTitle: e.target.value })} placeholder={selected.title} />
               </label>
@@ -283,8 +323,10 @@ export function PublishingPage(): JSX.Element {
               </label>
 
               <div className="u-flex u-justify-end">
-                <Button variant="primary" disabled={busy} onClick={() => void save()}><SaveIcon /> {t('saveSeo')}</Button>
+                <Button variant="primary" disabled={busy || seoRead !== 'ready'} onClick={() => void save()}><SaveIcon /> {t('saveSeo')}</Button>
               </div>
+              </>
+              )}
             </div>
           )}
         </div>

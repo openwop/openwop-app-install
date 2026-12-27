@@ -62,7 +62,7 @@ Today's chat/dispatch surface is effectively 1:1 (one agent per run/turn). A cou
 where **multiple named agents co-participate in one shared transcript, see each
 other's turns, and address each other** is likely a wire-shape change, not just host
 glue. Investigate and, if confirmed, propose new RFC(s) in `../openwop/RFCS/` (authored
-from `0000-template.md` via the `/prd` skill, reaching at least Accepted before/with the
+from `0000-template.md` via the `/protocol-prd` skill, reaching at least Accepted before/with the
 host work). Candidate RFC surface to evaluate:
 - A **multi-party / group conversation envelope**: one run/thread with N agent
   participants, cross-participant turn visibility, and per-turn speaker attribution.

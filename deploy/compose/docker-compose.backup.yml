@@ -46,6 +46,12 @@ services:
       - |
         set -u
         echo "[db-backup] every $${BACKUP_INTERVAL_S}s, keeping $${BACKUP_KEEP_DAYS} day(s)"
+        # RT-5 — the small-team tier promises a restore after losing the host. Dumps
+        # kept only in this host's volume do not survive that, so say it, every time.
+        host_only_warning() {
+          [ -n "$${BACKUP_COPY_CMD}" ] || echo "[db-backup] WARNING: no off-host copy (OPENWOP_BACKUP_COPY_CMD is empty): a lost disk loses the database and every backup. See ../RESTORE.md." >&2
+        }
+        host_only_warning
         while true; do
           stamp=$$(date -u +%Y%m%dT%H%M%SZ)
           out="/backups/openwop-$${stamp}.dump"
@@ -59,6 +65,8 @@ services:
               else
                 echo "[db-backup] ERROR: off-host copy failed for $${out}" >&2
               fi
+            else
+              host_only_warning
             fi
             find /backups -name 'openwop-*.dump' -mtime "+$${BACKUP_KEEP_DAYS}" -delete
           else

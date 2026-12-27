@@ -57,7 +57,7 @@ import { assertInstallable, installFromConfiguredRegistry } from '../packs/insta
 import { isSuperadmin, requireSuperadmin } from '../host/superadmin.js';
 
 import type { WorkflowDefinition } from '../executor/types.js';
-import { isServerMintedWorkflowId, workflowIdOrigin, workflowKind } from '../host/workflowId.js';
+import { isHostDriverWorkflowId, isServerMintedWorkflowId, workflowIdOrigin, workflowKind } from '../host/workflowId.js';
 import { createLogger } from '../observability/logger.js';
 import { getChainBackedWorkflow } from '../host/chainBackedWorkflows.js';
 import { resolveCallerDisplayName } from '../host/chatContext.js';
@@ -195,6 +195,9 @@ export async function isForeignOwned(tenantId: string, principal: Request['princ
  * natural collision is negligible, and deterministic seeded ids never route.
  */
 async function isWriteProtected(tenantId: string, principal: Request['principal'], workflowId: string): Promise<boolean> {
+  // A host-driver definition is written by the host only. First, so neither the
+  // operator exemption nor an ownership row the caller holds lets a save through.
+  if (isHostDriverWorkflowId(workflowId)) return true;
   if (principal?.tenants?.includes('*') === true) return false; // wildcard operator (host tooling)
   // ADR 0789 — a SHARED id is never written through a tenant route. An owner
   // passes here only to be FORKED by the caller (`forkSharedWorkflow`); a free
@@ -304,7 +307,12 @@ export function registerWorkflowRoutes(app: Express, deps: { hostSuite: HostAdap
       // rides the `transient` field.
       const includeArchived = req.query.includeArchived === 'true';
       // ADR 1132 — drop the definitions for a client the caller may not read.
-      const visible = (await filterClientReadableWorkflows(req, owned)).filter((o) => includeArchived || !o.archivedAt);
+      // A host-driver workflow (a sync's, a knowledge rebuild's) is not the owner's to
+      // edit, so it is not listed. `includeManaged` keeps it for a reader that only
+      // needs its NAME, such as a failed sync run on the home page.
+      const includeManaged = req.query.includeManaged === 'true';
+      const visible = (await filterClientReadableWorkflows(req, owned))
+        .filter((o) => (includeArchived || !o.archivedAt) && (includeManaged || !isHostDriverWorkflowId(o.workflowId)));
       // ADR 0482 §6 — the dashboard budget chip data, joined via TWO tenant
       // prefix reads total (budget store + today's spend-day rows), never a
       // per-row point-read fan-out. Fail-soft: a budget-store read error
@@ -1089,7 +1097,8 @@ export function registerWorkflowRoutes(app: Express, deps: { hostSuite: HostAdap
       await requireWorkflowWrite(req); // ADR 0770 D1
       const tenantId = tenantOf(req);
       const owned = await getOwned(tenantId, id);
-      if (!owned) throw new OpenwopError('not_found', 'workflow not found', 404, { workflowId: id });
+      // The host writes a driver's definition; restoring a version is a write too.
+      if (!owned || isHostDriverWorkflowId(id)) throw new OpenwopError('not_found', 'workflow not found', 404, { workflowId: id });
       // ADR 0481 — a live room owns the head; rollback waits.
       if (await workflowRoomLive(id)) {
         throw new OpenwopError('conflict', 'This workflow is in a live collaboration session; restore a version after everyone leaves.', 409, { workflowId: id, reason: 'workflow_room_live' });

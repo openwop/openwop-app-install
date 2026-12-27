@@ -244,6 +244,9 @@
   outline: 2px solid var(--focus-ring-color, var(--clay-text));
   outline-offset: -2px;
 }
+/* Disabled menu items fade to Material 3's 0.38 (ADR 1350 D5); the stock
+ * rule's 0.45 stays outside the app. */
+:where(body:has(.app-shell, .app-gate)) .tb-menu-item:disabled { opacity: var(--app-disabled-opacity); }
 /* Destructive items keep their danger label, at rest and under the layer. */
 :where(body:has(.app-shell, .app-gate)) .account-menu-item.account-menu-danger,
 :where(body:has(.app-shell, .app-gate)) .account-menu-item.account-menu-danger:hover,
@@ -365,13 +368,14 @@
 
 /* ── 5. Tooltips ────────────────────────────────────────────────────────────
  * `.tooltip-bubble` (a label for a control) is a plain tooltip: inverse
- * surface, 4px corners, 13px text. `.info-tip-bubble` (a sentence of
+ * surface (--app-inverse-surface, COLOR-2), 4px corners, 13px text.
+ * `.info-tip-bubble` (a sentence of
  * explanation) is a rich tooltip: surface-container, 12px corners, elevation 2. */
 :where(body:has(.app-shell, .app-gate)) .tooltip-bubble {
   min-block-size: 24px;
   padding: var(--space-1) var(--space-2);
-  background: var(--ink);
-  color: var(--paper);
+  background: var(--app-inverse-surface);
+  color: var(--app-inverse-on-surface);
   border-color: transparent;
   border-radius: var(--app-shape-xs);
   box-shadow: var(--app-elev-0);
@@ -394,23 +398,26 @@
 /* ── 6. Toasts: Material 3 snackbars ────────────────────────────────────────
  * One inverse surface for every variant (the icon shape still tells success,
  * info and error apart), 4px corners, elevation 3, a 48px row. The action is a
- * text button in the inverse accent; the close is an icon button. */
+ * text button in the inverse primary; the close is an icon button. Colours are
+ * the inverse roles (COLOR-2). Both controls draw at 36px inside the 48px row
+ * and answer to a 48px target (OVL-6): a transparent ::after reaches
+ * --hit-target, as the composer's icon buttons do (CHAT-1). */
 :where(body:has(.app-shell, .app-gate)) .toast.alert {
   align-items: center;
   gap: var(--space-2);
   min-block-size: 48px;
   margin: 0;
   padding: var(--space-1) var(--space-2) var(--space-1) var(--space-4);
-  background: var(--ink);
-  color: var(--paper);
+  background: var(--app-inverse-surface);
+  color: var(--app-inverse-on-surface);
   border: 1px solid transparent;
   border-radius: var(--app-shape-xs);
   box-shadow: var(--app-elev-3);
 }
-:where(body:has(.app-shell, .app-gate)) .toast .toast-icon { margin-top: 0; color: var(--paper); }
+:where(body:has(.app-shell, .app-gate)) .toast .toast-icon { margin-top: 0; color: var(--app-inverse-on-surface); }
 :where(body:has(.app-shell, .app-gate)) .toast .toast-message {
   padding-block: var(--space-2);
-  color: var(--paper);
+  color: var(--app-inverse-on-surface);
   font-size: var(--text-body);
   line-height: var(--app-line-body);
 }
@@ -420,30 +427,41 @@
   padding-inline: var(--space-3);
   background: transparent;
   border-color: transparent;
-  color: color-mix(in oklab, var(--clay) 45%, var(--paper));
+  color: var(--app-inverse-primary);
 }
 :where(body:has(.app-shell, .app-gate)) .toast .toast-action:hover:not(:disabled),
 :where(body:has(.app-shell, .app-gate)) .toast .toast-close:hover {
-  background: color-mix(in oklab, var(--paper) 10%, transparent);
+  background: color-mix(in oklab, var(--app-inverse-on-surface) 10%, transparent);
   border-color: transparent;
 }
-:where(body:has(.app-shell, .app-gate)) .toast .toast-action:hover:not(:disabled) { color: color-mix(in oklab, var(--clay) 45%, var(--paper)); }
+:where(body:has(.app-shell, .app-gate)) .toast .toast-action:hover:not(:disabled) { color: var(--app-inverse-primary); }
 :where(body:has(.app-shell, .app-gate)) .toast .toast-close {
   min-inline-size: 36px;
   min-block-size: 36px;
   margin: 0;
-  color: var(--paper);
+  color: var(--app-inverse-on-surface);
   border-radius: var(--app-shape-full);
 }
-:where(body:has(.app-shell, .app-gate)) .toast .toast-close:hover { color: var(--paper); }
+:where(body:has(.app-shell, .app-gate)) .toast .toast-close:hover { color: var(--app-inverse-on-surface); }
 :where(body:has(.app-shell, .app-gate)) .toast :where(.toast-action, .toast-close):focus-visible {
-  outline: 2px solid var(--paper);
+  outline: 2px solid var(--app-inverse-on-surface);
   outline-offset: -2px;
+}
+:where(body:has(.app-shell, .app-gate)) .toast :where(.toast-action, .toast-close) { position: relative; }
+/* Each side reaches out by half the shortfall to 48px, and by nothing where the
+ * control is already that size (the phone rule below, a long action label).
+ * Block insets resolve against the height, inline ones against the width. */
+:where(body:has(.app-shell, .app-gate)) .toast :where(.toast-action, .toast-close)::after {
+  content: "";
+  position: absolute;
+  inset-block: min(0px, calc((100% - var(--hit-target)) / 2));
+  inset-inline: min(0px, calc((100% - var(--hit-target)) / 2));
+  border-radius: var(--app-shape-full);
 }
 /* Under the mobile navigation bar's breakpoint the stack rises above the bar
  * (its reserve is 0 where the bar is absent). On a phone the bar spans the
- * screen less a 16px margin, and its controls are 44px targets. */
-@media (max-width: 860px) {
+ * screen less a 16px margin, and its controls draw at the full 48px target. */
+@media (max-width: 599px) {
   :where(body:has(.app-shell, .app-gate)) .toast-stack { bottom: calc(var(--space-4) + var(--app-mobile-nav-reserve, 0px)); }
 }
 @media (max-width: 599px) {
@@ -453,8 +471,8 @@
   }
   :where(body:has(.app-shell, .app-gate)) .toast .toast-action,
   :where(body:has(.app-shell, .app-gate)) .toast .toast-close {
-    min-block-size: 44px;
-    min-inline-size: 44px;
+    min-block-size: var(--hit-target);
+    min-inline-size: var(--hit-target);
   }
 }
 

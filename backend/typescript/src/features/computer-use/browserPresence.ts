@@ -36,7 +36,7 @@ const presence = new DurableCollection<BrowserPresence>(
   (p) => p.tenantId,
 );
 declareCollection('computer-use:browser-presence', { // ADR 1169 P2
-  owner: 'computer-use', description: 'Which paired browser device and executor one person in a tenant has attached, and when', tenantKey: 'indexed', pii: ['subject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per person, overwritten by each attach and deleted on detach or subject erasure' }, references: [{ field: 'deviceId', target: 'claude-code:device', onDelete: 'keep' }],
+  owner: 'computer-use', description: 'Which paired browser device and executor one person in a tenant has attached, and when', tenantKey: 'indexed', pii: ['subject'], erasure: 'eraser', eraser: 'eraseComputerUseSubject', retention: { kind: 'permanent', reason: 'one row per person, overwritten by each attach and deleted on detach or subject erasure' }, references: [{ field: 'deviceId', target: 'claude-code:device', onDelete: 'keep' }],
 });
 
 export async function recordBrowserAttach(row: BrowserPresence): Promise<void> {

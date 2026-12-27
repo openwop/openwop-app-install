@@ -32,6 +32,7 @@ import { useFeatureVisible } from '../../featureToggles/FeatureAccessContext.js'
 import { useEffectiveAccess, isAdminCaller } from '../../client/useEffectiveAccess.js';
 import { PageHeader } from '../../ui/PageHeader.js';
 import { StateCard } from '../../ui/StateCard.js';
+import { BarChartIcon, BookOpenIcon, BriefcaseIcon, DownloadIcon, InboxIcon, PlugIcon, SparklesIcon, UsersIcon } from '../../ui/icons/index.js';
 import { tabIdOf, visibleHubRoutes } from '../../chrome/hubProjection.js';
 import { navHint, navLabel } from '../../chrome/navText.js';
 import { CampaignStudioHome, HomeLibrary, type HomeLibraryLink } from './CampaignStudioHome.js';
@@ -46,6 +47,14 @@ export function oldTabTarget(path: string, search: URLSearchParams): string {
   return q ? `${path}?${q}` : path;
 }
 
+/** ADR 0954 D10 — lead notices sent before the CRM had a queue link here with
+ *  `?client=&lead=`. They open that lead in that client's queue. */
+export function oldLeadTarget(search: URLSearchParams): string | null {
+  const client = search.get('client');
+  const lead = search.get('lead');
+  return client && lead ? `/crm?${new URLSearchParams({ tab: 'leads', client, lead }).toString()}` : null;
+}
+
 export function CampaignStudioHubPage(): JSX.Element {
   const { t } = useTranslation('campaigns');
   const isVisible = useFeatureVisible();
@@ -53,6 +62,9 @@ export function CampaignStudioHubPage(): JSX.Element {
   const [search] = useSearchParams();
 
   const routes = useMemo(() => visibleHubRoutes(FEATURES, isVisible, isAdmin, 'campaigns'), [isVisible, isAdmin]);
+
+  const leadTarget = oldLeadTarget(search);
+  if (leadTarget) return <Navigate replace to={leadTarget} />;
 
   const oldTab = search.get('tab');
   const oldTabRoute = oldTab ? routes.find((r) => tabIdOf(r) === oldTab) : undefined;
@@ -67,15 +79,15 @@ export function CampaignStudioHubPage(): JSX.Element {
   // Connections are always-on pages.
   const hubHas = (path: string): boolean => routes.some((r) => r.path === path);
   const library: HomeLibraryLink[] = [
-    { to: '/brand', label: t('libraryBrand'), description: t('libraryBrandDesc') },
+    { icon: <SparklesIcon size={20} aria-hidden />, to: '/brand', label: t('libraryBrand'), description: t('libraryBrandDesc') },
     // Personas are a tab of the brief page.
-    ...(hubHas('/campaign-brief') ? [{ to: '/campaign-brief?tab=personas', label: t('libraryPersonas'), description: t('libraryPersonasDesc') }] : []),
-    ...(hubHas('/campaign-playbooks') ? [{ to: '/campaign-playbooks', label: t('libraryPlaybooks'), description: t('libraryPlaybooksDesc') }] : []),
-    { to: '/team', label: t('libraryTeam'), description: t('libraryTeamDesc') },
-    { to: '/connections', label: t('libraryConnections'), description: t('libraryConnectionsDesc') },
-    ...(hubHas('/campaign-ops') ? [{ to: '/campaign-ops', label: t('libraryClientRequests'), description: t('libraryClientRequestsDesc') }] : []),
-    ...(hubHas('/campaign-performance') ? [{ to: '/campaign-performance', label: t('libraryResults'), description: t('libraryResultsDesc') }] : []),
-    ...(hubHas('/campaign-intelligence') ? [{ to: '/campaign-intelligence', label: t('libraryIntelligence'), description: t('libraryIntelligenceDesc') }] : []),
+    ...(hubHas('/campaign-brief') ? [{ icon: <UsersIcon size={20} aria-hidden />, to: '/campaign-brief?tab=personas', label: t('libraryPersonas'), description: t('libraryPersonasDesc') }] : []),
+    ...(hubHas('/campaign-playbooks') ? [{ icon: <BookOpenIcon size={20} aria-hidden />, to: '/campaign-playbooks', label: t('libraryPlaybooks'), description: t('libraryPlaybooksDesc') }] : []),
+    { icon: <BriefcaseIcon size={20} aria-hidden />, to: '/team', label: t('libraryTeam'), description: t('libraryTeamDesc') },
+    { icon: <PlugIcon size={20} aria-hidden />, to: '/connections', label: t('libraryConnections'), description: t('libraryConnectionsDesc') },
+    ...(hubHas('/campaign-ops') ? [{ icon: <InboxIcon size={20} aria-hidden />, to: '/campaign-ops', label: t('libraryClientRequests'), description: t('libraryClientRequestsDesc') }] : []),
+    ...(hubHas('/campaign-performance') ? [{ icon: <DownloadIcon size={20} aria-hidden />, to: '/campaign-performance', label: t('libraryResults'), description: t('libraryResultsDesc') }] : []),
+    ...(hubHas('/campaign-intelligence') ? [{ icon: <BarChartIcon size={20} aria-hidden />, to: '/campaign-intelligence', label: t('libraryIntelligence'), description: t('libraryIntelligenceDesc') }] : []),
   ];
 
   if (isVisible('campaign-orchestration')) {

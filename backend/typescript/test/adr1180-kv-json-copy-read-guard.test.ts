@@ -20,6 +20,14 @@
  *
  * Red when: a reader of `v_json` is added anywhere; the prefix list loses
  * `wfreg:` or the revision namespace; `kvJsonCopyReadable` lets one through.
+ *
+ * The first read phase is ADR 1220 D3's declared indexes: `hostExtIndexDdl.ts`
+ * builds `(v_json #>> '{…}')` index expressions. It is the one READ_PHASE file,
+ * and only its `CREATE INDEX` expressions are let through. The namespace is
+ * routed through `kvJsonCopyReadable` at declaration (`dataCatalog.ts`
+ * `validateIndexDeclarations`; `adr1180-kv-columns.test.ts` refuses
+ * `workflow:revision` with "never read"). A query that filters on such an
+ * expression is still a new read, in another file, and still red here.
  */
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -51,10 +59,18 @@ const WRITERS = new Set([
   'host/backfill/kvJsonCopyBackfill.ts',
 ]);
 
+/** Read phases that route their namespace through `kvJsonCopyReadable` (see the header). */
+const READ_PHASE = new Map<string, RegExp>([
+  // ADR 1220 D3: index expressions inside `postgresHostExtIndexDdl` only.
+  ['storage/hostExtIndexDdl.ts', /\(v_json #>> '\{\$\{p\.split\('\.'\)\.join\(','\)\}\}'\)|\(v_json #>> '\{a,b\}'\)/g],
+]);
+
 describe('ADR 1180 W3WF-4 — v_json is never read for definitions or hashes', () => {
   it('only the known writer files mention v_json', () => {
     const mentioning = files.filter((f) => /\bv_json\b/.test(f.text)).map((f) => f.rel).sort();
-    expect(mentioning.filter((f) => !WRITERS.has(f))).toEqual([]);
+    expect(mentioning.filter((f) => !WRITERS.has(f) && !READ_PHASE.has(f))).toEqual([]);
+    // Not stale either: each read phase still reads.
+    for (const f of READ_PHASE.keys()) expect(mentioning).toContain(f);
     // The list is not stale: the Postgres adapter is a writer today.
     expect(mentioning).toContain('storage/postgres/index.ts');
   });
@@ -63,14 +79,16 @@ describe('ADR 1180 W3WF-4 — v_json is never read for definitions or hashes', (
     const offenders: string[] = [];
     for (const f of files) {
       if (!/\bv_json\b/.test(f.text)) continue;
+      const allowed = READ_PHASE.get(f.rel);
+      const text = allowed ? f.text.replace(allowed, '(index expression)') : f.text;
       // A JSON operator on the column is a read of its value.
-      for (const m of f.text.matchAll(/\bv_json\s*(?:->>?|#>>?|@>|<@|\?[|&]?)/g)) offenders.push(`${f.rel}: ${m[0]}`);
+      for (const m of text.matchAll(/\bv_json\s*(?:->>?|#>>?|@>|<@|\?[|&]?)/g)) offenders.push(`${f.rel}: ${m[0]}`);
       // A SELECT list naming the column (between SELECT and its FROM).
-      for (const m of f.text.matchAll(/\bSELECT\b((?:(?!\bFROM\b)[\s\S]){0,600}?)\bFROM\b/g)) {
+      for (const m of text.matchAll(/\bSELECT\b((?:(?!\bFROM\b)[\s\S]){0,600}?)\bFROM\b/g)) {
         if (/\bv_json\b/.test(m[1] ?? '')) offenders.push(`${f.rel}: SELECT … v_json … FROM`);
       }
       // A RETURNING of the column hands its value back too.
-      for (const m of f.text.matchAll(/\bRETURNING\b[^`;]*\bv_json\b/g)) offenders.push(`${f.rel}: ${m[0].slice(0, 60)}`);
+      for (const m of text.matchAll(/\bRETURNING\b[^`;]*\bv_json\b/g)) offenders.push(`${f.rel}: ${m[0].slice(0, 60)}`);
     }
     expect(offenders).toEqual([]);
   });

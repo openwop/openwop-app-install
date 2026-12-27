@@ -124,13 +124,17 @@ for (const e of exceptions) {
 
 for (const { ws, omitDev } of WORKSPACES) {
   const report = auditJson(ws, omitDev);
-  const vulns = report.vulnerabilities ?? {};
+  const vulns = report?.vulnerabilities;
 
   // VACUITY GUARD. A report that parses but carries no vulnerability map at all
   // is indistinguishable from a clean tree, and would make this gate pass by
-  // scanning nothing.
-  if (typeof vulns !== 'object') {
-    console.error(`✗ check-audit: ${ws} produced no vulnerability map — the audit did not run, the tree is not clean.`);
+  // scanning nothing. A clean tree reports `vulnerabilities: {}`; an audit that
+  // could not reach the registry reports `{message, error}` with no map. This
+  // read `?? {}` first, so it never fired: only the STALE arm below caught a
+  // failed audit, and only while there was an exception to call stale.
+  if (report?.error || typeof vulns !== 'object' || vulns === null || Array.isArray(vulns)) {
+    const why = report?.error?.summary || report?.error?.code || report?.message || 'no vulnerability map in the report';
+    console.error(`✗ check-audit: ${ws}: the audit did not run, so the tree is not known to be clean (${why}).`);
     process.exit(1);
   }
 

@@ -37,8 +37,11 @@ import { upsertFromPrincipal } from '../src/features/users/usersService.js';
 import { signSession, COOKIE_TTL_SECONDS } from '../src/middleware/cookieSession.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
+import { addProjectMember, createProject, setProjectVisibility } from '../src/features/projects/projectsService.js';
+import { invalidatePrivateProjects } from '../src/host/runProjectAccess.js';
 import { AUTONOMY_TOGGLE } from '../src/host/autonomyPolicy/index.js';
 import { issueApiKey, revokeApiKey } from '../src/features/developer-keys/apiKeyService.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 const T = 'org:g945bind';
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
@@ -81,7 +84,7 @@ async function withVerdict(outcome: FidelityVerdict['outcome'], orgId = ORG, exi
   await recordVerdict({ verdictId, tenantId: T, orgId, assetId: a.assetId, assetSha256: a.contentHash!, mode: 'composite', productId: 'prod:mug', sources: [{ assetId: 'masset:src', sha256: 'a'.repeat(64) }], checks: [], outcome, rulesetVersion: FIDELITY_RULESET_VERSION, checkedAt: '2026-10-20T00:00:00Z' });
   return { a, verdictId };
 }
-const decide = (approvalId: string, decidedBy: string) => claimApproval(deps, { tenantId: T, decidedBy }, approvalId);
+const decide = (approvalId: string, decidedBy: string) => claimApproval(deps, { tenantId: T, decider: actor(decidedBy) }, approvalId);
 
 describe('ADR 0945 × 0942 — creative-review binding', () => {
   it('a lost binding acknowledgement retries the same cycle and retains the original requester', async () => {
@@ -195,7 +198,7 @@ describe('ADR 0945 × 0942 — creative-review binding', () => {
   it('a rejected review keeps the gate shut; a re-request opens a new cycle', async () => {
     const { a, verdictId } = await withVerdict('needs_review');
     const first = await requestCreativeReview({ tenantId: T, assetId: a.assetId, verdictId, requestedBy: 'u-requester' });
-    await rejectApproval(deps, { tenantId: T, decidedBy: 'u-admin-2' }, first.approvalId);
+    await rejectApproval(deps, { tenantId: T, decider: actor('u-admin-2') }, first.approvalId);
     expect(await isCreativeReviewApproved({ tenantId: T, orgId: ORG, assetId: a.assetId, verdictId })).toBe(false);
     expect(await assertCreativePublishable({ tenantId: T, mediaRef: a.assetId, destination: 'ads:meta' })).toMatchObject({ ok: false });
     const second = await requestCreativeReview({ tenantId: T, assetId: a.assetId, verdictId, requestedBy: 'u-requester' });
@@ -232,8 +235,8 @@ describe('ADR 0945 × 0942 — the request route', () => {
       const approvalId = (JSON.parse(text) as { approvalId: string }).approvalId;
       const requested = await getApproval(approvalId);
       expect(await revokeApiKey(tenantId, key.key.keyId, { callerSubject: requester, isAdmin: false })).toBe(true);
-      await expect(claimApproval(deps, { tenantId, decidedBy: requester }, approvalId)).rejects.toMatchObject({ httpStatus: 403, details: { reason: 'autonomy_self_approval_refused' } });
-      await claimApproval(deps, { tenantId, decidedBy: reviewer }, approvalId);
+      await expect(claimApproval(deps, { tenantId, decider: actor(requester) }, approvalId)).rejects.toMatchObject({ httpStatus: 403, details: { reason: 'autonomy_self_approval_refused' } });
+      await claimApproval(deps, { tenantId, decider: actor(reviewer) }, approvalId);
       expect(requested).toMatchObject({ submitters: [requester], status: 'pending' });
       expect(await isCreativeReviewApproved({ tenantId, orgId, assetId: a.assetId, verdictId })).toBe(true);
     } finally {
@@ -241,23 +244,33 @@ describe('ADR 0945 × 0942 — the request route', () => {
     }
   });
 
-  it('a writer on the ASSET\'s org opens a review; a reader, a stranger and an unknown asset all get the same 404', async () => {
+  it('a writer on the ASSET\'s org opens a review; a reader, a stranger, an unknown asset and a private project the writer is not in all get the same 404', async () => {
     for (const id of ['campaign-orchestration', AUTONOMY_TOGGLE]) { const d = getToggleDefault(id); if (d) await saveConfig({ ...d, status: 'on' }, 'test'); }
     const ws = await createWorkspace({ name: 'Bind Agency', ownerSubject: 'oidc:bind-owner' });
     const W = ws.tenantId;
     const org = (await createOrg({ tenantId: W, createdBy: 'seed', name: 'Client W' })).orgId;
     const users: Record<string, string> = {};
-    for (const [key, role] of [['writer', 'editor'], ['reader', 'viewer'], ['stranger', null]] as const) {
+    for (const [key, role] of [['writer', 'editor'], ['insider', 'editor'], ['reader', 'viewer'], ['stranger', null]] as const) {
       const u = await upsertFromPrincipal({ tenantId: W, principalId: `oidc:bind-${key}`, source: 'oidc' });
       users[key] = u.userId;
       await createMember({ tenantId: W, orgId: W, subject: u.userId, displayName: key, roles: ['viewer'] });
       if (role) await createMember({ tenantId: W, orgId: org, subject: u.userId, displayName: key, roles: [role] });
     }
-    const verdictId = `fvd:route-${++n}`;
-    const b64 = Buffer.concat([Buffer.from(PNG, 'base64'), Buffer.from(`#route${n}`)]).toString('base64');
-    const st = await mediaStorage.put(W, { owner: { orgId: W }, contentBase64: b64, contentType: 'image/png' });
-    const a = await createAsset({ tenantId: W, orgId: org, name: 'mug.png', contentType: 'image/png', sizeBytes: st.sizeBytes, storageRef: st.storageRef, serveToken: st.serveToken, uploadedBy: users.writer!, contentHash: createHash('sha256').update(Buffer.from(b64, 'base64')).digest('hex'), lineage: { generatedBy: 'ai' }, grounding: groundingFor(verdictId, 'needs_review') });
-    await recordVerdict({ verdictId, tenantId: W, orgId: org, assetId: a.assetId, assetSha256: a.contentHash!, mode: 'composite', productId: 'prod:mug', sources: [{ assetId: 'masset:src', sha256: 'a'.repeat(64) }], checks: [], outcome: 'needs_review', rulesetVersion: FIDELITY_RULESET_VERSION, checkedAt: '2026-10-20T00:00:00Z' });
+    const project = (await createProject(W, org, { name: 'Private launch' }, 'seed')).id;
+    await addProjectMember(W, project, `user:${users.insider!}`, 'observer');
+    await setProjectVisibility(W, project, 'private');
+    invalidatePrivateProjects(W);
+    const reviewable = async (ownerSubject?: { kind: 'project'; id: string }): Promise<{ assetId: string; verdictId: string }> => {
+      const verdictId = `fvd:route-${++n}`;
+      const b64 = Buffer.concat([Buffer.from(PNG, 'base64'), Buffer.from(`#route${n}`)]).toString('base64');
+      const st = await mediaStorage.put(W, { owner: { orgId: W }, contentBase64: b64, contentType: 'image/png' });
+      const a = await createAsset({ tenantId: W, orgId: org, name: 'mug.png', contentType: 'image/png', sizeBytes: st.sizeBytes, storageRef: st.storageRef, serveToken: st.serveToken, uploadedBy: users.writer!, contentHash: createHash('sha256').update(Buffer.from(b64, 'base64')).digest('hex'), lineage: { generatedBy: 'ai' }, grounding: groundingFor(verdictId, 'needs_review'), ...(ownerSubject ? { ownerSubject } : {}) });
+      await recordVerdict({ verdictId, tenantId: W, orgId: org, assetId: a.assetId, assetSha256: a.contentHash!, mode: 'composite', productId: 'prod:mug', sources: [{ assetId: 'masset:src', sha256: 'a'.repeat(64) }], checks: [], outcome: 'needs_review', rulesetVersion: FIDELITY_RULESET_VERSION, checkedAt: '2026-10-20T00:00:00Z' });
+      return { assetId: a.assetId, verdictId };
+    };
+    const a = await reviewable();
+    const { verdictId } = a;
+    const secret = await reviewable({ kind: 'project', id: project });
     const cookie = (userId: string) => { const now = Math.floor(Date.now() / 1000); return `__session=${signSession({ sid: randomBytes(12).toString('hex'), tenantId: W, tier: 'user', userId, personalTenant: `ws:home-${userId}`, iat: now, exp: now + COOKIE_TTL_SECONDS })}`; };
     const post = async (userId: string, body: unknown) => {
       const r = await fetch(`${BASE}/host/openwop-app/campaign-orchestration/creative-reviews`, { method: 'POST', headers: { cookie: cookie(userId), 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -266,7 +279,11 @@ describe('ADR 0945 × 0942 — the request route', () => {
     const reader = await post(users.reader!, { assetId: a.assetId, verdictId });
     const stranger = await post(users.stranger!, { assetId: a.assetId, verdictId });
     const unknown = await post(users.writer!, { assetId: 'masset:nope', verdictId });
-    for (const r of [reader, stranger, unknown]) expect(r.status, r.text).toBe(404);
+    const outsider = await post(users.writer!, secret);
+    for (const r of [reader, stranger, unknown, outsider]) expect(r.status, r.text).toBe(404);
+    expect(outsider.text).toBe(unknown.text);
+    const insider = await post(users.insider!, secret);
+    expect(insider.status, insider.text).toBe(201);
     expect(reader.text).toBe(stranger.text);
     expect(unknown.text).toBe(reader.text);
     const ok = await post(users.writer!, { assetId: a.assetId, verdictId });

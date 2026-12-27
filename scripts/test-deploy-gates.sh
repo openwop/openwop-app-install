@@ -2034,6 +2034,11 @@ ue_reset; check "update-env: no revision created and the value is NOT already se
 ue_reset; check "update-env: no revision created because the value IS already set → OK, nothing to shift" 0 "$(UE_NOOP=1 UEX OPENWOP_X=old)"
 ue_reset; check "update-env: an evidence cut holds its lock → refuses BEFORE updating" 1 "$(UE_LOCK="{\"holder\":\"x\",\"expiresAtEpoch\":$(( $(date +%s) + 600 ))}" UEX OPENWOP_X=new)"
 grep -q 'services update ' "$UE/calls" && bad "  ...but it ran services update anyway" || ok "  ...and never ran services update"
+# Unattended (OPENWOP_DEPLOY_UNATTENDED=1) on a bus that cannot be read: stop before
+# reading or changing anything. By hand on the same bus: fail-open, as before.
+ue_reset; check "update-env: unattended, an unreadable release bus → refuses 75, nothing changed" 75 "$(OPENWOP_RELEASE_BUS=on OPENWOP_RELEASE_BUS_TIMEOUT_MS=1000 OPENWOP_DEPLOY_UNATTENDED=1 UEX OPENWOP_X=new)"
+grep -q 'services ' "$UE/calls" && bad "  ...but it read or changed the service anyway" || ok "  ...and never touched the service"
+ue_reset; check "update-env: by hand, the same unreadable bus → proceeds (user-run stays non-blocking)" 0 "$(OPENWOP_RELEASE_BUS=on OPENWOP_RELEASE_BUS_TIMEOUT_MS=1000 UEX OPENWOP_X=new)"
 ue_reset; check "update-env: refuses to write the provenance stamp OPENWOP_BUILD_COMMIT" 2 "$(UEX OPENWOP_BUILD_COMMIT=deadbeef)"
 ue_reset; check "update-env: --dry-run changes nothing" 0 "$(UEX --dry-run OPENWOP_X=new)"
 grep -q 'services update' "$UE/calls" && bad "  ...but --dry-run ran an update" || ok "  ...no update was run"
@@ -2246,6 +2251,47 @@ grep -qE -- '--no-canary\) DO_CANARY=0' "$DSH" && grep -qE -- '--no-migration-gu
 restore_hits=$(grep -nE 'sql backups restore' "$DSH" "$ROOT/scripts/migration-guard.mjs" "$ROOT/scripts/deploy-canary.mjs" \
   | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(#|\*|//)' | grep -vE 'echo|console\.|`' || true)
 [ -z "$restore_hits" ] && ok "no script invokes a backup restore over production (it is only printed)" || bad "a backup restore is invoked: $restore_hits"
+
+echo "== publish-install live guard (publish only what production runs) =="
+# The incident: 2026-12-21, the v0.26.1 bundle was published ~75 min before
+# production was verified on it. The guard reads the same stub readiness as the
+# preflight cases above, against the same fixture history (OLD → NEW on main).
+. "$ROOT/scripts/lib/publish-live-check.sh"
+PLC() { ( publish_live_check "$REPO" "$1" "$STUB" "${2:-0}" >/dev/null 2>&1; echo $? ); }
+SIDE=$(git -C "$REPO" commit-tree "$OLD^{tree}" -p "$OLD" -m side 2>/dev/null)
+set_live "$NEW"
+check "PUBLISHES the live commit itself" 0 "$(PLC "$NEW")"
+check "PUBLISHES an ancestor of the live commit (main deployed past the release)" 0 "$(PLC "$OLD")"
+set_live "$OLD"
+check "REFUSES a commit production has never run (the incident)" 1 "$(PLC "$NEW")"
+check "  ...and --allow-unverified-live waives it" 0 "$(PLC "$NEW" 1)"
+set_live "$SIDE"
+check "REFUSES when live is a sideways commit that does not contain it" 1 "$(PLC "$NEW")"
+set_live 0123456789abcdef0123456789abcdef01234567
+check "REFUSES when production runs a commit this checkout does not have" 1 "$(PLC "$OLD")"
+set_live_degraded "$NEW"
+check "PUBLISHES on a DEGRADED (503) live whose body still names a containing commit" 0 "$(PLC "$OLD")"
+set_live_lb_error
+check "REFUSES when readiness has no commit (a load-balancer error page)" 1 "$(PLC "$OLD")"
+check "  ...and --allow-unverified-live waives it" 0 "$(PLC "$OLD" 1)"
+waived=$(publish_live_check "$REPO" "$OLD" "$STUB" 1 OPENWOP_ALLOW_UNVERIFIED_LIVE=1 2>&1)
+if grep -q 'WAIVED.*proceeding on OPENWOP_ALLOW_UNVERIFIED_LIVE=1$' <<<"$waived" && ! grep -q -- '--allow-unverified-live' <<<"$waived"; then
+  ok "  ...and the WAIVED line names the waiver that was used (the env var, not the flag)"
+else bad "  ...the WAIVED line does not name the waiver that was used: $waived"; fi
+set_live absent
+check "REFUSES when readiness is absent (backend down)" 1 "$(PLC "$OLD")"
+set_live "$NEW"
+check "REFUSES a commit that does not exist, even with --allow-unverified-live" 1 "$(PLC 0000000000000000000000000000000000000000 1)"
+PUB="$ROOT/scripts/publish-install-repo.sh"
+live_ln=$(grep -nE '^publish_live_check "\$ROOT" HEAD .*\|\| exit 1$' "$PUB" | head -1 | cut -d: -f1)
+build_ln=$(grep -nE '^bash "\$ROOT/scripts/build-whitelabel-zip.sh"' "$PUB" | head -1 | cut -d: -f1)
+push_ln=$(grep -nE '^git push -q origin "\$BRANCH"' "$PUB" | head -1 | cut -d: -f1)
+if [ -n "$live_ln" ] && [ -n "$build_ln" ] && [ -n "$push_ln" ] && [ "$live_ln" -lt "$build_ln" ] && [ "$live_ln" -lt "$push_ln" ] \
+   && grep -qE '^\. "\$ROOT/scripts/lib/publish-live-check.sh"' "$PUB" \
+   && sed -n "${live_ln}p" "$PUB" | grep -qF '"$ALLOW_UNVERIFIED_LIVE" "$WAIVER"'; then
+  ok "publish-install-repo.sh runs the live guard on HEAD, naming its waiver, before it builds or pushes"
+else bad "publish-install-repo.sh does not run the live guard before the build and push (guard line ${live_ln:-none})"; fi
+set_live "$OLD"
 
 # Restore for anything downstream.
 shell_ref TESTAAAA

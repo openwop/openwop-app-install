@@ -29,16 +29,16 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createHash, randomBytes } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { signSession, COOKIE_TTL_SECONDS } from '../src/middleware/cookieSession.js';
-import { createMember, createOrg, createWorkspace } from '../src/host/accessControlService.js';
+import { createMember, createOrg, createWorkspace, listOrgs } from '../src/host/accessControlService.js';
 import { upsertFromPrincipal } from '../src/features/users/usersService.js';
 import { createPage, getPage, updatePage } from '../src/features/cms/cmsService.js';
 import { cmsPageAdapter } from '../src/features/campaign-ops/adapters/cmsPage.js';
-import { createClient } from '../src/features/campaign-ops/clientService.js';
+import { createClient, listClients } from '../src/features/campaign-ops/clientService.js';
 import { addAsset } from '../src/features/campaign-ops/assetService.js';
 import { canonicalJSON } from '../src/host/jcs.js';
 import { buildCampaignOpsSurface, CAMPAIGN_OPS_RUN_STAMP } from '../src/features/campaign-ops/surface.js';
@@ -194,6 +194,65 @@ describe('ADR 0921 — client accounts', () => {
     const r = await call<{ client: ClientAccount }>(adminCookie, 'PATCH', `/clients/${orgA}`, { mode: 'live' });
     expect(r.status, r.raw).toBe(200);
     expect(r.body.client.mode).toBe('live');
+  });
+});
+
+describe('ADR-1346 P1 — the plan limit on clients', () => {
+  interface Refusal { error?: string; message?: string; details?: Record<string, unknown> }
+  const billing = (status: 'on' | 'off'): Promise<unknown> => saveConfig({ id: 'billing', status, bucketUnit: 'tenant', salt: 'billing' }, 'test');
+  const limit = (limits: Record<string, number>): void => { process.env.OPENWOP_BILLING_PLAN_LIMITS = JSON.stringify({ free: limits }); };
+  beforeAll(() => billing('on'));
+  afterEach(() => { delete process.env.OPENWOP_BILLING_PLAN_LIMITS; delete process.env.OPENWOP_BILLING_EXEMPT_TENANTS; });
+  afterAll(() => billing('off'));
+  const counted = async (): Promise<number> => (await listClients(TENANT)).filter((c) => !c.synthetic && c.status !== 'archived').length;
+  const add = (name: string) => call<Refusal>(adminCookie, 'POST', '/clients', { name });
+
+  it('the next client is refused at the limit, nothing is left behind, and existing ones still work', async () => {
+    const max = (await counted()) + 1;
+    limit({ clients: max });
+    expect((await add('Last one that fits')).status).toBe(201);
+    const orgs = (await listOrgs(TENANT)).length;
+    const over = await add('One too many');
+    expect(over.status, over.raw).toBe(403);
+    expect(over.body.details).toMatchObject({ reason: 'plan_limit_reached', limitKey: 'clients', limit: max, count: max, planPath: '/billing' });
+    expect(over.body.message).not.toMatch(/[$€£]/); // no price, ever
+    // The firm's own business is a client too.
+    expect((await call<Refusal>(adminCookie, 'POST', '/house', {})).body.details).toMatchObject({ reason: 'plan_limit_reached' });
+    expect((await listOrgs(TENANT)).length).toBe(orgs);
+    // An org that is a client already adds none, so it is told that.
+    expect((await call(adminCookie, 'POST', '/clients', { name: 'Again', orgId: orgB })).status).toBe(409);
+    expect((await call(adminCookie, 'PATCH', `/clients/${orgB}`, { name: 'Client B' })).status).toBe(200);
+  });
+
+  it('archiving a client frees its slot, and bringing it back needs one', async () => {
+    const made = await call<{ client: ClientAccount }>(adminCookie, 'POST', '/clients', { name: 'Comes back' });
+    const status = (s: string) => call<Refusal>(adminCookie, 'PATCH', `/clients/${made.body.client.orgId}`, { status: s });
+    limit({ clients: await counted() });
+    expect((await status('paused')).status).toBe(200); // still counted, still editable
+    expect((await status('archived')).status).toBe(200);
+    expect((await add('Takes the slot')).status).toBe(201);
+    const back = await status('active');
+    expect(back.status, back.raw).toBe(403);
+    expect(back.body.details).toMatchObject({ reason: 'plan_limit_reached', limitKey: 'clients' });
+    limit({ clients: (await counted()) + 1 });
+    expect((await status('active')).status).toBe(200);
+  });
+
+  it('no number means no limit; an exempt workspace has none', async () => {
+    limit({ workflowRuns: 5 });
+    expect((await add('No number')).status).toBe(201);
+    limit({ clients: 0 });
+    expect((await add('Zero')).status).toBe(403);
+    process.env.OPENWOP_BILLING_EXEMPT_TENANTS = JSON.stringify([TENANT]);
+    expect((await add('Exempt')).status).toBe(201);
+  });
+
+  it('sample clients are free: never refused, never counted', async () => {
+    limit({ clients: await counted() });
+    const sample = await createOrg({ tenantId: TENANT, createdBy: 'seed', name: 'Sample' });
+    await createClient({ tenantId: TENANT, orgId: sample.orgId, name: 'Sample', createdBy: 'demo:agency-ops', synthetic: true });
+    limit({ clients: (await counted()) + 1 });
+    expect((await add('Fits beside the sample')).status).toBe(201);
   });
 });
 

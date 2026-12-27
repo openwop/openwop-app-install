@@ -8,7 +8,7 @@
  *     convene layer resolves each advisor's distinct prompt (NOT a shared pack);
  *   - a roster member (`createRosterEntry`) references that user-agent;
  *   - the `knowledge` capability is activated on the member's `agentProfile`
- *     (`upsertAgentProfile`) so its PRESEEDED memory recalls at dispatch (ADR 0038);
+ *     (`setAgentKnowledge`) so its PRESEEDED memory recalls at dispatch (ADR 0038);
  *   - the persona's principles are written into its RFC-0004 memory namespace
  *     (`agentMemoryAdapter`, keyed by rosterId) — recalled in council chats;
  *   - the boards are created via the feature service (`createBoard`).
@@ -28,7 +28,7 @@ import { createLogger } from '../../observability/logger.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { ensureUserAgentRegistered } from '../../routes/userAgents.js';
 import { createRosterEntry, listRoster } from '../../host/rosterService.js';
-import { upsertAgentProfile } from '../../host/agentProfileService.js';
+import { getAgentProfile, setAgentKnowledge } from '../../host/agentProfileService.js';
 import { createAgentMemoryPort, agentMemoryScope, countAgentMemoryByTag } from '../../host/agentMemoryAdapter.js';
 import { createBoard, listBoards, clearSeededAdvisoryBoards, clearFabricatedLivingAcks, repointAdvisorOnBoards, boardSeatCounts } from './service.js';
 import { deleteRosterMemberCascade } from '../../host/rosterCascade.js';
@@ -142,12 +142,16 @@ export async function seedAdvisoryBoards(
     // so its preseeded principles surface at dispatch (ADR 0038). Skip for an
     // existing advisor on a non-heal run to respect later user curation.
     if (isNew || opts.heal) {
-      await upsertAgentProfile(tenantId, entry.rosterId, {
-        roleKey: 'advisor',
-        capabilities: ['knowledge'],
-        knowledge: { memoryWritable: true, retrieval: { sources: ['memory', 'kb'], topK: 5 } },
-        autonomy: { specLevel: 'recommend' },
-      });
+      // Only what is missing: a knowledge setting someone chose, or the capability they
+      // turned off, stays as they left it.
+      const stored = (await getAgentProfile(tenantId, entry.rosterId))?.knowledge;
+      await setAgentKnowledge(tenantId, entry.rosterId,
+        {
+          ...(stored?.memoryWritable === undefined ? { memoryWritable: true } : {}),
+          ...(stored?.retrieval === undefined ? { retrieval: { sources: ['memory', 'kb'], topK: 5 } } : {}),
+        },
+        { roleKey: 'advisor', autonomy: { specLevel: 'recommend' } },
+        { activateCapability: stored === undefined });
     }
 
     // Preseed the persona's principles into its RFC-0004 memory namespace once

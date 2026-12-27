@@ -59,10 +59,10 @@ describe('CMP-08 — launchEstimate', () => {
     expect(await launchEstimate([], async () => null)).toMatchObject({ channels: [], floorUsd: 0 });
   });
 
-  it('4. the five real channel chains: the ids match the registered ones and each holds at least one AI step', async () => {
+  it('4. the six real channel chains: the ids match the registered ones and each holds at least one AI step', async () => {
     _resetChainRegistryForTest();
     loadWorkflowChainPacks({ roots: defaultWorkflowChainPackRoots() }); // the real chain pack
-    const all = ['landing_page', 'ad_variants', 'email_sequence', 'creative_briefs', 'social_posts'] as const;
+    const all = ['landing_page', 'ad_variants', 'email_sequence', 'creative_briefs', 'social_posts', 'sms'] as const;
     expect(all.map(channelWorkflowId)).toEqual([...CHANNEL_WORKFLOW_IDS]);
     const out = await launchEstimate(all, async (id) => (CHANNEL_WORKFLOW_IDS.includes(id) ? buildChainBackedDefinition(id) : null));
     for (const row of out.channels) {

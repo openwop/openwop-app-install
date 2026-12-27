@@ -24,23 +24,47 @@
 
 import { resolveToggle } from '../../host/featureToggles/service.js';
 import { registerSubmissionSink } from '../forms/submissionSinks.js';
-import type { FormDef, Submission } from '../forms/formsService.js';
+import { registerContactFieldTypesReader, type FormDef, type Submission } from '../forms/formsService.js';
 import { createHash } from 'node:crypto';
 import { createLogger } from '../../observability/logger.js';
 import { OpenwopError } from '../../types.js';
 import { captureClient, createContact, deleteContact, duplicateEmailContactIdOf, getContact, resolveContactSurvivor, subjectErasureState } from './contactsService.js';
-import { createActivity } from './crmEntitiesService.js';
+import { createActivity, listContactFieldDefs, resolveContactCustomFields } from './crmEntitiesService.js';
+import { mappedValuesOf, newContactFields, NO_FORM_CONTACT } from './formContactMap.js';
+import { validateIdentifier } from './contactIdentityService.js';
+import type { FieldDef } from './entities/fieldDefs.js';
 import { suppressionBlocksSend } from './suppressionService.js';
 
 const log = createLogger('crm.formsSink');
 
-function deriveContact(form: FormDef, values: Submission['values']): { name: string; email?: string; company?: string } | null {
-  const emailField = form.fields.find((f) => f.type === 'email');
-  const email = emailField && typeof values[emailField.key] === 'string' ? (values[emailField.key] as string) : undefined;
-  const name = typeof values.name === 'string' ? (values.name as string) : email;
-  if (!name) return null;
-  const company = typeof values.company === 'string' ? (values.company as string) : undefined;
-  return { name, ...(email ? { email } : {}), ...(company ? { company } : {}) };
+/**
+ * ADR 1323 D5 (FRM-05) — what a NEW contact is created with, by the form's map (or the
+ * old rule when it has none). Each custom value is checked against its live definition
+ * here, at delivery: one that no longer fits is dropped and named, and the contact is
+ * still created with the rest.
+ */
+async function deriveContact(form: FormDef, posted: Submission['values']): Promise<{ fields: NonNullable<ReturnType<typeof newContactFields>>; dropped: string[] } | null> {
+  const needsDefs = (form.contactMap ?? []).some((m) => m.to.startsWith('custom:'));
+  const defList: FieldDef[] = needsDefs ? await listContactFieldDefs(form.tenantId) : [];
+  const defs = new Map(defList.map((d) => [d.key, d]));
+  const { values, dropped } = mappedValuesOf(form, posted, defs);
+  const fields = newContactFields(values);
+  if (!fields) return null;
+  const custom: Record<string, string | number | boolean> = {};
+  for (const [key, value] of Object.entries(fields.custom)) {
+    try {
+      Object.assign(custom, await resolveContactCustomFields(form.tenantId, { [key]: value }, false, NO_FORM_CONTACT, { defs: defList }));
+    } catch { dropped.push(key); }
+  }
+  // A visitor's phone that is not a phone number is dropped like a custom value, so a
+  // typo never costs the lead (createContact would refuse the whole contact).
+  let phone = fields.phone;
+  if (phone !== undefined) {
+    try { validateIdentifier({ type: 'phone', value: phone }); } catch { phone = undefined; dropped.push('phone'); }
+  }
+  const out = { ...fields, custom };
+  if (phone) out.phone = phone; else delete out.phone;
+  return { fields: out, dropped };
 }
 
 const SOURCE_PART_MAX = 45;
@@ -121,6 +145,8 @@ function contactIdOf(submission: Submission): string {
 
 /** Register the `crm-contact` sink. Called once from crm's boot path. */
 export function registerCrmFormsSink(): void {
+  // ADR 1323 D5 — the form builder's save check for `custom:` map rows.
+  registerContactFieldTypesReader(async (tenantId) => new Map((await listContactFieldDefs(tenantId)).map((d) => [d.key, d.type])));
   registerSubmissionSink({
     id: 'crm-contact',
     retry: { errors: ['contact_create_failed', 'suppression_unreadable'], wants: (form) => form.createToContact },
@@ -129,8 +155,10 @@ export function registerCrmFormsSink(): void {
       // ADR 0819 §1 opt-out — a PUBLIC lane (tenant from the resource): ADR 0419 never paywalls a shopper/visitor on the operator's plan.
       const crm = await resolveToggle('crm', { tenantId: submission.tenantId });
       if (!crm || !crm.enabled) return undefined; // CRM off ⇒ silent skip, never an error
-      const mapped = deriveContact(form, submission.values);
-      if (!mapped) return { error: 'no_contact_fields' };
+      const derived = await deriveContact(form, submission.values);
+      if (!derived) return { error: 'no_contact_fields' };
+      const mapped = derived.fields;
+      const dropped = derived.dropped.length ? { contactMapDropped: [...new Set(derived.dropped)] } : {};
       // FRMWF-2 / ADR 0648 D2 — REFUSE TO RESURRECT a suppressed OR erased subject.
       //
       // CORRECTED (FRMCD-1, same day): the first cut called `isSuppressed` and
@@ -166,8 +194,8 @@ export function registerCrmFormsSink(): void {
       try {
         // ADR 0627 D2 — `contact.created` fires inside `createContact` (this lane emitted nothing before).
         const actor = `system:forms:${form.formId}`;
-        const contact = await createContact({ contactId: contactIdOf(submission), tenantId: submission.tenantId, ...(await captureClient(submission.tenantId, form.orgId)), name: mapped.name, ...(mapped.email ? { email: mapped.email } : {}), ...(mapped.company ? { company: mapped.company } : {}), leadSource: leadSourceOf(form, submission.meta), actor });
-        return { contactId: contact.contactId, contactCreated: true, undo: async () => { await deleteContact(contact.contactId, { actor }); } }; // ADR 0860 D7 — the ONLY branch that may link a session
+        const contact = await createContact({ contactId: contactIdOf(submission), tenantId: submission.tenantId, ...(await captureClient(submission.tenantId, form.orgId)), name: mapped.name, ...(mapped.email ? { email: mapped.email } : {}), ...(mapped.company ? { company: mapped.company } : {}), ...(mapped.phone ? { phone: mapped.phone } : {}), ...(Object.keys(mapped.custom).length ? { customFields: mapped.custom } : {}), leadSource: leadSourceOf(form, submission.meta), actor });
+        return { contactId: contact.contactId, contactCreated: true, ...dropped, undo: async () => { await deleteContact(contact.contactId, { actor }); } }; // ADR 0860 D7 — the ONLY branch that may link a session
       } catch (err) {
         // ADR 0627 D6 — a repeat submission from an address that already has a
         // contact is the EXISTING contact, not a failure (the claim 409 names it).

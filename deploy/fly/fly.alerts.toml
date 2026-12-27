@@ -1,0 +1,44 @@
+# The alert notifier for the Fly pack: a SECOND Fly app (ADR 1242 D6 / P7).
+# OFF unless you deploy it. It costs money: one always-on shared-cpu-1x machine
+# with 256 MB and a 1 GB volume. Check Fly's current prices before you deploy.
+#
+#   fly apps create openwop-app-alerts
+#   fly volumes create alertstate --size 1 --region iad -c deploy/fly/fly.alerts.toml
+#   fly secrets set -c deploy/fly/fly.alerts.toml \
+#     OPENWOP_ALERTS_TOKEN=<the backend's token> \
+#     OPENWOP_ALERT_WEBHOOK_URL=https://ntfy.sh/<a topic only you know>
+#   fly deploy -c deploy/fly/fly.alerts.toml          # from the repo root
+#
+# The backend app needs the same token and the delivery form (README "Alerts"):
+#   fly secrets set OPENWOP_ALERTS_TOKEN=<token> OPENWOP_ALERT_DELIVERY=notifier
+#
+# Why not a scheduled Machine: Fly's machine schedules are hourly at best, and
+# D6 asks for a pass every 15 minutes. So this is one small machine running the
+# loop, the same loop as the Compose sidecar.
+#
+# The token and the webhook are secrets: never put them in this file.
+
+app = "openwop-app-alerts"
+primary_region = "iad"
+
+[build]
+  dockerfile = "deploy/notifier/Dockerfile"
+
+[env]
+  # The backend's public URL. Edit it to your backend app's name.
+  OPENWOP_ALERTS_URL = "https://openwop-app.fly.dev"
+  NOTIFY_INTERVAL_S = "900"
+  OPENWOP_ALERT_STATE_FILE = "/state/alert-notify-state.json"
+  OPENWOP_ALERT_SILENCES = "/state/silences.json"
+
+# What it already posted survives a restart.
+[mounts]
+  source = "alertstate"
+  destination = "/state"
+
+# No [http_service]: the notifier serves nothing, so it has no public port and
+# Fly's proxy never stops it.
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

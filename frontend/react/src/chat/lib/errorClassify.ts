@@ -83,6 +83,15 @@ export function classifyChatError(error: { code: string; message: string; reason
       action: byokAction(),
     };
   }
+  // The free tier could not answer (its provider is down, busy or slow). The provider
+  // behind it is never named.
+  if (error.reason === 'managed_unavailable') {
+    return {
+      title: i18n.t('chat:errFreeTierUnavailableTitle'),
+      detail: i18n.t('chat:errFreeTierUnavailableDetail'),
+      action: retryAction(),
+    };
+  }
   switch (error.code) {
     // ADR 0482 (ux-1) — a workflow dispatch rejected by the owner-set daily
     // budget. The wrapper (useWorkflowRunMentions) passes the machine-readable
@@ -115,6 +124,11 @@ export function classifyChatError(error: { code: string; message: string; reason
         detail: i18n.t('chat:errApiKeyMissingDetail'),
         action: byokAction(),
       };
+    // The free tier cannot serve this request, or is not offered here. Its own sentence
+    // says what to do; sending the same message again would not help, so no retry.
+    case 'managed_request_refused':
+    case 'managed_not_offered':
+      return { title: i18n.t('chat:errSomethingWrongTitle'), detail: error.message };
     case 'credential_unavailable':
     case 'credential_required':
     case 'byok_required':

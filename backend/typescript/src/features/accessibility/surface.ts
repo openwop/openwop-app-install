@@ -20,6 +20,7 @@
 import { surfaceStr as str, type FeatureSurface, type FeatureSurfaceOrgPolicy } from '../../host/featureSurfaces.js';
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { checkContentA11y, coerceContentA11yModel } from '../../host/contentA11y.js';
+import { runFileReader } from '../../host/accessControlService.js';
 import { generateAltText } from '../media/mediaService.js';
 
 /** ADR 1100 D1 — the seam's org floor asks `workspace:read` for any method this
@@ -38,9 +39,10 @@ export function buildAccessibilitySurface(scope: BundleScope): FeatureSurface {
     // AI alt-text for a media asset — forwards to the media owner (composes the
     // ADR 0108 vision seam; media enforces IDOR + provider-absence). The org
     // floor checks `workspace:write` first (ADR 1100 D1,
-    // ACCESSIBILITY_SURFACE_POLICY). The spend meters to the run's person (D7).
+    // ACCESSIBILITY_SURFACE_POLICY). The spend meters to the run's person (D7), who must
+    // be able to open the image (ADR 1211 D5.1).
     generateAltText: async (args) => {
-      const proposal = await generateAltText(tenantId, str(args.orgId), str(args.assetId), scope.actingUserId ? { actingSubject: scope.actingUserId } : {});
+      const proposal = await generateAltText(tenantId, str(args.orgId), str(args.assetId), { subject: runFileReader(scope).subject, ...(scope.actingUserId ? { actingSubject: scope.actingUserId } : {}) });
       return { assetId: proposal.assetId, altText: proposal.altText };
     },
   };

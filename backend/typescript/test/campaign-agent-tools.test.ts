@@ -186,13 +186,15 @@ describe('campaign-orchestration.run (action)', () => {
 });
 
 describe('campaign-channels.channels (read)', () => {
-  it('lists the five channels + brief readiness for an acting human', async () => {
+  it('lists the six channels + brief readiness for an acting human', async () => {
     const out = await exec(CAMPAIGN_CHANNELS_LIST_TOOL_ID, { briefId }, { actingUserId: 'u-1' });
     expect(out.isError).toBeFalsy();
     const parsed = JSON.parse(out.content) as { channels: { channel: string; workflowId: string }[]; brief: { hasKernel: boolean } };
     expect(parsed.channels.map((c) => c.channel).sort()).toEqual(
-      ['ad_variants', 'creative_briefs', 'email_sequence', 'landing_page', 'social_posts'],
+      ['ad_variants', 'creative_briefs', 'email_sequence', 'landing_page', 'sms', 'social_posts'],
     );
+    // ADR 1347 D9 — the sixth channel maps to its own chain.
+    expect(parsed.channels.find((c) => c.channel === 'sms')?.workflowId).toBe('campaign-studio.channel.sms');
     expect(parsed.channels.find((c) => c.channel === 'email_sequence')?.workflowId).toBe('campaign-studio.channel.email-sequence');
     expect(parsed.brief.hasKernel).toBe(false);
   });
@@ -206,7 +208,7 @@ describe('campaign-channels.channels (read)', () => {
     const out = await exec(CAMPAIGN_CHANNELS_LIST_TOOL_ID, { briefId }, { actingUserId: 'u-2' });
     expect(out.isError).toBeFalsy();
     const parsed = JSON.parse(out.content) as { channels: unknown[]; brief: unknown };
-    expect(parsed.channels).toHaveLength(5);
+    expect(parsed.channels).toHaveLength(6);
     expect(parsed.brief).toBeNull();
   });
 });

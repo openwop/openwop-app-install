@@ -4,7 +4,7 @@
  *
  * Covers, in the default gate: the identity format; the shared rule
  * (`selectComparable`); the in-memory and durable backends; the pgvector SQL pins
- * (the live semantics are `pgvector-embedder-identity-live.test.ts`); and the KB
+ * (the live semantics are `pgvector-embedder-identity-postgres-live.test.ts`); and the KB
  * wiring — every KB upsert and query carries the local embedder's id.
  *
  * Sabotage-witnessed (run while writing): dropping the `embedderId` filter in the

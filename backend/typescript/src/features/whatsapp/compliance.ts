@@ -47,7 +47,7 @@ const attestations = new DurableCollection<WaAttestation>(
   (a) => a.tenantId,
 );
 declareCollection('whatsapp:attestation', { // ADR 1169 P2
-  owner: 'whatsapp', description: 'The no-training attestation of a tenant for WhatsApp AI dispatch, and the admin who recorded it', tenantKey: 'indexed', pii: ['attestedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until an admin revokes it' },
+  owner: 'whatsapp', description: 'The no-training attestation of a tenant for WhatsApp AI dispatch, and the admin who recorded it', tenantKey: 'indexed', pii: ['attestedBy'], erasure: 'eraser', eraser: 'eraseWhatsAppAttestationSubject', retention: { kind: 'permanent', reason: 'kept until an admin revokes it' },
 });
 
 export async function getAttestation(tenantId: string): Promise<WaAttestation | null> {

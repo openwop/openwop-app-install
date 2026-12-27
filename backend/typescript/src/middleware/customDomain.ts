@@ -20,9 +20,11 @@ import type { NextFunction, Request, Response } from 'express';
 import { canonicalHost, isPlatformHost, resolveCustomHost } from '../host/customDomains.js';
 import { ownerPublicRuntimeLapsed } from '../host/publicLapse.js';
 import { sendError } from './errorEnvelope.js';
-import { markBoundSite } from '../host/boundSite.js';
+import { markBoundSite, type BoundSite } from '../host/boundSite.js';
+import { sendSiteRedirect, siteRedirectRule } from '../host/siteRedirects.js';
 import { clientIp } from '../host/clientIp.js';
 import { VERSION_RESPONSE_HEADER, vendorPath } from './protocolVersion.js';
+import { configuredPagesHost, liveCustomHostOf, orgPathSegment, pagesHostReady, pagesHostTenantFor } from '../host/pagesHost.js';
 
 /** ADR 1015 D5 — visitor-runtime write lanes, counted in their own per-domain
  *  bucket so a busy recorder cannot use up the page-load budget. */
@@ -66,8 +68,12 @@ function seg(raw: string | undefined): string | null {
  *   /p/:slug                → the page prerender
  *   /pod/:show              → the podcast SHOW prerender
  *   /pod/:show/:episode     → the podcast EPISODE prerender
+ *   /fn/:slug               → the funnel's entry step, drawn as its page (ADR 0948 D13)
+ *   /fn/:slug/:ix           → step `ix` of the funnel (digits only)
+ *   /fn/:slug/next          → the funnel's advance, answered with a 303
  *   /sitemap.xml            → the org's sitemap, with this domain's URLs (PAG-09)
  *   /robots.txt             → the org's robots file, naming this domain's sitemap
+ *   /llms.txt               → the site's pages with their descriptions, for AI tools
  */
 function documentRewrite(path: string, orgId: string): string | null {
   const base = `${vendorPath('/public')}/${encodeURIComponent(orgId)}`;
@@ -81,12 +87,24 @@ function documentRewrite(path: string, orgId: string): string | null {
   // page prerender targets alone.
   if (path === '/sitemap.xml') return `${base}/sitemap.xml`;
   if (path === '/robots.txt') return `${base}/robots.txt`;
+  if (path === '/llms.txt') return `${base}/llms.txt`;
 
   let m = /^\/blog\/([^/]+)$/.exec(path);
   if (m) { const s = seg(m[1]); return s === null ? null : page(s); }
 
   m = /^\/p\/([^/]+)$/.exec(path);
   if (m) { const s = seg(m[1]); return s === null ? null : page(s); }
+
+  // ADR 0948 D13 (FUN-03) — a funnel on this domain. The org is the bound one,
+  // never a path segment, so another org's funnel is simply not found here.
+  m = /^\/fn\/([^/]+)\/next$/.exec(path);
+  if (m) { const s = seg(m[1]); return s === null ? null : `${base}/funnels/${encodeURIComponent(s)}/prerender-next`; }
+
+  m = /^\/fn\/([^/]+)(?:\/(\d{1,4}))?$/.exec(path);
+  if (m) {
+    const s = seg(m[1]);
+    return s === null ? null : `${base}/funnels/${encodeURIComponent(s)}/prerender${m[2] === undefined ? '' : `/${m[2]}`}`;
+  }
 
   m = /^\/pod\/([^/]+)$/.exec(path);
   if (m) { const s = seg(m[1]); return s === null ? null : `${base}/podcasts/${encodeURIComponent(s)}/prerender`; }
@@ -100,13 +118,44 @@ function documentRewrite(path: string, orgId: string): string | null {
 }
 
 /**
+ * ADR 1370 D5 — `/pt/p/about` is `/p/about` in Portuguese. A path the site serves
+ * without a language always wins, so this runs only for one it does not. CMS pages and
+ * the blog index only; the page route answers 404 for a language the site has not got.
+ */
+function languageRewrite(path: string, orgId: string, rewrite: (path: string, orgId: string) => string | null): { target: string; language: string } | null {
+  const m = /^\/([a-z]{2,3}(?:-[a-z0-9]{2,8}){0,3})(\/.*)?$/.exec(path);
+  if (!m) return null;
+  const target = pageDocument(rewrite(m[2] ?? '/', orgId), orgId);
+  return target === null ? null : { target, language: m[1]! };
+}
+
+/** `target` when it is a CMS page or the blog index, else null. */
+function pageDocument(target: string | null, orgId: string): string | null {
+  const base = `${vendorPath('/public')}/${encodeURIComponent(orgId)}`;
+  return target !== null && (target.startsWith(`${base}/prerender/`) || target === `${base}/blog/prerender`) ? target : null;
+}
+
+/** The document a request asks for, and the language its address names. */
+function documentFor(method: string, path: string, orgId: string): { target: string | null; language?: string } {
+  const rewrite = method === 'GET' || method === 'HEAD' ? documentRewrite : method === 'POST' ? formPostRewrite : null;
+  if (!rewrite) return { target: null };
+  const target = rewrite(path, orgId);
+  return target !== null ? { target } : languageRewrite(path, orgId, rewrite) ?? { target: null };
+}
+
+/**
  * A form posted to the page it is on (ADR 0295 correction 2026-12-15): the same
- * rewrite as the page's GET, for CMS pages only. The blog index and the podcast
- * pages hold no form, so a POST there stays a 404.
+ * rewrite as the page's GET, for CMS pages and funnel steps (ADR 0948 D13) only.
+ * The blog index and the podcast pages hold no form, so a POST there stays a 404.
  */
 function formPostRewrite(path: string, orgId: string): string | null {
   const target = documentRewrite(path, orgId);
-  return target?.startsWith(`${vendorPath('/public')}/${encodeURIComponent(orgId)}/prerender/`) ? target : null;
+  if (target === null) return null;
+  const base = `${vendorPath('/public')}/${encodeURIComponent(orgId)}`;
+  if (target.startsWith(`${base}/prerender/`)) return target;
+  // ADR 0948 D13 — a funnel step's form posts to the step's page; the advance
+  // (`…/prerender-next`) takes no post.
+  return target.startsWith(`${base}/funnels/`) && /\/prerender(?:\/\d{1,4})?$/.test(target) ? target : null;
 }
 
 /** Extract the `:orgId` segment right after a matched prefix. */
@@ -222,10 +271,95 @@ function whiteLabel(res: Response): void {
   }) as Response['setHeader'];
 }
 
+/** ADR 1349 — the document paths the pages host serves: CMS pages and the blog
+ *  index. Sitemaps and robots files are left out (the host is noindex, so they
+ *  would advertise nothing), and so are podcasts, whose pages build their own
+ *  links without the org prefix. */
+function pagesHostDocument(method: string, rest: string, orgId: string): ReturnType<typeof documentFor> {
+  const found = documentFor(method, rest, orgId);
+  return pageDocument(found.target, orgId) === null ? { target: null } : found;
+}
+
+/** ADR 1349 — the org of a visitor-runtime call the pages host admits, else null:
+ *  `…/public/<org>/_rt/<file>` and the beacon lanes, nothing else. */
+function pagesHostRuntimeOrg(path: string): string | null {
+  const orgId = orgFromPath(path);
+  if (orgId === null) return null;
+  if (isBeaconPath(path)) return orgId;
+  const rt = `${vendorPath('/public')}/${encodeURIComponent(orgId)}/_rt/`;
+  return path.startsWith(rt) && !path.slice(rt.length).includes('/') ? orgId : null;
+}
+
+/**
+ * ADR 1349 — a request on the pages host (`https://<host>/<orgId>/…`). The same
+ * public surface a custom domain gets, pinned to the org named by the first path
+ * segment (or, for the visitor runtime's own calls, by the vendor path), and
+ * nothing else: the app, sign-in and the API never answer here.
+ */
+async function servePagesHost(req: Request, res: Response, next: NextFunction, host: string): Promise<void> {
+  whiteLabel(res);
+  // Hidden from search engines on every answer, the 404s included (user decision).
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+  const now = Date.now();
+  const ip = clientIp(req);
+  const miss = (): void => {
+    if (over(ipWindows, `miss|${ip}`, now, missIpLimit(), 50_000)) {
+      sendError(res, 429, 'rate_limited', 'Too many requests. Try again shortly.');
+      return;
+    }
+    sendError(res, 404, 'not_found', 'Not found.');
+  };
+  // A host that is configured but has no report address serves nothing.
+  if (!pagesHostReady()) { miss(); return; }
+
+  let orgId: string | null;
+  let target: string | null = null;
+  let language: string | undefined;
+  let rest = '/';
+  if (req.path.startsWith('/host/')) {
+    // The visitor runtime's own calls only: its files and the consent and analytics
+    // lanes. Never a page render (it would skip the redirect below), a sitemap, a
+    // podcast, the storefront, or the advertising tag (a workspace's third-party
+    // script must not run on the origin every workspace shares).
+    orgId = pagesHostRuntimeOrg(req.path);
+  } else {
+    const m = /^\/([^/]+)(\/.*)?$/.exec(req.path);
+    orgId = m ? seg(m[1]) : null;
+    rest = m?.[2] ?? '/';
+    if (orgId) ({ target, language } = pagesHostDocument(req.method, rest, orgId));
+    if (target === null) orgId = null;
+  }
+  const tenantId = orgId ? await pagesHostTenantFor(orgId) : null;
+  if (!orgId || !tenantId) { miss(); return; }
+
+  // One workspace's busy page must not spend the others' budget on a shared host.
+  if (overServed(`${host}/${orgId}`, ip, target === null && isBeaconPath(req.path), now)) {
+    sendError(res, 429, 'rate_limited', 'This site is receiving too many requests. Try again shortly.');
+    return;
+  }
+  if (target !== null && (req.method === 'GET' || req.method === 'HEAD')) {
+    // A workspace with its own live domain is served there, under its own name.
+    const own = await liveCustomHostOf(tenantId, orgId);
+    if (own) {
+      const query = req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?')) : '';
+      res.redirect(308, `https://${own}${rest}${query}`);
+      return;
+    }
+  }
+  markBoundSite(res, { tenantId, orgId, hostname: host, pathPrefix: `/${orgPathSegment(orgId)}`, ...(language ? { language } : {}) });
+  if (target !== null) req.url = target;
+  next();
+}
+
 export function customDomainMiddleware() {
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     const host = canonicalHost(req.headers.host ?? '');
     if (!host) { next(); return; }
+    // ADR 1349 — the pages host is never a customer domain and never the app.
+    if (host === configuredPagesHost()) {
+      try { await servePagesHost(req, res, next, host); } catch (err) { next(err); }
+      return;
+    }
     let bound: Awaited<ReturnType<typeof resolveCustomHost>>;
     try {
       bound = await resolveCustomHost(host);
@@ -244,16 +378,20 @@ export function customDomainMiddleware() {
       if (!bound) { next(); return; } // not a custom domain — untouched
       whiteLabel(res);
       // ADR 1015 — record the bound site for the prerender (runtime injection).
-      markBoundSite(res, { tenantId: bound.tenantId, orgId: bound.orgId, hostname: host });
+      const { target, language } = documentFor(req.method, req.path, bound.orgId);
+      const site: BoundSite = { tenantId: bound.tenantId, orgId: bound.orgId, hostname: host, ...(language ? { language } : {}) };
+      markBoundSite(res, site);
       // Classify BEFORE charging: a path this host does not serve is the guard's
       // own 404 and is charged only to the client's miss bucket.
       const now = Date.now();
       const ip = clientIp(req);
-      const target = req.method === 'GET' || req.method === 'HEAD' ? documentRewrite(req.path, bound.orgId)
-        : req.method === 'POST' ? formPostRewrite(req.path, bound.orgId) : null;
       const isDocument = target !== null;
       const pathOrg = isDocument ? null : orgFromPath(req.path);
-      if (!isDocument && (pathOrg === null || pathOrg !== bound.orgId)) {
+      // ADR 1315 D3 — an address this host does not serve may have a saved redirect
+      // (`/old/menu.html`). Then it is a served address, charged and refused as one.
+      const saved = !isDocument && (req.method === 'GET' || req.method === 'HEAD') && !req.path.startsWith('/host/')
+        ? await siteRedirectRule(site, req.path) : null;
+      if (!saved && !isDocument && (pathOrg === null || pathOrg !== bound.orgId)) {
         if (over(ipWindows, `miss|${ip}`, now, missIpLimit(), 50_000)) {
           sendError(res, 429, 'rate_limited', 'Too many requests. Try again shortly.');
           return;
@@ -276,6 +414,11 @@ export function customDomainMiddleware() {
       // adding it is a separate behaviour change.
       if (await ownerPublicRuntimeLapsed('custom-domains', bound.tenantId)) {
         sendError(res, 404, 'not_found', 'Not found.');
+        return;
+      }
+      if (saved) {
+        const to = await saved();
+        if (to) sendSiteRedirect(req, res, site, to); else sendError(res, 404, 'not_found', 'Not found.');
         return;
       }
       // ADR 0384/0390/0391 — DOCUMENT paths on a bound host (`/`, `/p/:slug`,

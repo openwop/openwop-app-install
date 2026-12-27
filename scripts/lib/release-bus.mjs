@@ -60,6 +60,16 @@
  * decided inside the generation-matched write, so two simultaneous acquirers
  * cannot both go first and the queue is FIFO.
  *
+ * UNATTENDED (correction 2026-12-22, five same-target overlaps on 12-21/22):
+ * with OPENWOP_DEPLOY_UNATTENDED=1 (deploy-queued.sh, the heartbeat/drain path,
+ * and the deploy.sh it starts) `acquire` FAILS CLOSED: an unavailable bus or a
+ * wait that reaches its bound prints `release-bus: REFUSED …` and exits 75, the
+ * code deploy-queued.sh already reads as "gave up waiting; re-queue next tick".
+ * A deploy started by hand keeps the fail-open rule (nothing may block a
+ * user-requested deploy), but its acquire now records it as running when it can,
+ * and OPENWOP_DEPLOY_QUEUE=off names the live lease it claims over. `acquire` is
+ * the only command that can exit non-zero.
+ *
  * No dependencies: it shells to `gcloud storage`, which every deploying machine has.
  */
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -254,8 +264,33 @@ function blockerFor(q, me, exempt, now = Date.now()) {
   return null;
 }
 
+/** Exit status of an UNATTENDED acquire that refused to deploy (deploy-queued.sh reads 75
+ *  as "gave up waiting; the next heartbeat re-queues it"). Every other command exits 0. */
+const REFUSED_RC = 75;
+let refusedRc = 0;
+/** Set by deploy-queued.sh (the heartbeat/drain path) and inherited by its deploy.sh.
+ *  A deploy someone started by hand never sets it, and keeps the fail-open rule. */
+const unattended = () => process.env.OPENWOP_DEPLOY_UNATTENDED === '1';
+function refuse(why) {
+  console.log(`release-bus: REFUSED (unattended deploy): ${why}. Not deploying; the next heartbeat re-queues it.`);
+  refusedRc = REFUSED_RC;
+}
+
 function acquire(o) {
-  if (list(o.targets).length === 0 || (process.env.OPENWOP_DEPLOY_QUEUE ?? '').toLowerCase() === 'off') { claim(o); return; }
+  if (list(o.targets).length === 0) { claim(o); return; }
+  if ((process.env.OPENWOP_DEPLOY_QUEUE ?? '').toLowerCase() === 'off') {
+    // Skips the wait, but not the record: a live same-target lease is named, and the
+    // claim lands as a running lease so the other machine can see this deploy.
+    let over = null;
+    updateQueue((q) => {
+      const me = makeEntry(o);
+      over = blockerFor(q, me, new Set(list(process.env.OPENWOP_RELEASE_BUS_PARENT)));
+      return { ...q, active: [...without(q, o.id), me] };
+    });
+    if (over) console.log(`WARN release-bus: OPENWOP_DEPLOY_QUEUE=off: claiming over ${fmtEntry(over.e)} on ${over.t}. Two releases now share that target.`);
+    console.log(`release-bus: claimed ${o.kind ?? 'deploy'} ${o.id} on ${list(o.targets).join(',')} (queue off)`);
+    return;
+  }
   const maxMin = Number(o['max-wait-min'] ?? process.env.OPENWOP_DEPLOY_QUEUE_MAX_MIN ?? 60);
   const pollMs = Math.max(1, Number(process.env.OPENWOP_DEPLOY_QUEUE_POLL_S) || 30) * 1000;
   // A waiter renews once per poll; its lease outlives two missed polls, so a crashed
@@ -279,6 +314,9 @@ function acquire(o) {
           outcome = { blocked: b };
           return { ...q, active: [...without(q, o.id), { ...me, state: 'waiting', leaseUntil: new Date(now + waitLeaseMs).toISOString() }] };
         }
+        // Unattended, the bounded wait ends in giving up, never in a second release
+        // on the same target: take our waiting entry off and write nothing running.
+        if (b && unattended()) { outcome = { gaveUp: b }; return { ...q, active: without(q, o.id) }; }
         outcome = { go: true, forced: b };
         return { ...q, active: [...without(q, o.id), me] };
       });
@@ -289,10 +327,22 @@ function acquire(o) {
         sleepMs(Math.min(pollMs, giveUpAt - Date.now()));
         continue;
       }
-      console.log(`release-bus: unavailable (${err instanceof Error ? err.message : String(err)}); proceeding without the queue`);
+      const why = err instanceof Error ? err.message : String(err);
+      // ADR 0991 D9 correction (2026-12-22): failing open here is what let two machines
+      // deploy one target at once. A timeout on ANY poll, mid-wait included, used to
+      // proceed with no lease written, so the deploy was invisible to the other machine.
+      if (unattended()) { refuse(`the bus is unavailable (${why}), so the same-target queue cannot be checked`); return; }
+      console.log(`release-bus: unavailable (${why}); proceeding without the queue`);
+      // A hand deploy may proceed (user rule), but should still be SEEN: one more
+      // try, on a fresh deadline, to record it as running.
+      try { resetDeadline(); claim(o); } catch (e2) { console.log(`release-bus: unavailable (${e2 instanceof Error ? e2.message : String(e2)}); this deploy holds no lease`); }
       return;
     }
     const waited = Math.round((Date.now() - t0) / 60_000);
+    if (outcome.gaveUp) {
+      refuse(`waited ${waited} min (max ${maxMin}) for ${fmtEntry(outcome.gaveUp.e)} on ${outcome.gaveUp.t}`);
+      return;
+    }
     if (outcome.go) {
       if (outcome.forced) {
         console.log(`WARN release-bus: waited ${waited} min (max ${maxMin}) for ${fmtEntry(outcome.forced.e)} on ${outcome.forced.t}; PROCEEDING anyway. Two releases now share that target.`);
@@ -323,7 +373,14 @@ function renew(o) {
 }
 
 function release(o) {
-  updateQueue((q) => ({ ...q, active: q.active.filter((e) => e.id !== o.id && keep(e)) }));
+  const drop = (q) => ({ ...q, active: q.active.filter((e) => e.id !== o.id && keep(e)) });
+  // One retry on a fresh deadline: a release that timed out left a LIVE lease for up
+  // to its TTL (2026-12-21: 13:07Z's and 22:20Z's), and every later same-target
+  // deploy queued behind a deploy that had already ended.
+  try { updateQueue(drop); } catch (err) {
+    if (!(err instanceof Unavailable)) throw err;
+    resetDeadline(); updateQueue(drop);
+  }
   console.log(`release-bus: released ${o.id}`);
 }
 
@@ -689,4 +746,4 @@ function main() {
 import { realpathSync } from 'node:fs';
 import { fileURLToPath as toPath } from 'node:url';
 const isMain = (() => { try { return realpathSync(process.argv[1] || '') === realpathSync(toPath(import.meta.url)); } catch { return false; } })();
-if (isMain) { main(); process.exitCode = 0; }
+if (isMain) { main(); process.exitCode = refusedRc; }

@@ -44,6 +44,8 @@ vi.mock('../../../featureToggles/FeatureAccessContext.js', async (orig) => ({
 }));
 
 import { AgentCompactionPanel } from '../AgentCompactionPanel.js';
+import { AgentGuardrailsPanel } from '../../../agents/AgentGuardrailsPanel.js';
+import { announceProfileSaved } from '../../../agents/sharedAgentProfile.js';
 import { toolOutputCompactionFeature } from '../routes.js';
 import { featureAgentInstructionsPanels, loadFeatureExtensions } from '../../featureExtensions.js';
 import type { AgentProfile } from '../../../agents/rosterClient.js';
@@ -145,6 +147,31 @@ describe('AgentCompactionPanel (ADR 0999 D7)', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /retry|try again/i })); });
     expect(screen.queryByText('The compaction setting could not be loaded.')).toBeNull();
     expect(screen.getByText('Lossless')).toBeTruthy();
+  });
+
+  it('a first save is create-only, so it cannot replace a profile made since the panel loaded', async () => {
+    getAgentProfile.mockResolvedValue(null);
+    await mount();
+    await act(async () => { fireEvent.click(screen.getByRole('checkbox')); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save compaction' })); });
+    expect(putAgentProfile.mock.lastCall![2]).toEqual({ createOnly: true });
+  });
+});
+
+describe('beside another panel of the same agent profile', () => {
+  it('takes its saves, keeps what was typed, and announces its own', async () => {
+    getAgentProfile.mockResolvedValue({ ...PROFILE, etag: 'v1' });
+    putAgentProfile.mockResolvedValue({ ...PROFILE, etag: 'v3' });
+    render(<><AgentGuardrailsPanel rosterId="agent-1" persona="Pat" /><AgentCompactionPanel rosterId="agent-1" /></>);
+    await act(async () => {});
+    await act(async () => { fireEvent.click(screen.getByRole('checkbox')); });
+    await act(async () => { announceProfileSaved('agent-1', { ...PROFILE, etag: 'v1' }, { ...PROFILE, etag: 'v2' }); });
+    expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(true);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save compaction' })); });
+    expect(putAgentProfile.mock.lastCall![2]).toEqual({ ifMatch: 'v2' });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Edit profile' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save profile' })); });
+    expect(putAgentProfile.mock.lastCall![2]).toEqual({ ifMatch: 'v3' });
   });
 });
 

@@ -13,8 +13,8 @@
  *      ADR 1031 P2) names a file that actually reads it, so adding a key to the
  *      list without enforcing it fails here. Adding a host enforcement site = add
  *      its key AND its row below; a feature declares `enforcedPlanLimitSites` in
- *      its ratchetDeclarations.ts. In openwop-app no feature declares one today, so
- *      the merge adds nothing here: it is the adopter half.
+ *      its ratchetDeclarations.ts (campaign-ops `clients`, campaign-orchestration
+ *      `activeCampaigns`, ADR-1346).
  *
  * Tracker TST-BUL-1. Sabotage-witnessed (w62): red when `publicPricingCatalog`
  * or `displayablePlanLimits` stops filtering, when the entitlements route drops
@@ -55,12 +55,11 @@ afterEach(() => { delete process.env.OPENWOP_BILLING_PLAN_LIMITS; });
 
 describe('ADR 0821 D6 — displayed limits ⊆ enforced limits', () => {
   it('/public/pricing drops an unenforced key and keeps every enforced one', () => {
-    process.env.OPENWOP_BILLING_PLAN_LIMITS = JSON.stringify({ pro: { workflowRuns: 1000, aiCreditsMonthly: 500, seats: 10 } });
+    process.env.OPENWOP_BILLING_PLAN_LIMITS = JSON.stringify({ pro: { workflowRuns: 1000, aiCreditsMonthly: 500, clients: 5, activeCampaigns: 9, seats: 10 } });
     const pro = publicPricingCatalog().find((t) => t.tier === 'pro')!;
-    // No first-party feature declares a plan-limit key since KickTodo left (ADR 1031 P3,
-    // 96cf0ce05, which took its display test with it); an adopter's declared key is
-    // merged into ENFORCEMENT_SITES below and must name its own site.
-    expect(pro.limits).toEqual({ workflowRuns: 1000, aiCreditsMonthly: 500 });
+    // `clients` and `activeCampaigns` are declared by the features that enforce them
+    // (ADR-1346); each names its site in ENFORCEMENT_SITES below.
+    expect(pro.limits).toEqual({ workflowRuns: 1000, aiCreditsMonthly: 500, clients: 5, activeCampaigns: 9 });
     expect(pro.limits).not.toHaveProperty('seats');
   });
 

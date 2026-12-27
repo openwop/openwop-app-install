@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
-import { blame, blameFile, blameTrain, carChanges, carDiff, GLOBAL, logRow, readLog, score, touching } from './lib/train-blame.mjs';
+import { blame, blameFile, blameStages, blameTrain, carChanges, carDiff, GLOBAL, logRow, readFailedStages, readLog, score, touching } from './lib/train-blame.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const T = 'backend/typescript/test/a.test.ts';
@@ -179,6 +179,55 @@ test('the CLI: predict logs a row and exits 0, with no packet too; actual and sc
   assert.equal(s.trains, 1); assert.equal(s.oneCar, 1); assert.deepEqual(s.named, { n: 1, right: 1 }); assert.equal(s.unknown, 0); assert.equal(s.wrong.length, 0);
   // A usage error is the only non-zero exit.
   assert.throws(() => run(['predict', '--head', head]), /usage|status 2|Command failed/);
+  fs.rmSync(fx.root, { recursive: true, force: true });
+});
+
+test('a red outside the test lanes is blamed by its failed stage (no packet)', () => {
+  const c = (pr, changed, added = []) => ({ pr: String(pr), changed, added });
+  const cars = [c(1, ['backend/typescript/test/new.test.ts'], ['backend/typescript/test/new.test.ts']), c(2, ['frontend/react/src/App.tsx']), c(3, ['scripts/ci.sh']), c(4, ['docs/x.md'])];
+  const adm = blameStages(['test admission: a NEW test file names the break only it catches (grandfather list may only shrink)'], cars);
+  assert.equal(adm.verdict, 'named'); assert.deepEqual(adm.among, ['1']);
+  // An EDITED test file is not a new one: the admission check does not judge it.
+  assert.equal(blameStages(['test admission: x'], [c(5, ['backend/typescript/test/old.test.ts'])]).verdict, 'not-a-car');
+  assert.deepEqual(blameStages(['frontend: lint + build + unit-test types — background result (ADR 0863 D7)', 'frontend-static'], cars).among, ['2']);
+  assert.deepEqual(blameStages(['selftests', 'deploy gates + contention detector: background result (ADR 0863 D6)'], cars).among, ['3']);
+  assert.deepEqual(blameStages(['frontend-static', 'selftests'], cars).among.sort(), ['2', '3']);
+  // A stage with no rule, or a suite red with no packet, is unknown: never a guess.
+  assert.equal(blameStages(['chain packs: content changed ⇒ version bumped'], cars).verdict, 'unknown');
+  assert.equal(blameStages(['backend: vitest (OPENWOP_SKIP_TESTCONTAINERS=1, as in CI)'], cars).verdict, 'unknown');
+  assert.equal(blameStages(['selftests'], [c(9, null)]).verdict, 'unknown');
+});
+
+test('readFailedStages: the LATEST run on the head since the gate began, killed and slot rows ignored', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'stages-'));
+  const f = path.join(d, 'st.tsv'); const h = 'abcdef123456';
+  const row = (at, run, name, rc, kind = 'step', head = h + '7890') => [at, run, head, 'full', kind, name, 0, 1, rc].join('\t');
+  fs.writeFileSync(f, [
+    row('2026-12-21T21:00:00Z', 'r0', 'selftests', 1, 'lane-total'),             // before the gate began
+    row('2026-12-21T21:30:00Z', 'r1', 'test admission: x', 1),
+    row('2026-12-21T21:30:01Z', 'r1', 'backend: typecheck (tsc --noEmit)', 0),
+    row('2026-12-21T21:40:00Z', 'r2', 'frontend-static', 1, 'lane-total'),
+    row('2026-12-21T21:40:01Z', 'r2', 'heavy slot: one heavy step at a time machine-wide (ADR 1166 D2)', 143),
+    row('2026-12-21T21:40:02Z', 'r2', 'gate', 1, 'run-total'),
+    row('2026-12-21T21:50:00Z', 'r3', 'selftests', 1, 'lane-total', 'ffffff000000'), // another head
+    row('2026-12-21T22:00:00Z', 'r4', 'heavy slot: one heavy step at a time machine-wide (ADR 1166 D2)', 143), // a later run, killed: it does not hide r2
+  ].join('\n') + '\n');
+  assert.deepEqual(readFailedStages({ head: h, since: '2026-12-21T21:25:00Z', file: f }), ['frontend-static']);
+  assert.deepEqual(readFailedStages({ head: 'nothere00000', since: '', file: f }), []);
+  assert.deepEqual(readFailedStages({ head: h, since: '', file: path.join(d, 'missing.tsv') }), []);
+  fs.rmSync(d, { recursive: true, force: true });
+});
+
+test('the CLI: with no packet, predict blames from the stage log', () => {
+  const fx = fixture();
+  const h21 = fx.branch('c21', 'backend/typescript/test/brand-new.test.ts'), h22 = fx.branch('c22', 'docs/y.md');
+  const head = 'c'.repeat(40);
+  const st = path.join(fx.root, 'st.tsv');
+  fs.writeFileSync(path.join(fx.root, 'none.json'), '[]');
+  fs.writeFileSync(st, [new Date().toISOString(), 'r1', head.slice(0, 12), 'full', 'step', 'test admission: a NEW test file names the break only it catches', 0, 1, 1].join('\t') + '\n');
+  const out = execFileSync('node', [path.join(HERE, 'train-blame.mjs'), 'predict', '--head', head, '--base', 'main', '--train', 't9', '--cars', `21=${h21},22=${h22}`, '--root', fx.root, '--ledger', fx.ledger],
+    { encoding: 'utf8', env: { ...process.env, OPENWOP_TRAIN_PACKETS_FILE: path.join(fx.root, 'none.json'), OPENWOP_STAGE_TIMES_FILE: st } });
+  assert.match(out, /named #21 .*no red packet; from the failed stage/);
   fs.rmSync(fx.root, { recursive: true, force: true });
 });
 

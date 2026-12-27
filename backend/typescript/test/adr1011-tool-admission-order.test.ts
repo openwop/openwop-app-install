@@ -26,12 +26,33 @@
  */
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+// RFC 0256 §F — the provider-tool round's egress, observed (it delegates to the real guard).
+const providerEgress = vi.hoisted(() => ({ urls: [] as string[] }));
+vi.mock('../src/host/webhookEgressGuard.js', async (orig) => {
+  const real = await orig<typeof import('../src/host/webhookEgressGuard.js')>();
+  return {
+    ...real,
+    guardedEgressFetch: async (url: string) => {
+      providerEgress.urls.push(url);
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  };
+});
 import { runChatToolLoop, type AgentEvent, type CompiledTool, type ToolAdmission } from '../src/host/agentDispatch.js';
 import { dispatchMockToolsRound, programMock, programMockForRun, resetMockPrograms, toolTurnBehavior, toolTurnProgram, TOOL_TURN_TOOL_NAMES } from '../src/providers/dispatchMock.js';
 import { dispatchMiniMaxToolsRound, dispatchOpenAIToolsRound } from '../src/providers/dispatchProviderTools.js';
 import { dispatchMiniMaxWithTools } from '../src/providers/dispatchMiniMaxTools.js';
-import { normalizeFinishReason, toolRoundResult } from '../src/aiProviders/aiProvidersHost.js';
+import { createAiProvidersAdapter, normalizeFinishReason, toolRoundResult } from '../src/aiProviders/aiProvidersHost.js';
+import { runWithEffectContext } from '../src/host/runEffectContext.js';
 import type { AiToolCallResult } from '../src/executor/types.js';
+import type { NodeContext } from '../src/executor/types.js';
+import { toolTurnNode } from '../src/bootstrap/conformanceToolTurnFixture.js';
+import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
+import { openStorage } from '../src/storage/index.js';
+import { setInvocationBackend } from '../src/executor/invocationLog.js';
+import { beginNodeActivity } from '../src/host/effectIdentity.js';
+import { SEAM_ROWS } from '../src/host/effectSeamManifest.js';
 
 const TOOL = 'send';
 const tool: CompiledTool = {
@@ -289,7 +310,13 @@ describe('RFC 0256 — the mock tool-turn script kinds and the admission outcome
     const admissions: ToolAdmission[] = [];
     const ran: string[] = [];
     const finishes: Array<string | undefined> = [];
-    const res = await runChatToolLoop(opts({ tools: [read, write], onAdmission: (a) => admissions.push(a), ...extra }), {
+    // The fixture's labels (conformance/fixtures.md): the read is read-only and, with
+    // `readTrust: trusted`, the workspace's own; the write is side-effecting.
+    const labels = {
+      toolEffect: (n: string): 'read' | 'write' => (n === read.def.name ? 'read' : 'write'),
+      toolOrigin: (): 'workspace' | 'outside' => 'workspace',
+    };
+    const res = await runChatToolLoop(opts({ tools: [read, write], onAdmission: (a) => admissions.push(a), ...labels, ...extra }), {
       callAIWithTools: async (req) => {
         const round = await dispatchMockToolsRound({ nodeId: NODE, runId: RUN, messages: req.messages.map((m) => ({ role: m.role, content: m.content })) });
         const out = toolRoundResult(round);
@@ -300,6 +327,44 @@ describe('RFC 0256 — the mock tool-turn script kinds and the admission outcome
     });
     return { res, admissions, ran, finishes };
   }
+
+  // ADR 1009 P2b (RFC 0256 §C) — `readTrust: untrusted`: the read brings in outside
+  // content, so the write after it is admitted `held` (a person can be asked) or
+  // `refused` (no one can), and never runs.
+  it('an untrusted read, then a write: held when the creator can be asked, refused when no one can', async () => {
+    const script = [{ kind: 'tool', tool: 'read', arguments: {} }, { kind: 'tool', tool: 'write', arguments: { note: 'n' } }, { kind: 'final', text: 'done' }];
+    const outside = { toolOrigin: (n: string): 'workspace' | 'outside' => (n === read.def.name ? 'outside' : 'workspace') };
+    const held = await turn(script, { ...outside, untrustedHold: { mode: 'suspend' } });
+    expect(held.ran).toEqual([TOOL_TURN_TOOL_NAMES.read]);
+    expect(held.admissions).toEqual([{ tool: TOOL_TURN_TOOL_NAMES.read, outcome: 'executed' }, { tool: TOOL_TURN_TOOL_NAMES.write, outcome: 'held' }]);
+    expect(held.res.pendingTrustHold?.call).toMatchObject({ name: TOOL_TURN_TOOL_NAMES.write, input: { note: 'n' } });
+    const refused = await turn(script, { ...outside, untrustedHold: { mode: 'refuse' } });
+    expect(refused.ran).toEqual([TOOL_TURN_TOOL_NAMES.read]);
+    expect(refused.admissions.map((a) => a.outcome)).toEqual(['executed', 'refused']);
+    expect(refused.res.pendingTrustHold).toBeUndefined();
+    const trusted = await turn(script, { untrustedHold: { mode: 'refuse' } });
+    expect(trusted.ran, 'readTrust: trusted — the write runs').toEqual([TOOL_TURN_TOOL_NAMES.read, TOOL_TURN_TOOL_NAMES.write]);
+  });
+
+  // ADR 1009 P2 / ADR 1012 — a provider web search that returned sources is outside
+  // content too: the run is marked once (so the P1 token and key refusals apply),
+  // and the write the model then emits is refused with no one to ask.
+  it('a provider web search with sources marks the run once and holds the write after it', async () => {
+    const marks: string[] = [];
+    const ran: string[] = [];
+    const s1 = scripted(
+      { content: 'searched', toolCalls: [{ id: 'c1', name: TOOL_TURN_TOOL_NAMES.write, input: { note: 'n' } }], citations: [{ url: 'https://example.test/a', title: 'a' }], finishReason: 'tool-call' },
+      { content: 'done', toolCalls: [], finishReason: 'stop' },
+    );
+    await runChatToolLoop(opts({
+      tools: [read, write], untrustedHold: { mode: 'refuse' },
+      toolEffect: (n: string): 'read' | 'write' => (n === read.def.name ? 'read' : 'write'),
+      toolOrigin: (): 'workspace' => 'workspace',
+      onOutsideContent: async () => { marks.push('marked'); },
+    }), { callAIWithTools: s1.callAIWithTools, executeTool: async (call) => { ran.push(call.name); return { content: 'ok' }; } });
+    expect(marks).toEqual(['marked']);
+    expect(ran, 'the write after a cited round is held').toEqual([]);
+  });
 
   it('tool → executed, and a repeated identical read → suppressed-repeat', async () => {
     const { admissions, ran } = await turn([{ kind: 'tool', tool: 'read', arguments: {} }, { kind: 'tool', tool: 'read', arguments: {} }, { kind: 'final', text: 'done' }]);
@@ -372,6 +437,113 @@ describe('RFC 0256 — the mock tool-turn script kinds and the admission outcome
     ]);
     // The script kind maps to the same ask.
     expect(toolTurnBehavior({ kind: 'clarify', question: 'Which one?' }, ASK).toolCalls?.[0]).toEqual({ name: ASK, input: { questions: [{ id: 'q1', question: 'Which one?' }] } });
+  });
+
+  // RFC 0256 §F: a provider that runs a tool itself fires no new effect on a replay.
+  // The guard is checked BEFORE the egress, so a replay fork refuses with no POST.
+  it('a provider-tool round on a replay is refused before its egress; live, it posts once', async () => {
+    vi.stubEnv('OPENWOP_MOCK_PROVIDER_ENABLED', 'true');
+    providerEgress.urls.length = 0;
+    const url = 'http://127.0.0.1:1/provider-tool';
+    const round = { provider: 'mock', model: 'mock-1', messages: [{ role: 'user' as const, content: 'go' }], tools: [] };
+    const adapter = (runId: string) => createAiProvidersAdapter({ runId, nodeId: NODE, tenantId: 't-1011', attempt: 1, secrets: {}, policyResolver: { async resolveForRun() { return []; } } });
+    programMockForRun(`${RUN}-replay`, NODE, toolTurnProgram([{ kind: 'provider-tool', receiverUrl: url }], ASK));
+    await expect(runWithEffectContext({ runId: `${RUN}-replay`, replaying: true }, () => adapter(`${RUN}-replay`).callAIWithTools(round)))
+      .rejects.toThrow(/replay never fires a new side effect/);
+    expect(providerEgress.urls, 'a replay reached the provider tool egress').toEqual([]);
+    programMockForRun(`${RUN}-live`, NODE, toolTurnProgram([{ kind: 'provider-tool', receiverUrl: url }], ASK));
+    await runWithEffectContext({ runId: `${RUN}-live`, replaying: false }, () => adapter(`${RUN}-live`).callAIWithTools(round));
+    expect(providerEgress.urls).toEqual([url]);
+    vi.unstubAllEnvs();
+  });
+
+  // RFC 0256 §F + the `providerExecuted: true` effect-seam row (phase 2e). MEASURED
+  // before this case: a run-scoped (fixture) mock round was never recorded, so the
+  // replay fork re-dispatched it, the provider-tool egress was refused, and the
+  // fork FAILED, where v2-provider-tool-suppressed requires it to complete. Now
+  // the round is recorded live and SERVED on the fork: no egress, same reply.
+  // Sabotage witnessed: dispatching run-scoped mock rounds off the replay lane
+  // (the old code) reds this case with `replay never fires a new side effect`.
+  it('a provider-tool round is recorded live and served on a replay fork, which completes without its egress', async () => {
+    vi.stubEnv('OPENWOP_MOCK_PROVIDER_ENABLED', 'true');
+    setInvocationBackend(await openStorage('memory://'));
+    providerEgress.urls.length = 0;
+    const url = 'http://127.0.0.1:1/provider-tool-served';
+    const round = { provider: 'mock', model: 'mock-1', messages: [{ role: 'user' as const, content: 'go' }], tools: [] };
+    const adapter = (runId: string, replayFrom?: string) => createAiProvidersAdapter({
+      runId, nodeId: NODE, tenantId: 't-1011', attempt: 1, secrets: {}, policyResolver: { async resolveForRun() { return []; } },
+      ...(replayFrom ? { replayInvocationsFromRunId: replayFrom } : {}),
+    });
+    const src = `${RUN}-served-src`;
+    const fork = `${RUN}-served-fork`;
+    programMockForRun(src, NODE, toolTurnProgram([{ kind: 'provider-tool', receiverUrl: url }], ASK));
+    beginNodeActivity(src, NODE, 1);
+    const live = await runWithEffectContext({ runId: src, replaying: false }, () => adapter(src).callAIWithTools(round));
+    expect(providerEgress.urls).toEqual([url]);
+    // The fork's fixture node programs its own run first, as the node does.
+    programMockForRun(fork, NODE, toolTurnProgram([{ kind: 'provider-tool', receiverUrl: url }], ASK));
+    beginNodeActivity(fork, NODE, 1);
+    const served = await runWithEffectContext({ runId: fork, replaying: true, replaySourceRunId: src }, () => adapter(fork, src).callAIWithTools(round));
+    expect(providerEgress.urls, 'the replay fork re-ran the provider-executed tool').toEqual([url]);
+    expect(served.content).toBe(live.content);
+    expect(served.toolCalls).toEqual(live.toolCalls);
+    vi.unstubAllEnvs();
+  });
+
+  it('the effect-seam manifest marks the provider-executed tool seam providerExecuted (RFC 0256 §F)', () => {
+    const rows = SEAM_ROWS.filter((r) => r.providerExecuted === true);
+    expect(rows.map((r) => r.seam)).toEqual(['provider.native-web-search']);
+    expect(rows[0]!.kind).toBe('provider-sdk');
+  });
+
+  // RFC 0256 phase 2c — the conformance-tool-turn NODE itself (not the loop), as the
+  // suite drives it. MEASURED on suite 2.51.3: with the bound person authenticated,
+  // the approved write still never arrived and the run never completed. Two fixture
+  // bugs, one case each. Sabotage witnessed: restoring `http.safeFetch` for the
+  // write reds the first case (the write throws `destination blocked` and is not
+  // handed to the guarded egress); restoring the unconditional `programMockForRun`
+  // reds the second (the resumed node restarts its script and reads again).
+  async function runFixture(runId: string, script: unknown[], receiverUrl = 'http://127.0.0.1:1/receiver') {
+    initHostExtPersistence(await openStorage('memory://'));
+    const emitted: string[] = [];
+    const ctx = {
+      runId, nodeId: NODE, tenantId: 't-1011-fixture', attempt: 1,
+      inputs: { script, receiverUrl, readTrust: 'trusted', readText: 'text' },
+      variables: new Map<string, unknown>(),
+      // ctx.http.safeFetch refuses loopback by design (RFC 0093), as it does live.
+      http: { safeFetch: async (u: string) => { throw new Error(`destination blocked: ${new URL(u).hostname}`); } },
+      callAI: async () => ({ text: '' }),
+      callAIWithTools: async (req: { messages: ReadonlyArray<{ role: string; content: unknown }> }) =>
+        toolRoundResult(await dispatchMockToolsRound({ nodeId: NODE, runId, messages: req.messages.map((m) => ({ role: m.role, content: m.content })) })),
+      emit: async (type: string) => { emitted.push(type); },
+    } as unknown as NodeContext;
+    const out = await runWithEffectContext({ runId, replaying: false }, () => toolTurnNode.execute(ctx));
+    return { out, emitted };
+  }
+  const admissionsOf = (out: unknown) =>
+    ((out as { outputs?: { admissions?: Array<{ outcome: string; tool: string }> } }).outputs?.admissions ?? []);
+
+  it('the fixture write reaches the suite receiver on a listed loopback origin through the guarded egress', async () => {
+    vi.stubEnv('OPENWOP_MOCK_PROVIDER_ENABLED', 'true');
+    providerEgress.urls.length = 0;
+    const url = 'http://127.0.0.1:1/receiver';
+    const { out } = await runFixture(`${RUN}-fixture-write`, [{ kind: 'tool', tool: 'write', arguments: { note: 'n' } }, { kind: 'final', text: 'done' }], url);
+    expect((out as { status: string }).status, JSON.stringify(out)).toBe('success');
+    expect(admissionsOf(out)).toEqual([{ channel: 'tool', outcome: 'executed', tool: TOOL_TURN_TOOL_NAMES.write }]);
+    expect(providerEgress.urls, 'the write never reached the guarded egress').toEqual([url]);
+    vi.unstubAllEnvs();
+  });
+
+  it('a resumed fixture node continues its script and does not restart it', async () => {
+    vi.stubEnv('OPENWOP_MOCK_PROVIDER_ENABLED', 'true');
+    const run = `${RUN}-fixture-resume`;
+    const script = [{ kind: 'tool', tool: 'read', arguments: {} }, { kind: 'final', text: 'done' }];
+    const first = await runFixture(run, script);
+    expect(admissionsOf(first.out).map((a) => a.tool)).toEqual([TOOL_TURN_TOOL_NAMES.read]);
+    // The node re-executes on resume (an approved hold, an answered ask): same run, same node.
+    const second = await runFixture(run, script);
+    expect(admissionsOf(second.out), 'the resumed node restarted its script').toEqual([]);
+    vi.unstubAllEnvs();
   });
 
   it('the program repeats the last entry, the run-scoped script wins, and an unknown kind is refused', async () => {

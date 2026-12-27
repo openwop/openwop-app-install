@@ -65,8 +65,9 @@ export function initDurableSurfaces(storage: Storage, opts: { sqlDir?: string } 
   registerSurfaceAdapter('table', DURABLE_BACKEND_ID, createDurableTable);
   registerSurfaceAdapter('queue', DURABLE_BACKEND_ID, createDurableQueue);
   registerSurfaceAdapter('queueBus', DURABLE_BACKEND_ID, createDurableQueueBus);
-  registerSurfaceAdapter('vector', DURABLE_BACKEND_ID, createDurableVector);
-  registerSurfaceAdapter('search', DURABLE_BACKEND_ID, createDurableSearch);
+  // ADR 1225 D4 — shared and correct across instances, but every query scans its namespace.
+  registerSurfaceAdapter('vector', DURABLE_BACKEND_ID, createDurableVector, { queryCost: 'scan', sharedAcrossInstances: true });
+  registerSurfaceAdapter('search', DURABLE_BACKEND_ID, createDurableSearch, { queryCost: 'scan', sharedAcrossInstances: true });
   registerSurfaceAdapter('nosql', DURABLE_BACKEND_ID, createDurableNosql);
   registerSurfaceAdapter('fs', DURABLE_BACKEND_ID, createDurableFs);
   registerSurfaceAdapter('sql', DURABLE_BACKEND_ID, createDurableSql);

@@ -47,6 +47,7 @@ import type { WorkflowDefinition } from '../src/executor/types.js';
 import type { RunRecord } from '../src/types.js';
 import { bareRunId } from './support/bareRunId.js';
 import { envKeyPrincipalId } from '../src/middleware/envKeyPrincipal.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 const T = 'default';
 let server: http.Server;
@@ -73,7 +74,7 @@ beforeAll(async () => {
   hostSuite = app.locals.hostSuite as HostAdapterSuite;
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
   await __resetConnectionsStore();
-  platform = http.createServer(async (req, res) => { platformCalls++; req.resume(); if (responseBarrier) await responseBarrier; res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ results: [{ customer: { currencyCode: 'USD' }, resourceName: 'customers/1/campaignBudgets/1', campaign: { campaignBudget: 'customers/1/campaignBudgets/1' } }] })); });
+  platform = http.createServer(async (req, res) => { platformCalls++; req.resume(); if (responseBarrier) await responseBarrier; res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ results: [{ customer: { currencyCode: 'USD' }, resourceName: 'customers/1/campaignBudgets/1', campaign: { campaignBudget: 'customers/1/campaignBudgets/1' }, campaignBudget: { amountMicros: '100000000' } }] })); });
   await new Promise<void>((r) => platform.listen(0, '127.0.0.1', r));
   process.env.OPENWOP_GOOGLE_ADS_API_BASE = `http://127.0.0.1:${(platform.address() as AddressInfo).port}/google`;
   registerProvider({ id: 'google-ads', label: 'google-ads', kind: 'oauth2', authFlow: 'manual', reach: 'openapi', scopes: { read: [] }, refreshable: true, defaultScopes: [], consumerNodes: [], apiHosts: ['127.0.0.1'] });
@@ -140,7 +141,7 @@ describe('ADR 0942 — a fork inside a spend wait is resumed by the decision', (
     let release!: () => void;
     responseBarrier = new Promise<void>(resolve => { release = resolve; });
     try {
-      await claimApproval({ storage, hostSuite }, { tenantId: T, decidedBy: 'u-admin-2' }, approvalId);
+      await claimApproval({ storage, hostSuite }, { tenantId: T, decider: actor('u-admin-2') }, approvalId);
       await __awaitRunResumeChainForTests(replayFork);
     } finally { responseBarrier = null; release(); }
     for (const id of [src.runId, branchFork]) await __awaitRunResumeChainForTests(id);

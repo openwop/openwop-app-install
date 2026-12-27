@@ -55,6 +55,7 @@ import { recordHostEventAppendFailed } from '../observability/metricSeams.js';
 import { projectV2Payload, stampV2SchemaVersion } from '../storage/v2PayloadProjection.js';
 import type { Storage } from '../storage/storage.js';
 import { hostExtStorage } from '../host/hostExtPersistence.js';
+import { refuseLastingAccess } from '../host/recentAuth.js';
 import { OpenwopError, type EventRecord, type WebhookDeliveryRecord } from '../types.js';
 import { getEventLog } from '../executor/eventLog.js';
 import { createLogger } from '../observability/logger.js';
@@ -63,10 +64,10 @@ import { WEBHOOK_MAX_ATTEMPTS } from '../host/webhookDeliveryWorker.js';
 import { projectV2RunIds } from '../host/v2Ids.js';
 import { runOwnerV2 } from '../host/runOwner.js';
 import { assertEgressUrlAllowed, EgressUrlRejectedError } from '../host/webhookEgressGuard.js';
-import { callerSubject, personalTenantOf, tenantOf } from '../host/requestSubject.js';
+import { callerSubject, isPersonalTenantId, personalTenantOf, tenantOf } from '../host/requestSubject.js';
 import { isWorkspaceMember } from '../host/accessControlService.js';
 import { decodeWhsec, STANDARD_WEBHOOKS_ALG } from '../host/webhookSignature.js';
-import { requireProtocolScope, requireProtocolScopeIn } from '../host/protocolAuthorization.js';
+import { requireKeyDeclaredScope, requireProtocolScope, requireProtocolScopeIn } from '../host/protocolAuthorization.js';
 import { verifyWebhookEndpoint } from '../host/webhookEndpointVerification.js';
 import {
   isStandardWebhooksOptIn,
@@ -95,17 +96,22 @@ interface Deps {
 async function resolveWebhookTenant(req: Request, explicit: string | undefined): Promise<string> {
   // ADR 0755 D1 — every webhook operation is `webhooks:manage` (rest-endpoints.md
   // §Webhooks). The ONE gate for all five handlers, because each already resolves
-  // its tenant here first: an `owk_` key declaring other scopes is refused
-  // (always), and under RFC 0049 enforcement so is a member without the scope.
-  await requireProtocolScope(req, 'webhooks:manage');
+  // its tenant here first. Two questions, in this order: may this KEY do it at all
+  // (what an `owk_` key declares holds in every tenant), then may the caller do it in
+  // the tenant the operation runs in. The workspace that happens to be open is not
+  // asked about when another one is named (ADR 0755 correction 2026-12-23).
+  requireKeyDeclaredScope(req, 'webhooks:manage');
   const active = tenantOf(req);
-  if (explicit === undefined || explicit.length === 0 || explicit === active) return active;
-  if (explicit === personalTenantOf(req)) return explicit;
+  if (explicit === undefined || explicit.length === 0 || explicit === active) {
+    await requireProtocolScope(req, 'webhooks:manage');
+    return active;
+  }
+  const own = explicit === personalTenantOf(req);
+  // Their own personal workspace: its one principal needs no role. A SAML session's
+  // home tenant is NOT one (USERS-19), so it falls through to the scope check.
+  if (own && isPersonalTenantId(explicit)) return explicit;
   const subject = callerSubject(req);
-  if (subject && (await isWorkspaceMember(subject, explicit))) {
-    // The gate above resolved `webhooks:manage` in the caller's ACTIVE tenant; the
-    // operation runs in `explicit`. Under RFC 0049 enforcement the scope must hold
-    // THERE too — admin at home, viewer in the shared workspace, is a viewer here.
+  if (own || (subject && (await isWorkspaceMember(subject, explicit)))) {
     await requireProtocolScopeIn(req, explicit, 'webhooks:manage');
     return explicit;
   }
@@ -188,6 +194,7 @@ export function registerWebhookRoutes(app: Express, deps: Deps): void {
         req,
         typeof body.tenantId === 'string' ? body.tenantId : undefined,
       );
+      refuseLastingAccess(req, 'create a webhook'); // ADR-1345; before the verification request leaves
       // ADR 0825 P1 / RFC 0236 §E — a major-2 `events[]` may name an advertised
       // DURABLE host-event type; an ephemeral one is refused. Flag-gated, so the
       // registration is byte-identical with the flag off.
@@ -234,6 +241,7 @@ export function registerWebhookRoutes(app: Express, deps: Deps): void {
       }
       const subscriptionId = randomUUID();
       const secret = body.secret ?? randomBytes(32).toString('base64url');
+      const createdBy = callerSubject(req);
       // At-rest sealing (TODO-3 closed): KMS envelope when configured (always,
       // in the enterprise/auth posture); plaintext passthrough in local/demo.
       // The response below still returns the PLAINTEXT once (the webhooks.md
@@ -247,6 +255,7 @@ export function registerWebhookRoutes(app: Express, deps: Deps): void {
         tags: body.tags,
         secret: await sealWebhookSecret(secret),
         createdAt: new Date().toISOString(),
+        ...(createdBy !== undefined ? { createdBy } : {}),
         // The contract this subscriber speaks, fixed at registration: tenant-bound
         // runIds in its deliveries. Only major 2 registers (ADR 0812).
         protocolMajor: 2,
@@ -283,6 +292,7 @@ export function registerWebhookRoutes(app: Express, deps: Deps): void {
         req,
         typeof req.query.tenantId === 'string' ? req.query.tenantId : undefined,
       );
+      refuseLastingAccess(req, "replace a webhook's secret"); // ADR-1345
       const sub = await storage.getWebhook(req.params.subscriptionId);
       if (!sub || sub.tenantId !== tenantId) {
         throw new OpenwopError(

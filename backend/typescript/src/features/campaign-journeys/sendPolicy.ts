@@ -43,7 +43,7 @@ export const DEFAULT_WINDOWS: Readonly<Partial<Record<WindowChannel, SendWindow>
 
 const policies = new DurableCollection<ChannelSendPolicy>('campaign-journeys:send-policy', (p) => p.key, undefined, (p) => p.tenantId);
 declareCollection('campaign-journeys:send-policy', { // ADR 1169 P2
-  owner: 'campaign-journeys', description: 'The send windows of a client org per channel, with a default time zone and the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per org, overwritten in place and never deleted' },
+  owner: 'campaign-journeys', description: 'The send windows of a client org per channel, with a default time zone and the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', eraser: 'eraseJourneySendPolicySubject', retention: { kind: 'permanent', reason: 'one row per org, overwritten in place and never deleted' },
 });
 const keyOf = (tenantId: string, orgId: string): string => `${tenantId}::${orgId}`;
 // Census wave F — `updatedBy` is the member who last saved the policy.

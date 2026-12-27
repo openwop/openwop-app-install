@@ -56,6 +56,10 @@ export function checkImportClosureInventory(opts: {
   declared: (from: string | null, target: string) => boolean;
   allowlist: ImportClosureAllowlist;
 }): { unlisted: ClosurePair[]; stale: AllowlistSite[]; count: number; ceiling: number | undefined; errors: string[] };
+/** Text-level superset test: may `src` hold a relative specifier `keeps` accepts (or an escaped one)? Gates the AST parse only. */
+/** Every relative specifier `moduleEdges(src)` can return, or null when only the parse can say. */
+export function relativeSpecifierCandidates(src: string): string[] | null;
+export function mayHaveCrossFeatureEdge(src: string, keeps: (spec: string) => boolean): boolean;
 export function moduleEdges(src: string, fileName: string): Array<{ spec: string; pos: number; line: number; dynamic: boolean }>;
 export function ceilingHistoryPrefixErrors(
   committed: { ceilingHistory?: Array<{ date: string; count: number; why: string }> } | undefined,

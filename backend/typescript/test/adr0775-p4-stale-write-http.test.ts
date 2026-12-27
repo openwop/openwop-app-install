@@ -123,6 +123,31 @@ describe('agent profile PUT', () => {
     expect(after.status).toBe(200);
     expect(after.body.hitl).toEqual(['refund', 'delete']);
   });
+
+  it('the auto allowlist is kept when omitted and cleared by null, as by []', async () => {
+    const path = `/host/openwop-app/agents/${encodeURIComponent(await rosterMember('Profile Allow'))}/profile`;
+    const put = (autonomy: Record<string, unknown>) => call<{ autonomy: { withinPolicyActions?: string[] } }>(path, {
+      method: 'PUT', body: JSON.stringify({ ...base, autonomy: { ...base.autonomy, ...autonomy } }),
+    });
+    for (const cleared of [null, []]) {
+      expect((await put({ withinPolicyActions: ['wf.ok'] })).status).toBe(200);
+      expect((await put({})).body.autonomy.withinPolicyActions).toEqual(['wf.ok']);
+      const after = await put({ withinPolicyActions: cleared });
+      expect(after.status).toBe(200);
+      expect(after.body.autonomy.withinPolicyActions ?? []).toEqual([]);
+    }
+  });
+
+  it('a first save (If-None-Match: *) is refused once a profile exists', async () => {
+    const id = encodeURIComponent(await rosterMember('Profile First'));
+    const firstSave = (hitl: string[]) => call<{ hitl?: string[]; details?: { reason?: string } }>(`/host/openwop-app/agents/${id}/profile`, {
+      method: 'PUT', headers: { 'If-None-Match': '*' }, body: JSON.stringify({ ...base, hitl }),
+    });
+    expect((await firstSave(['refund'])).status).toBe(200);
+    const second = await firstSave([]);
+    expect([second.status, second.body.details?.reason]).toEqual([409, 'stale_write']);
+    expect((await call<{ hitl?: string[] }>(`/host/openwop-app/agents/${id}/profile`)).body.hitl).toEqual(['refund']);
+  });
 });
 
 describe('user-agent PATCH', () => {

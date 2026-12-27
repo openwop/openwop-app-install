@@ -43,7 +43,7 @@ const goodBriefSurface = {
 };
 
 describe('feature.campaign-channels.nodes — generate', () => {
-  it('exports generate + content-quality-check + create-creative-briefs + the five publish nodes + render-concepts', () => {
+  it('exports generate + content-quality-check + create-creative-briefs + the six publish nodes + render-concepts', () => {
     expect(Object.keys(nodePack).sort()).toEqual([
       'feature.campaign-channels.nodes.content-quality-check',
       'feature.campaign-channels.nodes.create-creative-briefs', // ADR 1020 D14
@@ -52,6 +52,7 @@ describe('feature.campaign-channels.nodes — generate', () => {
       'feature.campaign-channels.nodes.publish-creative-briefs',
       'feature.campaign-channels.nodes.publish-email-sequence',
       'feature.campaign-channels.nodes.publish-landing-page',
+      'feature.campaign-channels.nodes.publish-sms', // ADR 1347 D9
       'feature.campaign-channels.nodes.publish-social-posts',
       'feature.campaign-channels.nodes.record-outcome', // ADR 1154 D4
       'feature.campaign-channels.nodes.render-concepts',
@@ -175,15 +176,16 @@ describe('campaign-channels — channel workflows (the chain-backed definitions 
   const defs = CHANNEL_WORKFLOW_IDS.map((id) => buildChainBackedDefinition(id));
   const bare = (id: string): string => id.replace(/^.*_/, '');
 
-  it('builds five channel workflows with stable ids from the real loader', () => {
+  it('builds six channel workflows with stable ids from the real loader', () => {
     expect(errors).toEqual([]);
-    expect(CHANNEL_WORKFLOWS).toHaveLength(5);
+    expect(CHANNEL_WORKFLOWS).toHaveLength(6);
     expect(CHANNEL_WORKFLOW_IDS).toEqual([
       'campaign-studio.channel.landing-page',
       'campaign-studio.channel.ad-variants',
       'campaign-studio.channel.email-sequence',
       'campaign-studio.channel.creative-briefs',
       'campaign-studio.channel.social-posts',
+      'campaign-studio.channel.sms', // ADR 1347 D9
     ]);
     expect(defs.map((d) => d.workflowId)).toEqual([...CHANNEL_WORKFLOW_IDS]);
   });
@@ -196,6 +198,7 @@ describe('campaign-channels — channel workflows (the chain-backed definitions 
     'campaign-studio.channel.email-sequence': { bare: 'publish', typeId: 'feature.campaign-channels.nodes.publish-email-sequence' },
     'campaign-studio.channel.creative-briefs': { bare: 'briefs', typeId: 'feature.campaign-channels.nodes.create-creative-briefs' },
     'campaign-studio.channel.social-posts': { bare: 'publish', typeId: 'feature.campaign-channels.nodes.publish-social-posts' },
+    'campaign-studio.channel.sms': { bare: 'publish', typeId: 'feature.campaign-channels.nodes.publish-sms' },
   };
 
   it('each is generate → approve → its post-approval step, where a SKIPPED channel never reaches the approval (ADR 1020 D3)', () => {

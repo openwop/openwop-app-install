@@ -191,7 +191,7 @@ export async function runGetCampaignTool(input: Record<string, unknown>, scope: 
   if (!campaign || !(await hasOrgScope(scope.tenantId, scope.actingUserId, campaign.orgId, 'workspace:read'))) return { content: empty };
   // ADR 1108 — each linked feature through the kit's subject (operator exemption included).
   const enabled = async (featureId: string): Promise<boolean> => resolveFeatureToggle(featureId, scope);
-  const links = await readCampaignLinks(campaign, enabled);
+  const links = await readCampaignLinks(campaign, enabled, scope.actingUserId);
   const count = (s: { status: string; items?: unknown[] }): number | string => (s.status === 'ok' ? (s.items ?? []).length : s.status);
   return {
     content: JSON.stringify({
@@ -245,7 +245,7 @@ export async function runOrchestrationRunTool(deps: StartRunDeps, input: Record<
   // Guard before BOTH the ignition reservation and campaign creation.
   assertEffectAllowed('dispatch', 'campaign-orchestration ignition');
 
-  // ADR 1020 D4 / CS70WF-4 — the five channel children are gated on their own
+  // ADR 1020 D4 / CS70WF-4 — the channel children are gated on their own
   // feature (`campaign-channels`). Refuse HERE, before the claim (a refusal after
   // it would latch the dedup window) and before the first model call, instead of
   // failing every child after the user has approved the kernel. Subject `{}` is
@@ -276,12 +276,16 @@ export async function runOrchestrationRunTool(deps: StartRunDeps, input: Record<
   // ADR 0941 D2 — the campaign exists BEFORE its first run, so the run can be
   // tagged with it (and a policy, cap or experiment can bind to the run).
   // A live retry converges by key; replay was refused before any mutation.
+  let ensureError: unknown;
   const ensured = await ensureDraftCampaign(scope.tenantId, brief, scope.actingUserId).catch((err) => {
+    ensureError = err;
     log.warn('campaign_orchestration_ensure_failed', { tenantId: scope.tenantId, briefId, error: err instanceof Error ? err.message : String(err) });
     return null;
   });
   if (!ensured) {
     await releaseIgnition(scope.tenantId, key);
+    const refused = launchRefusalResult(ensureError); // ADR-1346: the plan's campaign limit
+    if (refused) return refused;
     return toolError('dispatch_failed', 'The campaign could not be created, so its workflow was not started.');
   }
   const campaign = ensured.campaign;
@@ -384,7 +388,7 @@ export async function runAutonomyTool(input: Record<string, unknown>, scope: Bun
  *  init with the run-starter deps (chat-time tool scopes carry no storage). */
 export function registerCampaignOrchestrationAgentTools(deps: StartRunDeps): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: CAMPAIGN_ORCH_STATUS_TOOL_ID,
@@ -411,7 +415,7 @@ export function registerCampaignOrchestrationAgentTools(deps: StartRunDeps): voi
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: CAMPAIGN_ORCH_GET_TOOL_ID,
@@ -434,7 +438,7 @@ export function registerCampaignOrchestrationAgentTools(deps: StartRunDeps): voi
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: CAMPAIGN_ORCH_RUN_TOOL_ID,
@@ -464,7 +468,7 @@ export function registerCampaignOrchestrationAgentTools(deps: StartRunDeps): voi
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: CAMPAIGN_ORCH_AUTONOMY_TOOL_ID,

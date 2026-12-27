@@ -48,7 +48,7 @@ afterEach(cleanup);
 
 const openEditor = async (name: string): Promise<HTMLElement> => {
   render(<BrandPage />);
-  fireEvent.click((await screen.findByText(name)).closest('button') as HTMLElement);
+  fireEvent.click(await screen.findByRole('button', { name: new RegExp(`^${name}`) }));
   return screen.findByRole('dialog');
 };
 

@@ -38,7 +38,7 @@ declareCollection('campaign-playbooks:install-by-workflow', { // ADR 1169 P2
   owner: 'campaign-playbooks', description: 'The index from an installed workflow to its org and playbook', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'no delete path in code' },
 });
 declareCollection('campaign-playbooks:install', { // ADR 1169 P2
-  owner: 'campaign-playbooks', description: 'A playbook installation for one client org: status, pinned version, hash, workflow, config layers, ring, pending upgrade, history and the installing user', tenantKey: 'indexed', pii: ['installedBy', 'history', 'pendingUpgrade'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no delete path in code' },
+  owner: 'campaign-playbooks', description: 'A playbook installation for one client org: status, pinned version, hash, workflow, config layers, ring, pending upgrade, history and the installing user', tenantKey: 'indexed', pii: ['installedBy', 'history', 'pendingUpgrade'], erasure: 'eraser', eraser: 'eraseCampaignPlaybooksSubject', retention: { kind: 'permanent', reason: 'no delete path in code' },
 });
 const byWorkflow = new DurableCollection<PlaybookWorkflowIndex>('campaign-playbooks:install-by-workflow', (i) => i.key, undefined, (i) => i.tenantId);
 
@@ -110,7 +110,7 @@ export function mergeSlots(client: ConfigLayer | undefined, agency?: ConfigLayer
 // ── D3 layer 1 — the agency's values per playbook ─────────────────────────────
 const agencyLayers = new DurableCollection<PlaybookAgencyLayer>('campaign-playbooks:agency-layer', (a) => a.key, undefined, (a) => a.tenantId);
 declareCollection('campaign-playbooks:agency-layer', { // ADR 1169 P2
-  owner: 'campaign-playbooks', description: 'The agency config layer of a playbook with the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no delete path in code' },
+  owner: 'campaign-playbooks', description: 'The agency config layer of a playbook with the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', eraser: 'eraseCampaignPlaybooksSubject', retention: { kind: 'permanent', reason: 'no delete path in code' },
 });
 
 export async function getAgencyLayer(tenantId: string, playbookId: string): Promise<PlaybookAgencyLayer | null> {

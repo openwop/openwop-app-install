@@ -98,13 +98,13 @@ function isSignatureRecord(v: unknown): SignatureRecord | null {
 
 const requests = new DurableCollection<SignRequest>('crm:sign-request', (r) => r.signRequestId, isSignRequest, (r) => r.tenantId);
 declareCollection('crm:sign-request', { // ADR 1169 P2
-  owner: 'crm', description: 'An e-signature request: target, content hash, signers with name and email, requester and status', tenantKey: 'indexed', pii: ['signers', 'requestedBy', 'createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the org legal record of the transaction; an erasure scrubs signer and requester identity' },
+  owner: 'crm', description: 'An e-signature request: target, content hash, signers with name and email, requester and status', tenantKey: 'indexed', pii: ['signers', 'requestedBy', 'createdBy'], erasure: 'eraser', eraser: 'eraseCrmSubject', retention: { kind: 'permanent', reason: 'the org legal record of the transaction; an erasure scrubs signer and requester identity' },
 });
 // tenantOf MUST be the real tenant (not signRequestId) so tenant teardown reclaims
 // these PII-bearing audit rows — the P0 orphan grade-data flagged.
 const records = new DurableCollection<SignatureRecord>('crm:signature-record', (r) => r.recordId, isSignatureRecord, (r) => r.tenantId);
 declareCollection('crm:signature-record', { // ADR 1169 P2
-  owner: 'crm', description: 'One signer signature event: time, hashed IP and user agent, content hash and typed name', tenantKey: 'indexed', pii: ['typedName'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the evidence a signature happened; an erasure removes the typed name' },
+  owner: 'crm', description: 'One signer signature event: time, hashed IP and user agent, content hash and typed name', tenantKey: 'indexed', pii: ['typedName'], erasure: 'eraser', eraser: 'eraseCrmSubject', retention: { kind: 'permanent', reason: 'the evidence a signature happened; an erasure removes the typed name' },
 });
 
 export function signatureRecordId(signRequestId: string, signerId: string): string {

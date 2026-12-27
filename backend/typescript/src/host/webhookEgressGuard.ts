@@ -589,6 +589,17 @@ export function makeGuardedAgent(opts: {
   return new Agent({ connect: makeWebhookConnector(guardedLookup), ...agentOpts });
 }
 
+let strictDispatcher: Agent | null = null;
+
+/** The dispatcher for `guardedEgressFetch`'s `strict` form: neither
+ *  `OPENWOP_WEBHOOK_ALLOW_PRIVATE` nor `OPENWOP_WEBHOOK_ALLOW_ORIGINS` opens
+ *  anything here. Same replay guard, on every call, as the one above. */
+function strictEgressDispatcher(): Agent {
+  assertEffectAllowed('network-egress', 'undici strict egress dispatcher');
+  strictDispatcher ??= makeGuardedAgent({ allowPrivate: () => false });
+  return strictDispatcher;
+}
+
 /**
  * The single SSRF-guarded fetch for host outbound requests to a caller/config-supplied
  * URL. Bundles the whole egress posture so a new call site can't adopt a weaker subset:
@@ -601,6 +612,11 @@ export function makeGuardedAgent(opts: {
  *   4. `redirect: 'error'` by default — a 3xx to an internal host is an SSRF bypass; a
  *      caller that genuinely needs redirect-following can pass `init.redirect`.
  *
+ * `policy.strict` ignores both operator relaxations (`OPENWOP_WEBHOOK_ALLOW_PRIVATE`
+ * and `OPENWOP_WEBHOOK_ALLOW_ORIGINS`) at the precheck AND at connect time. Use it when
+ * the response is shown to the person who typed the address: the relaxations are for
+ * destinations the operator chose.
+ *
  * Throws {@link WebhookEgressDeniedError} (denied host) or a plain Error (insecure
  * scheme / bad URL) BEFORE fetching; callers map these to their own typed error shape.
  * Returns the undici `Response` (its `.body` stream is preserved for SSE consumers).
@@ -608,6 +624,7 @@ export function makeGuardedAgent(opts: {
 export async function guardedEgressFetch(
   url: string,
   init: Parameters<typeof undiciFetch>[1] = {},
+  policy: { strict?: boolean } = {},
 ): Promise<Awaited<ReturnType<typeof undiciFetch>>> {
   let parsed: URL;
   try {
@@ -615,7 +632,7 @@ export async function guardedEgressFetch(
   } catch {
     throw new Error(`guardedEgressFetch: invalid URL`);
   }
-  if (!webhookPrivateEgressAllowedFor(parsed)) {
+  if (policy.strict || !webhookPrivateEgressAllowedFor(parsed)) {
     if (isDeniedWebhookHost(parsed.hostname)) {
       throw new WebhookEgressDeniedError(parsed.hostname, parsed.hostname);
     }
@@ -623,6 +640,7 @@ export async function guardedEgressFetch(
       throw new Error('guardedEgressFetch: endpoint must be https');
     }
   }
+  if (policy.strict) return undiciFetch(url, { redirect: 'error', ...init, dispatcher: strictEgressDispatcher() });
   return undiciFetch(url, {
     redirect: 'error',
     ...init,

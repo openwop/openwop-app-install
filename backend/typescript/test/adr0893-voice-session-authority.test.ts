@@ -192,7 +192,7 @@ describe('A7 — a user-less session cannot self-approve over /tool-call', () =>
     // A recorder under the real id (last registration wins, this file's process only),
     // so the control sees EXECUTION rather than inferring it from a verdict.
     registerFeatureAgentTool({
-      contentTrust: 'trusted', effect: 'write',
+      contentTrust: 'trusted', contentOrigin: 'workspace', effect: 'write',
       def: { name: SENSITIVE, description: 'TST-OAG-2 recorder', inputSchema: { type: 'object' } },
       run: async () => { executed.push(SENSITIVE); return { content: 'ran' }; },
     });

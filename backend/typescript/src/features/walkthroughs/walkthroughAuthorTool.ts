@@ -14,9 +14,16 @@
  * recording + guidance) into the shared chat; the agent reasons, then calls
  * this tool. Promotion to a saved walkthrough stays a USER act (ADR 0369 OQ5 — run
  * it once).
+ *
+ * A draft is registered for a person, so the tool needs one behind the turn who
+ * may change the workspace's workflows (ADR 0822 D1). It counts toward the
+ * workspace's one budget of unsaved AI drafts.
  */
 import { authoredWalkthroughId } from '../../host/workflowId.js';
 import { registerFeatureAgentTool } from '../../host/agentToolProvider.js';
+import { toolError } from '../../host/agentToolKit.js';
+import { hasWorkflowScope } from '../../host/workflowWriteAuthority.js';
+import { transientCapMessage, transientCapReached } from '../../host/workflowComposeTool.js';
 import { registerWorkflow, getRegisteredWorkflowAsync } from '../../host/workflowsRegistry.js';
 import { recordRevision } from '../../host/workflowRevisions.js';
 import { recordOwnership } from '../../host/workflowOwnership.js';
@@ -34,7 +41,7 @@ const err = (message: string): { content: string; isError: true } =>
 export function registerWalkthroughAuthorTool(): void {
   registerFeatureAgentTool({
     // TRUSTED: echoes back the caller's own draft; no stored read.
-    contentTrust: 'trusted',
+    contentTrust: 'trusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: WALKTHROUGH_REGISTER_DRAFT_TOOL_ID,
@@ -80,6 +87,16 @@ export function registerWalkthroughAuthorTool(): void {
       },
     },
     async run(input, scope) {
+      if (!scope.actingUserId) {
+        return toolError('acting_user_required', 'A walkthrough draft can only be registered from a human-initiated turn.');
+      }
+      if (!(await hasWorkflowScope(scope, 'workspace:write'))) {
+        return toolError(
+          'forbidden_scope',
+          'You can view this workspace but not change its workflows. An Editor can — ask a workspace admin for edit access.',
+          { requiredScope: 'workspace:write' },
+        );
+      }
       const name = typeof input.name === 'string' && input.name.trim() ? input.name.trim() : '';
       const steps = Array.isArray(input.steps) ? input.steps : null;
       if (!name) return err('name is required.');
@@ -111,6 +128,8 @@ export function registerWalkthroughAuthorTool(): void {
         return err(`the walkthrough did not validate: ${e instanceof OpenwopError ? e.message : String(e)}`);
       }
       if (await getRegisteredWorkflowAsync(workflowId)) return err('id collision — retry.');
+      // The one budget compose, propose and the workflow author share (ADR 0595 §4).
+      if (await transientCapReached(scope.tenantId)) return err(transientCapMessage());
 
       const stamped = withLifecycle(def, { transient: true, generatedBy: `agent:${scope.agentProfileId ?? 'tour-author'}` });
       registerWorkflow(stamped);

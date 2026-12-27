@@ -720,12 +720,15 @@ export function registerChatSessionRoutes(app: Express, deps: { storage: Storage
         const caller = actingUserOf(req);
         if (!caller) throw new OpenwopError('unauthenticated', 'Authentication required.', 401);
         if (!ID_PATTERN.test(req.params.sessionId)) throw new OpenwopError('validation_error', 'sessionId MUST match /^[A-Za-z0-9_-]{1,64}$/.', 400);
-        const body = (req.body ?? {}) as { kind?: unknown; id?: unknown };
+        const body = (req.body ?? {}) as { kind?: unknown; id?: unknown; part?: unknown };
         // A REGISTERED kind only (ADR 1040 D4). A builder workflow's binding is
         // ADR 0773's pairing context, never a focus (ADR 0777 §Correction).
         const kind = typeof body.kind === 'string' ? getConversationFocusKind(body.kind) : undefined;
         if (!kind || typeof body.id !== 'string' || !body.id || body.id.length > 200) {
           throw new OpenwopError('validation_error', 'focus MUST be { kind, id } with a registered kind.', 400);
+        }
+        if (body.part !== undefined && (!kind.parts || typeof body.part !== 'string' || !body.part || body.part.length > 400)) {
+          throw new OpenwopError('validation_error', 'focus.part MUST be a short string, for a kind that has parts.', 400);
         }
         const existing = await getConversationMeta(tenantId, req.params.sessionId);
         if (existing) {
@@ -745,7 +748,7 @@ export function registerChatSessionRoutes(app: Express, deps: { storage: Storage
           throw new OpenwopError('not_found', `chat_session "${req.params.sessionId}" not found.`, 404);
         }
         refuseChannel(existing, 'focused'); // ADR 0879 (H3)
-        const focus = { kind: kind.kind, id: body.id };
+        const focus = { kind: kind.kind, id: body.id, ...(typeof body.part === 'string' ? { part: body.part } : {}) };
         if (!(await focusAuthorized(kind.kind, { tenantId, actingUserId: caller, ...(req.personalTenant ? { personalTenant: req.personalTenant } : {}) }, focus.id))) {
           throw new OpenwopError('not_found', `${kind.label} "${focus.id}" not found.`, 404);
         }

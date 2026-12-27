@@ -1,6 +1,6 @@
 # ADR 0961 — Brief-to-launch autopilot
 
-Status: Accepted (P0 and P1 implemented 2026-10-20; P2+ wait on 0945–0952 and on a host child→parent resume cascade)
+Status: Accepted (P0 and P1 implemented 2026-10-20; P2+ wait on 0945–0952 and on a host child→parent resume cascade) · **Addition 2026-12-22: accepted, phases open** (goal start and tracking stage)
 
 Date: 2026-10-19. Program: Campaign Studio (ADRs 0941–0962), Tier 5 capstone.
 Source: the program brief (session 66) and David's original ask: "all as
@@ -508,3 +508,77 @@ public shell now loads only on public routes, retaining 1,095 bytes of entry
 budget headroom. Whole-slot peaks were 4.56 GiB backend and 3.27 GiB frontend,
 with no swap growth or resource stop. Full composed canonical CI remains
 required before merge; this qualification makes no production change.
+
+---
+
+## Addition — goal to launch, with a tracking stage (2026-12-22, AGT-01)
+
+**Status:** accepted (user direction 2026-12-22: build all planned work). Not built.
+
+### What is true today
+
+`campaign-studio.autopilot` 0.2.0 checks readiness and starts one stage, the drafts
+(`AUTOPILOT_STAGES`, `features/campaign-autopilot/stageRun.ts:31`).
+`campaign-studio.campaign-launch` 0.2.0 is started by a person from the campaign page
+(`goLive`, `golive.ts:126`) and stops at each owner's approval. Two things are missing:
+the start needs a finished brief, and no step checks tracking. A parent run cannot wait on
+a child that waits for a person, so stages are separate started runs. This addition keeps
+that.
+
+### Decision
+
+1. **Start from a goal.** The launch route accepts `{goal}` in place of a brief: the
+   outcome, the target, the budget, the offer and the audience in the person's own words. It
+   creates a draft brief with the service `openwop:campaign-brief.create-brief` uses, the
+   campaign and its `CampaignGoal`, then starts the autopilot. Fields the person did not
+   give stay empty and are listed on the readiness card. They are never invented.
+2. **Two stages before the drafts**, each an existing chain:
+
+   | Stage | Chain | It ends when |
+   |---|---|---|
+   | `research` | `campaign-studio.market-intel` | the research is stored on the brief |
+   | `kernel` | `campaign-studio.messaging-kernel` | **a person approves the core message** |
+   | `drafts` | today's stage | drafts exist, waiting for review |
+   | `tracking` | new `campaign-studio.tracking-check` | links are tagged and signals are checked |
+
+   A stage whose result already exists is skipped and says so.
+3. **Moving on.** When a stage run ends, an `onAnyRunTerminal` subscriber
+   (`executor/runLifecycle.ts:220`) in campaign-autopilot starts the next stage through
+   `startStageRun`. The run id is made from the autopilot run and the stage,
+   so two observers, or a restart, start it once. A failed or cancelled stage stops there
+   with "Try this stage again", which uses the campaign's existing retry. A lost observer is
+   repaired by the same call when the campaign page is read.
+4. **The tracking stage** is a new chain in the existing pack, with two nodes in
+   `feature.campaign-autopilot.nodes`:
+   - `tag-links` (role `side-effect`): adds the client's UTM policy (`getUtmPolicy`,
+     `features/campaign-intel/utmGovernance.ts:99`) to destination links in **drafts only**,
+     through each owner's draft update. Approved content is not touched: it is listed as
+     "approved without tags", because changing it would void its approval.
+   - `check-signals` (role `read`): the page and form signals from `trackingCheck`
+     (`features/analytics/analyticsService.ts:930`), whether the ad platform's conversion
+     event is set up, and the registered `tracking-tag` check
+     (`features/campaign-intel/preflightChecks.ts`).
+   A new campaign has no visits yet. The check says "no test visit seen yet" and links to
+   the page; it does not fail.
+5. **Launch stays a person's click.** The autopilot ends at "Ready to launch" with the
+   existing launch plan and cost estimate. It never starts `campaign-launch`. Every spend,
+   send and publish keeps its approval.
+6. The stop state, hours and AI budget of ADR 1300 apply to
+   each stage start, because `startStageRun` uses the shared starter.
+
+**Replay:** a replay of the autopilot starts no stage; the observer ignores replays and
+eval runs. A branch fork has a new run id and so its own stages. **Access:** each stage
+re-checks `workspace:write` for the person who started it; if they lost it, the next stage
+does not start and the page says why. **RFC verdict:** host only. No new interrupt kind,
+event or capability. Waiting on a child run would need the host's resume cascade, which is
+separate work this does not need.
+
+### Phases (each one PR)
+
+| Phase | Files | Done when | Tests to extend, and the sabotage |
+|---|---|---|---|
+| P2a | `stageRun.ts`, stage observer, `launch.ts`, autopilot chain version | research, core message and drafts run in order, and the core message waits for a person; two observers start one run | `adr0961-p0-autopilot-launch.test.ts`. Use a random stage id: red |
+| P2b | `tracking-check` chain, two nodes, node pack version, campaign page stage list | draft links carry the client's tags; approved content is unchanged and listed | `adr0961-p1-preflight-card.test.ts`, `campaign-ai-cost.test.ts` for stage cost. Tag approved content: red |
+| P2c | goal start: route, form on the new-campaign page, chat hand-off from the Strategist | a goal alone reaches "Ready to launch" with only human approvals between; missing facts are asked for | `adr0961-p0-autopilot-launch.test.ts`. Fill a missing field with a default: red |
+
+Overlap: the campaign page and new-campaign form are edited by #7284 and #7280.

@@ -92,6 +92,22 @@ Deliver the Messaging Gateway as three additive extensions:
   run via the interrupt external-event correlation surface (RFC 0083 §C); scoped to a
   connection's linked conversation (RFC 0005 / ADR 0126). No new store.
 
+> **CORRECTED 2026-12-23 — Phase 3: what a message may answer.** A follow-up message
+> answers the first open interrupt of the connection's active run that is on a short
+> list: a plain question the workflow asks (`clarification` with no profile, or
+> `openwop-chat`), a `conversation`, or an `external-event` whose correlation the
+> message carries. The list is positive (`messageMayAnswer`): a request from an MCP
+> server or another agent, a form, a question with buttons or named people, an
+> operator's confidence check, and any kind added later wait for a person in the app.
+> So does an interrupt the resolver would refuse whatever the message says (a
+> `resumeSchema` it does not match, a sub-workflow's own gate). When only other interrupts are open, the message resolves nothing and
+> starts no second run: the delivery is recorded with the lane's `nofire:` sentinel
+> and a log line, and the step waits for a person in the app. With nothing open, a
+> new run starts, as before.
+>
+> Tests: `messaging-gateway-resume.test.ts`, `adr1009-approval-trust.test.ts`
+> § "ADR 0175 Phase 3".
+
 ## /prd five-architect compatibility pass
 
 | Architect | Verdict |

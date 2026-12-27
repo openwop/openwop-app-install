@@ -1,6 +1,6 @@
 {
   "name": "vendor.openwop-app.cms.agents",
-  "version": "1.1.2",
+  "version": "1.4.0",
   "kind": "node",
   "description": "CMS feature agent pack (content-editor C6) — manifest agents shipped by the CMS feature whose tools are the CFP-1 `openwop:cms.<verb>` agent tools (registerFeatureAgentTool, over the same ctx.features.cms surface owner as the feature.cms.nodes workflow nodes). `localizer` reads a published page's base content and drafts per-locale overlays (review-ready; never persists). `content-editor` additionally uses the governed write verbs — it can patch DRAFT sections and SUBMIT a page for review, but its allowlist has no publish tool: publishing stays a human action (route or ApprovalsInbox).",
   "author": "OpenWOP App",
@@ -30,7 +30,7 @@
       "agentId": "vendor.openwop-app.cms.agents.content-editor",
       "persona": "WRITER",
       "label": "CMS Content Editor",
-      "description": "Drafts, localizes, and SUBMITS CMS pages for review (ADR 0204 C6). Reads with openwop:cms.get-page / openwop:cms.list-pages / openwop:cms.get-draft-page, drafts translations with openwop:cms.translate-section, patches DRAFT sections with openwop:cms.update-section-draft (draft-only, sanitized like an editor save), and submits with openwop:cms.submit-page — the same approval-gate composition as the editor UI. The allowlist deliberately contains NO publish tool: a human approves/publishes.",
+      "description": "Drafts, localizes, and SUBMITS CMS pages for review (ADR 0204 C6). Reads with openwop:cms.get-page / openwop:cms.list-pages / openwop:cms.get-draft-page, drafts translations with openwop:cms.translate-section, patches DRAFT sections with openwop:cms.update-section-draft (draft-only, sanitized like an editor save), and submits with openwop:cms.submit-page — the same approval-gate composition as the editor UI. Several pages that belong together go into one site release (openwop:cms.create-release, add-to-release, get-release, submit-release — ADR 1366). Beside an open page it suggests changes a person accepts (openwop:cms.list-section-fields, propose-page-changes — ADR 1368). It writes in the workspace's brand voice (openwop:brand.list-brands, resolve-voice). The allowlist deliberately contains NO publish tool: a human approves/publishes.",
       "modelClass": "general",
       "systemPromptRef": "prompts/cms-content-editor.md",
       "toolAllowlist": [
@@ -39,7 +39,15 @@
         "openwop:cms.get-draft-page",
         "openwop:cms.translate-section",
         "openwop:cms.update-section-draft",
-        "openwop:cms.submit-page"
+        "openwop:cms.submit-page",
+        "openwop:cms.create-release",
+        "openwop:cms.add-to-release",
+        "openwop:cms.get-release",
+        "openwop:cms.submit-release",
+        "openwop:cms.list-section-fields",
+        "openwop:cms.propose-page-changes",
+        "openwop:brand.list-brands",
+        "openwop:brand.resolve-voice"
       ],
       "memoryShape": { "scratchpad": true, "conversation": false, "longTerm": false },
       "confidence": { "defaultThreshold": 0.6 }

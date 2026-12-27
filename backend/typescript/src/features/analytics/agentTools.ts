@@ -23,7 +23,7 @@ const resolveReadOrg = (scope: Parameters<typeof resolveReadOrgScope>[0], orgIdI
 
 export function registerAnalyticsAgentTools(): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: ANALYTICS_QUERY_TOOL_ID,

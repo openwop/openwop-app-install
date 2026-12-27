@@ -19,19 +19,23 @@
  *  clients at all. The workspace's own members keep it; a client's people do not.)
  *
  * Three callers see everything, as every tenant surface already treats them:
- * a lane with no acting person (a schedule, a trigger, a system run), the
+ * a lane with no acting person (a trigger, a system run, a schedule that acts for
+ * nobody; one a person created acts for them), the
  * wildcard operator principal, and the owner of a personal (single-person)
- * workspace.
+ * workspace. A sub-workflow is not such a lane: it follows the run that started
+ * it (`contactViewerForRun`).
  *
  * A contact the caller cannot see is answered exactly like a missing one (404,
  * ADR 0921 D3), never 403, so its existence does not leak.
  */
 import type { Request } from 'express';
 import { listOrgs, resolveEffectiveAccess } from '../../host/accessControlService.js';
-import { isOwnPersonalWorkspace } from '../../host/requestSubject.js';
+import { actingPersonBehind, type ActingRunScope } from '../../host/actingRun.js';
+import { isOwnPersonalWorkspace, isPersonalTenantId } from '../../host/requestSubject.js';
 import { callerSubjectSpellings } from '../featureRoute.js';
 import { OpenwopError } from '../../types.js';
 import { assignContacts, getContact, type Contact } from './contactsService.js';
+import { makeLinkValidators, type LinkValidators } from './entities/tasks.js';
 
 export interface ContactViewer {
   /** Sees (and may write) every contact in the workspace. */
@@ -52,7 +56,7 @@ export const SEES_ALL: ContactViewer = Object.freeze({ all: true, admin: true, r
 /** The req-less resolver: a person in a workspace, by every spelling they are
  *  known by (ADR 0774 D5: `user:<id>` and the raw principal both key real
  *  memberships; the union decides, exactly as `requireTenantScope` does). No
- *  subject = no acting person (a schedule, a trigger), which sees every contact,
+ *  subject = no acting person (a trigger, a schedule nobody is on), which sees every contact,
  *  as every surface does. */
 export async function contactViewer(tenantId: string, subject: string | readonly string[] | undefined): Promise<ContactViewer> {
   const spellings = (typeof subject === 'string' ? [subject] : [...(subject ?? [])]).filter(Boolean);
@@ -78,6 +82,17 @@ export async function contactViewer(tenantId: string, subject: string | readonly
     rootWrite: root.has('workspace:write'),
     readable, writable,
   };
+}
+
+/** The run resolver, for `ctx.features.*`: the person the run acts for (or who started it
+ *  by hand from a board card), or, in a sub-workflow, the person the run that started it acts for. The owner of a personal
+ *  workspace sees everything there, as over HTTP. A run nobody is behind sees every
+ *  contact, and so does its sub-workflow. */
+export async function contactViewerForRun(scope: ActingRunScope): Promise<ContactViewer> {
+  const who = await actingPersonBehind(scope);
+  if (!who) return SEES_ALL;
+  if (who.personalTenant === scope.tenantId && isPersonalTenantId(scope.tenantId)) return SEES_ALL;
+  return contactViewer(scope.tenantId, who.subject);
 }
 
 /** The request resolver: the wildcard operator and a personal workspace's owner see
@@ -132,6 +147,30 @@ export function requireWritableContact<T extends Pick<Contact, 'orgId' | 'contac
   const seen = requireVisibleContact(v, c, contactId);
   if (!canWriteContact(v, seen)) throw new OpenwopError('forbidden_scope', 'You can view this contact but not change it.', 403, { contactId, requiredScope: 'workspace:write' });
   return seen;
+}
+
+/** D2 — may a caller put this contact on a row that belongs to `orgId` (a deal, a task,
+ *  an activity, an order, a quote)? It must be a contact of this workspace the caller can
+ *  see, and either not assigned or that client's own. The workspace root is not a client,
+ *  so a row there takes any contact the caller can see. `viewer` is asked only when the
+ *  answer depends on it. */
+export async function canLinkContact(viewer: () => Promise<ContactViewer>, tenantId: string, orgId: string, contactId: string): Promise<boolean> {
+  const c = await getContact(contactId);
+  if (!c || c.tenantId !== tenantId) return false;
+  if (c.orgId && orgId !== tenantId && c.orgId !== orgId) return false;
+  return canSeeContact(await viewer(), c);
+}
+
+/** The same question for a custom field that points at a contact, which may not be a
+ *  merged one. `validateCustomFields` asks it only for a contact the row does not have yet. */
+export function contactRefCheck(viewer: () => Promise<ContactViewer>, tenantId: string, orgId: string): (contactId: string) => Promise<boolean> {
+  return async (contactId) => !(await getContact(contactId))?.mergedInto && canLinkContact(viewer, tenantId, orgId, contactId);
+}
+
+/** The link checks for a row a CALLER writes (a route, a workflow step). A lane that
+ *  resolved the contact itself (a booking, a paid order) uses `makeLinkValidators`. */
+export function callerLinkValidators(viewer: () => Promise<ContactViewer>, tenantId: string, orgId: string): LinkValidators {
+  return { ...makeLinkValidators(tenantId, orgId), validateContact: (id) => canLinkContact(viewer, tenantId, orgId, id) };
 }
 
 /** D2/D5 — the ONE guard for a client taking a contact as ITS OWN (lead convert, lead

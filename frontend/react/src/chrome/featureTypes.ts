@@ -100,6 +100,11 @@ export interface FeatureNav {
    *  themselves always resolve). A positive check, so `resolveNav` stays the one
    *  nav gate; no fragile negative-gating logic. */
   hiddenWhenFeature?: string;
+  /** ADR 1154 D9 (correction 2026-12-22): show this entry only while the named
+   *  console has at least one tab the caller can see (`visibleHubRoutes`). The
+   *  Campaign Studio entry uses it so a workspace with no campaign feature on
+   *  gets no entry that opens onto an empty home. */
+  requiresHubMember?: HubId;
   /** ADR 1106 D1: keep this entry in the menu whatever a menu layer says, so a
    *  menu can always be repaired. Settings and Menu settings only. A locked
    *  entry can still be moved. */

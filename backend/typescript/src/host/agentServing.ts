@@ -10,7 +10,7 @@
  * The deployment store lives in `features/agent-deployments/`, which registers
  * the resolver, so `host/` and `executor/` never import a feature (ADR 0001).
  * Every site that EXECUTES an agent's prompt reads it through
- * `resolveServedAgent`; `test/adr1014-p3-serving-ratchet.test.ts` pins that, so
+ * `resolveServedAgent`; `test/adr1014-p3-serving.test.ts` pins that, so
  * a new execution site cannot read the head behind the deployment's back.
  * User-authored agents are served the same way since their revisions exist (P5).
  */

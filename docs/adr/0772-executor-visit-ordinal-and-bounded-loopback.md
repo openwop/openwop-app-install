@@ -288,6 +288,18 @@ so the correction stays legible.
   > recorded an outcome there. That is the better rule: if the source started a
   > retry and was then cut, the fork replays that same retry, and the retry then
   > fails closed under rule 3. It no longer stops at execution `n`'s error.
+
+  > **CORRECTED 2026-12-23 (ADR 1011):** "a SERVED failure" was too narrow. A step
+  > that runs again on a replay (an agent turn does) still used the body's budget and
+  > today's set of non-retryable codes. A source that had retried a code added to the
+  > set later then failed on replay, and a source that had stopped could get a second
+  > attempt, because the replay fails with `replay_source_missing`. Now every failed
+  > execution `n` of a replay is retried exactly when the source retried it: `n` failed,
+  > and `n+1` started with no loopback marker re-arming the step in between
+  > (`indexSourceRetries`). With a marker, `n+1` is a loop revisit (ADR 1058), and the
+  > replay asks the gate first. A replay cut right after the failure uses the same answer.
+  > A refusal before `node.started` has no `n` and is not retried on a
+  > replay, as at a fork checkpoint.
 - **HIGH (D1): the deadline must be read off the signal the node was given,** not
   looked up in the registry. The entry disappears on terminal, on a pause and on
   eviction, and a late rejection would append `node.failed` into a closed log.

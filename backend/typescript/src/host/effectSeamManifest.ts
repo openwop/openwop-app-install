@@ -53,6 +53,12 @@ export interface SeamRow {
   /** RFC 0140 G6 — a `branch` fork re-fires by design; stated as a permission. */
   branchReFires?: boolean;
   note?: string;
+  /**
+   * RFC 0256 §F — `true` marks a tool the AI provider executes inside its own
+   * call (a provider web search or grounding, ADR 1012). The host suppresses it
+   * at the provider dispatch point on a `replay` fork.
+   */
+  providerExecuted?: boolean;
 }
 
 /**
@@ -96,6 +102,10 @@ export const SEAM_CALL_SITES: ReadonlyArray<{ file: string; effectKind: string; 
   // ADR 1012: the other two lanes that hand a search to the provider.
   { file: 'src/aiProviders/aiProvidersHost.ts', effectKind: 'network-egress', seam: 'provider.native-web-search' },
   { file: 'src/host/exchange/dispatchTurn.ts', effectKind: 'network-egress', seam: 'provider.native-web-search' },
+  // RFC 0256 phase 2c: the conformance-tool-turn fixture's `conformance_write` posts to the
+  // suite's receiver through the same guarded egress dispatcher (`guardedEgressFetch`) that
+  // webhook delivery uses.
+  { file: 'src/bootstrap/conformanceToolTurnFixture.ts', effectKind: 'network-egress', seam: 'webhook.delivery' },
   // ADR 0954 P3: pre-reservation guards narrow the SAME existing run/inbox
   // owners, just as the campaign ignition guard does. No parallel emitter.
   { file: 'src/features/crm/leadIntel/speedToLead.ts', effectKind: 'dispatch', seam: 'queue.run-start' },
@@ -124,7 +134,8 @@ export const SEAM_ROWS: readonly SeamRow[] = [
     note: 'Both the general Stripe call seam and the off-session payment-intent path.' },
   { seam: 'provider.ucp-merchant', kind: 'provider-sdk', guarded: true, guardedBy: GUARDED_BY, branchReFires: true },
   { seam: 'provider.native-web-search', kind: 'provider-sdk', guarded: true, guardedBy: GUARDED_BY, branchReFires: true,
-    note: 'ai.research.web / web research with no host search key: a search-shaped completion on the tenant\'s own LLM key (headlessAi native leg).' },
+    providerExecuted: true,
+    note: 'Tools the AI provider runs inside its own call (RFC 0256 §F, ADR 1012): the web search or grounding a request hands to Anthropic, OpenAI or Google with `webSearch` (ctx.callAI in aiProviders/aiProvidersHost.ts, the chat turn in host/exchange/dispatchTurn.ts, and ai.research.web\'s native leg in host/headlessAi.ts on the tenant\'s own key), and the conformance mock\'s provider-tool round. Each is refused before the provider call on a replay fork (assertEffectAllowed at the dispatch point); the run\'s recorded node outcome is served instead. Its output is outside content (ADR 1009).' },
   { seam: 'queue.sub-run-dispatch', kind: 'queue', guarded: true, guardedBy: GUARDED_BY, branchReFires: true },
   { seam: 'queue.notification-emit', kind: 'queue', guarded: true, guardedBy: GUARDED_BY, branchReFires: true },
   // The row that produced the enum change. A direct SMTP connection is not `http`

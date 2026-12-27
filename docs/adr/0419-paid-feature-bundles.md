@@ -501,3 +501,21 @@ ADR 0786 D5 (`host:billing:manage`).
 > > chunk. Behaviour is unchanged: the same modules resolve the same upsell.
 > > The budget was not raised. `lockedUpsellSlot.test.tsx` now also pins that
 > > the hop module has no static value import.
+
+## Correction note — a locked part of an open page (2026-12-22)
+
+R3 locked the nav and `EntitlementGuard` locked whole routes. A card on an open page
+that belongs to a different feature had neither, so on a plan without that feature it
+showed a failed read, a wrong reason, or a dialog that failed on submit.
+
+`featureToggles/FeatureGate` is the same check for a part of a page. It adds no rule:
+
+- `useFeatureLocked` decides what is locked, and the bundle upsell decides who may buy
+  it: a store link for a holder of `host:billing:manage`, "ask a workspace admin" for
+  anyone else, and no link when the bundle is not for sale.
+- Switched off by the workspace wins over the plan: buying it would not turn it on.
+- A failed access read is not "off". The part renders and gets the server's answer.
+- Several locked parts are one line (`LockedParts`).
+- The paywall funnel counts them as surface `page-card`.
+
+The backend gate stays the authority. No page uses it yet in this change.

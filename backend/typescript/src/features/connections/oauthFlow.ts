@@ -61,7 +61,7 @@ interface PendingAuth {
 
 const pending = new DurableCollection<PendingAuth>('connections:pendingAuth', (p) => p.state);
 declareCollection('connections:pendingAuth', { // ADR 1169 P2
-  owner: 'connections', description: 'One in-flight OAuth consent: state, provider, tenant, consenting user, scopes, the PKCE verifier, return path, interrupt and redirect URI', tenantKey: 'field', pii: ['userId'], erasure: 'eraser', retention: { kind: 'scratch', hours: 1 },
+  owner: 'connections', description: 'One in-flight OAuth consent: state, provider, tenant, consenting user, scopes, the PKCE verifier, return path, interrupt and redirect URI', tenantKey: 'field', pii: ['userId'], erasure: 'eraser', eraser: 'eraseSubjectConnections', retention: { kind: 'scratch', hours: 1 },
 });
 
 /** Pending-auth TTL — a consent round-trip that takes longer than this is stale. */

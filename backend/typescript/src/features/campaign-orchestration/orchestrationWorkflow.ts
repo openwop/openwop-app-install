@@ -7,7 +7,7 @@
  * The workflow IS the `campaign-orchestration` chain pack
  * (`examples/workflow-chain-packs/campaign-orchestration/pack.json`), registered
  * chain-backed under its stable id by `registerLegacyDefsChainBacked`
- * (`features/index.ts`; ADR 0472 P4). The supervisor fans the five channel
+ * (`features/index.ts`; ADR 0472 P4). The supervisor fans the channel
  * children out in parallel through `core.dispatch` (RFC 0118); each child gets
  * `briefId`/`provider`/`model` from the run's variables by `inputMapping`, and
  * reports back through its `channelResult` variable, mapped out per child for the

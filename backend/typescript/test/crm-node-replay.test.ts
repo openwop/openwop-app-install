@@ -53,6 +53,7 @@ import { MANIFEST_SIDE_EFFECT_FLOOR, MANIFEST_FAST_PATH_SERVED } from '../src/ex
 import { isSideEffectingNode } from '../src/executor/sideEffects.js';
 import { crmFeature } from '../src/features/crm/feature.js';
 import { listTasks } from '../src/features/crm/crmEntitiesService.js';
+import { listContacts } from '../src/features/crm/contactsService.js';
 import { registerWorkflow } from '../src/host/workflowsRegistry.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
@@ -261,5 +262,34 @@ describe('BEHAVIOURAL — a replay :fork of create-task is served the recorded o
     expect(done?.payload?.outputs?.success).toBe(true);
     expect(done?.payload?.outputs?.task?.taskId).toBe(`task:${bareRunId(runId)}:n1`);
     expect(done?.payload?.outputs?.task?.title).toBe(title);
+  });
+
+  it('a fork that repeats create-contact with an email or a named id leaves one contact: replay is served, a branch gets a clear answer', async () => {
+    expect((await call('POST', '/host/openwop-app/test/login', { email: 'crm625-replay-owner@acme.test', tenantId: TENANT })).status).toBe(201);
+    const named = async (name: string): Promise<string[]> => (await listContacts(TENANT)).filter((c) => c.name === name).map((c) => c.contactId);
+    const forked = async (runId: string, body: Record<string, unknown>): Promise<string> => {
+      const fork = await call('POST', `/runs/${runId}:fork`, body);
+      expect(fork.status, JSON.stringify(fork.body)).toBe(201);
+      return settleRun(fork.body.runId);
+    };
+    // The id comes from the run, or the workflow names it.
+    for (const [name, config, branch] of [
+      ['Derived id', { email: 'derived-id@acme.test' }, 'failed'],
+      ['Fixed id', { contactId: 'crm:replay-fixed' }, 'completed'],
+    ] as const) {
+      const workflowId = `crm.replay.create-contact.${branch}`;
+      registerWorkflow({ workflowId, nodes: [{ nodeId: 'n1', typeId: 'feature.crm.nodes.create-contact', config: { name, ...config } }], edges: [] });
+      const create = await call('POST', '/runs', { workflowId, inputs: {} });
+      expect(create.status, JSON.stringify(create.body)).toBe(201);
+      expect(await settleRun(create.body.runId)).toBe('completed');
+      const made = await named(name);
+      expect(made).toHaveLength(1);
+
+      expect(await forked(create.body.runId, { mode: 'replay' }), `${name}: replay`).toBe('completed');
+      expect(await named(name)).toEqual(made);
+      // A branch runs the step again: the address is taken, or the person can see the contact at that id.
+      expect(await forked(create.body.runId, { mode: 'branch', fromSeq: 0 }), `${name}: branch`).toMatch(new RegExp(`^${branch}`));
+      expect(await named(name)).toEqual(made);
+    }
   });
 });

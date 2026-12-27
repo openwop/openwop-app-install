@@ -40,7 +40,8 @@ export interface LiveDispatchLaneInput {
   /** Minted ONCE per dispatch and shared by the adapter, the borrowed-recall
    *  audit row and the firewall resource (RCL-3(b)). */
   dispatchRunId: string;
-  /** The acting subject (`callerSubject(req)`) — ADR 0830 D1. */
+  /** The acting subject (`callerSubject(req)`) — ADR 0830 D1. The tools run as this
+   *  person and the adapter meters its managed rounds on them (ADR 0721). */
   actingUserId?: string;
   personalTenant?: string;
   /** The session's own user, when one exists (borrowed recall + knowledge reader). */
@@ -106,6 +107,7 @@ export async function buildLiveDispatchLane(input: LiveDispatchLaneInput): Promi
     attempt: 1,
     secrets: input.secrets ?? {},
     policyResolver: input.policyResolver,
+    ...(input.actingUserId ? { actingUserId: input.actingUserId } : {}), // ADR 0721
     ...(input.emit ? { emit: input.emit } : {}),
   } as Parameters<typeof createAiProvidersAdapter>[0]);
   // A2 — wire the host's built-in tool catalog + executor so a tool-using

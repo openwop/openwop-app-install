@@ -31,16 +31,17 @@ import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import type { PendingApproval, StrategyActivationSnapshot as Snapshot } from '../agents/approvalsClient.js';
+import { contentReviewPath } from '../agents/contentReviewPath.js';
 import { Button } from '../ui/Button.js';
 import { CheckIcon, ExternalLinkIcon, InfoIcon, SparklesIcon, XIcon } from '../ui/icons/index.js';
 
 export function ContentReviewContext({ a }: { a: PendingApproval }): JSX.Element | null {
   const { t } = useTranslation('notifications');
-  const canLink = Boolean(a.orgId && a.pageId);
   const hasAi = (a.aiDraftedLocales?.length ?? 0) > 0;
   const liveCount = a.liveReferenceSections?.length ?? 0;
   const outdated = a.outdatedTranslationLocales ?? [];
-  const pageHref = `/cms/p/${encodeURIComponent(a.orgId ?? '')}/${encodeURIComponent(a.pageId ?? '')}`;
+  const pageHref = contentReviewPath({ ...a, kind: 'content-publish' }) ?? '';
+  const canLink = pageHref !== '';
   if (!canLink && !hasAi && liveCount === 0 && outdated.length === 0 && typeof a.pageVersion !== 'number') return null;
   return (
     <div className="u-flex u-items-center u-gap-2 u-wrap u-fs-12">
@@ -48,7 +49,7 @@ export function ContentReviewContext({ a }: { a: PendingApproval }): JSX.Element
         // The affordance the whole gate depends on: read it, then decide it.
         <Link to={pageHref} className="u-flex u-items-center u-gap-1">
           <ExternalLinkIcon size={12} />
-          {t('approvalsOpenPage', { title: a.pageTitle ?? '' })}
+          {t(a.releaseId ? 'approvalsOpenRelease' : 'approvalsOpenPage', { title: a.pageTitle ?? '' })}
         </Link>
       )}
       {typeof a.pageVersion === 'number' && (

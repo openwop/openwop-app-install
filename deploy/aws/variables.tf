@@ -116,3 +116,19 @@ variable "desired_count" {
   type    = number
   default = 1
 }
+
+# The local BYOK key (64 hex; openssl rand -hex 32). The KMS key wraps signed-in
+# tenants' secrets, but host-wide secrets (billing keys, OAuth client secrets) are
+# sealed by this local key, and the app never generates one in production. Keep a
+# copy outside AWS: a restored database cannot open those secrets without it.
+# Optional so an existing plan still applies; a check warns while it is unset.
+variable "byok_encryption_key" {
+  type        = string
+  default     = null
+  sensitive   = true
+  description = "OPENWOP_BYOK_ENCRYPTION_KEY: 64 hex characters (openssl rand -hex 32). Keep a copy outside AWS."
+  validation {
+    condition     = var.byok_encryption_key == null ? true : can(regex("^[0-9a-fA-F]{64}$", var.byok_encryption_key))
+    error_message = "byok_encryption_key must be 64 hex characters (openssl rand -hex 32)."
+  }
+}

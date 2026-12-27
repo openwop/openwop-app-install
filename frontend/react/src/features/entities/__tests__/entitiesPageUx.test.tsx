@@ -12,7 +12,7 @@
  * ENT-TAX-ADD-ON-FAIL-1 is pinned below as `it.fails` (TaxonomyPanel.tsx:158).
  */
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
-import { render, screen, cleanup, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, cleanup, fireEvent, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { makeFeatureAccess } from '../../../featureToggles/__testing__/makeFeatureAccess.js';
 
@@ -39,7 +39,7 @@ vi.mock('../../../featureToggles/FeatureAccessContext.js', () => ({
 
 import { EntitiesPage } from '../EntitiesPage.js';
 import { TaxonomyPanel } from '../TaxonomyPanel.js';
-import type { EntityRow, EntityType } from '../entitiesClient.js';
+import { FieldChangeError, type EntityRow, type EntityType } from '../entitiesClient.js';
 
 const TYPE: EntityType = {
   typeId: 'ws:x::article', tenantId: 'ws:x', projectId: '', name: 'article', displayName: 'Article',
@@ -51,7 +51,7 @@ const TYPE: EntityType = {
 };
 const ROW: EntityRow = { entityId: 'e1', typeId: TYPE.typeId, values: { title: 'Hello' }, createdAt: '2026-10-01T00:00:00Z', updatedAt: '2026-10-01T00:00:00Z' };
 
-const renderPage = (): void => { render(<MemoryRouter><EntitiesPage /></MemoryRouter>); };
+const renderPage = (at = '/entities'): void => { render(<MemoryRouter initialEntries={[at]}><EntitiesPage /></MemoryRouter>); };
 
 beforeEach(() => {
   m.listRelationships.mockResolvedValue([]);
@@ -62,6 +62,48 @@ beforeEach(() => {
   m.confirm.mockResolvedValue(true);
 });
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
+
+describe('ADR 1367 D2 — long text', () => {
+  it('is written in a box, shortened in the table, and not offered as a filter', async () => {
+    const long = `Once ${'upon a time '.repeat(20)}`;
+    m.listEntityTypesForViewer.mockResolvedValue({ types: [{ ...TYPE, fields: [...TYPE.fields, { key: 'body', label: 'Body', type: 'longText', required: false }] }], viewer: { canWrite: true, canManageTypes: true } });
+    m.listEntities.mockResolvedValue({ entities: [{ ...ROW, values: { title: 'Hello', body: long } }] });
+    renderPage();
+    await screen.findByText('Hello');
+    expect(screen.getByText(/^Once upon.*…$/).textContent?.length).toBeLessThan(90);
+    expect(Array.from(screen.getByRole<HTMLSelectElement>('combobox', { name: /filter field|field/i }).options).map((o) => o.value)).not.toContain('body');
+    fireEvent.click(screen.getByRole('button', { name: /new record/i }));
+    expect(screen.getByLabelText('Body').tagName).toBe('TEXTAREA');
+  });
+
+  // ADR 1367 D5. Red when the form keeps one record's text for the next, or its own Enter
+  // or toolbar submits the record.
+  it('uses the page editor\'s text box, with the words of the record being edited', async () => {
+    m.listEntityTypesForViewer.mockResolvedValue({ types: [{ ...TYPE, fields: [...TYPE.fields, { key: 'body', label: 'Body', type: 'longText', required: false }] }], viewer: { canWrite: true, canManageTypes: true } });
+    m.listEntities.mockResolvedValue({ entities: [{ ...ROW, values: { title: 'Hello', body: 'A **bold** start' } }, { ...ROW, entityId: 'e2', values: { title: 'Again', body: 'Second' } }] });
+    renderPage();
+    await screen.findByText('Hello');
+    const [first, second] = screen.getAllByRole('button', { name: /edit record/i });
+    fireEvent.click(first!);
+    await screen.findByRole('toolbar', {}, { timeout: 10_000 }); // the box loads on first use
+    const box = (): HTMLElement => screen.getByRole('textbox', { name: 'Body' });
+    expect(box().querySelector('strong')?.textContent).toBe('bold');
+    for (const b of within(screen.getByRole('toolbar')).getAllByRole('button')) expect(b.getAttribute('type')).toBe('button');
+    fireEvent.click(second!);
+    await waitFor(() => expect(box().textContent).toBe('Second'));
+  });
+  it('text the box would rewrite is edited as written', async () => {
+    const body = '*a **b** c*';
+    m.listEntityTypesForViewer.mockResolvedValue({ types: [{ ...TYPE, fields: [...TYPE.fields, { key: 'body', label: 'Body', type: 'longText', required: false }] }], viewer: { canWrite: true, canManageTypes: true } });
+    m.listEntities.mockResolvedValue({ entities: [{ ...ROW, values: { title: 'Hello', body } }] });
+    renderPage();
+    await screen.findByText('Hello');
+    fireEvent.click(screen.getByRole('button', { name: /edit record/i }));
+    await waitFor(() => expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Body' }).maxLength).toBe(20_000));
+    expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Body' }).value).toBe(body);
+    expect(screen.queryByRole('toolbar')).toBeNull();
+  });
+});
 
 describe('ENT3UX-2 — a reader is offered no write', () => {
   it('a viewer with neither capability sees no write control and is told why', async () => {
@@ -108,8 +150,14 @@ describe('ENT3UX-2 — a reader is offered no write', () => {
   });
 });
 
+const change = (confirm: number): FieldChangeError =>
+  new FieldChangeError('refused', { confirm, records: confirm - 1, pages: 1, pageTitles: ['Our stands'] });
+
 describe('ENT3UX-1 — the content model is editable, and removal is confirmed', () => {
-  it('removing a field asks first, then saves the remaining fields', async () => {
+  // ADR 1367 D4 — the server counts what the change breaks. Red when the count is not sent
+  // back, or a count that moved is not shown again.
+  it('removing a field says what it breaks, asks again when that moved, then saves', async () => {
+    m.updateEntityType.mockRejectedValueOnce(change(2)).mockRejectedValueOnce(change(3));
     m.listEntityTypesForViewer.mockResolvedValue({ types: [TYPE], viewer: { canWrite: true, canManageTypes: true } });
     renderPage();
     await screen.findByText('Hello');
@@ -117,21 +165,26 @@ describe('ENT3UX-1 — the content model is editable, and removal is confirmed',
     const removes = await screen.findAllByRole('button', { name: /remove field/i });
     fireEvent.click(removes[1]!); // drop `notes`
     fireEvent.click(screen.getByRole('button', { name: /save fields/i }));
-    await waitFor(() => expect(m.updateEntityType).toHaveBeenCalled());
-    expect(m.confirm).toHaveBeenCalledWith(expect.objectContaining({ body: expect.stringContaining('Notes') }));
-    expect(m.updateEntityType.mock.calls[0]![1].fields?.map((f) => f.key)).toEqual(['title']);
+    await waitFor(() => expect(m.updateEntityType).toHaveBeenCalledTimes(3));
+    expect(m.updateEntityType.mock.calls.map((c) => c[1].confirm)).toEqual([undefined, 2, 3]);
+    const bodies = m.confirm.mock.calls.map((c) => String(c[0].body));
+    expect(bodies[0]).toMatch(/^Records affected: 1\. Pages that show these fields: 1\. Among them: Our stands\. Stored values of Notes/);
+    expect(bodies[1]).toMatch(/^This changed while you were reading\. Records affected: 2/);
+    expect(m.updateEntityType.mock.calls[2]![1].fields?.map((f) => f.key)).toEqual(['title']);
   });
 
   it('a declined confirm saves nothing', async () => {
     m.listEntityTypesForViewer.mockResolvedValue({ types: [TYPE], viewer: { canWrite: true, canManageTypes: true } });
     m.confirm.mockResolvedValue(false);
+    m.updateEntityType.mockRejectedValueOnce(change(2));
     renderPage();
     await screen.findByText('Hello');
     fireEvent.click(screen.getByRole('button', { name: /edit fields/i }));
     fireEvent.click((await screen.findAllByRole('button', { name: /remove field/i }))[1]!);
     fireEvent.click(screen.getByRole('button', { name: /save fields/i }));
     await waitFor(() => expect(m.confirm).toHaveBeenCalled());
-    expect(m.updateEntityType).not.toHaveBeenCalled();
+    expect(m.updateEntityType, 'only the refused ask').toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: /save fields/i }), 'the draft is kept').toBeTruthy();
   });
 });
 
@@ -216,6 +269,13 @@ describe('grade-code ENT3CD-3/-4 — the field editor never corrupts a schema', 
     expect(m.confirm, 'nothing was removed, so nothing to confirm').not.toHaveBeenCalled();
     const shade = m.updateEntityType.mock.calls[0]![1].fields?.find((f) => f.key === 'shade');
     expect(shade?.options).toEqual(['Red, dark', 'Blue']);
+  });
+
+  it('opens on the type a page linked to (ADR 1367 D5)', async () => {
+    m.listEntityTypesForViewer.mockResolvedValue({ types: [TYPE, { ...TYPE, typeId: 'ws:x::talk', name: 'talk', displayName: 'Talk' }], viewer: { canWrite: true, canManageTypes: true } });
+    renderPage('/entities?type=talk');
+    await waitFor(() => expect(m.listEntities).toHaveBeenCalledWith('talk', expect.anything()));
+    expect(m.listEntities).not.toHaveBeenCalledWith('article', expect.anything());
   });
 
   it('the rail lists only workspace-root types (the page is root-scoped)', async () => {

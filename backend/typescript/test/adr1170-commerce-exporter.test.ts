@@ -3,11 +3,13 @@
  * by the same rules, orders and saved payment methods), never another
  * person's, and never the Stripe ids of a saved payment method.
  *
- * Red when: the person's cart is missing, or another user's cart appears (1).
+ * Red when: the person's cart is missing, or another user's cart appears (1); the
+ * buyer's subscription is missing, or shows its Stripe id (2, ADR-1328 D7).
  */
 import http from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createProduct, setCartItem } from '../src/features/commerce/commerceService.js';
+import { subscribeToProduct, __putSubscriptionForTest } from '../src/features/commerce/subscriptions.js';
 import { exportSubject } from '../src/host/subjectExport.js';
 
 let server: http.Server;
@@ -30,5 +32,16 @@ describe('ADR 1170 P2 — commerce exporter', () => {
     expect(part?.ok).toBe(true);
     expect(part?.sections.carts).toHaveLength(1);
     expect(JSON.stringify(part?.sections)).not.toContain('buyer-b');
+  });
+
+  it('2. the buyer gets their own subscription, without its Stripe id', async () => {
+    const T = `t-comexp2-${Date.now().toString(36)}`;
+    const p = await createProduct({ tenantId: T, orgId: T, createdBy: 'user:seller', type: 'digital', name: 'Coffee', price: 10, subscription: { enabled: true, intervals: ['monthly'] } });
+    const { subscription } = await subscribeToProduct({ tenantId: T, orgId: T, createdBy: 'user:seller', productId: p.productId, interval: 'monthly', contactId: 'contact:a' });
+    await __putSubscriptionForTest({ ...subscription, stripeSubscriptionId: 'sub_secret' });
+    await subscribeToProduct({ tenantId: T, orgId: T, createdBy: 'user:seller', productId: p.productId, interval: 'monthly', contactId: 'contact:b' });
+    const part = (await exportSubject(T, 'contact:a')).parts.find((x) => x.exporter === 'exportCommerceSubscriptions');
+    expect(part?.sections.subscriptions).toMatchObject([{ subscriptionId: subscription.subscriptionId, contactId: 'contact:a' }]);
+    expect(JSON.stringify(part?.sections)).not.toContain('sub_secret');
   });
 });

@@ -26,7 +26,7 @@ import { Button } from '../../ui/Button.js';
 import { Notice } from '../../ui/Notice.js';
 import { announce } from '../../ui/announce.js';
 import { PRIVACY_CHOICES_ANCHOR } from '../../brand/consentOptions.js';
-import { recordChoice, replayOfferedFor } from './visitorConsent.js';
+import { advertisingOfferedFor, recordChoice, replayOfferedFor } from './visitorConsent.js';
 import { useVisitorConsent } from './useVisitorConsent.js';
 
 export function VisitorConsentChoices({ orgId, headingLevel = 2 }: { orgId: string; headingLevel?: 2 | 3 }): JSX.Element | null {
@@ -40,20 +40,26 @@ export function VisitorConsentChoices({ orgId, headingLevel = 2 }: { orgId: stri
   const replayBoxId = useId();
   const replayHintId = useId();
   const replayOffered = replayOfferedFor(orgId);
+  // ADR 1289 D2 — advertising follows the recording rules, on a site with an ad tag.
+  const [adsTicked, setAdsTicked] = useState(false);
+  const adsBoxId = useId();
+  const adsHintId = useId();
+  const adsOffered = advertisingOfferedFor(orgId);
 
   // The lane is unavailable AND nothing was ever chosen: nothing to state.
   if (!orgId || ((regime === undefined || regime === null) && !choice)) return null;
 
-  const asking = !choice && (regime === 'opt-in' || (replayOffered && regime === 'opt-out'));
+  const asking = !choice && (regime === 'opt-in' || ((replayOffered || adsOffered) && regime === 'opt-out'));
   const current = choice ? choice.analytics : regime === 'opt-out';
   const currentReplay = choice?.replay === true;
+  const currentAds = choice?.advertising === true;
 
-  const choose = async (analytics: boolean, replay: boolean | undefined, saved: string): Promise<void> => {
+  const choose = async (analytics: boolean, extra: { replay?: boolean; advertising?: boolean }, saved: string): Promise<void> => {
     if (busy) return; // `aria-disabled`, not `disabled`: a disabled button drops focus
     setBusy(true);
     setFailed(false);
     try {
-      await recordChoice(orgId, analytics, replay !== undefined ? { replay } : {});
+      await recordChoice(orgId, analytics, extra);
       announce(saved);
     } catch {
       setFailed(true);
@@ -69,7 +75,10 @@ export function VisitorConsentChoices({ orgId, headingLevel = 2 }: { orgId: stri
       key={String(analytics)}
       variant="secondary"
       aria-disabled={busy || undefined}
-      onClick={() => void choose(analytics, asking && replayOffered ? analytics && replayTicked : undefined, t(analytics ? 'consentSavedOn' : 'consentSavedOff'))}
+      onClick={() => void choose(analytics, asking ? {
+        ...(replayOffered ? { replay: analytics && replayTicked } : {}),
+        ...(adsOffered ? { advertising: analytics && adsTicked } : {}),
+      } : {}, t(analytics ? 'consentSavedOn' : 'consentSavedOff'))}
     >
       {t(analytics ? 'consentAccept' : 'consentReject')}
     </Button>
@@ -79,9 +88,19 @@ export function VisitorConsentChoices({ orgId, headingLevel = 2 }: { orgId: stri
       key="replay"
       variant="secondary"
       aria-disabled={busy || undefined}
-      onClick={() => void choose(current, !currentReplay, t(currentReplay ? 'consentReplaySavedOff' : 'consentReplaySavedOn'))}
+      onClick={() => void choose(current, { replay: !currentReplay }, t(currentReplay ? 'consentReplaySavedOff' : 'consentReplaySavedOn'))}
     >
       {t(currentReplay ? 'consentReplayTurnOff' : 'consentReplayTurnOn')}
+    </Button>
+  );
+  const adsButton = (
+    <Button
+      key="advertising"
+      variant="secondary"
+      aria-disabled={busy || undefined}
+      onClick={() => void choose(current, { advertising: !currentAds }, t(currentAds ? 'consentAdsSavedOff' : 'consentAdsSavedOn'))}
+    >
+      {t(currentAds ? 'consentAdsTurnOff' : 'consentAdsTurnOn')}
     </Button>
   );
 
@@ -102,9 +121,21 @@ export function VisitorConsentChoices({ orgId, headingLevel = 2 }: { orgId: stri
           </span>
         </div>
       ) : null}
+      {adsOffered && !asking ? (
+        <p className="visitor-consent-choices__state">{t(currentAds ? 'consentAdsStateOn' : 'consentAdsStateOff')}</p>
+      ) : null}
+      {adsOffered && asking ? (
+        <div className="visitor-consent__replay">
+          <input id={adsBoxId} type="checkbox" checked={adsTicked} onChange={(e) => setAdsTicked(e.target.checked)} aria-describedby={adsHintId} />
+          <span>
+            <label htmlFor={adsBoxId} className="visitor-consent__replay-label">{t('consentAdsLabel')}</label>{' '}
+            <span id={adsHintId}>{t('consentAdsHint')}</span>
+          </span>
+        </div>
+      ) : null}
       {failed ? <Notice variant="error" announce={t('consentFailed')}>{t('consentFailed')}</Notice> : null}
       <div className="visitor-consent__actions">
-        {asking ? [choiceButton(true), choiceButton(false)] : [choiceButton(!current), ...(replayOffered ? [replayButton] : [])]}
+        {asking ? [choiceButton(true), choiceButton(false)] : [choiceButton(!current), ...(replayOffered ? [replayButton] : []), ...(adsOffered ? [adsButton] : [])]}
       </div>
     </section>
   );

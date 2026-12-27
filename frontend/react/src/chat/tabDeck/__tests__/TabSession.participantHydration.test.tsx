@@ -39,6 +39,7 @@ import { createChatSession, listChatSessionMessagesPage } from '../../../client/
 import { createRun } from '../../../client/runsClient.js';
 import i18n from '../../../i18n/index.js';
 import { TabSession, type TabSessionProps } from '../TabSession.js';
+import { resetConversationSubjectNames } from '../../lib/useConversationSubjectName.js';
 
 vi.mock('../../../client/agentsClient.js', () => ({ listAgents: vi.fn() }));
 vi.mock('../../../client/chatSessionsClient.js', () => ({
@@ -61,9 +62,15 @@ vi.mock('../../ConversationView.js', () => ({
 vi.mock('../../hooks/useComposerModifiers.js', () => ({ useComposerModifiers: () => ({
   composerModifiers: null, modelSwitcher: null, getSubmitExtras: () => ({}), selectedModel: null,
 }) }));
-vi.mock('../../../byok/ConfiguredProviderCard.js', () => ({ ConfiguredProviderCard: () => null }));
+// A marker element (the compact-header cases look for it in the model dialog).
+vi.mock('../../../byok/ConfiguredProviderCard.js', () => ({ ConfiguredProviderCard: () => <span data-testid="provider-card" /> }));
 vi.mock('../../decisions/useRecordDecision.js', () => ({ useRecordDecision: () => ({ onRecord: undefined, dialog: null }) }));
 vi.mock('../../reviews/ConversationReviewsStrip.js', () => ({ ConversationReviewsStrip: () => null }));
+// Spied for the compact-header cases (ADR 1284); the real module otherwise.
+const getProject = vi.hoisted(() => vi.fn());
+vi.mock('../../../features/projects/projectsClient.js', async (orig) => ({
+  ...(await orig<typeof import('../../../features/projects/projectsClient.js')>()), getProject,
+}));
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -243,5 +250,88 @@ describe('TabSession initial persisted member restoration', () => {
     tab.unmount(); mount(); await ready();
     expect(await screen.findByRole('button', { name: switchName('Campaign Creative Director') })).toBeVisible();
     noRunOrParticipantAdd();
+  });
+});
+
+// Folded from TabSession.compactHeader.test.tsx (test-file cap, ADR 1284 P1).
+describe('TabSession compact header', () => {
+  function setWindow(compact: boolean): void {
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true, writable: true,
+      value: (query: string) => ({ matches: compact && query === '(max-width: 599px)', media: query, addEventListener: () => undefined, removeEventListener: () => undefined }),
+    });
+  }
+
+  const onNewChat = vi.fn();
+  const props: TabSessionProps = {
+    sessionId: 'tab-a', config: { provider: 'openwop-free', model: 'openwop-free', credentialRef: 'managed:openwop-free' },
+    byokStored: false, ownerSubject: { kind: 'project', id: 'p1' },
+    onSessionIdChange: vi.fn(), onStreamingChange: vi.fn(), onActivity: vi.fn(), onReconfigureBYOK: vi.fn(),
+    onOpenConversation: vi.fn(), refreshConversations: vi.fn(), onNewChat,
+  };
+  const mount = () => render(<MemoryRouter><TabSession {...props} /></MemoryRouter>);
+  const agentName = () => i18n.t('chat:defaultAssistantPersona');
+
+  beforeEach(async () => {
+    localStorage.clear(); vi.clearAllMocks(); resetConversationSubjectNames(); await i18n.changeLanguage('en');
+    vi.mocked(listAgents).mockResolvedValue([]);
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValue({ messages: [{ messageId: 'm1', sessionId: 'tab-a', role: 'user', content: 'What is still open?', meta: null, createdAt: '2026-12-21T10:00:00Z' }], nextCursor: null });
+    getProject.mockResolvedValue({ id: 'p1', name: 'Bellhaven Cottage' });
+  });
+  afterEach(() => { cleanup(); Reflect.deleteProperty(window, 'matchMedia'); });
+
+  describe('TabSession compact header (ADR 1284)', () => {
+    it('leads with the agent and the project subject on a phone', async () => {
+      setWindow(true);
+      mount();
+      expect(await screen.findByRole('heading', { name: agentName() })).toBeVisible();
+      expect(await screen.findByText('Bellhaven Cottage')).toBeVisible();
+      expect(getProject).toHaveBeenCalledWith('p1');
+    });
+
+    it('opens a new tab from the labelled New chat icon, and reaches the model through ⋮', async () => {
+      setWindow(true);
+      mount();
+      fireEvent.click(await screen.findByRole('button', { name: i18n.t('chat:newChat') }));
+      expect(onNewChat).toHaveBeenCalledOnce();
+      fireEvent.click(screen.getByRole('button', { name: i18n.t('chat:moreActions') }));
+      fireEvent.click(await screen.findByRole('menuitem', { name: i18n.t('chat:compactModelItem') }));
+      const dialog = await screen.findByRole('dialog', { name: i18n.t('chat:compactModelDialogTitle') });
+      expect(dialog.querySelector('[data-testid="provider-card"]')).toBeTruthy();
+    });
+
+    it('with the deck\'s controls (ADR 1284 P2), the title opens the tab switcher and the deck\'s ⋮ entries join', async () => {
+      setWindow(true);
+      const onFocusOther = vi.fn();
+      const onWorkbench = vi.fn();
+      render(<MemoryRouter><TabSession {...props} compactDeck={{
+        tabCount: 2,
+        leading: <button type="button">rail</button>,
+        switcherItems: [
+          { id: 'tab-a', label: 'This chat', checked: true, onSelect: vi.fn() },
+          { id: 'tab-b', label: 'Other chat', checked: false, onSelect: onFocusOther },
+        ],
+        menuItems: [{ id: 'workbench', label: 'Show the workbench', onSelect: onWorkbench }],
+      }} /></MemoryRouter>);
+      await screen.findByText('Bellhaven Cottage');
+      const trigger = screen.getByRole('button', { name: i18n.t('chat:compactTabSwitcher', { title: `${agentName()} · Bellhaven Cottage`, count: 2 }) });
+      expect(trigger).toHaveAttribute('aria-haspopup', 'menu');
+      expect(screen.getByRole('heading', { level: 2 })).toContainElement(trigger);
+      expect(screen.getByRole('button', { name: 'rail' })).toBeVisible();
+      fireEvent.click(trigger);
+      fireEvent.click(screen.getByRole('menuitemradio', { name: 'Other chat' }));
+      expect(onFocusOther).toHaveBeenCalledOnce();
+      fireEvent.click(screen.getByRole('button', { name: i18n.t('chat:moreActions') }));
+      fireEvent.click(await screen.findByRole('menuitem', { name: 'Show the workbench' }));
+      expect(onWorkbench).toHaveBeenCalledOnce();
+    });
+
+    it('keeps the wide tab unchanged: no compact header, no subject read', async () => {
+      setWindow(false);
+      mount();
+      await screen.findByText('What is still open?');
+      expect(screen.queryByRole('heading', { name: agentName() })).toBeNull();
+      expect(getProject).not.toHaveBeenCalled();
+    });
   });
 });

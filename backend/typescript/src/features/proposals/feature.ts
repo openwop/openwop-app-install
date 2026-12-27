@@ -18,11 +18,14 @@ import { registerProposalsV2Routes } from './v2Routes.js';
 import { registerProposalInstaller } from './proposalsService.js';
 import { promptTemplateInstaller, rfc0249WireAvailable } from './installedPrompts.js';
 import { agentPackInstaller, rfc0253WireAvailable, workflowChainPackInstaller } from './installedPacks.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportProposalsData } from './proposalsService.js';
 import './erasure.js'; // PROPC-ERASURE-DSAR — side-effect: registers the proposals subject eraser + PII declaration at feature load
 
 export const proposalsFeature: BackendFeature = {
   id: 'proposals',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('proposals', exportProposalsData); // ADR 1227 P5 — read-only workspace export
     // Core-shrink S6 (ADR 1241) — discovery advertises `agents.proposals` only from this registration.
     registerDiscoveryFacet('agents.proposals', 'proposals', proposalsFacet);
     // ADR 0972 D9 — the installer (and with it `agents.proposals`, `clientDrafts`

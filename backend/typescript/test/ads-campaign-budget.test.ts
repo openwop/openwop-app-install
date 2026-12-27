@@ -28,7 +28,7 @@
  * unreadable budget; drop the ledger org in `capTargetOrg`; drop the ad-account
  * filter in `capTargetOrg`.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { answerCurrencyRead } from './adsCurrencyFixture.js';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -79,8 +79,8 @@ beforeAll(async () => {
       }
       if (url.pathname.endsWith('googleAds:search')) {
         const id = /campaign\.id = (\d+)/.exec(String(body.query))?.[1] ?? '';
-        if (String(body.query).includes('amount_micros')) { res.end(JSON.stringify({ results: [{ campaignBudget: { amountMicros: googleMicros[id] } }] })); return; }
-        res.end(JSON.stringify({ results: [{ campaign: { campaignBudget: `customers/1/campaignBudgets/${id}` } }] })); return;
+        // The writer reads the budget's name and amount in one query (ADR 0952 D10); the reader asks for the amount only.
+        res.end(JSON.stringify({ results: [{ ...(String(body.query).includes('campaign.campaign_budget') ? { campaign: { campaignBudget: `customers/1/campaignBudgets/${id}` } } : {}), campaignBudget: { amountMicros: googleMicros[id] } }] })); return;
       }
       if (url.pathname.endsWith('campaignBudgets:mutate')) {
         writes.push({ path: url.pathname, body });
@@ -255,3 +255,40 @@ describe('ADR 1022 D5 — updateBudget asks the cap checker', () => {
   });
 });
 
+// ADR 0952 D10 — the old value is what the platform answers, logged before the write.
+describe('ADR 0952 D10 — a budget write is logged before it happens', () => {
+  it('records from and to, refuses a raise it cannot log, and lets a cut through marked not logged', async () => {
+    await setGovernancePolicy(T, { adSpend: { approvalThresholdMinor: 10_000_000 } }, 'test');
+    setAdsCapIncreaseChecker(async () => null);
+    try {
+      meta['41'] = '5000';
+      expect(await adapter().updateBudget({ platform: 'meta', adAccountId: 'act_1', campaignId: '41', dailyBudgetMinor: 6000 })).toMatchObject({ outcome: 'updated', dailyBudgetMinor: 6000 });
+      const rows = await storage.listAudit({ actionPrefix: 'campaign.ads.', resource: '41', tenantId: T, limit: 20 });
+      const intent = rows.find((r) => r.action === 'campaign.ads.intent');
+      expect(intent?.payload).toMatchObject({ action: 'budget-updated', from: 5000, to: 6000, actor: 'u1' });
+      const result = rows.find((r) => r.action === 'campaign.ads.budget-updated');
+      expect((result?.payload as { changeId?: string } | undefined)?.changeId).toBe((intent?.payload as { changeId: string }).changeId);
+
+      writes = [];
+      const down = vi.spyOn(storage, 'appendAudit').mockRejectedValue(new Error('audit store down'));
+      try {
+        expect(await adapter().updateBudget({ platform: 'meta', adAccountId: 'act_1', campaignId: '41', dailyBudgetMinor: 9000 })).toEqual({ outcome: 'failed', error: 'audit_unavailable' });
+        expect(writes).toHaveLength(0);
+        expect(await adapter().updateBudget({ platform: 'meta', adAccountId: 'act_1', campaignId: '41', dailyBudgetMinor: 3000 })).toMatchObject({ outcome: 'updated', dailyBudgetMinor: 3000, auditPending: true });
+        expect(writes).toEqual([{ path: '/meta/41', body: { daily_budget: 3000 } }]);
+      } finally { down.mockRestore(); }
+      // A budget the platform did not report cannot prove a cut: refused, nothing written or logged.
+      writes = [];
+      const before = (await storage.listAudit({ actionPrefix: 'campaign.ads.intent', resource: '43', tenantId: T, limit: 5 })).length;
+      delete googleMicros['43'];
+      expect(await adapter().updateBudget({ platform: 'google', adAccountId: '123-456-7890', campaignId: '43', dailyBudgetMinor: 1 })).toEqual({ outcome: 'failed', error: 'budget_unreadable' });
+      expect(writes).toHaveLength(0);
+      expect((await storage.listAudit({ actionPrefix: 'campaign.ads.intent', resource: '43', tenantId: T, limit: 5 })).length).toBe(before);
+      // A Google change records the amount the same read answered.
+      googleMicros['43'] = '40000000';
+      expect(await adapter().updateBudget({ platform: 'google', adAccountId: '123-456-7890', campaignId: '43', dailyBudgetMinor: 3000 })).toMatchObject({ outcome: 'updated' });
+      const g = (await storage.listAudit({ actionPrefix: 'campaign.ads.intent', resource: '43', tenantId: T, limit: 5 })).at(-1);
+      expect(g?.payload).toMatchObject({ from: 4000, to: 3000 });
+    } finally { setAdsCapIncreaseChecker((t, target, to) => capBlocksIncrease(t, target, to)); }
+  });
+});

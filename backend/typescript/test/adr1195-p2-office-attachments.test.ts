@@ -102,7 +102,7 @@ describe('ADR 1195 P2 — a DOCX turn, end to end', () => {
     initHostExtPersistence(await openStorage('memory://'));
     __setFileTextDefaultsForTests(KB_FILE_TEXT); // ADR 1197: the seam's parser is the host's; the KB supplies only its defaults
     registerFeatureAgentTool({
-      contentTrust: 'untrusted', effect: 'read',
+      contentTrust: 'untrusted', contentOrigin: 'workspace', effect: 'read',
       def: { name: TOOL, description: 'ADR 1195 P2 probe', inputSchema: { type: 'object' } },
       run: async (_input, scope) => { seen = scope.userTurn; return { content: 'ok' }; },
     });

@@ -1,6 +1,6 @@
 # ADR 0945 — Product-grounded creative and fidelity verification
 
-Status: Accepted (P0–P5 source recovered; integration qualification and owed items pending)
+Status: Accepted (P0–P5 source recovered; integration qualification and owed items pending) · **Additions 2026-12-22: accepted, phases open** (page ai image label; person confirms product images)
 
 > **Recovery correction (2026-10-25):** the original phase implementation
 > records below describe the recovered source, before its integration gate.
@@ -492,6 +492,14 @@ on composition, Compliance Reviewer on `needs_review`).
 >    token the edit CHANGES (`creative_blocked`, with copy in four locales). The
 >    social adapter (ADR 0953) calls it when it ships; the
 >    `vendor.myndhyve.ads-publish-*` bypass stays ADR 0941 P4's ratchet.
+>
+> > **CORRECTED 2026-12-22 — the social adapter shipped without the call.** ADR 0953
+> > P1b added pictures to `socialAdapter.publishPost` and did not call this gate. It
+> > does now: after the ledger lookup (a post that is out is not un-published), before
+> > the approval, the reservation and any request. The D6 table gains
+> > `social:facebook-page` (caption label, offered always), so an AI-made picture is
+> > labelled whatever the author ticked. `publishPost` has no caller on `main` yet, so
+> > no post went out unchecked.
 
 > **CORRECTED 2026-10-20 (P4, architect review).**
 > 1. **Image-to-video is the t2v job with a still**, not a new pipeline: job kind
@@ -792,3 +800,112 @@ cases distinguish a missed logo (`judged: pass` or `needs_review`, combined
 New regressions are authored but **NOT RUN** at source preservation; no new
 vendor calls are part of this change. The original live model miss remains
 evidence and is not reclassified as a correct judgment by this UI repair.
+
+---
+
+## Addition 2026-12-22 — AI images on a page say so (PLT-13, the page part)
+
+> Status: Accepted (2026-12-22, user direction: build all planned work).
+> Requirement: PLT-13 (R2).
+
+### Context
+
+PLT-13 has four parts. Three are owned elsewhere: the chat widget already says it is an AI
+(`backend/typescript/src/features/chat-widget/publicGateway.ts:345`); the mark inside image and video files, and the social
+label taken from provenance, belong to ADR 1312 (its D5 and D3). This addition owns the last:
+**a visitor to a published page cannot tell that an image on it was made by AI.**
+
+`openwop.cms.page` is already a `DisclosureDestination` (`host/creativeFidelity/disclosureRules.ts:26`), but no rule names it, so
+`disclosureFor` answers "none" for every page.
+
+### Decision
+
+- Add one row: destination `openwop.cms.page`, `offeredWhen: 'always'`, mechanism `caption`, no `requiredWhen`. Under the decided
+  Q3 policy ("label where offered") an AI image on a page is then labelled. The refusal for unsupported platform flags cannot fire,
+  because the mechanism is a caption.
+- The public render reads provenance for the page's library images in one batch and prints a short caption, "Image made with AI"
+  or "Image edited with AI", under the image. The prerender and the app page share it.
+- Unreadable provenance prints nothing and is logged. A public page must not fail because of a caption.
+- A decorative background image has no place for a caption. The page footer then carries one line for the page.
+- An author cannot remove the caption for one image. A workspace that needs different wording is a legal question (below).
+
+**Matrix.** Package: `host/creativeFidelity`, `features/cms`. Toggle, packs, agents, chat: none. Public surface: published pages.
+Access: none; it reveals only that AI was used, never the prompt, model or person. Replay: none. Frontend: the page renderer, 4
+locales. **RFC verdict:** none. **Erasure:** no new data.
+
+**Alternative.** Only the mark in the file. Rejected: a visitor does not inspect metadata.
+
+### Phase (one PR)
+
+| Phase | Files | Accept when | Tests and sabotage |
+|---|---|---|---|
+| P6 | `disclosureRules.ts`, the CMS public render and prerender, i18n | an AI image has the caption on both renders; an uploaded photo has none | `adr0945-q3-disclosure-policy.test.ts`, `adr0391-custom-domain-docs.test.ts`. Sabotage: caption every image; skip the prerender |
+
+**Dependency.** After the media ADR's publish-gate phase, so provenance is read one way. **Overlap:** the pages area edits the same renderer.
+
+**Open question, default taken:** what words does the law need, and where? A lawyer decides. **Default: label everywhere.**
+
+---
+
+## Addition: a person confirms before an AI product image is published (CRV-07) — 2026-12-22
+
+Status: Accepted (2026-12-22, user direction: build all planned work). Requirement: CRV-07 (R2).
+
+### State on `origin/main` `f3d6e28813`
+
+- The gate lets an AI product image out when the judge's verdict is `pass`, with **no person involved**
+  (`host/creativePublishGate.ts:49`). CRV-07 asks for the image to be "checked for product accuracy **and human
+  confirmed**".
+- A person is asked only for `needs_review`. That request is `requestCreativeReview`
+  (`features/campaign-orchestration/creativeReview.ts:82`) on
+  `POST …/creative-reviews` (`features/campaign-orchestration/routes.ts:897`). **No screen calls it**: a search
+  of `frontend/react/src` for `creative-reviews` finds nothing. So `fidelity_needs_review` tells a person to
+  approve something they cannot open.
+- The route also answers only when the autonomy toggle is on, although the review does not depend on autonomy.
+
+### D9 — The confirmation
+
+1. For `publishClass: 'product-depiction'` the gate also needs an approved `creative-publish-review` when the
+   outcome is `pass`. The new refusal is `product_image_unconfirmed`. The binding is the existing one: asset
+   digest and verdict id. New pixels or a new verdict need a new confirmation. `fail` still cannot be approved.
+2. `requestCreativeReview` accepts `pass` as well as `needs_review`. The card says which it is, and shows the
+   AI image beside each source photo, the judge's checks with reasons, and any text read from the package.
+3. **Asking is one button** in the asset's details, on a render and beside every refusal: "Ask someone to
+   confirm". A person who may approve sees "Confirm now", which creates and decides the same approval in one
+   step. The approval record is the evidence in both cases, and separation of duties applies when the
+   workspace has turned it on.
+4. The route stops asking for the autonomy toggle. It keeps `workspace:write`, its org check and the
+   `campaign-orchestration` toggle. An autonomy preset can never confirm for a person: the kind stays outside
+   the classes a preset can relax.
+5. Existing pictures: an asset already used by a dispatched ad or a published page is not re-judged there
+   (`priorIsOurs`, and only references an edit adds). Its **next** use needs the confirmation.
+6. A set with many product images gets one approval listing all of them, each with its own tick. An unticked
+   image stays unconfirmed. Maximum 24, the variant set limit.
+
+`brand-only` and scene images do not need this. They pass no product claim, and D5's refusal of an AI image
+marked as a real product still applies.
+
+### Matrix and RFC changes
+
+Package: `host/creativePublishGate.ts`, `campaign-orchestration`, media and brief screens. No new toggle,
+store, approval kind, node, agent or envelope. No agent tool can confirm. Replay: the gate is not run for a
+dispatch already made; a fork's approval is asked again. Erasure: the approval row's existing rules. **Host
+extension, no RFC.**
+
+### Phases (one PR each)
+
+| P | Scope | Acceptance | Tests to extend | Sabotage |
+|---|---|---|---|---|
+| P7 | Items 2 to 4 and 6: request button, card, confirm now, route gate | A `needs_review` image can be confirmed from the library with autonomy off; a `fail` cannot; a viewer sees no confirm button | `adr0945-creative-review-binding.test.ts`, FE `r2RenderLane`, `assetDetailsDialog` | Bind the approval to the asset id only: replaced pixels pass |
+| P8 | Items 1 and 5: the gate | A judge `pass` with no confirmation is refused on ads, pages and social; a live ad is not affected | `adr0945-p3-publish-gate.test.ts`, `adr0953-p1-social-adapter.test.ts` | Remove the `pass` arm: the ads case publishes |
+
+P7 lands first, so no one is refused without a way forward.
+
+### Overlaps, alternatives and defaults
+
+- **core** GOV-03 lists creative review as a reachable approval; P7 is that screen.
+- P8 and P2 of ADR 1312 edit the same function; P2 first.
+- Refused: trust the judge above a high score. A model that misses a wrong label once has published it.
+- Refused: a workspace switch to skip confirmation. **Default: always on.** The user may relax it.
+- Whether the judge's thresholds are right for real packages needs a check with real product photos. P8 does
+  not wait for it, because a person confirms.

@@ -179,6 +179,14 @@ ports, run on every backend:
   tenant-keyed, not-found as null/false/0, and the conditional writes' refusals.
   Every id is unique per case, so the list runs on a shared database, in any
   order, and again on a re-run.
+
+  > **CORRECTED 2026-12-25 (assessment C-4): "a shared database" is overstated.**
+  > It holds for re-runs and for any order on a database the list has used
+  > before. It does not hold beside a concurrent writer: some cases read or
+  > drain host-wide. `countPrunableEngineRows` asserts a before/after delta,
+  > and the expired-secret and terminal-run cases drain every tenant's expired
+  > or old rows. The SEC-6 lane gives each file its own scratch database for
+  > that reason. Run the live file alone against any database you share.
 - `test/storage-adapter-parity.test.ts` registers it on SQLite and on pg-mem.
   A case pg-mem cannot run is named in `CONTRACT_PG_MEM_INCOMPAT` with the
   reason, and reports SKIPPED for pg-mem, never passed.
@@ -277,3 +285,10 @@ DEPLOY.md under step 12. It is not part of this ADR's scope.
 - [x] Agent-only messaging routing rules: `messaging_routing_rules.workflow_id`
   is nullable in both schemas (#6516: postgres mig 59, sqlite mig 61), with an
   agent-only case.
+- [x] MSG-2 (2026-12-26): the database now refuses a rule with neither a workflow
+  nor an agent. Postgres mig 66 adds `messaging_routing_rules_target` as
+  `CHECK (workflow_id IS NOT NULL OR agent_id IS NOT NULL) NOT VALID`; sqlite mig 68
+  adds two triggers with the same effect. Existing rows are not checked, and a
+  rebuild with a CHECK would abort the boot on any bad row. A contract case covers
+  insert and update on SQLite and real Postgres; pg-mem cannot parse `NOT VALID`.
+- [ ] MSG-2 `VALIDATE CONSTRAINT`: a later migration, once PROBE-28 reads 0.

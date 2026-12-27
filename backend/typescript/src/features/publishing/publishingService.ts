@@ -10,18 +10,22 @@
 
 import { schedulePublicAssetResync } from '../../host/assetGrants.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { entityEtag, staleWriteError } from '../../host/entityVersion.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
+import type { DraftPageSeoField, DraftPageSeoInput, DraftPageSeoResult } from '../../host/draftPageDescription.js';
 import { OpenwopError } from '../../types.js';
 import { contentUrl, optionalCleanContent, escapeXml } from '../../host/boundedStrings.js';
 import { getOrg } from '../../host/accessControlService.js';
 import { resolveMediaAsset } from '../../host/inMemorySurfaces.js';
 import { createLogger } from '../../observability/logger.js';
 import { stripSourceMarkersDeep } from '../../host/contentRules/sourceMarkers.js';
-import { getPage, getPublishedBySlug, getVersion, listPages, getContentLanguageSettings, localizePage, resolveSharedRefs, type Page, type PageListFilter, type PageSiteNav, type Section, type SiteNavFeatured } from '../cms/cmsService.js';
+import { assertReadablePicks } from '../media/mediaService.js';
+import { auditCms, getContentLanguageSettings, getPage, getPublishedBySlug, getVersion, listLivePages, localizePage, pagesHeldByRelease, resolveSharedRefs, validateSections, withheldLocales, type Page, type PageListFilter, type PageSiteNav, type Section, type SiteNavFeatured } from '../cms/cmsService.js';
 // ADR 0593 D1 — the ONE approval-gate predicate (see the class-enumeration note
 // in `putSeo`). Publishing already depends on cms for its page reads.
 import { liveEditRefusal, refuseLiveEdit } from '../cms/contentApproval.js';
+import { sitePathOfPage } from '../cms/pagePath.js';
 import type { PlanExemptScope } from '../../host/operatorPlanExemption.js';
 import { negotiateLocale } from '../../host/i18n/index.js';
 import { resolveOperatorDisplayNames, resolveSubjectDisplays } from '../../host/subjectDisplay.js';
@@ -34,6 +38,7 @@ import { userRef } from '../../host/conversationStore.js';
 import { assignVisitorArm, findRunningExperiment } from '../cms/pageExperimentsService.js';
 import { visitorAnalyticsAllowed, type VisitorConsentContext } from '../../host/consentSeam.js';
 import { TtlLruCache, publicListTtlMs } from './publicReadCache.js';
+import { bumpSiteContent, readSiteContentSeq } from '../../host/siteState.js';
 import { vendorPublicBase } from '../featureRoute.js';
 import { stripHeadingEmphasis } from './headingEmphasis.js';
 import { protocolVersions } from '../../middleware/protocolVersion.js';
@@ -43,6 +48,7 @@ import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { reattributeSubjectActors, exportRowsNamingSubject } from '../../host/subjectActorReattribution.js';
 import { llmsTxtAnswers } from '../../host/llmsTxtAnswers.js';
 import { servingDefaults } from '../../host/experiments/serveDefaults.js';
+import { liveCustomHostOf, pagesHostOrigin, pagesHostTenantFor } from '../../host/pagesHost.js';
 
 const log = createLogger('features.publishing');
 
@@ -96,7 +102,7 @@ export interface PageSeo {
 
 const seoStore = new DurableCollection<PageSeo>('publishing:seo', (s) => `${s.tenantId}:${s.orgId}:${s.pageId}`);
 declareCollection('publishing:seo', { // ADR 1169 P2
-  owner: 'publishing', description: 'The SEO settings of one CMS page: meta and Open Graph title and description, Open Graph image serve token, canonical URL, noindex and the last editing user', tenantKey: 'id-prefix', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until its page is deleted (the cms page-lifecycle seam deletes it)' },
+  owner: 'publishing', description: 'The SEO settings of one CMS page: meta and Open Graph title and description, Open Graph image serve token, canonical URL, noindex and the last editing user', tenantKey: 'id-prefix', pii: ['updatedBy'], erasure: 'eraser', eraser: 'erasePublishingSeoSubject', retention: { kind: 'permanent', reason: 'kept until its page is deleted (the cms page-lifecycle seam deletes it)' },
   references: [{ field: 'pageId', target: 'cms:page', onDelete: 'cascade' }, { field: 'ogImageToken', target: 'media:asset', onDelete: 'keep' }],
 });
 // Census wave G — `updatedBy` is the member who last saved the page's SEO; erasePublishingSeoSubject re-attributes it.
@@ -111,6 +117,9 @@ declarePiiFields('publishing:seo', ['updatedBy'], { maskGloballyByFieldName: fal
 export async function deleteSeoForPage(tenantId: string, orgId: string, pageId: string): Promise<boolean> {
   return seoStore.delete(`${tenantId}:${orgId}:${pageId}`);
 }
+
+/** Content version of a page's SEO record, echoed as `If-Match` on a save built from it. */
+export const pageSeoEtag = (seo: PageSeo): string => entityEtag(seo);
 
 // ─── authed SEO CRUD (composes cmsService for the page-ownership check) ───────
 
@@ -130,11 +139,16 @@ export async function putSeo(
   // Optional because the boot seeds (`systemSiteSeo.ts`, `systemSiteBlog.ts`)
   // write with host authority and no request; every HTTP caller passes it.
   // CC-GATE-3 (#7180 review) — `exemption`: the request's ADR 1108 scope for the gate.
-  opts?: { authorize?: (page: Page) => Promise<void>; exemption?: PlanExemptScope },
+  // ADR 1211 D5.1 — `subject`: the person choosing the image.
+  // `ifMatch` / `createOnly` — a save replaces the whole record, so an editor says which
+  // version it read (or that it read none). Without either, the save is unconditional.
+  opts?: { authorize?: (page: Page) => Promise<void>; exemption?: PlanExemptScope; ifMatch?: string | undefined; createOnly?: boolean; subject?: string | undefined },
 ): Promise<PageSeo> {
   // The page MUST exist in THIS org (cross-page/org id fails closed).
   const page = await getPage(tenantId, orgId, pageId);
   if (!page) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId });
+  const guarded = opts?.createOnly === true || opts?.ifMatch !== undefined;
+  const prior = guarded ? await seoStore.get(`${tenantId}:${orgId}:${pageId}`) : null;
   if (opts?.authorize) await opts.authorize(page);
 
   // ADR 0593 D1, class enumeration — SEO metadata is the SECOND read-time
@@ -157,15 +171,24 @@ export async function putSeo(
   // title, og image or `noindex` of a page ALREADY UNDER REVIEW, and the approve
   // shipped them: the reviewer signed off a body while the head changed
   // underneath. Both arms now come from the ONE shared rule.
-  if (await refuseLiveEdit(tenantId, orgId, page.status, opts?.exemption)) {
+  // ADR 1366 D5 — and a page that a release in review, approved or timed will put live.
+  const blocked = await refuseLiveEdit(tenantId, orgId, page, opts?.exemption);
+  if (blocked) {
     throw liveEditRefusal(
       'this page’s SEO metadata',
-      [{ pageId: page.pageId, title: page.title, status: page.status }],
+      [blocked],
       { pageId, status: page.status },
     );
   }
 
+  const priorEtag = prior ? pageSeoEtag(prior) : undefined;
+  if (guarded && (opts?.createOnly ? prior !== null : priorEtag !== opts?.ifMatch)) throw staleWriteError('page’s SEO', priorEtag);
+
   const ogImageToken = await validateOgImageToken(input.ogImageToken, tenantId);
+  if (ogImageToken) {
+    const stored = (await seoStore.get(`${tenantId}:${orgId}:${pageId}`))?.ogImageToken;
+    await assertReadablePicks(tenantId, orgId, [ogImageToken], stored ? [stored] : [], opts?.subject);
+  }
   const canonical = input.canonicalUrl == null || input.canonicalUrl === ''
     ? undefined
     : contentUrl(String(input.canonicalUrl), MAX.url, 'canonicalUrl');
@@ -187,7 +210,11 @@ export async function putSeo(
     updatedBy: actor,
     updatedAt: new Date().toISOString(),
   };
-  await seoStore.put(next);
+  // The swap also refuses a save that landed between the read above and this write.
+  if (!guarded) await seoStore.put(next);
+  else if (!(await seoStore.compareAndSwap(prior, next))) throw staleWriteError('page’s SEO', undefined);
+  auditCms('page-seo-edited', next, pageId, actor); // ADR 1366 D7
+  if (page.status === 'published') await bumpSiteContent(tenantId, orgId, 'seo'); // ADR 1370
   // ADR 1122 P1 — the og:image of a published page is public; resync its grant.
   schedulePublicAssetResync('seo-page', tenantId, `${orgId}|${pageId}`);
   return next;
@@ -209,10 +236,45 @@ export async function seedDraftPageDescription(tenantId: string, orgId: string, 
   if (!text) return 'none';
   const page = await getPage(tenantId, orgId, pageId);
   if (!page) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId });
-  if (page.status !== 'draft') return 'kept';
+  if (page.status !== 'draft' || (await pagesHeldByRelease(tenantId, orgId)).has(pageId)) return 'kept';
   if (await seoStore.get(`${tenantId}:${orgId}:${pageId}`)) return 'kept';
-  await putSeo(tenantId, orgId, pageId, actor, { metaDescription: text });
-  return 'set';
+  // Create-only: settings saved since that read are kept too.
+  try {
+    await putSeo(tenantId, orgId, pageId, actor, { metaDescription: text }, { createOnly: true });
+    return 'set';
+  } catch (err) {
+    if (err instanceof OpenwopError && err.details?.reason === 'stale_write') return 'kept';
+    throw err;
+  }
+}
+
+/** ADR 1369 D1 — the `host/draftPageDescription` writer behind the `set-page-seo` step.
+ *  A page past draft is refused: its settings are read when the page is served, so writing
+ *  them would change a live page with nobody approving. The draft of a live page is refused
+ *  too, because publishing that draft keeps the live page's own settings. */
+export async function writeDraftSeoFields(i: DraftPageSeoInput): Promise<DraftPageSeoResult> {
+  const clean = (v: string | undefined): string => (v ?? '').replace(/\s+/g, ' ').trim();
+  const title = clean(i.title);
+  const description = clean(i.description);
+  const authorize = async (page: { pageId: string; status: string; draftOf?: string }): Promise<void> => {
+    if (page.status !== 'draft') throw new OpenwopError('conflict', `Only a draft's search settings can be set by a workflow (status: \`${page.status}\`).`, 409, { reason: 'not_draft', status: page.status });
+    if (page.draftOf) throw new OpenwopError('conflict', 'This is a draft of a live page. The live page keeps its own search settings; change them there.', 409, { reason: 'draft_of_live', draftOf: page.draftOf });
+    const heldBy = (await pagesHeldByRelease(i.tenantId, i.orgId)).get(page.pageId);
+    if (heldBy !== undefined) throw new OpenwopError('conflict', `This page is part of the release “${heldBy}”, which was sent for review or is waiting to go live. Change the release again first.`, 409, { reason: 'in_release', releaseName: heldBy });
+  };
+  const page = await getPage(i.tenantId, i.orgId, i.pageId);
+  if (!page) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId: i.pageId });
+  await authorize(page);
+  const now = await seoStore.get(`${i.tenantId}:${i.orgId}:${i.pageId}`);
+  const outcome = (next: string, prior: string | undefined): DraftPageSeoField => (!next ? 'none' : prior && prior !== next && !i.replace ? 'kept' : 'set');
+  const result: DraftPageSeoResult = { title: outcome(title, now?.metaTitle), description: outcome(description, now?.metaDescription) };
+  if (result.title !== 'set' && result.description !== 'set') return result;
+  await putSeo(i.tenantId, i.orgId, i.pageId, i.actor, {
+    ...(now ?? {}),
+    ...(result.title === 'set' ? { metaTitle: title } : {}),
+    ...(result.description === 'set' ? { metaDescription: description } : {}),
+  }, { authorize, ...(now ? { ifMatch: pageSeoEtag(now) } : { createOnly: true }) });
+  return result;
 }
 
 // ─── public surface (unauthed — org→tenant from URL, toggle-gated) ────────────
@@ -239,6 +301,11 @@ export interface PublicPage {
    *  experiment assigned this (consented) visitor a variant. The renderer
    *  echoes it onto its analytics beacon events (`experiment: {id, variant}`). */
   experiment?: { experimentId: string; variant: string };
+  /** ADR 1279 (BEH-09) — ADDITIVE: the page version whose sections this response
+   *  carries — an experiment variant's stored version when one was served, else the
+   *  live page's version. The site reports it with heat so a map is drawn on the layout
+   *  the visitor saw. Absent when neither is known. */
+  layoutVersion?: number;
   /** ADR 0813 — ADDITIVE, posts only: lets the crawler render (prerender) give a
    *  post its `<h1>` and Article semantics, which the SPA adds as post chrome. */
   kind?: 'post';
@@ -278,6 +345,8 @@ export async function publicPageBySlug(
   // content but is still stamped/tracked.
   let servedPage = hit.page;
   let experimentStamp: { experimentId: string; variant: string } | undefined;
+  // ADR 1279 — the stored version a variant served; the published one otherwise.
+  let variantVersion: number | undefined;
   const visitorKey = typeof vk === 'string' && vk.length > 0 && vk.length <= MAX.token ? vk : '';
   if (visitorKey) {
     // ADR 0849 D4 — an unreadable consent (or experiment) store never takes a PUBLIC page
@@ -287,7 +356,7 @@ export async function publicPageBySlug(
       // RTE-08 — the whole assignment (experiment, consent, arm and snapshot reads)
       // runs under one time limit. A slow store must not hold a PUBLIC page: past
       // the limit the visitor gets the published page with no experiment exposure.
-      const resolved = await withinExperimentTimeLimit(async (): Promise<{ page: Page; stamp?: { experimentId: string; variant: string } } | null> => {
+      const resolved = await withinExperimentTimeLimit(async (): Promise<{ page: Page; stamp?: { experimentId: string; variant: string }; version?: number } | null> => {
         const experiment = await findRunningExperiment(tenantId, orgId, hit.page.pageId);
         // RTE-07 — an org on defaults serves the published page: no variant, no stamp.
         if (!experiment || (await servingDefaults(tenantId, orgId)) || !(await visitorAnalyticsAllowed(tenantId, visitorKey, visitorConsent ?? { tokenSubject: undefined, region: null }))) return null;
@@ -306,6 +375,7 @@ export async function publicPageBySlug(
         return {
           page: stripSourceMarkersDeep(await resolveSharedRefs({ ...hit.page, title: version.snapshot.title, sections: version.snapshot.sections })),
           stamp: { experimentId: experiment.experimentId, variant: variant.key },
+          version: version.version,
         };
       });
       if (resolved === EXPERIMENT_TIMED_OUT) {
@@ -313,10 +383,12 @@ export async function publicPageBySlug(
       } else if (resolved) {
         servedPage = resolved.page;
         experimentStamp = resolved.stamp;
+        variantVersion = resolved.version;
       }
     } catch (err) {
       servedPage = hit.page;
       experimentStamp = undefined;
+      variantVersion = undefined;
       // grade-code CN2CD-7/13 — a neutral name (the catch also covers the experiment +
       // snapshot reads) and the error CLASS only: a storage message can embed a row key.
       log.warn('page_experiment_degraded', { orgId, pageId: hit.page.pageId, error: err instanceof Error ? err.name : 'unknown' });
@@ -331,7 +403,14 @@ export async function publicPageBySlug(
   const seo = await seoStore.get(`${tenantId}:${orgId}:${hit.page.pageId}`);
   // `served` (ADR 0861 D5) — the locales THIS page serves, withheld ones excluded.
   // The projection carries no `localePublishState`, so hreflang must take it from here.
-  return { page: projectPublic(localized as Page, seo, orgId, baseUrl, hit.redirectedFrom, experimentStamp), locale, served };
+  const projected = projectPublic(localized as Page, seo, orgId, baseUrl, hit.redirectedFrom, experimentStamp);
+  // The live page's OWN version, not `publishedVersion`: a live edit (approval gate
+  // off) raises `version` and serves new sections without moving `publishedVersion`
+  // or storing a snapshot, so the older number would pin these visits to a layout
+  // they did not see. The current number has no stored layout until the next
+  // publish, so the heat intake keeps such visits without a version (ADR 1279 D2).
+  const layoutVersion = variantVersion ?? (hit.page.status === 'published' ? hit.page.version : undefined);
+  return { page: layoutVersion !== undefined ? { ...projected, layoutVersion } : projected, locale, served };
 }
 
 /** The locale a public request negotiates for this org, from Accept-Language
@@ -365,11 +444,15 @@ export async function publicPageBySlug(
  *  that needs to TELL these apart, split them then — do not let this comment
  *  become the reason a caller assumes they are distinguishable. */
 export async function negotiatePublicLocale(orgId: string, acceptLanguage?: string | null): Promise<string | null> {
+  return (await publicLanguages(orgId, acceptLanguage))?.locale ?? null;
+}
+/** The same answer with every language of the site, the base one first. */
+export async function publicLanguages(orgId: string, acceptLanguage?: string | null): Promise<{ locale: string; all: string[] } | null> {
   try {
     const tenantId = await resolvePublicOrg(orgId);
     const settings = await getContentLanguageSettings(tenantId, orgId);
     const supported = [settings.baseLocale, ...settings.supportedLocales].filter(Boolean);
-    return supported.length > 1 ? negotiateLocale(acceptLanguage, supported, settings.baseLocale) : settings.baseLocale;
+    return { locale: supported.length > 1 ? negotiateLocale(acceptLanguage, supported, settings.baseLocale) : settings.baseLocale, all: supported };
   } catch (err) {
     log.warn('public_locale_negotiation_failed', { orgId, error: err instanceof Error ? err.message : String(err) });
     return null;
@@ -386,7 +469,7 @@ export async function negotiatePublicLocale(orgId: string, acceptLanguage?: stri
 interface PublishedWithSeo { tenantId: string; rows: Array<{ page: Page; seo: PageSeo | null }> }
 
 // SEO-2 / BLOG-1 — per (orgId, filter-kind) TTL memo over the global page scan +
-// SEO scan (documented in publicReadCache.ts: TTL-only invalidation, LRU-bounded,
+// SEO scan (documented in publicReadCache.ts: keyed by the site's change number, LRU-bounded,
 // TTL=0 disables). Downstream callers filter/sort into NEW arrays and never
 // mutate the cached rows, so sharing the reference is safe.
 const publishedListCache = new TtlLruCache<PublishedWithSeo>(publicListTtlMs, 500);
@@ -400,9 +483,13 @@ function listCacheKey(orgId: string, filter?: PageListFilter): string {
   return [orgId, f.kind ?? '', f.tag ?? '', f.category ?? '', f.authorId ?? '', f.q ?? '', f.collection ?? ''].join('\u0000');
 }
 
-async function listPublishedWithSeo(orgId: string, filter?: PageListFilter, opts: { includeDocs?: boolean } = {}): Promise<PublishedWithSeo> {
-  const cacheKey = `${listCacheKey(orgId, filter)}${opts.includeDocs ? '\u0000+docs' : ''}`;
-  const cached = publishedListCache.get(cacheKey);
+async function listPublishedWithSeo(orgId: string, filter?: PageListFilter, opts: { includeDocs?: boolean; pages?: Page[] } = {}): Promise<PublishedWithSeo> {
+  // ADR 1370 — the site's number is in the key, so a publish is in the next list. An
+  // unreadable number means no honest key: read fresh, store nothing.
+  // ADR 1366 D4 — `pages` is a site that is not live (a release preview): never stored.
+  const seq = opts.pages ? null : await readSiteContentSeq(orgId).catch(() => null);
+  const cacheKey = `${listCacheKey(orgId, filter)}${opts.includeDocs ? '\u0000+docs' : ''}\u0000${seq ?? ''}`;
+  const cached = seq === null ? undefined : publishedListCache.get(cacheKey);
   if (cached) return cached;
   const tenantId = await resolvePublicOrg(orgId);
   // ADR 0392 — docs-collection pages are public but are NOT marketing pages:
@@ -413,14 +500,14 @@ async function listPublishedWithSeo(orgId: string, filter?: PageListFilter, opts
   // ADR 1057 D2 — the SITEMAP alone asks for them back (`includeDocs`), and only
   // for the site org with the docs lane open (`sitemapXml` decides); RSS, the
   // nav and the blog never do.
-  const published = (await listPages(tenantId, orgId, { ...filter, status: 'published' }))
+  const published = (opts.pages ?? (await listLivePages(tenantId, orgId, filter)))
     .filter((p) => opts.includeDocs || p.collection !== 'docs');
   const seoByPage = new Map<string, PageSeo>();
   for (const s of await seoStore.list()) {
     if (s.tenantId === tenantId && s.orgId === orgId) seoByPage.set(s.pageId, s);
   }
   const result: PublishedWithSeo = { tenantId, rows: published.map((page) => ({ page: stripSourceMarkersDeep(page), seo: seoByPage.get(page.pageId) ?? null })) };
-  publishedListCache.set(cacheKey, result);
+  if (seq !== null) publishedListCache.set(cacheKey, result);
   return result;
 }
 
@@ -487,14 +574,51 @@ export async function sitemapXml(orgId: string, baseUrl: string, siteOrigin?: st
     (await listPublishedWithSeo(orgId, undefined, { includeDocs })).rows.filter(({ seo }) => !seo?.noindex).sort((a, b) => (a.page.slug < b.page.slug ? -1 : 1)),
     orgId, 'sitemap',
   );
+  // ADR 1370 D5 — on the site's own address, one entry for each language of a page.
+  const settings = siteOrigin && rows.length > 0 ? await getContentLanguageSettings(rows[0]!.page.tenantId, orgId) : null;
+  const addresses = (page: Page): string[] => (siteOrigin
+    ? [undefined, ...(settings?.supportedLocales ?? []).filter((l) => l !== settings?.baseLocale && !withheldLocales(page).includes(l))].map((l) => customDomainPageUrl(siteOrigin, page, l))
+    : [publicPageUrl(baseUrl, orgId, page)]);
   const urls = rows
-    .map(({ page }) => `  <url>\n    <loc>${escapeXml(siteOrigin ? customDomainPageUrl(siteOrigin, page) : publicPageUrl(baseUrl, orgId, page))}</loc>\n    <lastmod>${escapeXml(page.updatedAt)}</lastmod>\n  </url>`)
+    .flatMap(({ page }) => addresses(page).map((loc) => ({ page, loc })))
+    .map(({ page, loc }) => `  <url>\n    <loc>${escapeXml(loc)}</loc>\n    <lastmod>${escapeXml(page.updatedAt)}</lastmod>\n  </url>`)
     .join('\n');
   return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls}\n</urlset>\n`;
 }
 
+/** `/llms.txt` of a customer site: what the site is and its public pages, each with its own
+ *  description, for AI tools that read a site by its index. The sitemap's pages (published,
+ *  not `noindex`), in the base language. The platform's own file is the docs feature's. */
+export async function siteLlmsTxt(orgId: string, siteOrigin: string): Promise<string> {
+  const rows = capPublic(
+    (await listPublishedWithSeo(orgId)).rows.filter(({ seo }) => !seo?.noindex).sort((a, b) => (a.page.slug < b.page.slug ? -1 : 1)),
+    orgId, 'llms',
+  );
+  const line = (s: string): string => s.replace(/\s+/g, ' ').trim();
+  const about = ({ page, seo }: (typeof rows)[number]): string => line(seo?.metaDescription ?? descriptionFrom(page));
+  const list = (heading: string, of: typeof rows): string[] => (of.length === 0 ? [] : ['', `## ${heading}`,
+    ...of.map((r) => `- [${line(r.page.title).replace(/[[\]]/g, '')}](${customDomainPageUrl(siteOrigin, r.page)}): ${about(r)}`)]);
+  const home = rows.find(({ page }) => page.slug === 'home');
+  return `${[
+    `# ${line((await getOrg(orgId))?.name ?? '') || new URL(siteOrigin).hostname}`,
+    ...(home ? ['', `> ${about(home)}`] : []),
+    ...list('Pages', rows.filter(({ page }) => page.kind !== 'post')),
+    ...list('Blog', rows.filter(({ page }) => page.kind === 'post')),
+  ].join('\n')}\n`;
+}
+
+/** ADR 1370 D5 — where a non-base language's addresses start (`/pt-br`). */
+export const languagePrefix = (locale: string): string => `/${locale.toLowerCase()}`;
+
+/** ADR 1370 D5 — the paths of this site that a visitor can read in `locale` (written
+ *  without the language): every live page that does not hold it back, and the blog. */
+export async function sitePathsIn(orgId: string, locale: string, site?: Page[]): Promise<Set<string>> {
+  const { rows } = await listPublishedWithSeo(orgId, undefined, site ? { pages: site } : {});
+  return new Set(['/blog', ...rows.filter(({ page }) => !withheldLocales(page).includes(locale)).map(({ page }) => customDomainPageUrl('', page))]);
+}
+
 /** One row of the public-site nav list (ADR 0486; `nav` per ADR 1049). */
-export interface PublicNavPage { slug: string; title: string; nav?: Omit<PageSiteNav, 'featured'> }
+export interface PublicNavPage { slug: string; title: string; nav?: Omit<PageSiteNav, 'featured' | 'frame'> }
 
 /** ADR 1062 D2 — the mega menu's featured card: the `siteNav.featured` of the
  *  first published, indexable, non-post page that sets one, HOME FIRST (home is
@@ -521,21 +645,24 @@ export interface PublicNavFeatured extends SiteNavFeatured { slug: string }
  *  ADR 1062 — the list ships with the featured card, from the SAME read. Each
  *  row's `nav` omits `featured` (it travels once, at the top level), so a site
  *  that never sets it reads byte-identically. */
-export async function listPublicNav(orgId: string): Promise<{ pages: PublicNavPage[]; featured?: PublicNavFeatured }> {
-  const { rows } = await listPublishedWithSeo(orgId);
+export async function listPublicNav(orgId: string, site?: Page[]): Promise<{ pages: PublicNavPage[]; featured?: PublicNavFeatured; unframed: string[] }> {
+  const { rows } = await listPublishedWithSeo(orgId, undefined, site ? { pages: site } : {});
   const eligible = rows.filter(({ page, seo }) => page.kind !== 'post' && !seo?.noindex);
   const byTitle = (a: (typeof rows)[number], b: (typeof rows)[number]): number => (a.page.title.toLowerCase() < b.page.title.toLowerCase() ? -1 : 1);
   const pages = capPublic(
     eligible.filter(({ page }) => page.slug !== 'home').sort(byTitle),
     orgId, 'nav',
   ).map(({ page }) => {
-    const { featured: _featured, ...nav } = page.siteNav ?? {};
+    const { featured: _featured, frame: _frame, ...nav } = page.siteNav ?? {};
     return { slug: page.slug, title: page.title, ...(Object.keys(nav).length > 0 ? { nav } : {}) };
   });
   const owner = [...eligible].sort((a, b) => (a.page.slug === 'home' ? -1 : b.page.slug === 'home' ? 1 : byTitle(a, b)))
     .find(({ page }) => page.siteNav?.featured);
   const featured = owner?.page.siteNav?.featured;
-  return { pages, ...(owner && featured ? { featured: { slug: owner.page.slug, ...featured } } : {}) };
+  // ADR 1362 — pages drawn without the site menu. Read from every published row: a
+  // campaign landing page is often kept out of search engines, and so out of `pages`.
+  const unframed = rows.filter(({ page }) => page.siteNav?.frame === 'none').map(({ page }) => page.slug);
+  return { pages, unframed, ...(owner && featured ? { featured: { slug: owner.page.slug, ...featured } } : {}) };
 }
 
 /** ADR 1015 — whether the org has a published, non-post page at `slug` (the
@@ -597,9 +724,9 @@ export async function robotsTxt(orgId: string, baseUrl: string, siteOrigin?: str
   await resolvePublicOrg(orgId);
   // PAG-09 — on a custom domain the robots file is that domain's own: it names the
   // domain's sitemap, never an app URL (a crawler ignores a Sitemap on another host's
-  // internal path, and it leaks the platform behind a white-label site). No llms.txt
-  // line: a custom domain has no such door.
-  if (siteOrigin) return `User-agent: *\nAllow: /\nSitemap: ${siteOrigin.replace(/\/+$/, '')}/sitemap.xml\n`;
+  // internal path, and it leaks the platform behind a white-label site). Its llms.txt is
+  // the site's own (`siteLlmsTxt`).
+  if (siteOrigin) return `User-agent: *\nAllow: /\nSitemap: ${siteOrigin.replace(/\/+$/, '')}/sitemap.xml\n# llms.txt: ${siteOrigin.replace(/\/+$/, '')}/llms.txt\n`;
   // ADR 0824 D4 — the platform site org's robots IS the origin's robots.
   if (process.env.OPENWOP_PUBLIC_SITE_ORG_ID?.trim() === orgId) return rootRobotsTxt(baseUrl, true, await llmsTxtAnswers(orgId));
   const sitemap = `${vendorPublicBase(baseUrl)}/public/${encodeURIComponent(orgId)}/sitemap.xml`;
@@ -881,12 +1008,56 @@ function descriptionFrom(page: Page): string {
  *  guard maps back to the page prerender (`middleware/customDomain.ts`
  *  `documentRewrite`): `/` for home, `/pricing`, `/blog/:slug` for a post,
  *  `/p/:slug` for everything else. */
-export function customDomainPageUrl(siteOrigin: string, page: { slug: string; kind?: string }): string {
-  const origin = siteOrigin.replace(/\/+$/, '');
-  if (page.kind === 'post') return `${origin}/blog/${encodeURIComponent(page.slug)}`;
-  if (page.slug === 'home') return `${origin}/`;
-  if (page.slug === 'pricing') return `${origin}/pricing`;
-  return `${origin}/p/${encodeURIComponent(page.slug)}`;
+export function customDomainPageUrl(siteOrigin: string, page: { slug: string; kind?: string }, /** ADR 1370 D5: a non-base language */ language?: string): string {
+  const origin = `${siteOrigin.replace(/\/+$/, '')}${language ? languagePrefix(language) : ''}`;
+  const path = sitePathOfPage(page);
+  return language && path === '/' ? origin : `${origin}${path}`;
+}
+
+/**
+ * ADR 1349 (Campaign Studio PAG-07) — the address a visitor can open for a
+ * PUBLISHED page, or null: the workspace's live custom domain when it has one,
+ * else the pages host when that is on and the workspace may use it (never an
+ * anonymous trial), else null — the app then says to connect a domain. Never the
+ * JSON read `publicPageUrl` returns for an ordinary workspace.
+ */
+export async function publishedPageAddress(tenantId: string, orgId: string, pageId: string): Promise<string | null> {
+  const page = await getPage(tenantId, orgId, pageId);
+  if (!page || page.status !== 'published') return null;
+  const origin = await siteOriginOf(tenantId, orgId);
+  return origin ? customDomainPageUrl(origin, page) : null;
+}
+
+/** Where the organisation's pages are served to visitors (its live domain, else the
+ *  pages host when it may use it), or null when it has no address of its own. */
+export async function siteOriginOf(tenantId: string, orgId: string): Promise<string | null> {
+  const own = await liveCustomHostOf(tenantId, orgId);
+  if (own) return `https://${own}`;
+  const origin = pagesHostOrigin(orgId);
+  return origin && (await pagesHostTenantFor(orgId)) === tenantId ? origin : null;
+}
+
+/**
+ * ADR 1362 D3 — the public projection of a page AS IT IS BEING EDITED, for the
+ * editor's preview: the same steps as `publicPageBySlug` (shared sections, review
+ * markers, locale, SEO), over the caller's unsaved title and sections. Stores
+ * nothing. The caller has checked access; a foreign id is the uniform 404.
+ */
+export async function editedPageProjection(
+  tenantId: string, orgId: string, pageId: string,
+  edited: { title?: string; sections: unknown; locale?: string }, baseUrl: string,
+): Promise<{ page: PublicPage; locale: string; served: string[]; unframed: boolean }> {
+  const stored = await getPage(tenantId, orgId, pageId);
+  if (!stored) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId });
+  // A draft of a live page is previewed at the live page's address, menu place and SEO.
+  const live = stored.draftOf ? await getPage(tenantId, orgId, stored.draftOf) : null;
+  const at = live ?? stored;
+  const settings = await getContentLanguageSettings(tenantId, orgId);
+  const sections = validateSections(edited.sections, settings.baseLocale, tenantId);
+  const page = stripSourceMarkersDeep(await resolveSharedRefs({ ...at, title: edited.title ?? stored.title, sections }));
+  const { page: localized, locale, served } = localizePage(page, edited.locale ?? settings.baseLocale, settings);
+  const seo = await seoStore.get(`${tenantId}:${orgId}:${at.pageId}`);
+  return { page: projectPublic(localized as Page, seo, orgId, baseUrl), locale, served, unframed: at.siteNav?.frame === 'none' };
 }
 
 export function publicPageUrl(baseUrl: string, orgId: string, page: { slug: string; kind?: string; collection?: string }): string {

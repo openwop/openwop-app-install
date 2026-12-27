@@ -15,7 +15,7 @@ import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { cleanString, optionalCleanString } from '../../host/boundedStrings.js';
 import { createLogger } from '../../observability/logger.js';
-import { clearUsageForRef, getAsset, selectAssets, syncUsageRefs } from '../media/mediaService.js';
+import { assetReadFilter, clearUsageForRef, getAsset, selectAssets, syncUsageRefs } from '../media/mediaService.js';
 import {
   CREATIVE_BRIEF_STATUSES, STATUS_TRANSITIONS,
   type CreativeBrief, type CreativeBriefStatus, type CreativeBriefVersion, type CreativeDirection, type MoodBoardItem, type PlatformSpec,
@@ -30,11 +30,11 @@ const log = createLogger('creative-briefs');
 
 const briefs = new DurableCollection<CreativeBrief>('creative-briefs:brief', (b) => `${b.tenantId}:${b.orgId}:${b.briefId}`);
 declareCollection('creative-briefs:brief', { // ADR 1169 P2
-  owner: 'creative-briefs', description: 'One visual creative brief of an org: scene, composition, palette, directions, mood board of media assets, platform spec, status and content revision', tenantKey: 'id-prefix', pii: ['createdBy', 'updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'org creative record, kept until the brief is deleted' }, references: [{ field: 'campaignBriefId', target: 'campaign-brief:brief', onDelete: 'keep' }],
+  owner: 'creative-briefs', description: 'One visual creative brief of an org: scene, composition, palette, directions, mood board of media assets, platform spec, status and content revision', tenantKey: 'id-prefix', pii: ['createdBy', 'updatedBy'], erasure: 'eraser', eraser: 'eraseCreativeBriefsSubject', retention: { kind: 'permanent', reason: 'org creative record, kept until the brief is deleted' }, references: [{ field: 'campaignBriefId', target: 'campaign-brief:brief', onDelete: 'keep' }],
 });
 const versions = new DurableCollection<CreativeBriefVersion>('creative-briefs:version', (v) => `${v.tenantId}:${v.orgId}:${v.versionId}`);
 declareCollection('creative-briefs:version', { // ADR 1169 P2
-  owner: 'creative-briefs', description: 'An immutable snapshot of the content fields of one creative brief revision, with who captured it', tenantKey: 'id-prefix', pii: ['capturedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'revision history, capped at the newest 50 per brief and deleted with the brief' }, references: [{ field: 'briefId', target: 'creative-briefs:brief', onDelete: 'cascade' }],
+  owner: 'creative-briefs', description: 'An immutable snapshot of the content fields of one creative brief revision, with who captured it', tenantKey: 'id-prefix', pii: ['capturedBy'], erasure: 'eraser', eraser: 'eraseCreativeBriefsSubject', retention: { kind: 'permanent', reason: 'revision history, capped at the newest 50 per brief and deleted with the brief' }, references: [{ field: 'briefId', target: 'creative-briefs:brief', onDelete: 'cascade' }],
 });
 
 const nowIso = (): string => new Date().toISOString();
@@ -375,10 +375,11 @@ export function diffVersions(a: CreativeBriefVersion, b: CreativeBriefVersion): 
 
 /** Assemble a mood-board PROPOSAL from the media library's deterministic
  *  weighted selection; when nothing matches, the needsAsset gap lands on the
- *  brief as the "go shoot this" note. */
-export async function assembleMoodBoard(tenantId: string, orgId: string, briefId: string, actor: string, criteria: { product?: string; industry?: string; useCase?: string; personaIds?: string[]; limit?: number }): Promise<CreativeBrief> {
+ *  brief as the "go shoot this" note. ADR 1211 D5.1 — `subject` (the person asking)
+ *  is offered only files they can open in Media. */
+export async function assembleMoodBoard(tenantId: string, orgId: string, briefId: string, actor: string, criteria: { product?: string; industry?: string; useCase?: string; personaIds?: string[]; limit?: number }, subject: string | undefined): Promise<CreativeBrief> {
   await mustGet(tenantId, orgId, briefId); // 404 before the (side-effect-free) selection
-  const result = await selectAssets(tenantId, orgId, { ...criteria, limit: criteria.limit ?? 6 });
+  const result = await selectAssets(tenantId, orgId, { ...criteria, limit: criteria.limit ?? 6 }, assetReadFilter(tenantId, subject));
   const moodBoard: MoodBoardItem[] = result.assets.map((s) => ({ mediaAssetId: s.asset.assetId, note: s.matched.length > 0 ? `matched: ${s.matched.join(', ')}` : 'library fallback' }));
   return mutateBrief(tenantId, orgId, briefId, actor, (existing) => {
     const next: CreativeBrief = {

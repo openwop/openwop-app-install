@@ -10,7 +10,7 @@
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
-import { registerKvAgeOut } from '../../host/kvAgeOut.js';
+import { foldAgeOutIntoClassSweep } from '../../host/retentionClassSweep.js';
 import type { ReasoningDirectiveStrength } from '../../host/envelopeDirective.js';
 import type { SubjectEraseReport } from '../../host/subjectErasure.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
@@ -50,7 +50,7 @@ const rows = new DurableCollection<UserPrefs>(
   (r) => r.tenantId,
 );
 declareCollection('settings:user-prefs', { // ADR 1169 P2
-  owner: 'settings', description: 'The personal settings of one user in a tenant: daily BYOK token cap, reasoning directive override and privacy opt-outs', tenantKey: 'indexed', pii: ['userId', 'id'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per user, kept until the user is erased' },
+  owner: 'settings', description: 'The personal settings of one user in a tenant: daily BYOK token cap, reasoning directive override and privacy opt-outs', tenantKey: 'indexed', pii: ['userId', 'id'], erasure: 'eraser', eraser: 'eraseSettingsSubject', retention: { kind: 'permanent', reason: 'one row per user, kept until the user is erased' },
 });
 
 const key = (tenantId: string, userId: string): string => `${tenantId}:${userId}`;
@@ -104,15 +104,16 @@ const usage = new DurableCollection<UserUsageRow>(
   (r) => r.tenantId,
 );
 declareCollection('settings:byok-usage', { // ADR 1169 P2
-  owner: 'settings', description: 'The BYOK input and output token counter of one user for one UTC day', tenantKey: 'indexed', pii: ['userId', 'id'], erasure: 'eraser', retention: { kind: 'operational', days: 90 },
+  owner: 'settings', description: 'The BYOK input and output token counter of one user for one UTC day', tenantKey: 'indexed', pii: ['userId', 'id'], erasure: 'eraser', eraser: 'eraseSettingsSubject', retention: { kind: 'operational', days: 90 },
 });
 // GRADE-DATA 2026-07-17 — per-(user,day) rows mint forever but only "today" is
-// ever read; age them out after 90 days (the kvAgeOut retention daemon).
+// ever read; age them out after 90 days. ADR 1221 P7b: in the retention class
+// sweep, which was the kvAgeOut daemon (the one writer stamps `updatedAt` now).
 // `acceptIndexed` (review F3): this collection IS tenant-indexed — the sweep
 // deletes via the collection so its `hostextidx:` markers clean up with the
 // rows (WF-ORGINV-1 marker-aware sweep); index markers would strand if deletes
 // ever bypassed the collection again.
-registerKvAgeOut({ id: 'settings:byok-usage', prefix: 'hostext:settings:byok-usage:', ttlDays: 90, timestampField: 'updatedAt', acceptIndexed: true });
+foldAgeOutIntoClassSweep('settings:byok-usage', { days: 90 });
 const usageKey = (tenantId: string, userId: string, day: string): string => `${tenantId}:${userId}:${day}`;
 
 export async function getUserByokUsage(tenantId: string, userId: string, day: string): Promise<{ inputTokens: number; outputTokens: number }> {

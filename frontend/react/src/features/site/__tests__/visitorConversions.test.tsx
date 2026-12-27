@@ -11,7 +11,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { __resetVisitorConsentForTests, loadPosture } from '../visitorConsent.js';
+import { __resetVisitorConsentForTests, loadPosture, recordChoice } from '../visitorConsent.js';
 import { __resetVisitorSignalForTests } from '../visitorSignal.js';
 import { FrontPage } from '../FrontPage.js';
 
@@ -24,13 +24,15 @@ const EXP = { experimentId: 'pexp:1', variant: 'b' };
 interface Call { url: string; body: Record<string, unknown> }
 const calls: Call[] = [];
 let tested = true;
+let choices: string[] = [];
 
 function stub(regime: 'opt-in' | 'opt-out'): void {
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     calls.push({ url, body: typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {} });
     const json = (b: unknown, status = 200): Response => new Response(JSON.stringify(b), { status, headers: { 'content-type': 'application/json' } });
-    if (url.endsWith('/posture')) return json({ regime });
+    if (url.endsWith('/posture')) return json({ regime, choices });
+    if (init?.method === 'POST' && url.includes('/public-consent/')) return json({ ok: true, subjectToken: 'tok-ad' }, 201);
     if (url.endsWith('/collect')) return json({ recorded: true }, 201);
     if (url.endsWith('/submit')) return json({ ok: true, submissionId: 'sub:1' }, 201);
     if (url.includes('/public-forms/')) return json({ formId: 'form:1', title: 'Sign up', fields: [{ key: 'name', label: 'Your name', type: 'text' }], honeypotField: '_hp_ref' });
@@ -60,7 +62,7 @@ const submitted = async (): Promise<Record<string, unknown>> => {
 const clicks = (): Array<Record<string, unknown>> => calls.filter((c) => c.url.endsWith('/collect') && c.body.name === 'cta.clicked').map((c) => c.body);
 
 beforeEach(() => {
-  localStorage.clear(); sessionStorage.clear(); calls.length = 0; tested = true;
+  localStorage.clear(); sessionStorage.clear(); calls.length = 0; tested = true; choices = [];
   __resetVisitorConsentForTests(); __resetVisitorSignalForTests();
   window.history.replaceState(null, '', '/p/launch?utm_source=news&utm_campaign=aug');
 });
@@ -84,6 +86,20 @@ describe('a form on a site page', () => {
     expect(body.values).toMatchObject({ name: 'Ada' });
     expect(body).not.toHaveProperty('sessionKey');
     expect(body).not.toHaveProperty('consentToken');
+  });
+
+  // ADR 1289 D9 — an app page keeps the click its address carried (the consent banner
+  // syncs it; the site runtime does this only on custom domains), and the form sends it.
+  it('under an advertising yes it posts the consent token and the ad click the page arrived with', async () => {
+    choices = ['advertising'];
+    window.history.replaceState(null, '', '/p/launch?gclid=Cj0-app');
+    stub('opt-in');
+    await open();
+    await act(async () => { await recordChoice(ORG, false, { advertising: true }); });
+    window.history.replaceState(null, '', '/p/launch'); // the click was on the landing address
+    const body = await submitted();
+    expect(body).toMatchObject({ consentToken: 'tok-ad', adClick: { gclid: 'Cj0-app' } });
+    expect(body, 'no analytics yes: no visitor key').not.toHaveProperty('sessionKey');
   });
 });
 

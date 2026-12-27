@@ -187,6 +187,15 @@ describe('/start-trial — honest fallbacks', () => {
     expect(api.getTrialOffer).toHaveBeenCalledTimes(2);
     expect(reload.reloadIntoSession).not.toHaveBeenCalled();
   });
+  it('not allowed (403) with no personal workspace (ADR-1345): offers no switch to one', async () => {
+    const { personal: _none, ...withoutPersonal } = SHARED;
+    api.listMyWorkspaces.mockResolvedValue({ ...withoutPersonal, workspaces: SHARED.workspaces.slice(1) });
+    api.getTrialOffer.mockRejectedValueOnce(refusal(403));
+    mount('/start-trial?plan=pro');
+    expect(await screen.findByText(/for Team Space/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Use my personal workspace' })).toBeNull();
+    expect(screen.queryByText(/personal workspace/), 'nor tells them to use one').toBeNull();
+  });
   // D2a (#6156): an uncertain switch blocks every later switch on this page
   // (ADR 1148), so a retry could never succeed. The page reloads instead.
   // Sabotage witness: dropping the `workspace_transition_uncertain` branch in

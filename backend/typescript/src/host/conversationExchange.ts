@@ -65,6 +65,8 @@ import { persistExchangedPair, mirrorTurnToChannel, notifyExchangeObservers, not
 import { notifyExchangeSettled } from './exchange/settledObservers.js';
 import { buildRunDispatchTurns, appendRunTurnDirect, type TurnRunDispatch } from './turnRunDispatch.js';
 import { runBackgroundTurn, type TurnGuard } from './exchange/backgroundTurn.js';
+import { createModelCallLog, modelsCalledSuffix } from './exchange/modelsCalled.js';
+import { reportedModelFor, withServedModelReports, type ServedModelReport } from '../providers/servedModelReports.js';
 import { withTenantScope } from '../storage/eventEraAdapter.js';
 
 // ── Public surface (preserved across the ADR 0327 P1 split) ────────────────
@@ -186,14 +188,16 @@ async function deepInvestigationActivated(tenantId: string, profileId: string | 
  * Handle one `ConversationResolve` against a suspended `core.conversationGate`.
  * Returns the operation + the conversation's turns after the operation.
  */
-/** Managed-tier refusal codes the chat renders as their own cards (see the reply catch). */
+/** Managed-tier refusal codes the chat renders as their own cards (see the reply catch).
+ *  `managed_request_refused` and `managed_not_offered` are left out on purpose: their
+ *  message says what to do, and the outage card's "try again in a minute" would be wrong. */
 const MANAGED_TIER_REASONS: ReadonlySet<string> = new Set(['sign_in_required', 'daily_limit_reached', 'managed_unavailable']);
 
 /**
  * The managed free tier's own refusal code, if `err` is one. `aiProvidersHost`
  * folds a `ManagedProviderError` into a canonical `AiProviderError` code
  * (`sign_in_required` → `byok_required`, `daily_limit_reached` →
- * `provider_rate_limited`, else `provider_unavailable`) and keeps the original in
+ * `provider_rate_limited`, an outage → `provider_unavailable`) and keeps the original in
  * `details.managedCode`, so that is where to read it, never `err.code`.
  */
 export function managedTierReason(err: unknown): string | undefined {
@@ -715,6 +719,10 @@ export async function handleConversationResolve(
   // ADR 0178 — the BYOK spend soft-warning for this exchange's agent turn, captured
   // from dispatchReply and threaded onto the SYNC result object (never persisted).
   let budgetNotice: ByokBudgetNotice | undefined;
+  // What this exchange really called, for its failure and its log lines; and what the
+  // provider said served it.
+  const modelCalls = createModelCallLog();
+  const servedReports: ServedModelReport[] = [];
   // The generate → emit → commit body. Runs synchronously by default (its throw
   // becomes the route's clean 4xx/5xx); under the async flag it runs in the
   // background after the POST is acked (see below).
@@ -757,8 +765,10 @@ export async function handleConversationResolve(
       // falls through to the single completion below, so non-tool agents and
       // unsupported providers are unaffected.
       let toolText: string | null = null;
-      if (toolAgent && hostDeps?.policyResolver) {
-        const toolTurn = await runConversationAgentToolTurn({
+      // No resolver, no tools: `toolAgent` already needs one, and this keeps it so.
+      const policyResolver = hostDeps?.policyResolver;
+      if (toolAgent && policyResolver) {
+        const toolTurn = await withServedModelReports(servedReports, () => runConversationAgentToolTurn({
           run, agent: toolAgent, systemPrompt: effectiveScaffold, history: messages.slice(1),
           // ADR 1195 D1 — this turn's stored content (text or parts), for untrusted tools.
           userTurnContent: userContent,
@@ -767,18 +777,19 @@ export async function handleConversationResolve(
           // ADR 1017 D2 — the agent turn's id (the same `agentIndex` the turn is
           // persisted at), so a tool's artifact can name its turn.
           turnMessageId: turnMessageId(conversationId, agentIndex, 'agent'),
-          policyResolver: hostDeps.policyResolver, onEvent: onAgentEvent,
+          policyResolver, onEvent: onAgentEvent,
           // ADR 1238 — after the deadline, no late invocation record may land.
           ...(guard ? { turnAbandoned: guard.abandoned } : {}),
           ...(exchangeWebSearch !== undefined ? { webSearch: exchangeWebSearch } : {}),
           ...(exchangePermissionMode !== undefined ? { permissionMode: exchangePermissionMode } : {}),
-          ...(hostDeps.callerPrincipal ? { callerPrincipal: hostDeps.callerPrincipal } : {}),
+          ...(hostDeps?.callerPrincipal ? { callerPrincipal: hostDeps.callerPrincipal } : {}),
           // CS-GB-1 — the loop resolves its model through the ONE resolver too.
           ...(exchangeModelOverride ? { modelOverride: exchangeModelOverride } : {}),
           route: turnRoute,
           tier: modelTier,
-          ...(hostDeps.toolScope ? { toolScope: hostDeps.toolScope } : {}),
-        });
+          ...(hostDeps?.toolScope ? { toolScope: hostDeps.toolScope } : {}),
+          onModelCall: modelCalls.note,
+        }));
         if (toolTurn) {
           settledApprovals = toolTurn.settledApprovals ?? []; // before any exit: a failed turn records them too
           if (toolTurn.error) {
@@ -795,7 +806,8 @@ export async function handleConversationResolve(
             // error card on (the ADR 0482 `workflow_budget_exhausted` precedent).
             throw new OpenwopError('internal_error', `Agent tool turn failed: ${toolTurn.error.message}`, 502, {
               conversationId, toolError: toolTurn.error.code,
-              ...(toolTurn.error.code === 'daily_limit_reached' ? { reason: 'daily_limit_reached' } : {}),
+              ...(MANAGED_TIER_REASONS.has(toolTurn.error.code) ? { reason: toolTurn.error.code } : {}),
+              ...(modelCalls.called.length ? { modelsCalled: [...modelCalls.called] } : {}),
             });
           }
           runDispatches = toolTurn.runDispatches ?? [];
@@ -808,7 +820,7 @@ export async function handleConversationResolve(
           await onDelta(toolText);
         }
       }
-      const reply = toolText != null ? { completion: toolText } : await dispatchReply(run, messages, onDelta, exchangeWebSearch, exchangeModelOverride, modelTier, turnRoute);
+      const reply = toolText != null ? { completion: toolText } : await withServedModelReports(servedReports, () => dispatchReply(run, messages, onDelta, exchangeWebSearch, exchangeModelOverride, modelTier, turnRoute, modelCalls.note));
       completion = sanitizeFreeText(reply.completion);
       if ('served' in reply && reply.served) served = reply.served;
       if ('budgetWarning' in reply && reply.budgetWarning) budgetNotice = reply.budgetWarning; // ADR 0178
@@ -830,7 +842,10 @@ export async function handleConversationResolve(
       // reached the SPA as a bare `internal_error` ("Something went wrong"), and an
       // anonymous visitor got no Sign in button.
       const reason = managedTierReason(err);
-      throw new OpenwopError('internal_error', `Conversation reply failed: ${msg}`, 502, { conversationId, ...(reason ? { reason } : {}) });
+      throw new OpenwopError('internal_error', `Conversation reply failed: ${msg}${modelsCalledSuffix(modelCalls.called)}`, 502, {
+        conversationId, ...(reason ? { reason } : {}),
+        ...(modelCalls.called.length ? { modelsCalled: [...modelCalls.called] } : {}),
+      });
     }
 
     // ADR 1016 (code grade MR66CD-1) — the RFC 0109 `agent.model` names what
@@ -892,6 +907,16 @@ export async function handleConversationResolve(
         tenantId: run.tenantId, wireMessageId: agentTurn.messageId, runId: interrupt.runId,
         ...(chatSessionId ? { chatSessionId } : {}), served,
       });
+      // The provider's own word on which model served the reply (it may answer for a
+      // deprecated id with a newer model). A host event like `recall-used`: ids only,
+      // best-effort, before the turn so a live client has it when the turn settles.
+      const servedModel = served.managed ? undefined : reportedModelFor(servedReports, served.provider, served.model);
+      if (servedModel) {
+        await log.append({
+          runId: interrupt.runId, nodeId: interrupt.nodeId, type: 'openwop-app.conversation.model-served',
+          payload: { conversationId, provider: served.provider, model: served.model, servedModel, ...(answeringId ? { speakerId: answeringId } : {}) },
+        }).catch(() => { /* disclosure is best-effort; never fails the turn */ });
+      }
     }
     await persistExchangedPair({
       runId: interrupt.runId, nodeId: interrupt.nodeId, conversationId,
@@ -1013,7 +1038,7 @@ export async function handleConversationResolve(
     // worker contract (1), and this route is negotiated at 2.
     void withTenantScope(run.tenantId, () => runBackgroundTurn(
       {
-        runId: interrupt.runId, conversationId, turnIndex: nextIndex, toolAgent: Boolean(toolAgent),
+        runId: interrupt.runId, conversationId, turnIndex: nextIndex, toolAgent: Boolean(toolAgent), modelsCalled: modelCalls.called,
         ...(target?.provider ? { provider: target.provider } : {}), ...(target?.model ? { model: target.model } : {}),
       },
       {
@@ -1022,7 +1047,7 @@ export async function handleConversationResolve(
             runId: interrupt.runId, nodeId: interrupt.nodeId, type: 'openwop-app.ai.message-error',
             // SR-1 parity: the provider error message is raw text — strip run
             // secrets before persisting it to the durable event log.
-            payload: stripSecretsFromPersisted({ conversationId, turnIndex: nextIndex, code, message, ...(reason ? { reason } : {}) }),
+            payload: stripSecretsFromPersisted({ conversationId, turnIndex: nextIndex, code, message, ...(reason ? { reason } : {}), ...(modelCalls.called.length ? { modelsCalled: [...modelCalls.called] } : {}) }),
           });
         },
         // Idempotent with finishExchange's inner dispatch-catch release; covers a

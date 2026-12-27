@@ -39,6 +39,8 @@ import { processDueHeartbeats, registerAgentTurnFallback } from '../src/host/hea
 import { getApproval, listApprovals } from '../src/host/approvalService.js';
 import { createHostAdapterSuite } from '../src/host/index.js';
 import { claimApproval } from '../src/host/approvalDecision.js';
+import { createMember } from '../src/host/accessControlService.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 // Fully typed against the narrowed StartRunDeps['hostSuite'] — no cast.
 const hostSuite: StartRunDeps['hostSuite'] = {
@@ -224,12 +226,15 @@ describe('ADR 0313 D2 — the bare-card fallback (always through the propose gat
     // Full suite for the decision path, but keep the harness's permissive catalog
     // so the registered fallback workflow id resolves.
     const decisionDeps = { storage, hostSuite: { ...createHostAdapterSuite({ storage }), workflowCatalog: hostSuite.workflowCatalog } };
-    const decided = await claimApproval(decisionDeps, { tenantId: TENANT, decidedBy: 'approver-1' }, a.approvalId);
+    await createMember({ tenantId: TENANT, orgId: 'org-hb', subject: 'approver-1', displayName: 'approver', roles: ['editor'] });
+    const decided = await claimApproval(decisionDeps, { tenantId: TENANT, decider: actor('approver-1') }, a.approvalId);
     expect(decided.status).toBe('approved');
     const approved = (await getApproval(a.approvalId))!;
     const run = await storage.getRun(approved.runId!);
     expect(run?.configurable).toMatchObject({ agentId: 'host:bare-bob' });
     expect(String((run?.configurable as Record<string, unknown>)?.['task'])).toContain('Summarize the incident log');
+    // ADR 1211 D5.1 — the approver started this run: it opens the project files they can open.
+    expect(run?.metadata).toMatchObject({ orgScopeSubject: 'approver-1', orgScopeSubjectStartedRun: true });
   });
 
   it('an UNREGISTERED fallback seam skips bare cards exactly as before (honest degradation)', async () => {

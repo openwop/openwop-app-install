@@ -204,6 +204,22 @@ describe('entities public read (ADR 0407 D2)', () => {
     expect(authedIds).toContain(draftId);
   });
 
+  // ADR 1367 D3 — the page's own read. Red when the path's tenant stops winning over the
+  // section's, or a type that is not public answers.
+  it('answers a page\'s list from the section\'s settings, for the tenant in the address only', async () => {
+    const T = 'tenant-list';
+    await createEntityType({ tenantId: T, name: 'spot', displayName: 'Spot', fields: [{ key: 'name', label: 'Name', type: 'string', required: true }], createdBy: 'u' });
+    await createEntity({ tenantId: T, typeName: 'spot', entityId: 's1', values: { name: 'One' }, createdBy: 'u' });
+    const ask = (tenant: string, section: unknown): Promise<Response> =>
+      client().get(`${P}/${tenant}/list?section=${encodeURIComponent(typeof section === 'string' ? section : JSON.stringify(section))}`);
+    const data = { tenantId: T, typeName: 'spot', titleField: 'name' };
+    expect((await ask(T, data)).status, 'not public yet').toBe(404);
+    await updateEntityType({ tenantId: T, name: 'spot', patch: { status: 'published', publicRead: true }, actor: 'u' });
+    expect(await (await ask(T, data)).json()).toEqual({ items: [{ title: 'One' }] });
+    expect((await ask('someone-else', data)).status).toBe(404);
+    expect((await ask(T, 'nope')).status).toBe(400);
+  });
+
   it('validates public query inputs and clamps the limit', async () => {
     // 51 live rows in a public type, so a clamp to 50 is observable.
     const TC = 'tenant-pub-clamp';

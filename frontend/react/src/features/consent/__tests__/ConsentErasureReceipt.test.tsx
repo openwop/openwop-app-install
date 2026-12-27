@@ -179,6 +179,31 @@ describe('consent erasure — what the operator is told', () => {
     ]);
   });
 
+  it('ADR-1328: says what Stripe still holds, outside the collapsed list, and only when it does', async () => {
+    const withStore = (kept: boolean): SubjectErasureResult => ({ ok: true, consentRecord: true, erasure: { total: 1, failed: 0, keysResolved: 1, stores: [{ store: 'eraseCommerce', outcome: 'ran', ...(kept ? { keptOutside: 'stripe' as const } : {}) }] } });
+    eraseResult = withStore(true);
+    await erase();
+    const line = await screen.findByText(/Delete the customer in Stripe to finish/);
+    expect(line.closest('details')).toBeNull();
+    cleanup();
+    eraseResult = withStore(false);
+    await erase();
+    await screen.findByTestId('erasure-store-lines');
+    expect(screen.queryByText(/Delete the customer in Stripe/)).toBeNull();
+  });
+
+  it('ADR-1328: a failure only the operator can settle says so, outside the collapsed list', async () => {
+    const failed = (operator: boolean): SubjectErasureResult => ({ ok: false, consentRecord: true, erasure: { total: 1, failed: 1, keysResolved: 1, stores: [{ store: 'eraseCommerce', outcome: 'failed', ...(operator ? { needsOperator: 'stripe' as const } : {}) }] } });
+    eraseResult = failed(true);
+    await erase();
+    expect((await screen.findByText(/Ask the operator of this host/)).closest('details')).toBeNull();
+    cleanup();
+    eraseResult = failed(false);
+    await erase();
+    await screen.findByTestId('erasure-store-lines');
+    expect(screen.queryByText(/Ask the operator of this host/)).toBeNull();
+  });
+
   it('PLT-12: a host that sends no store lines shows no such block', async () => {
     await erase();
     // The receipt itself rendered: without this, a crash in the block would also

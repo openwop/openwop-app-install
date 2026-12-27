@@ -91,7 +91,7 @@ const MAX = { conditions: 100, depth: 6, perModelRules: 500, valueLen: 200 };
 
 const rules = new DurableCollection<AssignmentRule>('crm:territory-rule', (r) => r.ruleId, validateAssignmentRule, (r) => r.tenantId);
 declareCollection('crm:territory-rule', { // ADR 1169 P2
-  owner: 'territories', description: 'A territory assignment rule: target kind, filter expression and priority', tenantKey: 'indexed', pii: ['filter'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept with its model; an erasure rewrites filter literals naming the subject' },
+  owner: 'territories', description: 'A territory assignment rule: target kind, filter expression and priority', tenantKey: 'indexed', pii: ['filter'], erasure: 'eraser', eraser: 'eraseSubjectTerritories', retention: { kind: 'permanent', reason: 'kept with its model; an erasure rewrites filter literals naming the subject' },
   references: [{ field: 'modelId', target: 'crm:territory-model', onDelete: 'cascade' }],
 });
 const assignments = new DurableCollection<Assignment>('crm:territory-assignment', (a) => a.assignmentId, validateAssignment, (a) => a.tenantId);

@@ -21,7 +21,7 @@ function ctxWith(surface: Record<string, unknown>): Record<string, unknown> {
   return {
     inputs: { briefId: 'brief-1', draft },
     features: {
-      'campaign-brief': { assembleContext: async () => ({ found: true, brief: { orgId: 'org-1', productName: 'Lamp' } }) },
+      'campaign-brief': { assembleContext: async () => ({ found: true, brief: { orgId: 'org-1', productName: 'Lamp' } }), draftVerdicts: async (a: { draft: unknown }) => ({ draft: a.draft, leftOut: [], kept: 1 }) },
       'creative-briefs': surface,
     },
   };

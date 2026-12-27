@@ -34,6 +34,8 @@ import { isSuperadmin } from '../host/superadmin.js';
 import { memberAdded } from '../host/memberLifecycleEvents.js';
 import { appendAudit } from '../host/auditChainService.js';
 import { getNotificationEmitter } from '../notifications/emitter.js';
+import { isWorkspaceSsoPrincipal } from '../host/auth/workspaceSsoPrincipal.js';
+import { lastingAccessRefused } from '../host/recentAuth.js';
 import { burnLookupToken, mintLookupToken, verifyLookupToken } from '../host/orgPersonLookup.js';
 import { findAddableUserByEmail, getUser, listUsers } from '../features/users/usersService.js';
 import { createLogger } from '../observability/logger.js';
@@ -48,6 +50,21 @@ export interface AddExistingGuards {
   validRoleIds: (tenantId: string, orgId: string) => Promise<ReadonlySet<string>>;
   parseRoleIds: (value: unknown, validIds: ReadonlySet<string>) => string[] | undefined;
   listCallerOrgs: (req: Request) => Promise<Organization[]>;
+}
+
+/**
+ * ADR-1345 D3 — a workspace sign-on session may not give a person access that
+ * outlasts the connection: a seat, or a role they did not have. Someone who also
+ * signs in through a workspace's own sign-on is exempt, since their own access
+ * ends with it. A row with no subject belongs to nobody yet; tying it to a person
+ * comes back through here. Taking access away is never refused.
+ */
+export async function refuseLastingGrant(req: Request, subjects: ReadonlyArray<string | null | undefined>, what: string): Promise<void> {
+  if (!req.workspaceSsoConnectionId) return;
+  for (const subject of subjects) {
+    if (!subject || isWorkspaceSsoPrincipal(subject)) continue;
+    if (!isWorkspaceSsoPrincipal((await getUser(subject))?.principalId)) throw lastingAccessRefused(what);
+  }
 }
 
 interface Candidate { candidateId: string; subject: string; displayName: string; email?: string }
@@ -190,6 +207,7 @@ export function registerOrgAddExistingRoutes(app: Express, g: AddExistingGuards)
       const roles = g.parseRoleIds(body.roles, await g.validRoleIds(tenantId, req.params.orgId));
       if (g.namesOwner(roles)) g.requireOwner(req, access, 'add an owner');
       const who = await resolveAddee(req, g, req.params.orgId, body, 'add');
+      await refuseLastingGrant(req, [who.subject], 'add this person');
       if ((await listMembers(tenantId, req.params.orgId)).some((m) => m.subject === who.subject)) {
         throw new OpenwopError('conflict', 'That person is already a member of this organization.', 409, { field: 'candidateId', reason: 'identity_taken' });
       }
@@ -219,6 +237,7 @@ export function registerOrgAddExistingRoutes(app: Express, g: AddExistingGuards)
       // Linking hands the row's roles to a person, so an owner row needs an owner.
       if (g.namesOwner(placeholder.roles)) g.requireOwner(req, access, 'link an owner row');
       const who = await resolveAddee(req, g, req.params.orgId, (req.body ?? {}) as Record<string, unknown>, 'link');
+      await refuseLastingGrant(req, [who.subject], 'link this person');
       const actor = callerSubject(req);
       const existing = (await listMembers(tenantId, req.params.orgId)).find((m) => m.subject === who.subject);
       let linked: OrgMember;

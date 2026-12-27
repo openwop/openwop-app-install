@@ -483,6 +483,8 @@ export const messages = {
   loadErrorBackToWorkflows: 'Retour aux workflows',
   preflightTitle: 'Utiliser le modèle : {{name}}',
   // ADR 1132 — which client a new copy is for.
+  preflightOrgLabel: 'Organisation',
+  preflightOrgChoose: 'Choisir une organisation',
   preflightClientLabel: 'Pour un client',
   preflightClientHelp: 'Les valeurs que vous saisissez peuvent être le contenu propre de ce client. Seules les personnes de ce client verront cette copie.',
   preflightClientNone: 'Aucun client (tout l’espace de travail)',

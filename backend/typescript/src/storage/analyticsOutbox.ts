@@ -125,6 +125,16 @@ export class AnalyticsOutboxRowError extends Error {
   }
 }
 
+/**
+ * OUT-4 (grade fix) — `Date.parse` accepts `"1"` (2001), `"Dec 25"` and a zoneless
+ * local time, so a malformed producer value landed in a wrong day's partition.
+ * Only a full ISO-8601 instant is accepted: a date, a time, and `Z` or an offset.
+ */
+const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/;
+export function isIsoInstant(v: unknown): v is string {
+  return typeof v === 'string' && ISO_INSTANT.test(v) && !Number.isNaN(Date.parse(v));
+}
+
 /** Closed-world check of a row before it is written. Throws, never repairs. */
 export function validateAnalyticsOutboxRow(row: AnalyticsOutboxRow): void {
   const nonEmpty = (field: string, v: unknown): void => {
@@ -137,7 +147,7 @@ export function validateAnalyticsOutboxRow(row: AnalyticsOutboxRow): void {
   nonEmpty('dedupeKey', row.dedupeKey);
   if (!(ANALYTICS_SOURCES as readonly string[]).includes(row.source)) throw new AnalyticsOutboxRowError('source', `is not one of ${ANALYTICS_SOURCES.join(', ')}`);
   if (!row.dedupeKey.startsWith(`${row.source}:`)) throw new AnalyticsOutboxRowError('dedupeKey', `must start with "${row.source}:"`);
-  if (typeof row.occurredAt !== 'string' || Number.isNaN(Date.parse(row.occurredAt))) throw new AnalyticsOutboxRowError('occurredAt', 'must be an ISO-8601 timestamp');
+  if (!isIsoInstant(row.occurredAt)) throw new AnalyticsOutboxRowError('occurredAt', 'must be an ISO-8601 timestamp with a time and a zone');
   if (row.properties === null || typeof row.properties !== 'object' || Array.isArray(row.properties)) throw new AnalyticsOutboxRowError('properties', 'must be an object');
   for (const [k, v] of Object.entries(row.properties)) {
     if (v !== null && typeof v !== 'string' && typeof v !== 'number' && typeof v !== 'boolean') throw new AnalyticsOutboxRowError(`properties.${k}`, 'must be a scalar');
@@ -193,16 +203,72 @@ export interface AppendEventOptions {
  * The payload is deliberately absent: it holds prompts, model output and form
  * input, and the event log already keeps it under the run's own lifecycle.
  */
+/** The outbox `subject_ref` of a run's rows (its lifecycle events and its
+ *  `run.cost` rows). OUT-2: the run deletes clear pending rows by this. */
+export function runOutboxSubjectRef(runId: string): string {
+  return `run:${runId}`;
+}
+
 export function runEventOutboxRow(e: Pick<EventRecord, 'eventId' | 'runId' | 'sequence' | 'type' | 'nodeId' | 'timestamp'>): Omit<AnalyticsOutboxRow, 'tenantId'> | null {
   if (!RUN_EVENT_ANALYTICS_TYPES.has(e.type)) return null;
   return {
-    subjectRef: `run:${e.runId}`,
+    subjectRef: runOutboxSubjectRef(e.runId),
     eventType: e.type,
     occurredAt: e.timestamp,
     source: 'run-events',
     properties: { runId: e.runId, sequence: e.sequence, eventId: e.eventId, ...(e.nodeId ? { nodeId: e.nodeId } : {}) },
     dedupeKey: `run-events:${e.eventId}`,
   };
+}
+
+/** ADR 1226 D5 — the event type of a per-model run cost row. */
+export const RUN_COST_EVENT_TYPE = 'run.cost';
+
+/** One `costByModel` entry as the stamp stores it (`observability/costEmitter.ts`). */
+export interface RunCostModelEntry { usd: number; in: number; out: number }
+
+/**
+ * ADR 1226 D5 — the `run.cost` rows for one run's cost stamp: one per
+ * `costByModel` entry, own spend only. Pure, so the stamper, the D6 re-offer
+ * job and the history backfill all build the same rows, and a re-offer is a
+ * dedupe no-op.
+ *
+ * The `<n>` in the dedupe key is the entry's position in the SORTED model keys
+ * of the stored stamp, never the order a fold happened to visit them, so the
+ * same stamp always yields the same keys. A `replay` fork owns no spend and
+ * yields none, whatever its stamp says. `__other` (the remainder and the
+ * unattributed lane) has no provider. `stampV` is the stamp's rule (absent =
+ * 1: a v1 fork stamp may include its parent's spend, ADR 1226 D4).
+ */
+export function runCostOutboxRows(
+  run: { runId: string; tenantId: string; workflowId: string; forkMode?: string | null; terminalAt: string },
+  costByModel: Readonly<Record<string, RunCostModelEntry>> | null | undefined,
+  stampV: number,
+): AnalyticsOutboxRow[] {
+  if (!costByModel || run.forkMode === 'replay') return [];
+  return Object.keys(costByModel).sort().map((key, n) => {
+    const c = costByModel[key]!;
+    const slash = key.indexOf('/');
+    const named = key !== '__other' && slash > 0;
+    return {
+      tenantId: run.tenantId,
+      subjectRef: runOutboxSubjectRef(run.runId),
+      eventType: RUN_COST_EVENT_TYPE,
+      occurredAt: run.terminalAt,
+      source: 'run-events' as const,
+      properties: {
+        runId: run.runId,
+        workflowId: run.workflowId,
+        provider: named ? key.slice(0, slash) : null,
+        model: named ? key.slice(slash + 1) : key,
+        costUsd: c.usd,
+        tokensIn: c.in,
+        tokensOut: c.out,
+        stampV,
+      },
+      dedupeKey: `run-events:cost:${run.runId}:${n}`,
+    };
+  });
 }
 
 // ── D6 — the pending-row cap ─────────────────────────────────────────────
@@ -306,18 +372,31 @@ export class AnalyticsOutboxBudget {
     }
   }
 
+  /** Is the outbox at its pending cap? Counts nothing. */
+  isFull(): boolean {
+    return this.pending >= analyticsOutboxMaxPending();
+  }
+
+  /** Count `rows` as dropped at the cap, and log it at most once a minute.
+   *  OUT-3: a caller that filters rows after this check passes only the rows
+   *  the filter would have written (see the run-event writers). */
+  dropFull(rows: number): void {
+    const t = this.now();
+    dropped.full += rows;
+    if (t - this.lastFullLog >= LOG_EVERY_MS) {
+      this.lastFullLog = t;
+      log.warn('analytics_outbox_full', { pending: this.pending, cap: analyticsOutboxMaxPending(), droppedTotal: dropped.full });
+    }
+  }
+
   /** May `rows` new rows be written? Skips (and counts) when at the cap. */
   admit(rows: number): boolean {
-    const cap = analyticsOutboxMaxPending();
-    const t = this.now();
-    if (this.pending >= cap) {
-      dropped.full += rows;
-      if (t - this.lastFullLog >= LOG_EVERY_MS) {
-        this.lastFullLog = t;
-        log.warn('analytics_outbox_full', { pending: this.pending, cap, droppedTotal: dropped.full });
-      }
+    if (this.isFull()) {
+      this.dropFull(rows);
       return false;
     }
+    const cap = analyticsOutboxMaxPending();
+    const t = this.now();
     if (this.pending >= cap * 0.8 && t - this.lastBacklogLog >= LOG_EVERY_MS) {
       this.lastBacklogLog = t;
       log.warn('analytics_outbox_backlog', { pending: this.pending, cap });

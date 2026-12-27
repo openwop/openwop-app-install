@@ -10,7 +10,7 @@
  *
  * Sabotage-witnessed: dropping `!orgAccess.canWrite` from `locked` (1), dropping
  * the `isStaleEdit` reload (2), and removing the unattributed note (3) each turn
- * their case red.
+ * their case red. ADR 1322 D3: dropping the not-measured note reds its case 1.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, cleanup, screen, fireEvent, waitFor } from '@testing-library/react';
@@ -38,6 +38,7 @@ const api = vi.hoisted(() => ({
   listOrgs: vi.fn<typeof FC.listOrgs>(),
   getFunnel: vi.fn<typeof FC.getFunnel>(),
   getFunnelStats: vi.fn<typeof FC.getFunnelStats>(),
+  getFunnelSplitStats: vi.fn<typeof FC.getFunnelSplitStats>(),
   deleteFunnel: vi.fn<typeof FC.deleteFunnel>(),
   updateFunnel: vi.fn<typeof FC.updateFunnel>(),
   listFunnels: vi.fn<typeof FC.listFunnels>(),
@@ -69,9 +70,9 @@ const FUNNEL: Funnel = {
 };
 const LANDING: Page = { pageId: 'p1', title: 'Landing', slug: 'landing', status: 'published', sections: [], version: 1, updatedAt: '2026-01-01T00:00:00.000Z' };
 
-const view = (): void => {
+const view = (tab?: 'results'): void => {
   render(
-    <MemoryRouter initialEntries={['/funnels/f1']}>
+    <MemoryRouter initialEntries={[tab ? `/funnels/f1?tab=${tab}` : '/funnels/f1']}>
       <Routes><Route path="/funnels/:funnelId" element={<FunnelDetailPage />} /></Routes>
     </MemoryRouter>,
   );
@@ -106,6 +107,18 @@ describe('ADR 1023 — the funnel editor', () => {
     expect(screen.queryByText(/funnels are read-only for you/i)).toBeNull();
   });
 
+  it('opens on Flow; the Results tab holds the numbers, and the tab lives in the address', async () => {
+    view();
+    expect(await screen.findByRole('heading', { name: 'Steps' })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Analytics' })).toBeNull();
+    const results = screen.getByRole('tab', { name: 'Results' });
+    expect(screen.getByRole('tab', { name: 'Flow' }).getAttribute('aria-selected')).toBe('true');
+    fireEvent.click(results);
+    expect(await screen.findByRole('heading', { name: 'Analytics' })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Steps' })).toBeNull();
+    expect(results.getAttribute('aria-selected')).toBe('true');
+  });
+
   it('a save that lost to a newer one says so in words and reloads the newer version', async () => {
     api.updateFunnel.mockRejectedValueOnce(new FunnelsError('This funnel was changed somewhere else after you opened it.', 409, 'funnel_changed'));
     view();
@@ -123,8 +136,20 @@ describe('ADR 1023 — the funnel editor', () => {
       ...EMPTY_STATS,
       steps: [{ stepId: 's1', kind: 'landing', name: 'Welcome', views: 4, completions: 1, unattributed: 3, revenue: 0, orders: 0, conversion: 0.25 }],
     });
-    view();
+    view('results');
     expect(await screen.findByText(/3 completions had no tracked view/i)).toBeTruthy();
+  });
+
+  it('names the biggest loss: the step change that loses the most people, with its share', async () => {
+    const row = (stepId: string, name: string, views: number) => ({ stepId, kind: 'landing', name, views, completions: 0, revenue: 0, orders: 0, conversion: null });
+    api.getFunnelStats.mockResolvedValue({
+      ...EMPTY_STATS,
+      steps: [row('s1', 'Landing', 300), row('s2', 'Question', 140), row('s3', 'Quote', 110), row('s4', 'Thanks', 25)],
+    });
+    view('results');
+    const card = await screen.findByRole('region', { name: 'Biggest loss' });
+    // 300 → 140 loses 160 people (53%); 110 → 25 is a bigger share (77%) but fewer people.
+    expect(card.textContent).toContain('160 people leave between Landing and Question (53%).');
   });
 
   it('one unattributed completion reads in the singular (grade-ux FN72UX-12)', async () => {
@@ -132,7 +157,7 @@ describe('ADR 1023 — the funnel editor', () => {
       ...EMPTY_STATS,
       steps: [{ stepId: 's1', kind: 'landing', name: 'Welcome', views: 4, completions: 1, unattributed: 1, revenue: 0, orders: 0, conversion: 0.25 }],
     });
-    view();
+    view('results');
     expect(await screen.findByText(/^1 completion had no tracked view/i)).toBeTruthy();
   });
 
@@ -162,7 +187,8 @@ describe('ADR 1023 — the funnels list', () => {
     expect(await screen.findByText(/funnels are read-only for you/i)).toBeTruthy();
     expect(screen.queryByRole('button', { name: /^publish$/i })).toBeNull();
     expect(screen.queryByRole('button', { name: /^archive$/i })).toBeNull();
-    expect((screen.getByRole('button', { name: /create funnel/i }) as HTMLButtonElement).disabled).toBe(true);
+    // The add control is the header's New funnel (the create card opens from it).
+    expect((screen.getByRole('button', { name: 'New funnel' }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.queryByTestId('architect-pocket')).toBeNull();
   });
   it('an editor gets Publish and Archive (positive control)', async () => {
@@ -177,7 +203,7 @@ describe('ADR 1023 — the funnels list', () => {
   // the period (the page's load effect then re-reads the funnel too).
   it('FUN-07: choosing a period reads the stats for it and says what it counts', async () => {
     api.getFunnelStats.mockImplementation(async (_o, _f, days) => ({ ...EMPTY_STATS, ...(days ? { period: { days, since: '2026-12-12' } } : { period: { days: null, since: null } }) }));
-    view();
+    view('results');
     const picker = await screen.findByLabelText('Period');
     await waitFor(() => expect(api.getFunnelStats).toHaveBeenLastCalledWith('o1', 'f1'));
     expect(screen.queryByTestId('stats-period-note')).toBeNull();
@@ -193,7 +219,7 @@ describe('ADR 1023 — the funnels list', () => {
   });
 
   it('FUN-07: the picker offers all time and the three periods', async () => {
-    view();
+    view('results');
     const picker = await screen.findByLabelText('Period') as HTMLSelectElement;
     expect([...picker.options].map((o) => o.textContent)).toEqual(['All time', 'Last 7 days', 'Last 30 days', 'Last 90 days']);
     expect(picker.value).toBe('');
@@ -217,28 +243,57 @@ describe('ANL-04 — typical time per step', () => {
 
   it('1. shows the range the median falls in, with how many completions it rests on', async () => {
     api.getFunnelStats.mockResolvedValue(row({ timed: 6, bucket: 2, fromSeconds: 30, toSeconds: 60 }));
-    view();
+    view('results');
     expect(await timeCell()).toBe('30–60 s');
     expect(screen.getByTitle('Based on 6 completions')).toBeTruthy();
   });
 
   it('2. under the minimum sample it says so, never a time', async () => {
     api.getFunnelStats.mockResolvedValue(row({ timed: 3, bucket: null, fromSeconds: null, toSeconds: null }));
-    view();
+    view('results');
     expect(await timeCell()).toBe('Too few to tell');
   });
 
   it('3. not measured (an older backend, or nothing timed) is a dash, never a range', async () => {
     api.getFunnelStats.mockResolvedValue(row());
-    view();
+    view('results');
     expect(await timeCell()).toBe('—');
     cleanup();
     api.getFunnelStats.mockResolvedValue(row({ timed: 0, bucket: null, fromSeconds: null, toSeconds: null }));
-    view();
+    view('results');
     expect(await timeCell()).toBe('—');
   });
 });
 
+
+describe('ADR 1322 D3 — steps split by device or source', () => {
+  const withStep: FunnelStats = { ...EMPTY_STATS, steps: [{ stepId: 's1', kind: 'landing', name: 'Welcome', views: 9, completions: 6, revenue: 0, orders: 0, conversion: 0.667 }] };
+  it('1. reads nothing until a split is chosen, then the chosen word and period; says what is not measured and that money is not split', async () => {
+    api.getFunnelStats.mockResolvedValue(withStep);
+    api.getFunnelSplitStats.mockResolvedValue({ funnelId: 'f1', steps: [{ stepId: 's1', kind: 'landing', name: 'Welcome', views: 4, completions: 1, conversion: 0.25 }], split: { by: 'device', value: 'mobile', notMeasuredViews: 3 }, eventWindow: 30, rebuiltAt: null });
+    view('results');
+    const pick = await screen.findByRole('combobox', { name: 'Split by' });
+    expect(api.getFunnelSplitStats).not.toHaveBeenCalled();
+    fireEvent.change(pick, { target: { value: 'device:mobile' } });
+    expect(await screen.findByRole('heading', { name: 'Phone only' })).toBeTruthy();
+    expect(api.getFunnelSplitStats).toHaveBeenCalledWith('o1', 'f1', { by: 'device', value: 'mobile' }, undefined);
+    expect(screen.getByText('25%')).toBeTruthy();
+    expect(screen.getByTestId('split-not-measured').textContent).toMatch(/^3 views are in no split/);
+    expect(screen.getByText(/Orders, revenue and timing are not split/)).toBeTruthy();
+    // Back to everyone: the split table goes away.
+    fireEvent.change(pick, { target: { value: '' } });
+    await waitFor(() => expect(screen.queryByRole('heading', { name: 'Phone only' })).toBeNull());
+  });
+
+  it('2. a failed split read says so and offers Retry; it never shows the all-visitor numbers as the split', async () => {
+    api.getFunnelStats.mockResolvedValue(withStep);
+    api.getFunnelSplitStats.mockRejectedValueOnce(new Error('boom'));
+    view('results');
+    fireEvent.change(await screen.findByRole('combobox', { name: 'Split by' }), { target: { value: 'source:paid' } });
+    expect(await screen.findByText('The split could not be loaded.')).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Paid ads only' })).toBeNull();
+  });
+});
 
 /**
  * ADR 0559 (A1) — the per-funnel resume-link opt-in in the editor. Red when: the box

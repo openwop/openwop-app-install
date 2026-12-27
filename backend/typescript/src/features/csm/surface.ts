@@ -23,7 +23,7 @@ import {
  * register its surface with NO policy, and no method takes an `orgId`, so the
  * ADR 0832 org floor never fired: a Viewer's run rescored accounts its HTTP door
  * refuses, and a run whose person had been REMOVED kept reading the whole book.
- * Every method is now in exactly one set (`adr0882-csm-surface-floors.test.ts`
+ * Every method is now in exactly one set (`adr0882-csm-security-probes.test.ts`
  * fails on an unclassified one), and the seam asks the run's person (actor, else
  * the causing member — an event binding's creator) for the tenant scope. Reads
  * are floored too, unlike CRM's: CSM accounts are tenant-wide, so a read floor is

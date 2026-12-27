@@ -24,7 +24,7 @@ async function biEnabled(scope: ToolAccessScope): Promise<boolean> {
 
 export function registerBiAgentTools(): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     // ADR 0604 review H4 — a CLOSED CATALOG OF LEGAL IDS whose sibling enforces
     // membership: `bi.run-metric` resolves `metricId` and returns a TYPED
@@ -66,7 +66,7 @@ export function registerBiAgentTools(): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: BI_RUN_METRIC_TOOL_ID,

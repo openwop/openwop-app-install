@@ -11,7 +11,7 @@
  * focus-returning primary drawer.
  */
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
-import { render, screen, cleanup, fireEvent, within } from '@testing-library/react';
+import { act, render, screen, cleanup, fireEvent, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { BoxesIcon, FileTextIcon } from '../../ui/icons/index.js';
 
@@ -146,6 +146,89 @@ describe('phone navigation bar — the current destination (ADR 1267)', () => {
     const { crm, more } = bar('/somewhere-else');
     expect(crm.getAttribute('aria-current')).toBeNull();
     expect(more.classList.contains('is-active')).toBe(false);
+  });
+});
+}
+
+// ── ADR 1350 — the Sidebar by Material 3 window class ──
+/**
+ * Under 600px the drawer is full width (labels shown, the stored collapse
+ * ignored) behind the bottom bar; 600–839px always the rail, labels visible
+ * under 24px icons, the stored preference untouched; 840px and up the
+ * drawer, collapsible to the rail (the toggle exists only there). Growing past 599px closes
+ * an open modal drawer. matchMedia is stubbed with a width-only evaluator; the
+ * CSS side of the same table is in styles/__tests__/appShellTokens.test.ts.
+ *
+ * Sabotage: drop `medium ||` from `railed` and the 600/839 rows fail; drop the
+ * compact-window effect and the resize case keeps the dialog.
+ */
+{
+let width = 1200;
+const listeners = new Set<() => void>();
+const widthMatches = (query: string): boolean => query.split(/\band\b/).map((s) => s.trim()).every((p) => {
+  const m = p.match(/^\((min|max)-width:\s*(\d+)px\)$/);
+  if (!m) return false;
+  return m[1] === 'min' ? width >= Number(m[2]) : width <= Number(m[2]);
+});
+const resize = (w: number) => { width = w; act(() => { for (const l of listeners) l(); }); };
+
+describe('Sidebar by window class (ADR 1350)', () => {
+  beforeEach(() => {
+    lockedId = null;
+    phoneNav = true;
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      get matches() { return widthMatches(query); },
+      media: query,
+      addEventListener: (_: string, l: () => void) => listeners.add(l),
+      removeEventListener: (_: string, l: () => void) => listeners.delete(l),
+    }));
+  });
+  afterEach(() => { vi.unstubAllGlobals(); listeners.clear(); localStorage.clear(); width = 1200; });
+
+  const aside = () => screen.getByLabelText('Primary');
+  const crmLabel = () => within(within(aside()).getByRole('link', { name: 'CRM' })).getByText('CRM');
+
+  it.each([599, 600, 839, 840, 1200])('at %ipx with the drawer preferred', (w) => {
+    width = w;
+    localStorage.setItem('openwop.sidebar.collapsed', '0');
+    mount();
+    const rail = w >= 600 && w < 840;
+    expect(aside().classList.contains('is-collapsed')).toBe(rail);
+    expect(crmLabel().className).toBe(rail ? 'nav-rail-item-rail-label' : 'app-nav-label nav-rail-item-label');
+    expect(screen.queryByRole('button', { name: 'Collapse navigation' }) !== null).toBe(w >= 840);
+    // The stored preference is the person's choice for wide windows, never overwritten here.
+    expect(localStorage.getItem('openwop.sidebar.collapsed')).toBe('0');
+  });
+
+  it.each([599, 600, 839, 840, 1200])('at %ipx with the rail preferred', (w) => {
+    width = w;
+    localStorage.setItem('openwop.sidebar.collapsed', '1');
+    mount();
+    // The compact drawer ignores the preference (its labels must show).
+    expect(aside().classList.contains('is-collapsed')).toBe(w >= 600);
+    expect(crmLabel().className).toBe(w >= 600 ? 'nav-rail-item-rail-label' : 'app-nav-label nav-rail-item-label');
+    expect(screen.queryByRole('button', { name: 'Expand navigation' }) !== null).toBe(w >= 840);
+  });
+
+  it('draws destination icons at 24px in the rail, the drawer and the bar', () => {
+    width = 599;
+    mount();
+    const quick = screen.getByRole('navigation', { name: 'Workspace quick access' });
+    for (const svg of [
+      within(aside()).getByRole('link', { name: 'CRM' }).querySelector('svg'),
+      within(quick).getByRole('link', { name: 'CRM' }).querySelector('svg'),
+      within(quick).getByRole('button', { name: 'More' }).querySelector('svg'),
+    ]) expect(svg?.getAttribute('width')).toBe('24');
+  });
+
+  it('closes the modal drawer when the window grows past the compact class', () => {
+    width = 599;
+    mount();
+    fireEvent.click(within(screen.getByRole('navigation', { name: 'Workspace quick access' })).getByRole('button', { name: 'More' }));
+    expect(screen.getByRole('dialog', { name: 'Primary' })).toBeTruthy();
+    resize(700);
+    expect(screen.queryByRole('dialog', { name: 'Primary' })).toBeNull();
+    expect(aside().classList.contains('is-collapsed')).toBe(true);
   });
 });
 }

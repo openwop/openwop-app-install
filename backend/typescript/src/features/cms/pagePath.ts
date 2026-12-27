@@ -14,3 +14,11 @@ export function pageSlugOfPath(path: string): string | null {
   if (!m) return null;
   try { return decodeURIComponent(m[1]!); } catch { return null; }
 }
+
+/** The other way round: the path a customer site serves a page at. */
+export function sitePathOfPage(page: { slug: string; kind?: string }): string {
+  if (page.kind === 'post') return `/blog/${encodeURIComponent(page.slug)}`;
+  if (page.slug === 'home') return '/';
+  if (page.slug === 'pricing') return '/pricing';
+  return `/p/${encodeURIComponent(page.slug)}`;
+}

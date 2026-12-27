@@ -257,6 +257,7 @@ export const messages = {
   confirmUnpublishShowBody: 'El feed deja de servirse. Las apps y directorios de podcasts suscritos lo mostrarán como no disponible.',
   failure_podcast_run_not_claimed: "Esta ejecución no era la generación actual del episodio (se inició fuera del Studio, la reemplazó un reintento más reciente o se bifurcó de una ejecución antigua), así que no cambió nada.",
   failure_podcast_episode_published: "El episodio está publicado, así que una generación nunca reemplaza su audio público. Despublícalo y regenéralo.",
+  failure_podcast_audio_projects: "El audio de este episodio procede de dos proyectos privados distintos, o de uno al que no puedes añadir archivos, así que no se puede unir en un solo archivo. Usa audio de un solo proyecto.",
   refusal_notebook_unavailable: "El cuaderno de este episodio se eliminó, así que no se puede volver a generar. Aún puedes reproducirlo, publicarlo o eliminarlo.",
   notebookGoneNoRegenerate: "Su cuaderno se eliminó, así que no se puede volver a generar.",
   noSpeakerProfilesReadOnly: "Aún no hay perfiles de reparto.",

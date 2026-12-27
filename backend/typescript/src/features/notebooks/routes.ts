@@ -251,7 +251,7 @@ export function registerNotebooksRoutes(deps: RouteDeps): void {
       // when a peer deleted the row and we cleaned up its conversation is a true
       // statement, not the original defect (which claimed nothing was destroyed
       // while a conversation had just been irrecoverably destroyed).
-      const result = await deleteNotebook(tenantId, req.params.id);
+      const result = await deleteNotebook(tenantId, req.params.id, { subject: actingUserOf(req) });
       const conversationsDeleted = (await deleteConversationCompletely(
         deps.storage, tenantId, subjectConversationId(tenantId, projectSubject(req.params.id)),
       )) ? 1 : 0;

@@ -59,7 +59,14 @@ const fs = require('fs'); const path = require('path');
 const dir = process.env.FAKE_GCS; const log = process.env.FAKE_GCLOUD_LOG;
 const argv = process.argv.slice(2);
 if (log) fs.appendFileSync(log, argv.join(' ') + '\n');
-const mode = process.env.FAKE_GCLOUD_MODE || '';
+// FAKE_GCLOUD_DOWN=<file>: unauth while <file> exists (a bus that drops mid-wait).
+// FAKE_GCLOUD_FAIL_N=N: the first N calls fail unauth, then the bus answers.
+let mode = process.env.FAKE_GCLOUD_MODE || '';
+if (process.env.FAKE_GCLOUD_DOWN && fs.existsSync(process.env.FAKE_GCLOUD_DOWN)) mode = 'unauth';
+if (process.env.FAKE_GCLOUD_FAIL_N) {
+  const cf = path.join(dir, '.failcount'); const used = fs.existsSync(cf) ? Number(fs.readFileSync(cf, 'utf8')) : 0;
+  if (used < Number(process.env.FAKE_GCLOUD_FAIL_N)) { fs.writeFileSync(cf, String(used + 1)); mode = 'unauth'; }
+}
 if (mode === 'orphan') {
   // gcloud storage's worker pool (resource_tracker + spawn workers): a child in
   // gcloud's process group that ignores TERM/HUP and outlives its parent.
@@ -536,6 +543,62 @@ hasnt "$out" "queued behind" "  ...and nothing else"
 out="$(FAKE_GCLOUD_MODE=unauth ACQ --id u1 --kind deploy --targets "$T1"; echo "rc=$?")"
 has "$out" "unavailable (ERROR: (gcloud.storage) You do not currently .*proceeding without the queue" "an unavailable bus: acquire proceeds"
 has "$out" "rc=0" "  ...exit 0"
+# UNATTENDED fails closed (2026-12-21/22: five same-target overlaps between the
+# Air's hand deploys and Pro-48's drain, each behind a fail-open acquire).
+fresh "$HOG"
+out="$(FAKE_GCLOUD_MODE=unauth OPENWOP_DEPLOY_UNATTENDED=1 ACQ --id un1 --kind deploy --targets "$T1"; echo "rc=$?")"
+has "$out" "REFUSED (unattended deploy): the bus is unavailable" "unattended, an unavailable bus REFUSES instead of proceeding"
+has "$out" "rc=75" "  ...exit 75 (deploy-queued's 'gave up waiting')"
+hasnt "$out" "proceeding without the queue" "  ...and never says it is proceeding"
+fresh "$HOG"
+out="$(OPENWOP_DEPLOY_UNATTENDED=1 ACQ --id un2 --kind deploy --targets "$T1" --max-wait-min 0.05; echo "rc=$?")"
+has "$out" "REFUSED (unattended deploy): waited 0 min (max 0.05) for LIVE  deploy hostb" "unattended, the bounded wait GIVES UP instead of proceeding beside the holder"
+has "$out" "rc=75" "  ...exit 75"
+check "$(Q 'q.active.map(e=>e.id+":"+(e.state||"running")).join()')" "hog:running" "  ...and leaves no running (or waiting) entry of its own"
+fresh "$HOG"
+out="$(OPENWOP_DEPLOY_UNATTENDED=1 ACQ --id un3 --kind deploy --targets "$T2" --max-wait-min 0.05; echo "rc=$?")"
+has "$out" "acquired deploy un3 on $T2" "unattended, a DIFFERENT target still goes at once"
+has "$out" "rc=0" "  ...exit 0"
+# a hand deploy that fails open says so when the bus stays down
+fresh
+out="$(FAKE_GCLOUD_MODE=unauth ACQ --id h1 --kind deploy --targets "$T1"; echo "rc=$?")"
+has "$out" "this deploy holds no lease" "attended, a still-unavailable bus says the deploy holds no lease"
+# a hand deploy whose acquire fails but whose second claim lands is recorded as running
+fresh
+out="$(FAKE_GCLOUD_FAIL_N=1 ACQ --id h2 --kind deploy --targets "$T1"; echo "rc=$?")"
+has "$out" "proceeding without the queue" "attended, a failed acquire still proceeds (user rule)"
+has "$out" "claimed deploy h2 on $T1" "  ...and its second claim, on a fresh deadline, lands"
+check "$(Q 'q.active.filter(e=>e.id==="h2").map(e=>e.state).join()')" "running" "  ...so the other machine sees it running"
+# unattended, a bus that drops MID-WAIT refuses (12-21 22:55Z: a poll timed out and the deploy went)
+fresh "$HOG"; rm -f "$TMP/down"
+( FAKE_GCLOUD_DOWN="$TMP/down" OPENWOP_DEPLOY_UNATTENDED=1 ACQ --id un4 --kind deploy --targets "$T1" --max-wait-min 1 > "$TMP/un4.out" 2>&1; echo "rc=$?" >> "$TMP/un4.out" ) & UN4=$!
+sleep 3
+has "$(cat "$TMP/un4.out")" "queued behind LIVE  deploy hostb" "unattended, it first queues behind the live lease"
+touch "$TMP/down"; wait "$UN4"; rm -f "$TMP/down"
+has "$(cat "$TMP/un4.out")" "REFUSED (unattended deploy): the bus is unavailable" "  ...and when the bus drops mid-wait it REFUSES"
+has "$(cat "$TMP/un4.out")" "rc=75" "  ...exit 75"
+hasnt "$(cat "$TMP/un4.out")" "proceeding without the queue" "  ...never proceeds"
+# OPENWOP_DEPLOY_QUEUE=off names the live lease it claims over, and still records itself
+fresh "$HOG"
+out="$(OPENWOP_DEPLOY_QUEUE=off ACQ --id o2 --kind deploy --targets "$T1")"
+has "$out" "WARN release-bus: OPENWOP_DEPLOY_QUEUE=off: claiming over LIVE  deploy hostb" "QUEUE=off names the live same-target lease it claims over"
+check "$(Q 'q.active.filter(e=>e.id==="o2").map(e=>e.state).join()')" "running" "  ...and records itself as running"
+# the shell hook: 75 reaches an unattended caller, never an attended one
+cat > "$TMP/acq-caller.sh" <<ACQEOF
+#!/usr/bin/env bash
+set -uo pipefail
+. "$ROOT/scripts/lib/release-bus.sh"
+endfn() { :; }
+release_bus_acquire_hold acq-1 deploy endfn --targets "$T1" --max-wait-min 0.05 || exit \$?
+echo would-deploy
+ACQEOF
+fresh
+out="$(PATH="$BIN:$PATH" FAKE_GCS="$TMP/gcs" FAKE_GCLOUD_MODE=unauth OPENWOP_RELEASE_BUS=on OPENWOP_DEPLOY_UNATTENDED=1 OPENWOP_RELEASE_BUS_TIMEOUT_MS=1500 bash "$TMP/acq-caller.sh" 2>&1; echo "rc=$?")"
+has "$out" "rc=75" "release_bus_acquire_hold returns 75 to an unattended caller on an unavailable bus"
+hasnt "$out" "would-deploy" "  ...which does not deploy"
+out="$(PATH="$BIN:$PATH" FAKE_GCS="$TMP/gcs" FAKE_GCLOUD_MODE=unauth OPENWOP_RELEASE_BUS=on OPENWOP_RELEASE_BUS_TIMEOUT_MS=1500 bash "$TMP/acq-caller.sh" 2>&1; echo "rc=$?")"
+has "$out" "would-deploy" "  ...while a hand deploy on the same unavailable bus proceeds (user rule)"
+
 fresh
 out="$(FAKE_GCLOUD_412=999 OPENWOP_RELEASE_BUS_TIMEOUT_MS=1200 ACQ --id b1 --kind deploy --targets "$T1" --max-wait-min 0.06; echo "rc=$?")"
 has "$out" "queue.json is busy (412); still queued" "a 412 storm is busy, not down: it keeps queueing"
@@ -585,6 +648,65 @@ fresh
 check "$(Q 'q.active.length')" "0" "the EXIT hook released the lease"
 check "$(ls "$TMP/gcs" | grep '^events__' | grep -vc '\.gen$')" "2" "  ...and published start and end"
 check "$(cat "$TMP"/gcs/events__* | grep -c '"phase":"end","exit":3')" "1" "  ...the end event carries the caller's exit status"
+
+# publish-evidence's certify acquire never refuses: its real line, run unattended on a down bus
+pe_line="$(grep -m1 'release_bus_acquire_hold "certify-' "$ROOT/scripts/publish-evidence.sh")"
+[ -n "$pe_line" ] || bad "publish-evidence.sh has no certify acquire line"
+cat > "$TMP/pe-caller.sh" <<PEEOF
+#!/usr/bin/env bash
+set -uo pipefail
+. "$ROOT/scripts/lib/release-bus.sh"
+cut_bus_end() { :; }; CUT_TARGET="$T1"
+$pe_line || exit \$?
+echo would-cut
+PEEOF
+fresh
+out="$(PATH="$BIN:$PATH" FAKE_GCS="$TMP/gcs" FAKE_GCLOUD_MODE=unauth OPENWOP_RELEASE_BUS=on OPENWOP_DEPLOY_UNATTENDED=1 OPENWOP_RELEASE_BUS_TIMEOUT_MS=1500 bash "$TMP/pe-caller.sh" 2>&1; echo "rc=$?")"
+has "$out" "would-cut" "publish-evidence's acquire stays fail-open even under an unattended deploy (its parent already holds the target)"
+has "$out" "rc=0" "  ...exit 0"
+
+# deploy.sh's own refusal branch, run for real in a fixture root: unattended, a live
+# lease on its target, the wait at its bound -> exit 75 before preflight, and the
+# bus gets a REFUSED event, never "FAILED rc=75" for a deploy that never started.
+DR="$TMP/droot"; rm -rf "$DR"; mkdir -p "$DR/scripts/lib"
+cp "$ROOT/scripts/deploy.sh" "$DR/scripts/"
+cp "$ROOT/scripts/lib/release-bus.sh" "$ROOT/scripts/lib/release-bus.mjs" "$ROOT/scripts/lib/gcloud-storage.mjs" "$ROOT/scripts/lib/entry-module.mjs" "$ROOT/scripts/lib/firebase-identity.sh" "$DR/scripts/lib/"
+printf '#!/usr/bin/env bash\necho PREFLIGHT-RAN; exit 1\n' > "$DR/scripts/preflight-deploy.sh"
+cat > "$DR/scripts/deploy.env" <<DENV
+OPENWOP_DEPLOY_SERVICE=svc-a
+OPENWOP_DEPLOY_PROJECT=p
+OPENWOP_DEPLOY_REGION=us-central1
+OPENWOP_DEPLOY_ACCOUNT=a@example.test
+OPENWOP_DEPLOY_HOSTING_TARGET=h
+OPENWOP_DEPLOY_FIREBASE_PROJECT=f
+OPENWOP_DISTRIBUTION=default
+BASE=http://127.0.0.1:9
+DENV
+( cd "$DR" && git init -q && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m fixture )
+DEP() { ( cd "$DR" && PATH="$BIN:$PATH" FAKE_GCS="$TMP/gcs" OPENWOP_RELEASE_BUS=on OPENWOP_RELEASE_BUS_HOST=hosta OPENWOP_DEPLOY_LOCAL_LOCK=off \
+  OPENWOP_DEPLOY_QUEUE_POLL_S=1 OPENWOP_DEPLOY_QUEUE_MAX_MIN=0.05 OPENWOP_RELEASE_BUS_RENEW_S=0 "$@" bash scripts/deploy.sh --frontend-only 2>&1; echo "rc=$?" ); }
+# --frontend-only: the fixture has no write-build-commit.mjs; the target is then hosting:f/h.
+FHOG="{\"version\":1,\"active\":[{\"id\":\"hog\",\"host\":\"hostb\",\"kind\":\"deploy\",\"state\":\"running\",\"targets\":[\"hosting:f/h\"],\"startedAt\":\"$past\",\"leaseUntil\":\"$future\"}]}"
+fresh "$FHOG"
+out="$(DEP env OPENWOP_DEPLOY_UNATTENDED=1)"
+has "$out" "deploy: refused — unattended" "deploy.sh, unattended, refuses when the same-target wait hits its bound"
+has "$out" "rc=75" "  ...exit 75 (deploy-queued: gave up waiting)"
+hasnt "$out" "PREFLIGHT-RAN" "  ...before preflight, so nothing is built or shipped"
+ev="$(cat "$TMP"/gcs/events__* 2>/dev/null)"
+check "$(grep -c '"phase":"refused"' <<< "$ev")/$(grep -c 'FAILED rc=75' <<< "$ev")/$(grep -c '"phase":"start"' <<< "$ev")" "1/0/0" "  ...and publishes ONE refused event: no start, no 'FAILED rc=75'"
+check "$(Q 'q.active.map(e=>e.id).join()')" "hog" "  ...and leaves no lease of its own"
+fresh "$FHOG"
+out="$(DEP env -u OPENWOP_DEPLOY_UNATTENDED)"
+has "$out" "PREFLIGHT-RAN" "deploy.sh by hand on the same queue still goes ahead after the bound (user rule)"
+hasnt "$out" "deploy: refused" "  ...with no refusal"
+
+# release retries once: a timed-out release left a LIVE phantom lease (12-21 13:07Z, 22:20Z)
+fresh
+BUS claim --id rr1 --kind deploy --targets "$T1" >/dev/null
+: > "$TMP/calls"
+out="$(FAKE_GCLOUD_MODE=unauth BUS release --id rr1)"
+has "$out" "unavailable" "a release that never lands still says so"
+check "$(grep -c 'objects describe' "$TMP/calls" | tr -d ' ')" "2" "  ...after ONE retry on a fresh deadline (not zero, not a loop)"
 
 # ── renew + the heartbeat (train 201 read STALE mid-gate, 2026-11-03) ───────
 fresh

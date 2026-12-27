@@ -11,7 +11,7 @@
  * ## How "cannot send" is guaranteed
  *
  * By having no way to. This module imports no mail transport, no HTTP client and
- * no connection broker; it returns a string. `job-search-outreach.test.ts`
+ * no connection broker; it returns a string. `job-search-inbox-outreach.test.ts`
  * asserts that structurally, because "we did not call send" is a property of
  * today's code and "there is nothing here that could" is a property of the
  * module.

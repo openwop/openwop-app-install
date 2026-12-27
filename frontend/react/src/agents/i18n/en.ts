@@ -7,6 +7,7 @@
 export const messages = {
   failureCheckUnavailable: 'Could not check for recent failures, so no agent here is marked with an error badge. This is NOT an all-clear — an agent may have failed.',
   // ADR 0138 voice mode (AgentVoicePanel)
+  voiceLoadFailed: "Couldn’t load the voice settings",
   voiceTitle: "Voice",
   voiceDesc: "The voice this agent speaks in during voice mode. Stored on the agent’s profile; used by the spoken reply (streaming text-to-speech).",
   voiceProvider: "Provider",
@@ -405,6 +406,7 @@ export const messages = {
   guardrailsHeading: 'Guardrails',
   guardrailsSubhead: 'Limits on what {{persona}} may do on its own.',
   guardrailsLede: 'Limits on what {{persona}} may do on its own. Autonomy is set in Edit.',
+  guardrailsLoadFailed: 'Couldn’t load the guardrails',
   guardrailsNoneTitle: 'No guardrails yet',
   guardrailsNoneBody: '{{persona}} has no guardrails. Add forbidden actions, approvals, escalation contacts, required connections, and success metrics.',
   guardrailsAdd: 'Add guardrails',
@@ -431,7 +433,7 @@ export const messages = {
   profileProviders: 'Providers',
   profileSectionMetrics: 'Success metrics',
   profileMetrics: 'Metrics',
-  profileWithinPolicyHelp: 'Allowlisted actions permitted without approval. Anything off-list falls back to review.',
+  profileWithinPolicyHelp: 'Actions allowed without approval. Anything not on the list needs approval. Leave empty to allow every action.',
   profileListHelp: 'One per line (or comma-separated).',
 
   // Create agent page (raw form)

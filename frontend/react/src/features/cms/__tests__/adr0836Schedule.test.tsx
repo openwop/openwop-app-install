@@ -21,7 +21,7 @@ vi.mock('../PublicPreviewFrame.js', () => ({
   PublicPreviewFrame: ({ children }: { children: ReactNode }) => <div data-testid="public-preview">{children}</div>,
 }));
 vi.mock('../../../featureToggles/FeatureAccessContext.js', () => ({
-  useFeatureAccess: () => makeFeatureAccess({ enabled: true, loading: false }),
+  useFeatureAccess: (id: string) => makeFeatureAccess({ enabled: id !== 'comments' }),
 }));
 const ui = vi.hoisted(() => {
   const page = {
@@ -59,6 +59,7 @@ vi.mock('../cmsClient.js', () => ({
   CmsApiError: class extends Error {},
   listOrgs: vi.fn(async () => [{ orgId: 'o1', name: 'Org One' }]),
   listPages: vi.fn(async () => [ui.page]),
+  getDesignPolicy: async () => ({ designersOnly: false, lockStructure: false, mayDesign: true, mayManage: true }),
   getLanguageSettings: vi.fn(async () => ({ baseLocale: 'en', supportedLocales: [], autoTranslateOnPublish: false })),
   putLanguageSettings: vi.fn(), getPageReview: vi.fn(async () => null), getPage: vi.fn(async () => ui.page),
   createPage: vi.fn(), deletePage: vi.fn(), savePage: ui.savePage, transition: ui.transition, translateSection: vi.fn(),
@@ -131,7 +132,7 @@ describe('a scheduled draft, edited by a non-admin (ADR 0836 D3)', () => {
 
 describe('a scheduled draft, edited by an admin', () => {
   it('autosaves as usual (the server re-pins the schedule) and shows the cancel control', async () => {
-    ui.scopes = ['workspace:read', 'workspace:write', 'host:members:manage'];
+    ui.scopes = ['workspace:read', 'workspace:write', 'host:members:manage', 'host:content:publish'];
     renderDetail();
     fireEvent.click(await screen.findByRole('tab', { name: 'Page' }, { timeout: 3000 }));
     expect(await screen.findByRole('button', { name: 'Cancel schedule' })).toBeTruthy();

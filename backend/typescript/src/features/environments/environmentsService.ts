@@ -95,7 +95,7 @@ declareCollection('env:environment', { // ADR 1169 P2
 });
 const snapshots = new DurableCollection<ConfigSnapshotRecord>('env:snapshot', (s) => s.snapshotId, undefined, (s) => s.tenantId);
 declareCollection('env:snapshot', { // ADR 1169 P2
-  owner: 'environments', description: 'An immutable, content-hashed snapshot of a tenant config domains, with the source environment and who captured it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a snapshot an environment runs is never purged; dormant ones are aged out by the operator retention window' },
+  owner: 'environments', description: 'An immutable, content-hashed snapshot of a tenant config domains, with the source environment and who captured it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseEnvironmentsSubject', retention: { kind: 'permanent', reason: 'a snapshot an environment runs is never purged; dormant ones are aged out by the operator retention window' },
 });
 const promotions = new DurableCollection<PromotionRecord>('env:promotion', (p) => p.promotionId, undefined, (p) => p.tenantId);
 declareCollection('env:promotion', { // ADR 1169 P2

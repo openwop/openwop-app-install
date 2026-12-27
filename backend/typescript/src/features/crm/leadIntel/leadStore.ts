@@ -23,7 +23,7 @@ import type { RoutingDecision } from './routing.js';
 import type { LeadAssessment } from './assessment.js';
 import type { StatedSubmission } from './statedAnswers.js';
 import type { EvidenceItem } from './evidence.js';
-import { getContact } from '../contactsService.js';
+import { getContact, type Contact } from '../contactsService.js';
 import { randomUUID } from 'node:crypto';
 import { ERASED, subjectKeyForms } from '../../../host/subjectErasureRedaction.js';
 import { currentErasureRequest, subjectEraserRowGuard } from '../../../host/subjectErasure.js';
@@ -105,19 +105,25 @@ type StoredProfile = LeadProfile & {
 interface LeadOwner { tenantId: string; contactId: string; orgId?: string; bindingId?: string; closed?: true; statedSubmissions?: StatedSubmission[] }
 const profiles = new DurableCollection<StoredProfile>('crm:lead-profile', (p) => key(p.tenantId, p.orgId, p.contactId), undefined, (p) => p.tenantId);
 declareCollection('crm:lead-profile', { // ADR 1169 P2
-  owner: 'crm', description: 'The binding of one contact as a lead of one client: source, status, binder, owner and routing history', tenantKey: 'indexed', pii: ['boundBy', 'owner', 'routingHistory'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept with the lead; closed into a fence when the contact is deleted or erased' },
+  owner: 'crm', description: 'The binding of one contact as a lead of one client: source, status, binder, owner and routing history', tenantKey: 'indexed', pii: ['boundBy', 'owner', 'routingHistory'], erasure: 'eraser', eraser: 'eraseCrmTaskAssignees', retention: { kind: 'permanent', reason: 'kept with the lead; closed into a fence when the contact is deleted or erased' },
+  // ADR 1222 D9 — a contact delete closes this row into a fence and keeps it (`crm-lead-intelligence`).
+  references: [{ field: 'contactId', target: 'crm:contact', onDelete: 'keep' }],
 });
 const owners = new DurableCollection<LeadOwner>(
   'crm:lead-profile-of', (o) => `${o.tenantId}::${o.contactId}`, undefined, (o) => o.tenantId,
 );
 declareCollection('crm:lead-profile-of', { // ADR 1169 P2
-  owner: 'crm', description: 'The reverse row that binds a contact to at most one client, with the answers the visitor stated', tenantKey: 'indexed', pii: ['statedSubmissions'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept with the lead; closed and stripped of stated answers when the contact is deleted or erased' },
+  owner: 'crm', description: 'The reverse row that binds a contact to at most one client, with the answers the visitor stated', tenantKey: 'indexed', pii: ['statedSubmissions'], erasure: 'eraser', eraser: 'eraseCrmSubject', retention: { kind: 'permanent', reason: 'kept with the lead; closed and stripped of stated answers when the contact is deleted or erased' },
+  // ADR 1222 D9 — a contact delete closes this row into a fence and keeps it (`crm-lead-intelligence`).
+  references: [{ field: 'contactId', target: 'crm:contact', onDelete: 'keep' }],
 });
 export interface QualificationRead { runId: string; pin: GradeReservationPin; evidence: EvidenceItem[]; createdAt: string }
 type StoredGrade = LeadGrade & { pendingPin?: GradeReservationPin; closed?: true; assessments?: LeadAssessment[]; qualificationReads?: QualificationRead[] };
 const grades = new DurableCollection<StoredGrade>('crm:lead-grade', (g) => key(g.tenantId, g.orgId, g.contactId), undefined, (g) => g.tenantId);
 declareCollection('crm:lead-grade', { // ADR 1169 P2
-  owner: 'crm', description: 'The grade projection of one lead for one client: score, band, signal parts, assessments and qualification reads', tenantKey: 'indexed', pii: ['assessments', 'qualificationReads'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept with the lead; closed and stripped when the contact is deleted or erased' },
+  owner: 'crm', description: 'The grade projection of one lead for one client: score, band, signal parts, assessments and qualification reads', tenantKey: 'indexed', pii: ['assessments', 'qualificationReads'], erasure: 'eraser', eraser: 'eraseCrmSubject', retention: { kind: 'permanent', reason: 'kept with the lead; closed and stripped when the contact is deleted or erased' },
+  // ADR 1222 D9 — a contact delete closes this row into a fence and keeps it (`crm-lead-intelligence`).
+  references: [{ field: 'contactId', target: 'crm:contact', onDelete: 'keep' }],
 });
 
 const publicGrade = ({ pendingPin: _pin, closed: _closed, assessments: _assessments, qualificationReads: _reads, ...row }: StoredGrade): LeadGrade => row;
@@ -128,19 +134,25 @@ const routingSubjects = (decision: RoutingDecision): string[] => [...new Set([
   ...(decision.chosen ? [decision.chosen] : []), ...decision.candidates, ...decision.skipped.map((skip) => skip.subject),
 ])].filter((subject) => subject !== ERASED);
 
-async function liveContact(tenantId: string, contactId: string): Promise<boolean> {
+async function readLiveContact(tenantId: string, contactId: string): Promise<Contact | null> {
   const contact = await getContact(contactId);
-  return !!contact && contact.tenantId === tenantId && !contact.mergedInto && !(await isErasureTombstoned(tenantId, contactId));
+  return contact && contact.tenantId === tenantId && !contact.mergedInto && !(await isErasureTombstoned(tenantId, contactId)) ? contact : null;
 }
+const liveContact = async (tenantId: string, contactId: string): Promise<boolean> => (await readLiveContact(tenantId, contactId)) !== null;
 
 const nowIso = (): string => new Date().toISOString();
 
 async function storedLeadProfile(tenantId: string, orgId: string, contactId: string): Promise<StoredProfile | null> {
   const p = await profiles.get(key(tenantId, orgId, contactId));
-  const owner = await owners.get(`${tenantId}::${contactId}`);
-  return p && !p.closed && p.tenantId === tenantId && p.orgId === orgId && p.contactId === contactId
-    && owner?.tenantId === tenantId && !owner.closed && p.bindingId === owner.bindingId
-    && owner.contactId === contactId && owner.orgId === orgId && await liveContact(tenantId, contactId) ? p : null;
+  return p && !p.closed && p.tenantId === tenantId && p.orgId === orgId && p.contactId === contactId && await liveLeadContact(p) ? p : null;
+}
+
+/** The contact behind a stored profile, or null when that profile is no longer a
+ *  lead (closed or rebound, or its contact was merged, deleted or erased). */
+async function liveLeadContact(p: StoredProfile): Promise<Contact | null> {
+  const owner = await owners.get(`${p.tenantId}::${p.contactId}`);
+  return owner?.tenantId === p.tenantId && !owner.closed && p.bindingId === owner.bindingId
+    && owner.contactId === p.contactId && owner.orgId === p.orgId ? readLiveContact(p.tenantId, p.contactId) : null;
 }
 
 /** Public projection never becomes an expected row for a primary CAS. */
@@ -281,13 +293,28 @@ export async function deleteLeadStatedSubmissions(tenantId: string, contactId: s
   throw new Error('lead_stated_answers_erasure_conflict');
 }
 
-export async function listLeadGrades(tenantId: string, orgId: string): Promise<LeadGrade[]> {
-  const out: LeadGrade[] = [];
-  for (const g of await grades.listByPrefix(`${tenantId}::${orgId}::`)) {
-    const live = await getLeadGrade(tenantId, orgId, g.contactId);
-    if (live) out.push(live);
-  }
-  return out;
+/** A lead as stored, for ranking a client's queue. It may be a lead no longer:
+ *  never show one before `readContact` has returned its contact. */
+export interface LeadCandidate {
+  profile: LeadProfile;
+  grade: LeadGrade | null;
+  /** The record of the round that made the current assignment. */
+  decision: RoutingDecision | null;
+  readContact: () => Promise<Contact | null>;
+}
+
+/** Every stored lead of a client, from two prefix scans and no read per lead. */
+export async function scanLeadCandidates(tenantId: string, orgId: string): Promise<LeadCandidate[]> {
+  const prefix = `${tenantId}::${orgId}::`;
+  const [rows, graded] = await Promise.all([profiles.listByPrefix(prefix), grades.listByPrefix(prefix)]);
+  const ours = (r: StoredProfile | StoredGrade): boolean => !r.closed && r.tenantId === tenantId && r.orgId === orgId;
+  const gradeOf = new Map(graded.filter(ours).map((g) => [g.contactId, publicGrade(g)]));
+  return rows.filter(ours).map((p) => ({
+    profile: publicProfile(p),
+    grade: gradeOf.get(p.contactId) ?? null,
+    decision: p.routingHistory?.find((d) => d.routingEpoch === p.assignedRoutingEpoch) ?? null,
+    readContact: () => liveLeadContact(p),
+  }));
 }
 
 /** Assessments share the grade primary and its permanent closure fence. A

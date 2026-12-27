@@ -99,6 +99,26 @@ resource "aws_secretsmanager_secret_version" "session" {
   secret_string = random_password.session.result
 }
 
+resource "aws_secretsmanager_secret" "byok_local_key" {
+  count = var.byok_encryption_key == null ? 0 : 1
+  name  = "${local.name}-byok-encryption-key"
+  tags  = local.tags
+}
+
+resource "aws_secretsmanager_secret_version" "byok_local_key" {
+  count         = var.byok_encryption_key == null ? 0 : 1
+  secret_id     = aws_secretsmanager_secret.byok_local_key[0].id
+  secret_string = var.byok_encryption_key
+}
+
+# ADR 1217 D1 — a warning, not a failure, so an existing plan still applies.
+check "byok_local_key" {
+  assert {
+    condition     = var.byok_encryption_key != null
+    error_message = "byok_encryption_key is unset: host-wide secrets (billing keys, OAuth client secrets) cannot be stored. Set it to openssl rand -hex 32 and keep a copy outside AWS (node scripts/pack-preflight.mjs --pack aws)."
+  }
+}
+
 resource "aws_secretsmanager_secret" "storage_dsn" {
   name = "${local.name}-storage-dsn"
   tags = local.tags
@@ -319,7 +339,7 @@ resource "aws_iam_role_policy" "execution_secrets" {
     Statement = [{
       Effect   = "Allow"
       Action   = ["secretsmanager:GetSecretValue"]
-      Resource = concat([aws_secretsmanager_secret.session.arn, aws_secretsmanager_secret.storage_dsn.arn], aws_secretsmanager_secret.alerts_token[*].arn)
+      Resource = concat([aws_secretsmanager_secret.session.arn, aws_secretsmanager_secret.storage_dsn.arn], aws_secretsmanager_secret.alerts_token[*].arn, aws_secretsmanager_secret.blob_secret_key[*].arn, aws_secretsmanager_secret.byok_local_key[*].arn)
     }]
   })
 }
@@ -383,12 +403,21 @@ resource "aws_ecs_task_definition" "app" {
       ],
       # ADR 1242 — declared only when alerts.tf creates the delivery.
       var.enable_alerts ? [{ name = "OPENWOP_ALERT_DELIVERY", value = "cloudwatch" }] : [],
+      # ADR 1219 D8 — declared only when blob.tf creates the bucket.
+      var.enable_blob_storage ? [
+        { name = "OPENWOP_SURFACE_BLOB", value = "s3" },
+        { name = "OPENWOP_BLOB_S3_BUCKET", value = aws_s3_bucket.blob[0].bucket },
+        { name = "OPENWOP_BLOB_S3_REGION", value = var.region },
+        { name = "OPENWOP_BLOB_S3_ACCESS_KEY_ID", value = aws_iam_access_key.blob[0].id },
+      ] : [],
     )
     secrets = concat([
       { name = "OPENWOP_SESSION_SECRET", valueFrom = aws_secretsmanager_secret.session.arn },
       { name = "OPENWOP_STORAGE_DSN", valueFrom = aws_secretsmanager_secret.storage_dsn.arn },
       ],
       [for s in aws_secretsmanager_secret.alerts_token : { name = "OPENWOP_ALERTS_TOKEN", valueFrom = s.arn }],
+      [for s in aws_secretsmanager_secret.byok_local_key : { name = "OPENWOP_BYOK_ENCRYPTION_KEY", valueFrom = s.arn }],
+      [for s in aws_secretsmanager_secret.blob_secret_key : { name = "OPENWOP_BLOB_S3_SECRET_ACCESS_KEY", valueFrom = s.arn }],
     )
     logConfiguration = {
       logDriver = "awslogs"

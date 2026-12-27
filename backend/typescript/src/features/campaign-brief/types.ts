@@ -12,9 +12,10 @@
 export const BUYER_STAGES = ['unaware', 'problem_aware', 'solution_aware', 'product_aware'] as const;
 export type BuyerStage = (typeof BUYER_STAGES)[number];
 
-/** The five Campaign Studio channels (aligned with ADR 0155/0157). */
+/** The Campaign Studio channels (aligned with ADR 0155/0157). ADR 1347 D9 (GEN-02)
+ *  added `sms`, the sixth: texts saved as SMS templates, never sent by the channel. */
 export const CAMPAIGN_CHANNELS = [
-  'landing_page', 'ad_variants', 'email_sequence', 'creative_briefs', 'social_posts',
+  'landing_page', 'ad_variants', 'email_sequence', 'creative_briefs', 'social_posts', 'sms',
 ] as const;
 export type CampaignChannel = (typeof CAMPAIGN_CHANNELS)[number];
 
@@ -84,6 +85,12 @@ export interface BriefMessaging {
   ctaStrategy: string;
 }
 
+/** CMP-06 (ADR 1274) — a buyer's objection and the answer every channel gives. */
+export interface KernelObjection {
+  objection: string;
+  response: string;
+}
+
 /** The messaging kernel — the shared strategic foundation every channel echoes. */
 export interface MessagingKernel {
   headline: string;
@@ -94,6 +101,11 @@ export interface MessagingKernel {
   tone: string;
   /** Optional per-channel tone overrides keyed by channel type. */
   channelTones: Partial<Record<CampaignChannel, string>>;
+  /** CMP-06 (ADR 1274) — the objections every channel answers the same way. Absent
+   *  on a kernel made before they existed. */
+  objections?: KernelObjection[];
+  /** CMP-06 — who last wrote this kernel by hand (absent: it is generated output). */
+  editedBy?: string;
   /** KB document ids the kernel was grounded in (citation tracing). */
   sourceDocIds: string[];
   generatedAt: string;

@@ -20,7 +20,7 @@ import { join } from 'node:path';
 import { initInMemorySurfaces, storeMediaAsset } from '../src/host/inMemorySurfaces.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { openStorage } from '../src/storage/index.js';
-import { createCollection, ingestMediaCollection, getCollection, listDocuments } from '../src/features/kb/kbService.js';
+import { createCollection, deleteCollection, ingestMediaCollection, getCollection, getDocument, listDocuments, setDocumentList, KB_MAINTENANCE_CALLER } from '../src/features/kb/kbService.js';
 import { createCollection as createMediaCollection, createAsset } from '../src/features/media/mediaService.js';
 
 const tenantId = 'tenant-bridge';
@@ -72,6 +72,44 @@ describe('ingestMediaCollection (ADR 0398 P2)', () => {
     const docs = await listDocuments(tenantId, orgId, kb.collectionId);
     expect(docs).toHaveLength(2);
     expect(docs.every((d) => d.documentId.startsWith('media:'))).toBe(true); // media:<assetId> ids
+  });
+
+  it('ADR 1285: a re-import keeps who may read the document, and someone who may not read it replaces nothing', async () => {
+    const AS = KB_MAINTENANCE_CALLER;
+    const kb = await createCollection(tenantId, orgId, 'actor', { name: 'Restricted' });
+    const other = await createCollection(tenantId, orgId, 'actor', { name: 'Elsewhere' });
+    const media = await createMediaCollection(tenantId, orgId, 'Docs3', 'actor');
+    const documentId = `media:${await seedAsset(media.collectionId, 'plan.md', 'text/markdown', '# Plan\nThe plan body.')}`;
+    await ingestMediaCollection(tenantId, orgId, 'actor', kb.collectionId, media.collectionId);
+    await setDocumentList(tenantId, orgId, kb.collectionId, documentId, 'restrictedTo', ['viewer'], 'actor', AS);
+
+    expect(await ingestMediaCollection(tenantId, orgId, 'actor', kb.collectionId, media.collectionId, AS)).toEqual({ ingested: 1, skipped: [] });
+    expect(await getDocument(tenantId, orgId, kb.collectionId, documentId, AS)).toMatchObject({ revision: 2, restrictedTo: ['viewer'] });
+
+    // Into this collection or another one: the same refusal, and nothing moved.
+    const here = await ingestMediaCollection(tenantId, orgId, 'other', kb.collectionId, media.collectionId, { subject: 'other' });
+    const there = await ingestMediaCollection(tenantId, orgId, 'other', other.collectionId, media.collectionId, { subject: 'other' });
+    expect([here.ingested, here.skipped.length, there.ingested]).toEqual([0, 1, 0]);
+    expect(there.skipped).toEqual(here.skipped);
+    expect(await getDocument(tenantId, orgId, kb.collectionId, documentId, AS)).toMatchObject({ revision: 2, restrictedTo: ['viewer'] });
+    expect(await listDocuments(tenantId, orgId, other.collectionId, AS)).toEqual([]);
+  });
+
+  it('a file that another collection holds is not taken from it; once that collection is gone it can be imported', async () => {
+    const AS = KB_MAINTENANCE_CALLER;
+    const first = await createCollection(tenantId, orgId, 'actor', { name: 'First' });
+    const second = await createCollection(tenantId, orgId, 'actor', { name: 'Second' });
+    const media = await createMediaCollection(tenantId, orgId, 'Docs4', 'actor');
+    const documentId = `media:${await seedAsset(media.collectionId, 'terms.md', 'text/markdown', '# Terms\nThe terms body.')}`;
+    await ingestMediaCollection(tenantId, orgId, 'actor', first.collectionId, media.collectionId);
+    // The document itself is not restricted; only its collection could be.
+    const taken = await ingestMediaCollection(tenantId, orgId, 'actor', second.collectionId, media.collectionId);
+    expect([taken.ingested, taken.skipped.length]).toEqual([0, 1]);
+    expect(await getDocument(tenantId, orgId, first.collectionId, documentId, AS)).toMatchObject({ documentId });
+    expect(await listDocuments(tenantId, orgId, second.collectionId, AS)).toEqual([]);
+
+    await deleteCollection(tenantId, orgId, first.collectionId, AS);
+    expect((await ingestMediaCollection(tenantId, orgId, 'actor', second.collectionId, media.collectionId)).ingested).toBe(1);
   });
 
   it('404s on an unknown media collection', async () => {

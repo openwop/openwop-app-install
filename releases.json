@@ -1,6 +1,6 @@
 {
   "_comment": "ADR 0052 \u00a7D2/\u00a7D7 \u2014 machine-readable release manifest and the single source of truth for REQUIRED UPGRADE STOPS. /cut-app-release PREPENDS each immutable vX.Y.Z release into `releases` (newest first) and sets `latest`. An upgrade tool reads `releases` to compute which required stops sit between a customer's current version and the target. `latest` names the newest stable (the moving alias the /install/ download points at). `requiredStop` (land on this version before going past it) and `rollingSafe` (the previous binary may keep running against this version's schema; false \u21d2 stop every old instance first, even when skipping past it) are separate constraints (ADR 0052 \u00a7D2a); `node scripts/upgrade-plan.mjs <from> [<to>]` computes the plan. The per-entry field shape is documented in `_releaseShape` \u2014 that is a SCHEMA EXAMPLE, never a real release; do not parse it as one.",
-  "latest": "0.26.1",
+  "latest": "0.27.0",
   "_releaseShape": {
     "version": "X.Y.Z",
     "date": "YYYY-MM-DD",
@@ -18,6 +18,37 @@
     "notes": "CHANGELOG.md#xyz"
   },
   "releases": [
+    {
+      "version": "0.27.0",
+      "date": "2026-12-24",
+      "requiredStop": false,
+      "requiredStopReason": null,
+      "rollingSafe": true,
+      "rollingUnsafeReason": null,
+      "schemaVersion": {
+        "sqlite": 68,
+        "postgres": 66
+      },
+      "appMigrationVersion": 28,
+      "breakingConfig": [
+        "OPENWOP_SAML_TENANT set to a user: or anon: value now stops the server from starting, and a blank value means default (it named a tenant with an empty id)",
+        "Webhooks, trigger subscriptions and A2A push addresses in a shared workspace need its admin role, including through API keys a member issued; with OPENWOP_KEY_AUTHORITY=report or off such keys are refused there (ADR 0755)",
+        "API keys that declare scopes need approvals:respond (besides workspace:write) to approve or reject through /approvals/:id/claim or /reject, runs:create for live agent dispatch, and runs:cancel or runs:create to answer a run's cancellation or refinement question they did not start; resolving an approval needs one of its offered actions in resumeValue.action (ADR 0068, ADR 0778); a workflow started with a key from OPENWOP_API_KEYS no longer reaches contacts from its sub-workflows (ADR 1256 D2)"
+      ],
+      "operatorActions": [
+        "Postgres: pg 62-66 come after the pg 61 contract (0.26.1). With deploy.sh's migration guard, a 0.27.0 deploy is refused while pg 61 is still deferred: finish 0.26.1's second deploy (OPENWOP_PG_CONTRACT_GRANT=61 or all, once pg 60 has been live OPENWOP_CONTRACT_MIN_DAYS, 7 days) first. From 0.24.x or 0.25.x, do 0.26.1's two deploys, then 0.27.0. Without the guard, an unset grant runs 61 in the same boot, which is safe only once no 0.24/0.25 revision serves (ADR 1169 F6). pg 66 is a contract too: a NOT VALID check that a messaging routing rule names a workflow or an agent, completing pg 59; the guard grants it once pg 59 has been live OPENWOP_CONTRACT_MIN_DAYS, and until then the boot stops at 65, which 0.27.0 runs on (MSG-2)",
+        "SAML hosts: seat an admin in OPENWOP_SAML_TENANT before upgrading if it has none, and review its owners with GET /host/openwop-app/sso-tenant/owners (README, \"Who administers the SAML tenant\")",
+        "Stripe commerce: an erasure now cancels the person's subscription; delete their customer record in Stripe yourself (the erasure receipt says so) (ADR 1328)",
+        "Optional, large tables: pre-build host_ext_kv_ns_expires and idx_runs_completed with CREATE INDEX CONCURRENTLY before deploying (pg 62 and 64 lock writes for one table scan otherwise; commands in the migration comments)"
+      ],
+      "backfills": [
+        "kv-expiry-stamp",
+        "kv-expiry-restamp",
+        "analytics-run-cost-history"
+      ],
+      "migrationRunnerChange": null,
+      "notes": "CHANGELOG.md#0270--2026-12-24"
+    },
     {
       "version": "0.26.1",
       "date": "2026-12-20",

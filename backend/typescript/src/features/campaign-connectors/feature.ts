@@ -16,7 +16,10 @@ import { registerCampaignConnectorsPreflightChecks } from './preflightChecks.js'
 import { registerCampaignConnectorsResultsSections } from './resultsSections.js';
 import { buildCampaignConnectorsSurface, CAMPAIGN_CONNECTORS_SURFACE_POLICY } from './surface.js';
 import { registerCampaignConnectorsErasure } from './erasure.js';
+import { registerLeadConversionSink } from './leadConversion.js';
 import { SCHEDULED_CONVERSIONS_TOGGLE } from './conversionDelivery.js';
+import { setAdsAccountHoldersReader } from '../../host/adsAdapter.js';
+import { orgsHoldingAdAccounts } from './syncService.js';
 import { onConnectionRevoked } from '../../host/connectionLifecycle.js';
 import { noticeRevokedAdConnection } from './revokedConnectionNotice.js';
 
@@ -26,10 +29,14 @@ export const campaignConnectorsFeature: BackendFeature = {
     // ADR 0907 D8 — the relay-queue DSAR eraser, registered unconditionally.
     registerCampaignConnectorsErasure();
     registerCampaignConnectorsRoutes(deps);
+    // ADR 1022 follow-up — publishing an ad and uploading an audience ask who holds the ad account.
+    setAdsAccountHoldersReader((tenantId, target) => orgsHoldingAdAccounts(tenantId, target.platform, [target.adAccountId]));
     // ADR 1246 D2.3 — the base layer of the campaign results read.
     registerCampaignConnectorsResultsSections();
     // ADR 1246 D5 — the advisory pixel check on the campaign launch checklist.
     registerCampaignConnectorsPreflightChecks();
+    // ADR 1289 D8 — a consented lead from a published form queues a server conversion.
+    registerLeadConversionSink();
     // PLT-14 — tell the workspace admins when an ad platform connection is removed
     // (keyed: a repeated boot overwrites the slot).
     onConnectionRevoked('campaign-connectors-notice', async (e) => { await noticeRevokedAdConnection(deps.storage, e); });

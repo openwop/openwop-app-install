@@ -32,6 +32,7 @@ import { resolveOne } from '../../host/featureToggles/service.js';
 import { GOALS_TOGGLE } from './access.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { declareCollection } from '../../host/dataCatalog.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 
 // KT-D1 (account-deletion cascade): the tenant lives NESTED at `owner.tenant`,
 // invisible to the generic purge's top-level-`tenantId` probe — `tenantOf`
@@ -383,9 +384,12 @@ export async function armContinuation(
      *  person behind the credential; KickTodo passes none (its job names the
      *  participant in `inputs.ownerSubject`). */
     actingUserId?: string;
-    /** The person behind a key-armed continuation: carried as the job's
-     *  narrowing-only `orgScopeSubject` (never a grant; ADR 0879 D7). */
+    /** The person behind a continuation armed by a key, or by a run with no actor (a
+     *  sub-workflow): carried as the job's narrowing-only `orgScopeSubject` (never a grant; ADR 0879 D7). */
     causedBy?: string;
+    /** The person's own personal workspace, when the goal lives there: forwarded to
+     *  every fired run as its `personalTenant` (ADR 0627 D3). */
+    personalTenant?: string;
   },
   actingPrincipal?: ActingPrincipal,
 ): Promise<Goal | null> {
@@ -413,7 +417,7 @@ export async function armContinuation(
     // daemon resolves it (toggle + plan) at every fire and auto-pauses on a
     // plan lapse, like every other feature-owned job.
     featureId: GOALS_TOGGLE,
-    metadata: { goalId: id, purpose: GOAL_CONTINUATION_PURPOSE, ...(input.actingUserId !== undefined ? { actingUserId: input.actingUserId } : {}), ...(input.causedBy !== undefined ? { orgScopeSubject: input.causedBy } : {}) },
+    metadata: { goalId: id, purpose: GOAL_CONTINUATION_PURPOSE, ...(input.actingUserId !== undefined ? { actingUserId: input.actingUserId } : {}), ...(input.causedBy !== undefined ? { orgScopeSubject: input.causedBy } : {}), ...(input.personalTenant !== undefined ? { personalTenant: input.personalTenant } : {}) },
     // Per-fire inputs so the continuation workflow's declared variables are
     // seeded on every scheduled tick (not just when a live request supplies
     // them). Without this a `variables[]`-declaring loop runs blind.
@@ -778,3 +782,8 @@ export async function exportGoalsForSubject(tenantId: string, subjectKey: string
 }
 
 export const __test = { collection: goals };
+
+/** ADR 1227 P5 (ADR 0820 §7) — the workspace's goals, read only, for the portability door. */
+export async function exportGoalsData(tenantId: string): Promise<FeatureDataSections> {
+  return { goals: (await goals.listForTenantIndexed(tenantId)).filter((g) => g.owner.tenant === tenantId) };
+}

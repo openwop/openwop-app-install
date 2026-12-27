@@ -68,20 +68,21 @@ const SLOTS: Array<[number, string, string[]]> = [
   [25, 'rekey-partner-tokens-hashed', ['dealers']],
   [26, 'rekey-geocode-cache', ['sales-maps']],
   [27, 'stamp-legacy-roster-autonomy', []],
+  [28, 'keep-existing-sites-undesigned', ['custom-domains']],
 ];
 
 afterEach(() => __recomposeFeatureAppMigrationsForTests(BACKEND_FEATURES));
 
 describe('ADR 1241 S4 — feature-owned app-migration bodies', () => {
-  it('1. the slot list, its order and its owners are pinned; latest is still 27', () => {
+  it('1. the slot list, its order and its owners are pinned; latest is 28', () => {
     expect(APP_MIGRATIONS.map((m) => [m.version, m.name, [...(m.owners ?? [])]])).toEqual(SLOTS);
-    expect(latestAppMigration()).toBe(27);
+    expect(latestAppMigration()).toBe(28);
   });
 
   it('2. every owned slot has each owner’s body, and no body is an orphan', () => {
     const contributed = featureAppMigrationOwners().map((o) => `${o.name} ← ${o.featureId}`).sort();
     const expected = APP_MIGRATIONS.flatMap((m) => (m.owners ?? []).map((f) => `${m.name} ← ${f}`)).sort();
-    expect(expected.length).toBe(12); // anti-vacuity: the twelve owner bodies this PR moved (slot 24 has three)
+    expect(expected.length).toBe(13); // anti-vacuity: the twelve owner bodies ADR 1241 moved (slot 24 has three), and slot 28
     expect(contributed).toEqual(expected);
   });
 
@@ -113,8 +114,8 @@ describe('ADR 1241 S4 — feature-owned app-migration bodies', () => {
   const ALL_PAIRS = ownedSlots.flatMap((m) => m.owners!.map((o) => `${m.version}:${o}`));
 
   it('3b. exclude then include: the skipped bodies run exactly once, in slot order', async () => {
-    expect(ownedSlots.length).toBe(10);
-    expect(ALL_PAIRS.length).toBe(12);
+    expect(ownedSlots.length).toBe(11);
+    expect(ALL_PAIRS.length).toBe(13);
     const storage = await openStorage('memory://');
     const calls: string[] = [];
 
@@ -123,16 +124,16 @@ describe('ADR 1241 S4 — feature-owned app-migration bodies', () => {
     __recomposeFeatureAppMigrationsForTests([]);
     const first = await runAppMigrations(storage, ownedSlots);
     expect(first.applied).toEqual(ownedSlots.map((m) => m.version));
-    expect(await storage.getAppMeta(APP_MIGRATION_KEY)).toBe('26');
+    expect(await storage.getAppMeta(APP_MIGRATION_KEY)).toBe('28');
     expect(calls).toEqual([]);
-    expect(JSON.parse((await storage.getAppMeta(APP_MIGRATION_PENDING_OWNERS_KEY))!)).toHaveLength(12);
+    expect(JSON.parse((await storage.getAppMeta(APP_MIGRATION_PENDING_OWNERS_KEY))!)).toHaveLength(13);
 
-    // A later build composes crm only: only crm's six bodies replay; the rest wait.
+    // A later build composes crm only: only crm's seven bodies replay; the rest wait.
     __recomposeFeatureAppMigrationsForTests(fakeOwners(calls, ['crm']));
     const second = await runAppMigrations(storage, ownedSlots);
     expect(second.applied).toEqual([]);
     expect(calls).toEqual(ALL_PAIRS.filter((p) => p.endsWith(':crm')));
-    expect(JSON.parse((await storage.getAppMeta(APP_MIGRATION_PENDING_OWNERS_KEY))!)).toHaveLength(6);
+    expect(JSON.parse((await storage.getAppMeta(APP_MIGRATION_PENDING_OWNERS_KEY))!)).toHaveLength(7);
 
     // Every owner back: the remaining six run, in slot order (24's owners in order).
     __recomposeFeatureAppMigrationsForTests(fakeOwners(calls));

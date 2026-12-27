@@ -89,6 +89,8 @@ export const messages = {
   receiptStore_erased_one: "{{count}} row deleted or scrubbed.",
   receiptStore_erased_other: "{{count}} rows deleted or scrubbed.",
   "receiptStore_nothing-found": "Checked; none of this person's data was found.",
+  receiptAskOperatorStripe: "This person has a subscription in a Stripe account this host cannot reach, so it may still be charging them. Ask the operator of this host to check it in Stripe and confirm that it has ended. Then try again.",
+  receiptKeptAtStripe: "Stripe still holds this person’s customer record, with their email, and their past invoices. Delete the customer in Stripe to finish. The subscription kept in your store still has its Stripe subscription ID, which leads to that customer.",
   receiptStore_ran: "Ran without error. It does not report how many rows it changed.",
   receiptStore_failed: "Failed. This person's data may still be there.",
   "receiptStore_timed-out": "Did not answer in time. This person's data may still be there.",

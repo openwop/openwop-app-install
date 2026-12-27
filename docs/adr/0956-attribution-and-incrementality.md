@@ -1,6 +1,6 @@
 # ADR 0956 — Attribution and incrementality: multi-touch, lift tests, UTM governance, AdMap, ROAS reconciliation
 
-Status: Accepted (P0–P2 implemented, P2's match score owed to ADR 0933; P3–P4 open)
+Status: Accepted (P0–P2 implemented, P2's match score owed to ADR 0933; P3–P4 open) · **Additions 2026-12-22: accepted, phases open** (data driven lift and mix; message match link checks offline outcomes)
 
 Date: 2026-10-19
 
@@ -616,3 +616,294 @@ could be credited with a sale.
   charge, fees and webhooks are unchanged.
 - **Not closed:** consent is decided at checkout and not asked again when the payment
   lands, and `source` has no age limit of its own.
+
+---
+
+## Addition: P3 split into PRs, and P6 media mix — 2026-12-22
+
+Status: Accepted (2026-12-22, user direction: build all planned work)
+
+Requirements: ANL-08 (R3), ANL-10 (R3), ANL-11 (R4).
+
+### Boundaries audit (`origin/main` `f3d6e28813`)
+
+| Reused | Where |
+|---|---|
+| Paths with coverage | `buildTouchPaths` (`campaign-intel/touchPaths.ts:113`), `loadAttributionContext` (`attribution.ts:433`) |
+| Models and exact allocation | `ATTRIBUTION_MODELS`, `allocate`, `CONVERSION_UNITS` (`attributionModels.ts:15`, `:35`, `:24`) |
+| Seeded random numbers | `seededRandom` (`host/experiments/stats.ts:420`) |
+| Experiment model with `contact`, `geo` and `platform` units | `host/experiments/types.ts:12`; adapter registry `registerExperimentSurface` (`adapters.ts:65`) |
+| A contact's arm outside a run | `assignContactArm` (`host/experiments/contactAssign.ts:42`). It has no caller yet |
+| Contact split inside a journey | `journey.split` (`campaign-journeys/experimentSurface.ts`) |
+| Email send belongs to a campaign | `Campaign.marketingCampaignId` (`email/emailService.ts`), frozen send pin, send approval (`email/sendApproval.ts:89`) |
+| Journey eligibility | `checkEligibility` (`campaign-journeys/journeyService.ts:257`) |
+| Spend by day and campaign | `listRecords` (`campaign-connectors/performanceService.ts:45`) |
+| Place for a calibrated figure | `calibration: null`, `no_valid_lift_test` (`reconciliation.ts:96`, `:222`) |
+
+Not found, by grep for `markov`, `geoLift`, `removal effect` and `incrementality-factor` in
+`backend/typescript/src`: no data-driven model, no geo analysis, no factor store.
+
+### M1 — the data-driven model (ANL-08)
+
+`campaign-intel/dataDrivenModel.ts`: a first-order Markov chain over channel paths, with credit
+by removal effect.
+
+- **Input** is converting paths and non-converting paths (visits with a touch and no conversion
+  in the window). Credit without the non-converting ones would be meaningless.
+- **Minimum**: 300 converting paths, and 30 for each channel that is credited. Below the first
+  the model answers `insufficient_data` with both numbers. A channel below the second is folded
+  into "other channels". There is no fallback to another model under this name.
+- **Range**: 200 bootstrap resamples with `seededRandom`, seeded from org, window and data hash,
+  so the same data gives the same range.
+- **Order**: credit is allocated with `allocate`, so credits still sum exactly.
+- It is a sixth column beside the five models, not a new default. `data_driven` cannot be
+  chosen as the org's default model, because spend decisions must not switch to it silently.
+- It needs `campaign-intel.multi-touch`, like the other multi-touch models.
+
+### M2 — contact holdout for owned channels (ANL-10)
+
+A new surface adapter, `campaign.holdout`, registered by `campaign-orchestration` (it owns the
+campaign). `unit: 'contact'`, `ref` is the campaign id, two arms `exposed` and `holdout` with no
+content, default 10% held out, one running holdout per campaign.
+
+- **Enforcement is where people are contacted.** A host port, `host/campaignHoldout.ts`, answers
+  `heldOut(tenantId, orgId, marketingCampaignId, contactId)` from `assignContactArm`. It is
+  asked by the email send loop beside suppression, by journey enrollment beside
+  `checkEligibility`, and by campaign texts. A held-out contact is `skipped`, with the reason
+  recorded and counted on the approval preview.
+- **Fail closed.** If the holdout cannot be read, the send stops and can be resumed. Sending
+  anyway would contact the held-out people and destroy the test.
+- The experiment epoch is frozen at send approval, so a resumed send keeps the same people.
+- **Launch** is refused once the campaign has sent anything (409 `already_contacted`).
+- **Never held out:** transactional mail, receipts, consent and unsubscribe mail. Those paths do
+  not carry `marketingCampaignId`.
+- **Observe**: units are contacts in the audience at approval; the outcome is a server-recorded
+  order or form by a linked contact, or a won deal. Both arms use the same outcome sources.
+- **Result**: lift with its interval from the existing stats, plus a separate `inconclusive`
+  state when the interval includes zero or the planned sample was not reached.
+- Consent is unchanged: a holdout only ever removes people from a send.
+
+### M3 — region tests for paid media (ANL-10)
+
+The design is as D3 states. This splits what we can build from what needs an ad account.
+
+- **Built here:** a `campaign.geo` adapter (`unit: 'geo'`); a design tool that pairs regions by
+  past conversions and assigns one of each pair with `bucketOf`; `geoLift` in
+  `host/experiments/stats.ts` (difference in differences, pre-period fit check, seeded interval);
+  states `inconclusive_design`, `invalid_enforcement`, `inconclusive`, `lift`.
+- **Region outcomes** come from the visitor's country (`AnalyticsEvent.country`) or the order's
+  shipping region. If neither covers 80% of conversions the design is refused.
+- **Enforcement** is only through ADR 0952's governed launch and ADR 0942's approval
+  (`ads.launch`, `ads.budget`). The exclusion is read back from the platform before the test
+  starts and daily after. If it cannot be verified the result is `invalid_enforcement`.
+- **No test starts spend by itself.** A person approves the changed campaign. Without a
+  connected account the design can be exported and run by hand; the result is then labelled
+  "enforcement not verified" and never used for calibration.
+- A real run on each ad platform needs a client's ad account and money. That is not ours.
+
+### M4 — calibration factors (ANL-10)
+
+Store `campaign-intel:incrementality-factor`, the one D3 above names: org, channel, factor,
+interval, experiment id, `validUntil` (180 days). *Why a store:* the factor is a decision with an
+expiry and an author, not a figure that can be recomputed after the visits are purged.
+
+- Written only by a member with `workspace:write`, from a concluded `lift` result. Audited.
+- `reconciliation.ts` fills `calibration` from it. The raw figure always stays beside it with the
+  test id. An expired factor reads `no_valid_lift_test`.
+- `createdBy` is covered by the existing `campaign-intel/erasure.ts`.
+
+### M5 — media mix, small and honest (ANL-11)
+
+`campaign-intel/mediaMix.ts`: weekly outcome regressed on weekly spend per channel, with carry-over
+and falling returns, trend and season terms, and ridge regularisation. Deterministic TypeScript on
+data already held (three years is about 160 rows). No model provider, no Python service, no partner.
+
+- **Data bar:** 104 weeks for a season term, 52 at least; three or more channels; each channel
+  with spend in 26 weeks and real variation. Otherwise `insufficient_data`, naming what is short.
+- **Fit check:** the last eight weeks are held back. Error above 20% gives `poor_fit` and shows no
+  contributions.
+- **Uncertainty:** a block-bootstrap interval per channel, seeded. An interval that includes zero
+  reads "no clear effect".
+- **Validation:** where a calibration factor exists for a channel, the model's interval must
+  overlap it, else the channel reads `disagrees_with_test`. With no valid test anywhere, the
+  whole result is labelled "not validated by a test".
+- **Never automatic.** `reallocation.ts` does not read it. It is shown to a person as evidence.
+- Spend in more than one currency is refused; nothing is converted.
+- *Partner alternative.* A hosted model would send client spend outside and needs a contract. The
+  read's shape allows a later import, but none is planned.
+
+### Matrix changes
+
+| # | Dimension | Change |
+|---|---|---|
+| 1 | Package | `campaign-intel` (M1, M4, M5), `campaign-orchestration` (adapters), one host port, `geoLift` in `host/experiments` |
+| 2 | Toggle | `campaign-intel` + `.multi-touch` (M1); `experiments` (M2, M3). None added |
+| 3 | Workflow surface | `campaignIntel.dataDriven`, `.mediaMix` (reads) |
+| 4 | Node pack | `apply-incrementality-factor` as planned above; the reads join `attribution-report` |
+| 5–6 | AI chat, agents | `openwop:campaign-intel.attribution` gains these views. No new tool id. The prompt must repeat the state and range |
+| 7 | Public surface | None |
+| 8 | RBAC | Reads `workspace:read`; factor and holdout writes `workspace:write`; ad changes keep ADR 0942 gates |
+| 9 | Replay / fork | Seeds come from data and run inputs; the epoch is frozen at approval; a fork never re-targets |
+| 10 | Frontend | Model column with its minimum; "Lift tests" and "Channel mix" sections on Campaign Intelligence |
+
+### RFC verdict
+
+None.
+
+### Phases (each one PR)
+
+| Phase | Scope | Accept when | Tests extended | Sabotage |
+|---|---|---|---|---|
+| P3a | M1 | A known synthetic chain returns its true removal effects within 2 points; 299 paths refuse; two reads are identical | backend `adr0956-attribution-models`; frontend `multiTouchSection` | Ignore non-converting paths: red |
+| P3b | M2 | A held-out contact gets no email, text or journey step; a holdout read failure stops the send; a resumed send keeps the split | backend `adr0905-p0-send-pin`, `adr0905-p2-send-approval`, `adr0949-p3b*` journey split | Make the port return false on error: red |
+| P3c | M3 | Synthetic regions with a 10% lift are found; a poor pre-period refuses; an unverified exclusion is `invalid_enforcement` | backend `adr0956-attribution-models` | Skip the read-back: red |
+| P3d | M4 | An expired factor is not used; the raw figure stays | backend `adr0956-attribution-models`; frontend `measurementSections` | Ignore `validUntil`: red |
+| P6 | M5 | Known synthetic effects are inside the ranges; 51 weeks refuse; pure noise gives `poor_fit` | backend `adr0956-attribution-models`; frontend `measurementSections` | Report contributions on `poor_fit`: red |
+
+Order: P3a alone; P3b before P3d; P3c before P3d; P6 last.
+
+### Dependencies and overlaps
+
+- `experiments-routing` EXP-21 adds email experiments. P3b and EXP-21 both touch the send loop
+  and `assignContactArm`: a contact that is held out is never also a unit of an email test.
+- `copy-ads` owns ad launch and targeting (ADR 0952). `intel-agents` INT-03 and INT-05 may show
+  M5 but must not feed budgets from it.
+
+### Open questions (default chosen)
+
+1. Is a 10% holdout acceptable to clients? Default: yes, 5% to 20%, and off until someone starts
+   it, because held-out people receive nothing from that campaign.
+2. **(User only)** A real region test spends a client's money. Default: build and prove it on
+   synthetic data; run none until the user names an account and a budget.
+
+---
+
+## Addition 2026-12-22 — message match, link checks, ad grain, and CRM outcomes to ad platforms
+
+Accepted (user direction: build all planned work). Requirements: ADS-05 and ADS-11 (R2). This closes
+the match score, ad grain and ledger cap that P2 left open, and says how P4 is built.
+
+**Read on `f3d6e28813`:** `buildAdMap` (`campaign-intel/adMap.ts`) returns `messageMatch: owed`, and
+`spend`, `clicks` and `clickToSessionLoss` as `null`. A missing page is `page_not_found` only when
+someone opens the screen. The relay (`campaign-connectors/pixelService.ts` `relayConversion`,
+`conversionDelivery.ts` `deliverQueuedConversions`) takes web events. PR #7270 (ADR 1289 D7, D8) moves
+it to the consent token's subject and queues a consented form lead as `form:<submissionId>`.
+`features/crm/entities/deals.ts` records `won`; `host/crmRecordLifecycle.ts` states that `crmMutated`
+events cannot be subscribed to in process.
+
+### D8 — Message match is a pure rule
+
+`messageMatch(ad, page)` in `host/contentRules/messageMatch.ts`. No model.
+
+| Part | Weight | Compares |
+|---|---|---|
+| Headline | 40 | meaningful words of the ad headline found in the page's hero heading and first text |
+| Offer | 30 | prices, percentages and time limits in the ad that the page also states |
+| Call to action | 15 | the ad's action against the page's main button, by action group |
+| Product name | 15 | the campaign's product name on both |
+
+A part with nothing to compare is left out and the rest re-weighted. The result is
+`{ status: 'scored', score, band: 'strong' | 'partial' | 'weak', parts, rulesVersion }`: strong from 70,
+weak under 40. **An offer in the ad that the page does not state is always weak,** whatever the score.
+`not_scored` names why: page outside this app, ad copy unknown, page missing. The published page in the
+page's language is scored. For ads the app made, the copy is the dispatched copy, which the ledger now
+keeps as `copy` (a tombstoned row loses it). Imported ads use ADR 1310 D2.
+
+### D9 — Links are checked before they cost money
+
+`checkAdLinks` runs as a new output of the pacing-check chain (ADR 0952 D13 schedules it) for every ad
+whose campaign is not ended, once per distinct link:
+
+- **Our pages:** resolved in process, never fetched. Unpublished, deleted, redirected elsewhere or
+  owned by another client is broken.
+- **External pages:** one `GET` through `guardedEgressFetch` (`host/webhookEgressGuard.ts:608`), 10
+  seconds, at most three redirects, each re-checked by the guard, at most 100 links a client a run, one
+  request per host at a time. The body is not kept. Tracking parameters are removed so checks do not
+  count as visits.
+- Broken means 404, 410, DNS failure or TLS failure at once, or 5xx or a timeout twice in a row. 401,
+  403 and 429 are `cannot_check`, never broken.
+
+The result lives on the ad's `campaign-connectors:delivery-state` row as `link: { state, checkedAt,
+since, failures }`. A change into broken flags the campaign with `flagAdDeliveryIssue`'s writer (reason
+`ad_link_broken`) and alerts through `emitToOrg` once, with a Pause action. **Nothing is paused
+automatically.** Unpublishing a page that a live ad points to warns first and names the ads.
+Launch gains an advisory check, `ad-links`, through `registerCampaignPreflightCheck`.
+
+### D10 — Spend and clicks per ad
+
+ADR 1311 owns ad-level rows (`campaign-connectors:ad-perf`), their readers and the CSV
+path. Here AdMap joins them on platform and ad id and fills `spend`, `clicks` and `clickToSessionLoss`,
+with `metricsGrain: 'ad'`. An ad with no row, or a platform without that reader, still shows `null`.
+D6's plan to widen the performance key is dropped: eight readers sum that store.
+
+The cap in open question 4 is settled: `trimDispatchLedger` counts per client, and never strips a row
+whose ad was active in the last 90 days.
+
+### D11 — Qualified leads and won deals (P4)
+
+**Signal.** `host/crmRecordLifecycle.ts` gains `onCrmOutcome(key, fn)` with the same contract as
+`onCrmRecordDeleted`: keyed, idempotent, best effort. CRM fires it after the row lands, when a contact
+first becomes `qualified` and when a deal's status becomes `won`. Imports and seeds are silent.
+
+**Who may be sent.** The consumer, `campaign-connectors/outcomeConversion.ts`, finds the person's
+original consented web event: the client's newest `lead` row whose `emailHash` or `phoneHash` matches
+the contact. That row carries the consent subject and click ids. No such row, no send
+(`no_ad_consent`). Then `advertising` must be a recorded yes **now** for that subject. A contact added
+by hand or imported is never sent. This follows ADR 1289's visitor-only rule; CRM staff cannot grant it.
+
+**What is queued.** One row through `relayConversion`:
+
+- `lead:<contactId>` with event `qualified_lead`; `deal:<dealId>` with event `deal_won`;
+- the lead row's `visitor`, click ids and hashes. No IP or user agent;
+- value and currency from the deal, only when both are set. Never estimated.
+
+A deal reopened and won again is one row. A deal whose currency the client's account cannot take is
+refused, not converted. If the deal belongs to another client than the lead row, nothing is sent.
+
+**Delivery** is the existing path: consent re-checked per row, platform windows, expiry, and the
+`campaign-connectors.scheduled-conversions` toggle. Google maps each event to a conversion action the
+person picked; unmapped is reported. Meta's body uses its CRM event source. Each platform's outcome
+upload has its own row in the sender table and is off until sandbox-proven. A second, off by default,
+per-client setting `sendOutcomes` must be on, with the person who turned it on recorded. That is the
+human gate: it shows the exact fields sent and asks them to confirm their privacy notice covers it.
+
+**Loss and refund.** A won deal later lost or refunded sends nothing in this phase. The report shows it
+as "sent, later lost". Retractions differ per platform; see open question 2.
+
+**Report.** `conversionHealth` gains counts per event: seen, no ad consent, no click id or match,
+queued, sent, refused, expired. It is a table on `/campaign-performance`.
+
+**Orders.** A paid order rides the same consumer from commerce's paid flip, keyed `order:<id>`, when
+the order carries the consent subject. If the browser event was sent with the same id, the platform
+removes the duplicate.
+
+### Matrix and RFC verdict
+
+No new package, toggle, collection or tool. One host seam. Access: `workspace:write` on the client.
+Replay: consumers run on record changes, not in runs; ids are deterministic. Host-extension only: **no
+RFC.**
+
+**Erasure and export.** Outcome rows are conversion rows, so `deleteSubjectConversions` and
+`subjectConversionRows` already reach them by subject or hash. A withdrawal registers through
+`registerConsentWithdrawalHook('advertising', …)` and deletes queued rows. What a platform already
+received is outside our reach; the export says it was sent, where and when.
+
+### Phases
+
+| Phase | Files | Accept when | Tests to extend; sabotage |
+|---|---|---|---|
+| P5a Match (D8) | `host/contentRules/messageMatch.ts`, `adMap.ts`, `adsAdapter.ts` ledger, `AdMapSection.tsx` | An ad's 20% off missing from the page is weak | `adr0956-attribution-models`; drop the offer rule → red |
+| P5b Links (D9) | `campaign-intel/adLinks.ts`, `deliveryState.ts`, `preflightChecks.ts`, pacing node | One alert per break; a 403 is not broken; a private address is never fetched | `campaign-intel-attribution-pacing`, `ads-delivery-status`; use plain `fetch` → red |
+| P5c Ad grain (D10) | `adMap.ts`, `adsAdapter.ts` ledger trim | An ad with no row stays `null`; campaign totals do not move | `adr0956-attribution-models`; split campaign spend across ads → red |
+| P4 Outcomes (D11) | `crmRecordLifecycle.ts`, `contactsService.ts`, `entities/deals.ts`, `outcomeConversion.ts`, `conversionDelivery.ts`, connectors page | No recorded yes, no row; a repeat is one row; setting off sends nothing | `ads-conversion-delivery`, `campaign-connectors`; fall back to `marketing` consent → red |
+
+P5c needs P3 of ADR 1311. P4 starts after PR #7270 merges. ADR-1296 (feat/cs-crm13-com13-revenue-credit) also edits `deals.ts`;
+land it first.
+
+**Not ours:** legal approval to send customer outcomes, and sandbox proof of each sender. ADS-10's
+browser half and click-id capture belong to ADR 1289; without click ids Google matches on the hash only.
+
+### Open questions, with the default taken
+
+1. Pause an ad whose link breaks? **No,** alert with a Pause button. A person may set it per client later.
+2. Send retractions? **Not yet.** Add per platform once its sender is proven.

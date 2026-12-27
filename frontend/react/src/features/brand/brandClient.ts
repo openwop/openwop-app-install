@@ -8,7 +8,7 @@
 import { authedHeaders, config, fetchOpts } from '../../client/config.js';
 
 export const BRAND_CHANNELS = [
-  'landing_page', 'ad_variants', 'email_sequence', 'creative_briefs', 'social_posts',
+  'landing_page', 'ad_variants', 'email_sequence', 'creative_briefs', 'social_posts', 'sms',
 ] as const;
 export type BrandChannel = (typeof BRAND_CHANNELS)[number];
 
@@ -136,6 +136,65 @@ export interface BrandCheck {
 export async function checkBrandText(brandId: string, input: { content: string; channel?: BrandChannel }): Promise<BrandCheck> {
   const res = await fetch(`${base}/brands/${encodeURIComponent(brandId)}/check`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(input) }));
   return asJson<BrandCheck>(res, 'checkBrandText');
+}
+
+// ── BRD-02 (ADR 1291) — import rules from a guide or website, for review ──
+
+/** The fields an import may propose (the server's `IMPORT_FIELDS`). */
+export const IMPORT_FIELDS = [
+  'voiceProfile.voice', 'voiceProfile.guidelines', 'voiceProfile.formalityLevel', 'voiceProfile.samplePhrases', 'voiceProfile.avoidPhrases',
+  'positioning.tagline', 'positioning.elevatorPitch', 'positioning.competitiveFrame', 'positioning.differentiators',
+  'keyPhrases.approvedTaglines', 'keyPhrases.valuePropositions', 'keyPhrases.productDescriptors', 'keyPhrases.bannedPhrases',
+] as const;
+export type ImportField = (typeof IMPORT_FIELDS)[number];
+/** The file types the server reads (`IMPORT_FILE_TYPES`), and the extensions to offer. */
+export const IMPORT_FILE_ACCEPT = '.pdf,.docx,.pptx,.odt,.odp,.txt,.md,application/pdf,text/plain,text/markdown';
+export const IMPORT_FILE_MAX_BYTES = 10 * 1024 * 1024;
+
+export interface BrandRuleProposal {
+  id: string;
+  brandId: string;
+  importId: string;
+  field: ImportField;
+  value: string | number;
+  quote: string;
+  source: { kind: 'url'; url: string; title?: string } | { kind: 'file'; name: string };
+  status: 'pending' | 'deciding' | 'accepted' | 'rejected';
+  createdAt: string;
+  decidedAt?: string;
+  alreadyPresent?: boolean;
+}
+export interface BrandImportResult {
+  importId: string;
+  proposals: BrandRuleProposal[];
+  dropped: { invalid: number; unquoted: number; duplicate: number; overLimit: number };
+  truncated: boolean;
+}
+
+/** A picked file as base64, with no data-URL prefix. */
+export function fileToBase64(file: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => { const url = String(r.result ?? ''); resolve(url.slice(url.indexOf(',') + 1)); };
+    r.onerror = () => reject(r.error ?? new Error('The file could not be read.'));
+    r.readAsDataURL(file);
+  });
+}
+
+export async function importBrandRules(brandId: string, source: { url: string } | { fileName: string; contentType: string; contentBase64: string }): Promise<BrandImportResult> {
+  const res = await fetch(`${base}/brands/${encodeURIComponent(brandId)}/import`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(source) }));
+  return asJson<BrandImportResult>(res, 'importBrandRules');
+}
+
+export async function listBrandRuleProposals(brandId: string, status?: 'pending'): Promise<BrandRuleProposal[]> {
+  const q = status ? `?status=${status}` : '';
+  const res = await fetch(`${base}/brands/${encodeURIComponent(brandId)}/proposals${q}`, fetchOpts({ headers: authedHeaders() }));
+  return (await asJson<{ proposals: BrandRuleProposal[] }>(res, 'listBrandRuleProposals')).proposals;
+}
+
+export async function decideBrandRuleProposal(brandId: string, proposalId: string, decision: 'accept' | 'reject'): Promise<{ proposal: BrandRuleProposal; brand?: Brand }> {
+  const res = await fetch(`${base}/brands/${encodeURIComponent(brandId)}/proposals/${encodeURIComponent(proposalId)}/${decision}`, fetchOpts({ method: 'POST', headers: jsonHeaders() }));
+  return asJson<{ proposal: BrandRuleProposal; brand?: Brand }>(res, 'decideBrandRuleProposal');
 }
 
 export async function listBrands(orgId?: string): Promise<Brand[]> {

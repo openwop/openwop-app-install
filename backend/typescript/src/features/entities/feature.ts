@@ -21,7 +21,7 @@ import { registerSubjectDependent } from '../../host/subjectDependents.js';
 import { countEntityNamespace, purgeEntityNamespace } from '../../host/contentKernel/entitiesService.js';
 import { registerEntitiesRoutes } from './routes.js';
 import { registerEntitiesAgentTools } from './agentTools.js';
-import { registerEntityContentResolvers } from './publicRead.js';
+import { registerEntityAssetGrantProvider, registerEntityContentResolvers } from './publicRead.js';
 import { buildEntitiesSurface } from './surface.js';
 
 export const entitiesFeature: BackendFeature = {
@@ -36,6 +36,7 @@ export const entitiesFeature: BackendFeature = {
     // emit crawler HTML + JSON-LD for referenced entity content (features never
     // import each other; the registry mediates).
     registerEntityContentResolvers();
+    registerEntityAssetGrantProvider(); // ADR 1122 — a public record's pictures
     // ADR 0847 D2 — a project's entities namespace goes with the project (the ADR 0839
     // D2 seam: purged BEFORE the project row, a throw keeps the project). Counted in
     // the project's delete preview.

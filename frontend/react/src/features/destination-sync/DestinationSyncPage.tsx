@@ -62,12 +62,12 @@ export function DestinationSyncPage(): JSX.Element {
   const header = <PageHeader eyebrow={t('eyebrow')} title={t('title')} lede={t('lede')} />;
 
   if (access.loading) {
-    return <>{header}<StateCard icon={<SendIcon />} title={t('loadingTitle')} loading /></>;
+    return <section className="u-grid u-gap-4" data-walkthrough="destination-sync.page">{header}<StateCard icon={<SendIcon />} title={t('loadingTitle')} loading /></section>;
   }
   if (!access.enabled) {
-    return <>{header}<StateCard icon={<SendIcon />} title={t('notEnabledTitle')} body={t('notEnabledBody')} /></>;
+    return <section className="u-grid u-gap-4" data-walkthrough="destination-sync.page">{header}<StateCard icon={<SendIcon />} title={t('notEnabledTitle')} body={t('notEnabledBody')} /></section>;
   }
-  return <>{header}<DestinationSyncConsole /></>;
+  return <section className="u-grid u-gap-4" data-walkthrough="destination-sync.page">{header}<DestinationSyncConsole /></section>;
 }
 
 function DestinationSyncConsole(): JSX.Element {
@@ -100,7 +100,7 @@ function DestinationSyncConsole(): JSX.Element {
   }, []);
 
   return (
-    <div className="u-grid u-gap-4">
+    <div className="u-grid u-gap-4" data-walkthrough="destination-sync.page">
       <KindsCard syncs={syncs} />
 
       <section className="surface-card" aria-labelledby="dsync-list-title">

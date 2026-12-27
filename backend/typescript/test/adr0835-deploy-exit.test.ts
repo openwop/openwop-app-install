@@ -33,6 +33,8 @@ vi.mock('../src/host/webhookEgressGuard.js', async (orig) => ({
   },
 }));
 
+import { createMember, createOrg } from '../src/host/accessControlService.js';
+import { stepInSubWorkflow } from './helpers/subWorkflowStep.js';
 import { getSetCookies } from './headerCookies.js';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
@@ -201,6 +203,33 @@ describe('ADR 0835 D1 — the deploy surface needs a person with host:app-deploy
     const g = await fixture();
     await exported(g.tenantId); // the hash exists — in ANOTHER tenant
     await expect(deployAs(f.tenantId, f.adminId)(args(f.orgA))).rejects.toMatchObject({ httpStatus: 404 });
+  });
+
+  it('a sub-workflow reads a deployment record only for a person in its org; one nobody is behind is unchanged', async () => {
+    const f = await fixture();
+    await exported(f.tenantId);
+    const { deployment } = await deployAs(f.tenantId, f.adminId)(args(f.orgA));
+    const outsider = client();
+    const outsiderId = (await outsider.post<LoginBody>(`${H}/test/login`, { email: `d835-x-${n++}@acme.test`, tenantId: f.tenantId })).body.user.userId;
+    await createMember({ tenantId: f.tenantId, orgId: f.orgB, subject: outsiderId, displayName: 'X', roles: ['editor'] });
+    const status = async (parent: Record<string, unknown>): Promise<string> =>
+      (await stepInSubWorkflow(f.tenantId, parent, 'feature.app-builder.nodes.deployment-status', { deployKey: deployment.deployKey })).status;
+    expect(await status({ actingUserId: outsiderId })).toBe('failed');
+    expect(await status({ actingUserId: f.editorId })).toBe('completed');
+    expect(await status({})).toBe('completed');
+  });
+
+  it('in a personal workspace a sub-workflow reads a deployment record for the owner, not for an invited person', async () => {
+    const { startDeploy } = await import('../src/features/app-builder/deploy/deployService.js');
+    const { makeMockDeployAdapter } = await import('../src/features/app-builder/deploy/adapter.js');
+    const tenantId = `user:d835-own-${Date.now()}-${n++}`;
+    const { orgId } = await createOrg({ tenantId, createdBy: 'setup', name: 'Side project', ownerSubject: 'setup' });
+    const { deployKey } = await startDeploy(makeMockDeployAdapter(), { tenantId, orgId, service: 'side', image: 'img:1', exportHash: HASH, envKeys: [], createdBy: 'setup' });
+    const status = async (parent: Record<string, unknown>): Promise<string> =>
+      (await stepInSubWorkflow(tenantId, parent, 'feature.app-builder.nodes.deployment-status', { deployKey })).status;
+    // Neither has a member row; only the first run carries the owner's stamp.
+    expect(await status({ actingUserId: 'd835-owner', personalTenant: tenantId })).toBe('completed');
+    expect(await status({ actingUserId: 'd835-guest' })).toBe('failed');
   });
 
   it('lets the org admin deploy, under a name namespaced to the tenant AND org', async () => {

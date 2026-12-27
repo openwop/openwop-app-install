@@ -221,10 +221,10 @@ describe('Campaign Studio chains carry the user\'s provider/model to every AI no
         }
       }
     }
-    expect(aiNodes, 'messaging-kernel 1 + market-intel 3 + 5 channels + orchestration 3').toBe(12);
+    expect(aiNodes, 'messaging-kernel 1 + market-intel 3 + 6 channels + orchestration 3').toBe(13);
   });
 
-  it('orchestration hands the brief and the same provider/model to each of its five channel children', () => {
+  it('orchestration hands the brief and the same provider/model to each of its six channel children', () => {
     // Measured live 2026-10-18: the dispatch's `inputMapping` read the parent's
     // VARIABLE bag, but from-chain froze briefId into node inputs, so every child
     // failed `brief_not_found`; the fix then was a per-child `nextWorkerInputs`

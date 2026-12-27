@@ -38,7 +38,13 @@ import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { createAgentToolProvider } from '../src/host/agentToolProvider.js';
-import { getJob } from '../src/host/schedulingService.js';
+import { eraseSubjectSchedules, getJob } from '../src/host/schedulingService.js';
+import { startWorkflowRun } from '../src/host/runStarter.js';
+import { registerWorkflow } from '../src/host/workflowsRegistry.js';
+import { getNodeRegistry } from '../src/executor/nodeRegistry.js';
+import { registerSessionAuthority } from '../src/host/sessionAuthority.js';
+import { usersSessionAuthority } from '../src/features/users/feature.js';
+import { deleteMember } from '../src/host/accessControlService.js';
 import { fireJob } from '../src/host/scheduleDaemon.js';
 import type { StartRunDeps } from '../src/host/runStarter.js';
 import type { HostAdapterSuite } from '../src/host/index.js';
@@ -48,7 +54,7 @@ import { eraseGoalsForSubject, ensureDemoGoal, FIXTURE_GOAL_ID, __test as goalsS
 import { buildRunRecord } from '../src/host/runDispatch.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
-import { continuationJobId, createGoal, getGoal } from '../src/features/goals/goalsService.js';
+import { armContinuation, continuationJobId, createGoal, getGoal } from '../src/features/goals/goalsService.js';
 import { GOALS_LIST_TOOL_ID } from '../src/features/goals/agentTools.js';
 import { registerGoalVerifier } from '../src/features/goals/goalVerifiers.js';
 import { registerScheduledJobFireGate, scheduledJobFireRefusal } from '../src/host/scheduledJobFireGates.js';
@@ -101,22 +107,22 @@ type Client = ReturnType<typeof client>;
 let n = 0;
 let T = '';
 /** Founds a fresh tenant: the first login owns it. */
-async function owner(): Promise<{ c: Client; userId: string; tenant: string }> {
+async function owner(kind: 'org' | 'ws' = 'org'): Promise<{ c: Client; userId: string; tenant: string }> {
   const c = client();
-  T = `org:g908-${Date.now()}-${n++}`;
+  T = `${kind}:g908-${Date.now()}-${n++}`;
   const r = await c('POST', '/host/openwop-app/test/login', { email: `owner-${n++}@g908.test`, tenantId: T });
   expect(r.status, JSON.stringify(r.body)).toBe(201);
   return { c, userId: r.body.user!.userId, tenant: T };
 }
 /** A second person in the CURRENT tenant, as a real member with `role`. */
-async function member(own: Client, role: 'editor' | 'viewer'): Promise<{ c: Client; userId: string }> {
+async function member(own: Client, role: 'editor' | 'viewer'): Promise<{ c: Client; userId: string; memberId: string }> {
   const c = client();
   const r = await c('POST', '/host/openwop-app/test/login', { email: `${role}-${n++}@g908.test`, tenantId: T });
   expect(r.status, JSON.stringify(r.body)).toBe(201);
   const userId = r.body.user!.userId;
   const add = await own('POST', `/host/openwop-app/test/orgs/${encodeURIComponent(T)}/members`, { displayName: role, subject: userId, roles: [role] });
   expect(add.status, JSON.stringify(add.body)).toBe(201);
-  return { c, userId };
+  return { c, userId, memberId: add.body.memberId! };
 }
 const G = (id = '', suffix = ''): string => `/host/openwop-app/goals${id ? `/${encodeURIComponent(id)}` : ''}${suffix}`;
 const BOUNDED = { objective: 'Keep the backlog under 20', completion: { check: 'verifier', verifierRef: 'g908:v' }, continuation: { mode: 'schedule' }, bounds: { maxLoopIterations: 5 } };
@@ -194,6 +200,27 @@ describe('D2 — arming a continuation is a scheduler write', () => {
     const job = await getJob(continuationJobId(o.tenant, id));
     expect(job?.workflowId).toBe(WF);
     expect(job?.metadata?.actingUserId).toBe(editor.userId);
+    expect(job?.metadata?.personalTenant, 'a shared workspace is nobody\'s own').toBeUndefined();
+  });
+
+  it('in the person\'s own workspace the job, and the run it fires, say whose workspace it is', async () => {
+    const c = client();
+    const me = (await c('POST', '/host/openwop-app/test/login', { email: `personal-${n++}@g908.test` })).body.user!.userId;
+    const goal = (await c('POST', G(), BOUNDED)).body;
+    const home = goal.owner!.tenant;
+    const armed = await c('POST', G(goal.id, '/arm'), { workflowId: 'openwop-app.uppercase', cronExpr: '0 9 * * *' });
+    expect(armed.status, JSON.stringify(armed.body)).toBe(200);
+    const jobId = continuationJobId(home, goal.id!);
+    expect((await getJob(jobId))?.metadata).toMatchObject({ actingUserId: me, personalTenant: home });
+    const outcome = await fireJob(deps, (await getJob(jobId))!, { trigger: 'schedule', applyBudget: false });
+    if (!('runId' in outcome) || !outcome.runId) throw new Error(`no run: ${JSON.stringify(outcome)}`);
+    expect((await storage.getRun(outcome.runId))?.metadata).toMatchObject({ actingUserId: me, personalTenant: home });
+    // The run surface arms with the same stamp, and only for the run's own workspace.
+    for (const [personalTenant, expected] of [[home, home], ['user:someone-else', undefined]] as const) {
+      const surface = buildFeatureSurfaces({ tenantId: home, runId: `run-908-${n++}`, actingUserId: me, personalTenant }).goals!;
+      expect((await surface.arm!({ goalId: goal.id, workflowId: 'openwop-app.uppercase', cronExpr: '0 9 * * *' })).goal).toBeTruthy();
+      expect((await getJob(jobId))?.metadata?.personalTenant).toBe(expected);
+    }
   });
 });
 
@@ -406,6 +433,131 @@ describe('D6 — the run surface acts for the run\'s person, behind the route\'s
     expect(((await surface.create!({ objective: 'x', check: 'host', mode: 'manual', bounds: { maxLoopIterations: 2 } })) as { error?: { code: string } }).error?.code).toBe('validation_error');
     const ok = (await surface.create!({ objective: 'x', verifierRef: 'v', mode: 'manual', bounds: { maxLoopIterations: 2 } })) as { goal: { owner: { principal?: string } } };
     expect(ok.goal.owner.principal).toBe(o.userId);
+  });
+});
+
+describe('D2 — a continuation armed from a sub-workflow names the person who caused it', () => {
+  /** Arm through real runs: the goal's `arm` in a step of a parent run, or of its child. */
+  async function armIn(tenant: string, goalId: string, by: { actor?: string }, nested: boolean): Promise<{ jobId: string; armRun: string }> {
+    const arm = `g908.arm-${n++}`;
+    let armRun = '';
+    getNodeRegistry().register({
+      typeId: arm, version: '1.0.0',
+      execute: async (ctx) => {
+        armRun = ctx.runId;
+        return { status: 'success', outputs: { out: await ctx.features!.goals!.arm!({ goalId, workflowId: 'openwop-app.uppercase', cronExpr: '0 9 * * *' }) } };
+      },
+    });
+    registerWorkflow({ workflowId: arm, nodes: [{ nodeId: 'arm', typeId: arm, config: {}, inputs: {} }], edges: [] });
+    const parent = `${arm}-parent`;
+    registerWorkflow({ workflowId: parent, nodes: [{ nodeId: 'call', typeId: 'core.subWorkflow', config: { workflowId: arm }, inputs: {} }], edges: [] });
+    await startWorkflowRun(deps, { tenantId: tenant, workflowId: nested ? parent : arm, metadata: by.actor ? { actingUserId: by.actor } : {} });
+    const jobId = continuationJobId(tenant, goalId);
+    await expect.poll(async () => (await getJob(jobId))?.enabled, { timeout: 10_000 }).toBe(true);
+    return { jobId, armRun };
+  }
+
+  it('the job names them without acting as them, and so does the run it fires', async () => {
+    const o = await owner();
+    const editor = await member(o.c, 'editor');
+    const { jobId, armRun } = await armIn(o.tenant, await tenantGoal(o.tenant), { actor: editor.userId }, true);
+    const child = await storage.getRun(armRun);
+    expect(child?.parentRunId, 'armed in a real child run').toBeTruthy();
+    expect(child?.metadata?.actingUserId).toBeUndefined();
+    const job = (await getJob(jobId))!;
+    expect(job.metadata?.orgScopeSubject).toBe(editor.userId);
+    expect(job.metadata?.actingUserId, 'never their own credentials').toBeUndefined();
+    const fired = await fireJob(deps, job, { trigger: 'schedule', applyBudget: false });
+    if (!('runId' in fired)) throw new Error(`no run: ${JSON.stringify(fired)}`);
+    const meta = (await storage.getRun(fired.runId))?.metadata;
+    expect(meta?.orgScopeSubject).toBe(editor.userId);
+    expect(meta?.actingUserId).toBeUndefined();
+    expect(meta?.orgScopeSubjectStartedRun, 'nobody pressed anything for this run').toBeUndefined();
+  });
+
+  it.each([['a sub-workflow', true], ['a run of their own', false]] as const)('armed from %s, it pauses when they leave and stays paused; a colleague can arm it again', async (_name, nested) => {
+    const o = await owner('ws'); // where membership is how one is present
+    const editor = await member(o.c, 'editor');
+    const id = await tenantGoal(o.tenant);
+    const { jobId } = await armIn(o.tenant, id, { actor: editor.userId }, nested);
+    expect(await deleteMember(editor.memberId)).toBe(true);
+    const paused = await getJob(jobId);
+    expect(paused?.enabled).toBe(false);
+    expect(paused?.metadata?.disabledReason).toBe('acting_member_removed');
+    // Neither resuming the goal nor saving the same person again restarts it.
+    expect((await o.c('POST', G(id, '/resume'))).status).toBe(200);
+    expect((await getJob(jobId))?.enabled).toBe(false);
+    await armContinuation(o.tenant, id, { workflowId: WF, cronExpr: '0 9 * * *', ...(nested ? { causedBy: editor.userId } : { actingUserId: editor.userId }) });
+    expect((await getJob(jobId))?.enabled).toBe(false);
+    expect((await o.c('POST', G(id, '/arm'), { workflowId: WF, cronExpr: '0 9 * * *' })).status).toBe(200);
+    expect((await getJob(jobId))?.enabled).toBe(true);
+    expect((await getJob(jobId))?.metadata?.orgScopeSubject).toBeUndefined();
+  });
+
+  it('armed with a key through the route, it pauses when the person who issued the key leaves', async () => {
+    const o = await owner('ws');
+    const editor = await member(o.c, 'editor');
+    const id = await tenantGoal(o.tenant);
+    const key = client((await issueApiKey({ scopes: ['*'], tenantId: o.tenant, name: `k-${n++}`, createdBy: editor.userId })).token);
+    const armed = await key('POST', G(id, '/arm'), { workflowId: WF, cronExpr: '0 9 * * *' });
+    expect(armed.status, JSON.stringify(armed.body)).toBe(200);
+    const jobId = continuationJobId(o.tenant, id);
+    expect((await getJob(jobId))?.enabled).toBe(true);
+    expect(await deleteMember(editor.memberId)).toBe(true);
+    expect(await getJob(jobId)).toMatchObject({ enabled: false, metadata: { disabledReason: 'acting_member_removed' } });
+  });
+
+  it('it is stopped and no longer names them once they are erased', async () => {
+    const o = await owner();
+    const editor = await member(o.c, 'editor');
+    const { jobId } = await armIn(o.tenant, await tenantGoal(o.tenant), { actor: editor.userId }, true);
+    await eraseSubjectSchedules(o.tenant, editor.userId);
+    const job = await getJob(jobId);
+    expect(job?.enabled).toBe(false);
+    expect(JSON.stringify(job)).not.toContain(editor.userId);
+  });
+
+  it('it skips while their account is off', async () => {
+    const o = await owner();
+    const editor = await member(o.c, 'editor');
+    const { jobId } = await armIn(o.tenant, await tenantGoal(o.tenant), { actor: editor.userId }, true);
+    const job = (await getJob(jobId))!;
+    registerSessionAuthority(async (id) => ({ status: id === editor.userId ? 'disabled' : 'active', sessionEpoch: 0 }));
+    try {
+      expect(await fireJob(deps, job, { trigger: 'schedule', applyBudget: false })).toEqual({ skipped: 'actor-inactive' });
+    } finally { registerSessionAuthority(usersSessionAuthority); }
+  });
+
+  it('in a personal workspace it never saves who owns it: a member row answers for the later runs, and without one they are refused', async () => {
+    const write = async (home: string, jobId: string): Promise<unknown> => {
+      const fired = await fireJob(deps, (await getJob(jobId))!, { trigger: 'schedule', applyBudget: false });
+      if (!('runId' in fired) || !fired.runId) throw new Error(`no run: ${JSON.stringify(fired)}`);
+      const meta = (await storage.getRun(fired.runId))?.metadata;
+      expect(meta?.personalTenant).toBeUndefined();
+      return buildFeatureSurfaces({ tenantId: home, runId: fired.runId, orgScopeSubject: String(meta?.orgScopeSubject) }).goals!.create!({ objective: 'next', check: 'verifier', bounds: { maxAttempts: 2 } });
+    };
+    const c = client();
+    const me = (await c('POST', '/host/openwop-app/test/login', { email: `home-${n++}@g908.test` })).body.user!.userId;
+    const mine = (await c('POST', G(), BOUNDED)).body;
+    const { jobId } = await armIn(mine.owner!.tenant, mine.id!, { actor: me }, true);
+    expect(Object.keys((await getJob(jobId))?.metadata ?? {}).sort()).toEqual(['goalId', 'orgScopeSubject', 'purpose']);
+    expect(await write(mine.owner!.tenant, jobId)).toHaveProperty('goal');
+    // A trial has no member row. Armed directly, its job carries the workspace; from the cause alone it does not.
+    const trial = (await client()('POST', G(), BOUNDED)).body;
+    const { tenant: home, principal } = trial.owner as { tenant: string; principal: string };
+    await armContinuation(home, trial.id!, { workflowId: 'openwop-app.uppercase', cronExpr: '0 9 * * *', causedBy: principal });
+    await expect(write(home, continuationJobId(home, trial.id!))).rejects.toMatchObject({ code: 'forbidden_scope' });
+  });
+
+  it.each([['a sub-workflow', true], ['a run', false]] as const)('armed from %s with nobody behind it, it names nobody and still runs', async (_name, nested) => {
+    const o = await owner();
+    const { jobId } = await armIn(o.tenant, await tenantGoal(o.tenant), {}, nested);
+    const job = (await getJob(jobId))!;
+    expect(Object.keys(job.metadata ?? {}).sort()).toEqual(['goalId', 'purpose']);
+    const fired = await fireJob(deps, job, { trigger: 'schedule', applyBudget: false });
+    if (!('runId' in fired)) throw new Error(`no run: ${JSON.stringify(fired)}`);
+    const meta = (await storage.getRun(fired.runId))?.metadata;
+    expect([meta?.actingUserId, meta?.orgScopeSubject]).toEqual([undefined, undefined]);
   });
 });
 

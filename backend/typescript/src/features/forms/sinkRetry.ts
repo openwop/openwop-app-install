@@ -71,6 +71,7 @@ async function attempt(form: FormDef, submissionId: string, sink: SubmissionSink
       delete next.error;
       next.contactId = res.contactId;
       if (res.contactCreated) next.contactCreated = true;
+      if (res.contactMapDropped?.length && !cur.contactMapDropped) next.contactMapDropped = res.contactMapDropped;
     } else if (error !== undefined) {
       next.error = error;
       if (sink.retry?.errors.includes(error)) next.sinkRetry = afterFailedAttempt(submissionId, sink.id, attempts, now);

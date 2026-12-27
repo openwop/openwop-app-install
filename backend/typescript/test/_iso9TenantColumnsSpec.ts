@@ -137,6 +137,11 @@ export function defineIso9Spec(lane: Iso9Lane): void {
     expect((await budgetTenant('anon:s1:')).map((r) => r.tenant_id)).toEqual(['anon:s1']);
     expect((await budgetTenant('deep:')).map((r) => r.tenant_id)).toEqual([null, null]);
     expect(await s().countRowsMissingTenant()).toMatchObject({ chat_messages: 0, relay_outbound: 0, effect_escape_ledger: 0, run_budget: 0 });
+    // TK-W3-2 — what the conversion could not fill is counted, not hidden: the two
+    // deep buckets, and the pre-column orphan escape where the lane can hold one.
+    expect(await s().countRowsMissingTenant()).toMatchObject({
+      'run_budget.unfillable': 2, 'effect_escape_ledger.unfillable': hasLegacyOrphan ? 1 : 0, 'chat_messages.unfillable': 0, 'relay_outbound.unfillable': 0,
+    });
 
     // A second full walk converts nothing and changes nothing.
     let cursor: string | null = null;
@@ -204,6 +209,24 @@ export function defineIso9Spec(lane: Iso9Lane): void {
     // Another tenant's rows are untouched.
     expect(await tenants('chat_messages', 'session_id', 'sess-z')).toEqual(['tenant-z', 'tenant-z']);
     expect(await tenants('effect_escape_ledger', 'run_id', 'run-z')).toEqual(['tenant-z']);
+  });
+
+  it('4b. TK-W3-1: the fold re-stamps only the sessions and relay devices it moved, not every destination one', async () => {
+    await seedTenant('anon:s8', 'm');
+    await seedTenant('user:u8', 'd');
+    // The destination's own pre-column rows: the conversion's to fill, not the fold's.
+    await lane.query(`UPDATE chat_messages SET tenant_id = NULL WHERE session_id = ?`, ['sess-d']);
+    await lane.query(`UPDATE relay_outbound SET tenant_id = NULL WHERE relay_id = ?`, ['relay-d']);
+    await lane.query(`UPDATE chat_messages SET tenant_id = NULL WHERE message_id = ?`, ['msg-m-2']);
+
+    const out = await s().reassignTenant('anon:s8', 'user:u8');
+
+    expect(await tenants('chat_messages', 'session_id', 'sess-m')).toEqual(['user:u8', 'user:u8']);
+    expect(await tenants('relay_outbound', 'relay_id', 'relay-m')).toEqual(['user:u8']);
+    expect(await tenants('chat_messages', 'session_id', 'sess-d')).toEqual([null, null]);
+    expect(await tenants('relay_outbound', 'relay_id', 'relay-d')).toEqual([null]);
+    // Counted: the moved session's two messages and its one egress row, nothing more.
+    expect(out.tables).toMatchObject({ chat_messages: 2, relay_outbound: 1 });
   });
 
   it('5. teardown removes the tenant\'s relay egress with its device, and only that tenant\'s', async () => {

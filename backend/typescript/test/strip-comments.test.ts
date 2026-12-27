@@ -15,7 +15,8 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { stripComments } from './helpers/stripComments.js';
+import { HAS_STEWARD_LANE } from './helpers/forkAware.js';
+import { stripComments, stripIfNamed } from './helpers/stripComments.js';
 
 function testFiles(dir: string, out: string[] = []): string[] {
   for (const name of readdirSync(dir)) {
@@ -53,6 +54,32 @@ describe('stripComments', () => {
     const src = readFileSync('src/routes/testSeam.ts', 'utf8');
     expect(src, 'the fixture must still carry the trap').toMatch(/\/\/[^\n]*\/\*/);
     expect(stripComments(src)).toMatch(/\.insertRun\s*\(/);
+  });
+
+  it('stripIfNamed skips a file that names no word, and is stripComments for one that does', () => {
+    const src = "/* a() */ a(); b(); // a\n";
+    expect(stripIfNamed(src, ['zzz', 'b('])).toBe(stripComments(src));
+    expect(stripIfNamed(src, ['zzz'])).toBe('');
+    // Exact: a comment leaves a space, so stripping cannot make a word the raw text lacks.
+    expect(stripComments('regis/* x */ter()')).toBe('regis ter()');
+    // A word with whitespace could be made by stripping; an empty one names every file.
+    for (const bad of [[], [''], ['a b']]) expect(() => stripIfNamed(src, bad), JSON.stringify(bad)).toThrow(/no whitespace/);
+  });
+
+  it('the whole-tree ratchets that hit their time limit skip files that cannot match', () => {
+    // Each tokenized every source file, once per case, and went red on the 15 s limit
+    // in the 2026-12-23 gate. A bare `stripComments(readFileSync(` or `code(` over the
+    // tree puts that cost back; a named single file may still use it.
+    for (const f of [
+      'firewall-lane-census.test.ts', 'adr0833-ratchets.test.ts', 'workflow-id-grammar.test.ts',
+      'workflow-revision-pairing.test.ts',
+      // The white-label bundle strips test/steward, so a fork has no such file to read.
+      ...(HAS_STEWARD_LANE ? ['steward/steward-lane-ratchet.test.ts'] : []),
+    ]) {
+      const text = readFileSync(join('test', f), 'utf8');
+      expect(text, f).toContain('stripIfNamed(');
+      expect(text, f).not.toMatch(/\bcode\(f(?:\.text)?\)/);
+    }
   });
 
   it('no test hand-rolls the regex that hid live code', () => {

@@ -22,6 +22,7 @@ import {
   openDsarRequest, completeDsarRequest, listDsarRequests, checkDsarDeadlines, eraseSubjectDsarRequests, dsarSubjectHash, DSAR_DUE_DAYS,
   DSAR_PARTIAL_KEY_GRACE_DAYS,
 } from '../src/host/dsarRequestLog.js';
+import { subjectRightsCheck } from '../src/features/data-health/service.js';
 
 const DAY = 86_400_000;
 const uniq = (): string => `t1178-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -50,6 +51,29 @@ describe('ADR 1178 — the log', () => {
     expect(mine.map((r) => r.kind)).toEqual(['erasure']);
     expect((await listDsarRequests(T)).find((r) => r.id === closed.id)?.urgency).toBe('closed');
     expect(await checkDsarDeadlines()).toBeGreaterThanOrEqual(1);
+  });
+
+  it('2b. ADR 1227 D7: the subject-rights check counts requests past day 20 and overdue ones, counts only', async () => {
+    const before = await subjectRightsCheck();
+    const T = uniq();
+    await openDsarRequest({ tenantId: T, kind: 'erasure', subjectKey: 'user:dee', channel: 'email', receivedAt: new Date(Date.now() - 25 * DAY).toISOString() });
+    await openDsarRequest({ tenantId: T, kind: 'access', subjectKey: 'user:eve', channel: 'email', receivedAt: new Date(Date.now() - 35 * DAY).toISOString() });
+    const after = await subjectRightsCheck();
+    expect(after).toMatchObject({ id: 'subject-rights', status: 'attention', code: 'requests-due' });
+    expect(after.params?.uncovered).toBe(0);
+    expect(Number(after.params?.dueSoon)).toBe(Number(before.params?.dueSoon) + 1);
+    expect(Number(after.params?.overdue)).toBe(Number(before.params?.overdue) + 1);
+    // Past one page of 500: every request is counted, not only the first page.
+    const received = new Date(Date.now() - 35 * DAY).toISOString();
+    for (let i = 0; i < 501; i++) await openDsarRequest({ tenantId: T, kind: 'access', subjectKey: `user:n${i}`, channel: 'email', receivedAt: received });
+    expect(Number((await subjectRightsCheck()).params?.overdue)).toBe(Number(after.params?.overdue) + 501);
+    // Counts only: no tenant id or subject key reaches the check.
+    expect(JSON.stringify(after)).not.toContain(T);
+    expect(JSON.stringify(after)).not.toContain('user:dee');
+    // Before any request is due, the check reports the workspace-only stores, never `clean` while some exist.
+    const early = await subjectRightsCheck(Date.parse('2000-01-01T00:00:00.000Z'));
+    expect(early).toMatchObject({ status: 'info', code: 'tenant-only' });
+    expect(Number(early.params?.tenantOnly)).toBeGreaterThan(0);
   });
 
   it('3. the answer completes the logged request and drops the key; an unlogged answer is recorded', async () => {

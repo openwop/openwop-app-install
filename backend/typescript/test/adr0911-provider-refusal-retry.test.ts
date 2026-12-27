@@ -8,7 +8,10 @@
  *
  * Tracker TST-BJQ. Red when (probe-witnessed, w65): a 429 is classified retryable;
  * the vendor excerpt keeps a Google key; the backoff stops doubling; the end-to-end
- * or the legacy loop reports an all-5xx run as anything but provider_unavailable.
+ * or the legacy loop reports an all-5xx run as anything but provider_unavailable;
+ * either loop sends a request that timed out again; attempts the provider failed get
+ * more than one call limit between them, or lose time the provider spent answering; or a refusal whose body never ends, or one
+ * sent inside a 200 stream, is reported as a timeout.
  */
 
 import { describe, expect, it, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
@@ -165,9 +168,116 @@ describe('ADR 0911 — legacy loop (OPENWOP_ENVELOPE_RELIABILITY_END_TO_END=fals
 });
 
 describe('ADR 0911 — helpers', () => {
+  const open = (text: string, code: number): Response => new Response(new ReadableStream<Uint8Array>({
+    start(c) { c.enqueue(new TextEncoder().encode(text)); }, // never closes
+  }), { status: code, headers: { 'content-type': 'text/event-stream' } });
+  it.each(['true', 'false'])('a call that timed out is not sent again (end-to-end loop: %s)', async (endToEnd) => {
+    process.env.OPENWOP_ENVELOPE_RELIABILITY_END_TO_END = endToEnd;
+    let calls = 0;
+    vi.stubGlobal('fetch', (_url: unknown, init?: RequestInit) => new Promise((_, reject) => {
+      calls += 1;
+      init?.signal?.addEventListener('abort', () => reject(init.signal!.reason));
+    }));
+    const emitted: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const err = await failure(createAiProvidersAdapter({ ...scope(emitted), timeoutMs: 40 }).callAI({
+      provider: 'openai', model: 'gpt-test', messages: [{ role: 'user', content: `slow ${endToEnd}` }], responseSchema: SCHEMA,
+    }));
+    expect(err.code).toBe('provider_timed_out');
+    expect(calls).toBe(1);
+    expect(emitted.some((e) => e.type.startsWith('envelope.retry'))).toBe(false);
+  });
+
+  // Prod 2026-12-23: two 120 s timeouts around whatever the log did not say.
+  it.each(['true', 'false'])('attempts the provider failed share one call limit (end-to-end loop: %s)', async (endToEnd) => {
+    process.env.OPENWOP_ENVELOPE_RELIABILITY_END_TO_END = endToEnd;
+    let calls = 0;
+    vi.stubGlobal('fetch', (_url: unknown, init?: RequestInit) => new Promise((resolve, reject) => {
+      calls += 1;
+      if (calls === 1) { setTimeout(() => resolve(status(503)), 600); return; }
+      init?.signal?.addEventListener('abort', () => reject(init.signal!.reason));
+    }));
+    const started = Date.now();
+    const err = await failure(createAiProvidersAdapter({ ...scope([]), timeoutMs: 1_000 }).callAI({
+      provider: 'openai', model: 'gpt-test', messages: [{ role: 'user', content: `shared ${endToEnd}` }], responseSchema: SCHEMA,
+    }));
+    expect(err.code).toBe('provider_timed_out');
+    expect(calls).toBe(2);
+    expect(Date.now() - started, 'the second attempt got a fresh limit').toBeLessThan(1_500);
+  });
+
+  // Limit 1 s: a bad answer after 700 ms and a 503, in either order, then a good answer after 600 ms.
+  const bad: [number, () => Response] = [700, () => sse('{"ok": tru')];
+  const down: [number, () => Response] = [0, () => status(503)];
+  it.each([
+    ['true', 'before', [bad, down]], ['false', 'before', [bad, down]],
+    ['true', 'after', [down, bad]], ['false', 'after', [down, bad]],
+  ] as const)('time in which the provider answered is not counted (end-to-end loop: %s, answer %s the 503)', async (endToEnd, order, first) => {
+    process.env.OPENWOP_ENVELOPE_RELIABILITY_END_TO_END = endToEnd;
+    const script: Array<readonly [number, () => Response]> = [...first, [600, () => sse('{"ok":true}')]];
+    let calls = 0;
+    vi.stubGlobal('fetch', (_url: unknown, init?: RequestInit) => new Promise((resolve, reject) => {
+      const [ms, reply] = script[calls++]!;
+      setTimeout(() => resolve(reply()), ms);
+      init?.signal?.addEventListener('abort', () => reject(init.signal!.reason));
+    }));
+    const res = await createAiProvidersAdapter({ ...scope([]), timeoutMs: 1_000 }).callAI({
+      provider: 'openai', model: 'gpt-test', messages: [{ role: 'user', content: `answered ${endToEnd} ${order}` }], responseSchema: SCHEMA,
+    });
+    expect(res.data).toEqual({ ok: true });
+    expect(calls).toBe(3);
+  });
+
+  it.each([
+    ['openai', '{"error":{"message":"x","type":"server_error","code":null}}', 'provider_unavailable', 503],
+    ['openai', '{"error":{"message":"x","type":"tokens","code":"rate_limit_exceeded"}}', 'provider_rate_limited', 429],
+    ['openai', '{"error":{"message":"x","type":"invalid_request_error","code":null}}', 'invalid_request', 400],
+    ['minimax', '{"error":{"message":"x","code":502}}', 'provider_unavailable', 502],
+  ])('%s: the error %s inside a 200 stream that stays open is reported as %s', async (provider, body, code, http) => {
+    stubFetch([() => open(`data: ${body}\n\n`, 200)]);
+    const err = await failure(createAiProvidersAdapter({ ...scope([]), secrets: { [provider]: 'not-a-real-key' }, timeoutMs: 8_000 }).callAI({
+      provider, model: 'm-test', messages: [{ role: 'user', content: body }], responseSchema: SCHEMA, retry: { maxAttempts: 1 },
+    }));
+    expect(err.code).toBe(code);
+    expect(err.details.status).toBe(http);
+  }, 12_000);
+
+  it('no time left for the wait: the 5xx itself is reported, after one call', async () => {
+    process.env.OPENWOP_PROVIDER_RETRY_BACKOFF_MS = '5000';
+    const f = stubFetch([() => status(503)]);
+    const emitted: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const err = await failure(createAiProvidersAdapter({ ...scope(emitted), timeoutMs: 1_000 }).callAI({
+      provider: 'openai', model: 'gpt-test', messages: [{ role: 'user', content: 'no room' }], responseSchema: SCHEMA,
+    }));
+    expect(err.code).toBe('provider_unavailable');
+    expect(f.calls()).toBe(1);
+    expect(emitted.filter((e) => e.type === 'envelope.retry.exhausted').map((e) => e.payload.totalAttempts)).toEqual([1]);
+  });
+
+  const UNAVAILABLE = '{"error":{"code":503,"message":"high demand","status":"UNAVAILABLE"}}';
+  it.each([
+    ['a 503 whose body never ends', () => open(UNAVAILABLE, 503)],
+    ['a 503 sent inside a 200 stream that stays open', () => open(`data: ${UNAVAILABLE}\n\n`, 200)],
+  ])('google, %s: reported and logged as the 503 it is, not as a timeout', async (name, reply) => {
+    const lines: string[] = [];
+    const sink = ((chunk: unknown) => { lines.push(String(chunk)); return true; }) as never;
+    const spies = [vi.spyOn(process.stdout, 'write').mockImplementation(sink), vi.spyOn(process.stderr, 'write').mockImplementation(sink)];
+    let err: AiProviderError;
+    try {
+      stubFetch([reply]);
+      err = await failure(createAiProvidersAdapter({ ...scope([]), secrets: { google: 'AIza-not-a-real-key' }, timeoutMs: 8_000 }).callAI({
+        provider: 'google', model: 'gemini-3.5-flash', messages: [{ role: 'user', content: name }], responseSchema: SCHEMA, retry: { maxAttempts: 1 },
+      }));
+    } finally { for (const s of spies) s.mockRestore(); }
+    expect(err.code).toBe('provider_unavailable');
+    expect(err.details.status).toBe(503);
+    const line = lines.join('').split('\n').find((l) => l.includes('"provider_call_failed"'));
+    expect(JSON.parse(line!)).toMatchObject({ runId: 'r-0911', provider: 'google', model: 'gemini-3.5-flash', code: 'provider_unavailable', status: 503, providerCodes: ['UNAVAILABLE'] });
+    expect(line).not.toContain('high demand');
+  }, 12_000);
+
   it('classifies only provider refusal codes', () => {
     expect(classifyProviderRefusal(new AiProviderError('provider_unavailable', 'x'))).toBe('transient');
-    expect(classifyProviderRefusal(new AiProviderError('provider_timed_out', 'x'))).toBe('transient');
+    expect(classifyProviderRefusal(new AiProviderError('provider_timed_out', 'x'))).toBe('fatal');
     expect(classifyProviderRefusal(new AiProviderError('provider_rate_limited', 'x'))).toBe('fatal');
     expect(classifyProviderRefusal(new AiProviderError('internal_error', 'x'))).toBeNull();
     expect(classifyProviderRefusal(new Error('boom'))).toBeNull();

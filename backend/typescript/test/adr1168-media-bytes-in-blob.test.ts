@@ -23,7 +23,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { openStorage } from '../src/storage/index.js';
-import { initHostExtPersistence, DurableCollection } from '../src/host/hostExtPersistence.js';
+import { initHostExtPersistence, DurableCollection, __hostExtStorage } from '../src/host/hostExtPersistence.js';
 import {
   storeMediaAsset,
   resolveMediaAsset,
@@ -35,6 +35,8 @@ import {
   mediaBlobKey,
   moveInlineMediaBytesPage,
   countInlineMediaBytes,
+  readMediaAssetHead,
+  openMediaAssetBytes,
   purgeTenantMediaBlobs,
   buildHostSurfaceBundle,
   initInMemorySurfaces,
@@ -46,7 +48,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-interface StoredRow { token: string; tenantId: string; contentBase64: string; bytesAt?: 'blob'; contentType: string; bytes: number; expiresAtMs: number; storedAtMs?: number }
+interface StoredRow { token: string; tenantId: string; contentBase64: string; bytesAt?: 'blob' | 'table'; contentType: string; bytes: number; expiresAtMs: number; storedAtMs?: number }
 const rows = (): DurableCollection<StoredRow> => new DurableCollection<StoredRow>('media:bytes', (e) => e.token);
 const PNG = Buffer.from('a fake png, long enough to be worth moving').toString('base64');
 const JPG = Buffer.from('a different fake jpeg body').toString('base64');
@@ -158,7 +160,7 @@ describe('ADR 1168 — moving bytes written before the upgrade', () => {
     await rows().put({ token: 'old-2', tenantId: 'tB', contentBase64: JPG, contentType: 'image/jpeg', bytes: 20, expiresAtMs: live });
     await rows().put({ token: 'old-expired', tenantId: 'tA', contentBase64: PNG, contentType: 'image/png', bytes: 10, expiresAtMs: Date.now() - 1 });
     const fresh = await storeMediaAsset('tA', { owner: { orgId: 'tA' }, contentBase64: PNG, contentType: 'image/png' }); // already external
-    expect(await countInlineMediaBytes()).toEqual({ rows: 3, bytes: 40, external: 1 });
+    expect(await countInlineMediaBytes()).toEqual({ rows: 3, bytes: 40, external: 1, inTable: 0, inTableBytes: 0 });
     expect(await mediaBytesBackfill.remaining!(await openStorage('memory://'))).toBe(3);
 
     // batchSize 10 ⇒ a window of ONE row per batch: proves the cursor walks.
@@ -175,7 +177,7 @@ describe('ADR 1168 — moving bytes written before the upgrade', () => {
     expect(await objectFor('tB', 'old-2')).toBe(JPG);
     expect((await resolveMediaAsset('old-1'))?.contentBase64).toBe(PNG);
     expect((await resolveMediaAsset(fresh.token))?.contentBase64).toBe(PNG);
-    expect(await countInlineMediaBytes()).toEqual({ rows: 0, bytes: 0, external: 3 });
+    expect(await countInlineMediaBytes()).toEqual({ rows: 0, bytes: 0, external: 3, inTable: 0, inTableBytes: 0 });
 
     // A second full pass moves nothing.
     expect(await moveInlineMediaBytesPage(null, 100)).toMatchObject({ moved: 0, cursor: null });
@@ -255,5 +257,38 @@ describe('ADR 1168 — replay', () => {
     expect(stored.nodePut).toBe('ReplayEffectError');
     expect(await rows().get(stored.token)).toMatchObject({ bytesAt: 'blob' });
     expect((await resolveMediaAsset(stored.token))?.contentBase64).toBe(PNG);
+  });
+});
+
+describe('ADR 1219 D3 (P4) — a row whose bytes are in the media_bytes table', () => {
+  it('11. resolves, reads a head and a range, counts, and deletes its bytes; a foreign tenant reads nothing', async () => {
+    const storage = __hostExtStorage()!;
+    const raw = Buffer.from(Array.from({ length: 1000 }, (_, i) => (i * 7) % 256));
+    const now = Date.now();
+    await rows().put({ token: 'tbl-1', tenantId: 'tA', contentBase64: '', bytesAt: 'table', contentType: 'image/png', bytes: raw.length, expiresAtMs: now + 60_000, storedAtMs: now });
+    await storage.mediaBytesPut!({ tenantId: 'tA', token: 'tbl-1', content: raw, createdAt: new Date(now).toISOString() });
+
+    expect((await resolveMediaAsset('tbl-1'))?.contentBase64).toBe(raw.toString('base64'));
+    expect(Buffer.compare((await readMediaAssetHead('tA', 'tbl-1', 16))!, raw.subarray(0, 16))).toBe(0);
+    expect(await readMediaAssetHead('tB', 'tbl-1', 16)).toBeNull();
+    const open = (await openMediaAssetBytes('tA', 'tbl-1'))!;
+    expect(open.size).toBe(1000);
+    expect(Buffer.compare(await open.read(500, 20), raw.subarray(500, 520))).toBe(0);
+    expect(await countInlineMediaBytes()).toEqual({ rows: 0, bytes: 0, external: 0, inTable: 1, inTableBytes: 1000 });
+    // The move-to-object-storage job leaves it alone (P5 moves table rows).
+    expect((await moveInlineMediaBytesPage(null, 100)).moved).toBe(0);
+    expect(await rows().get('tbl-1')).toMatchObject({ bytesAt: 'table', contentBase64: '' });
+
+    // Deleting the asset deletes its bytes; a foreign tenant deletes nothing.
+    expect(await deleteMediaAsset('tB', 'tbl-1')).toBe(false);
+    expect(await storage.mediaBytesGet!('tA', 'tbl-1')).not.toBeNull();
+    expect(await deleteMediaAsset('tA', 'tbl-1')).toBe(true);
+    expect(await storage.mediaBytesGet!('tA', 'tbl-1')).toBeNull();
+  });
+
+  it('12. a table row whose bytes are missing resolves to null and keeps its pointer', async () => {
+    await rows().put({ token: 'tbl-2', tenantId: 'tA', contentBase64: '', bytesAt: 'table', contentType: 'image/png', bytes: 3, expiresAtMs: Date.now() + 60_000 });
+    expect(await resolveMediaAsset('tbl-2')).toBeNull();
+    expect(await rows().get('tbl-2')).toMatchObject({ bytesAt: 'table' });
   });
 });

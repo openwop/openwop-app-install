@@ -10,8 +10,9 @@
  */
 
 import { registerAssetOrgResolver } from '../../host/assetAccess.js';
+import { registerMediaImageFacts } from '../../host/mediaImageFacts.js';
 import { registerSocialImageResolver } from '../../host/socialAdapter.js';
-import { backfillServeTokenIndexStep, getAsset, orgOfServeTokenIndexed, ownerOfServeTokenIndexed } from './mediaService.js';
+import { backfillServeTokenIndexStep, getAsset, imageFactsOfServeToken, orgOfServeTokenIndexed, ownerOfServeTokenIndexed } from './mediaService.js';
 import type { BackendFeature } from '../types.js';
 import { registerMediaRoutes } from './routes.js';
 import { registerImageGenRoutes } from './imageGenRoutes.js';
@@ -34,6 +35,7 @@ export const mediaFeature: BackendFeature = {
       const a = await getAsset(tenantId, orgId, assetId);
       return a ? { serveToken: a.serveToken, contentType: a.contentType, sizeBytes: a.sizeBytes } : null;
     });
+    registerMediaImageFacts(imageFactsOfServeToken); // ADR 1370 D2
     // MED2-M3 (R3) — DSAR erasure + PII declaration; registered with the routes
     // (the documents feature.ts precedent) so a tenant that used media is erasable.
     registerMediaErasure();

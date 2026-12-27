@@ -55,7 +55,7 @@ describe('CC-KERNEL-1 — funnel steps and the stale kernel', () => {
     const out = await offerContext({ brief: row });
     expect(out.status).toBe('failed');
     expect(out.error?.code).toBe('kernel_stale');
-    expect(out.error?.message).toMatch(/Regenerate and approve the kernel/);
+    expect(out.error?.message).toMatch(/Regenerate and approve it before generating funnel pages/);
     expect(JSON.stringify(out)).not.toContain(KERNEL.headline);
   });
 

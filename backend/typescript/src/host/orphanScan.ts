@@ -58,8 +58,10 @@
 import { randomUUID } from 'node:crypto';
 import type { Storage } from '../storage/storage.js';
 import { createLogger } from '../observability/logger.js';
-import { buildDataCatalog, type CollectionDeclaration, type ReferenceDeclaration } from './dataCatalog.js';
+import { TARGET_RESOLVERS } from './referenceTargetResolvers.js';
+import { buildDataCatalog, referencesDiscriminated, type CollectionDeclaration, type ReferenceDeclaration } from './dataCatalog.js';
 import { getChainBackedWorkflow, listChainBackedWorkflows } from './chainBackedWorkflows.js';
+import { isSharedWorkflowId, isSingleOwnerWorkflowId } from './workflowId.js';
 
 /** The host workflow catalog's by-id read (`HostAdapterSuite.workflowCatalog`). */
 export interface OrphanScanWorkflowCatalog {
@@ -89,6 +91,9 @@ const RUNS_BATCH = 25;
 const SAMPLE_MAX = 5;
 /** Below this many checked ids, "none resolved" is not evidence of a wrong key scheme. */
 const SUSPECT_MIN_CHECKED = 20;
+/** ORS-5 — the most keys `targetHoldsRows` reads past nested-namespace rows. */
+const TARGET_HOLDS_ROWS_PAGE = 50;
+const TARGET_HOLDS_ROWS_MAX_PAGES = 4;
 /** The stored report stays one modest kv row; past this the per-reference list is dropped. */
 const STORED_MAX_BYTES = 256 * 1024;
 /** DEL-1: the most `verified` reference keys a stored report carries. */
@@ -124,7 +129,7 @@ export function orphanScanMaxReads(env: NodeJS.ProcessEnv = process.env): number
 }
 
 export type ReferencePlan =
-  | { kind: 'hostext'; target: string; keying: 'id' | 'tenant-id'; separator?: ':' | '::' }
+  | { kind: 'hostext'; target: string; keying: 'id' | 'tenant-id' | 'resolver'; separator?: ':' | '::'; retiredField?: string }
   | { kind: 'run' }
   | { kind: 'wfreg' }
   | { kind: 'unsupported'; reason: string }
@@ -146,15 +151,20 @@ export function planReference(
   known: (namespace: string) => boolean,
 ): ReferencePlan {
   const siblings = (declOf(source)?.references ?? []).filter((r) => r.field === ref.field);
-  if (siblings.length > 1) return { kind: 'unresolvable', reason: `polymorphic: field "${ref.field}" is declared against ${siblings.length} targets` };
+  // ADR 1222 D7 — a polymorphic field whose declarations each carry a disjoint `when`
+  // on one discriminator is checked row by row against the declaration that applies.
+  if (siblings.length > 1 && !referencesDiscriminated(siblings)) return { kind: 'unresolvable', reason: `polymorphic: field "${ref.field}" is declared against ${siblings.length} targets` };
   if (ref.target.startsWith('sql:')) return { kind: 'unsupported', reason: `SQL table ${ref.target.slice(4)} has no generic point read` };
   if (ref.target === 'run') return { kind: 'run' };
   if (ref.target === 'wfreg') return { kind: 'wfreg' };
   if (!known(ref.target)) return { kind: 'unresolvable', reason: `target "${ref.target}" is not a registered collection` };
   const target = declOf(ref.target);
   if (!target) return { kind: 'unresolvable', reason: `target "${ref.target}" is not declared` };
-  if (target.tenantKey !== 'id-prefix') return { kind: 'hostext', target: ref.target, keying: 'id' };
-  if (target.rowKey) return { kind: 'hostext', target: ref.target, keying: 'tenant-id', separator: target.rowKey.separator };
+  // ADR 1222 D8 — a registered resolver answers for the namespace, in the row's tenant.
+  if (TARGET_RESOLVERS.has(ref.target)) return { kind: 'hostext', target: ref.target, keying: 'resolver' };
+  const retired = target.retiredField !== undefined ? { retiredField: target.retiredField } : {};
+  if (target.tenantKey !== 'id-prefix') return { kind: 'hostext', target: ref.target, keying: 'id', ...retired };
+  if (target.rowKey) return { kind: 'hostext', target: ref.target, keying: 'tenant-id', separator: target.rowKey.separator, ...retired };
   return { kind: 'unresolvable', reason: `target "${ref.target}" keys rows by tenant prefix and declares no rowKey`, needsRowKey: ref.target };
 }
 
@@ -190,6 +200,8 @@ export interface OrphanReferenceResult {
   /** Values that were not a string id (objects, numbers), or rows with no tenant
    *  for a tenant-prefixed key. Not counted either way. */
   skipped: number;
+  /** ADR 1222 D7 — rows whose discriminator names another target of the same field. */
+  notApplicable?: number;
   /** Source row ids (never content), at most five, with no tenant in them: a
    *  tenant-prefixed key is cut to the id after the prefix, and an id that still
    *  embeds the row's tenant is dropped (the stored report holds no tenant id). */
@@ -278,6 +290,23 @@ export interface OrphanScanReport {
 }
 
 /** DEL-1 — the values that carry `prefix`, with it removed (`conn:c1` → `c1`). */
+/** ADR 1222 D7 — whether `ref` applies to `row` (no `when`: every row). */
+export function referenceApplies(ref: Pick<ReferenceDeclaration, 'when'>, row: unknown): boolean {
+  if (!ref.when) return true;
+  const { values } = valuesAt(row, ref.when.field);
+  return values.length === 1 && ref.when.in.includes(values[0]!);
+}
+
+/** ADR 1222 D7 — the referenced ids `ref` reads from `row`: the field's strings,
+ *  the `valuePrefix` stripped, then cut before `idBefore`. */
+export function referenceIdsOf(ref: Pick<ReferenceDeclaration, 'field' | 'valuePrefix' | 'idBefore'>, row: unknown): { values: string[]; skipped: number } {
+  const { values: raw, skipped } = valuesAt(row, ref.field);
+  const stripped = ref.valuePrefix === undefined ? raw : stripValuePrefix(raw, ref.valuePrefix);
+  const sep = ref.idBefore;
+  const values = sep === undefined ? stripped : stripped.map((v) => v.split(sep)[0] ?? '').filter((v) => v.length > 0);
+  return { values, skipped };
+}
+
 export function stripValuePrefix(values: readonly string[], prefix: string): string[] {
   return values.filter((v) => v.startsWith(prefix) && v.length > prefix.length).map((v) => v.slice(prefix.length));
 }
@@ -365,7 +394,22 @@ export async function readSource(storage: Storage, namespace: string, children: 
   return { rows, read, truncated };
 }
 
-export type Lookup = { exists: boolean; tenantId?: string };
+export type Lookup = { exists: boolean; tenantId?: string; owners?: readonly string[] };
+
+/**
+ * ORS-4 — whether a `wfreg` id is another tenant's workflow for `tenant`, from
+ * its ownership rows. The same rule as `isWorkflowForeignTo` (ADR 0823 D1), so
+ * the scan calls foreign what the runtime refuses to run: a shared id never; a
+ * single-owner id when any other tenant holds a row; otherwise when the tenant
+ * holds none and another does. An id nobody owns (host and catalog workflows)
+ * is open to every tenant.
+ */
+export function workflowForeignTo(workflowId: string, owners: readonly string[], tenant: string): boolean {
+  if (isSharedWorkflowId(workflowId)) return false;
+  const other = owners.some((t) => t !== tenant);
+  if (isSingleOwnerWorkflowId(workflowId)) return other;
+  return other && !owners.includes(tenant);
+}
 
 /** A plan the scan (and the ADR 1188 delete engine) can look a key up through. */
 export type ResolvablePlan = ReferencePlan & { kind: 'hostext' | 'run' | 'wfreg' };
@@ -375,6 +419,8 @@ export type ResolvablePlan = ReferencePlan & { kind: 'hostext' | 'run' | 'wfreg'
  *  target is tenant-prefixed and no tenant is known (never guessed). */
 export function referenceKeyFor(plan: ResolvablePlan, id: string, tenant: string | undefined): string | undefined {
   if (plan.kind === 'hostext' && plan.keying === 'tenant-id') return tenant ? `${tenant}${plan.separator}${id}` : undefined;
+  // ADR 1222 D8 — a resolver needs the tenant; the NUL never occurs in either part.
+  if (plan.kind === 'hostext' && plan.keying === 'resolver') return tenant ? `${tenant}\u0000${id}` : undefined;
   return id;
 }
 
@@ -399,6 +445,14 @@ export async function resolveReferencedKey(
     const r = await storage.getRun(key);
     return r ? { exists: true, tenantId: r.tenantId } : { exists: false };
   }
+  // ADR 1222 D8 — the registered resolver, in the tenant the key carries.
+  if (plan.kind === 'hostext' && plan.keying === 'resolver') {
+    const resolver = TARGET_RESOLVERS.get(plan.target);
+    const cut = key.indexOf('\u0000');
+    if (!resolver || cut < 0) return { exists: false };
+    const hit = await resolver.resolve(key.slice(cut + 1), key.slice(0, cut));
+    return hit.exists ? { exists: true, ...(hit.tenantId ? { tenantId: hit.tenantId } : {}) } : { exists: false };
+  }
   // In memory only, never stored: the runtime resolves it first.
   if (plan.kind === 'wfreg' && getChainBackedWorkflow(key)) return { exists: true };
   const raw = await storage.kvGet(plan.kind === 'wfreg' ? `wfreg:${key}` : `hostext:${plan.target}:${key}`);
@@ -413,6 +467,9 @@ export async function resolveReferencedKey(
     const parsed: unknown = JSON.parse(raw);
     tenantId = tenantOfRow(parsed);
     tombstone = typeof parsed === 'object' && parsed !== null && (parsed as { retired?: unknown }).retired === true;
+    // ADR 1222 D8 — a declared `retiredField`: a marker row is gone for the scan AND the engine.
+    if (plan.kind === 'hostext' && plan.retiredField !== undefined && typeof parsed === 'object' && parsed !== null
+      && (parsed as Record<string, unknown>)[plan.retiredField] === true) return { exists: false };
   } catch { /* exists, tenant unknown */ }
   // ADR 1188 grade fix DEL-5 — the delete engine only: a delete that leaves a
   // retired marker in place of the row (`campaign-orchestration:campaign`) has
@@ -437,6 +494,11 @@ export interface OrphanScanOptions {
   /** The runtime workflow catalog, consulted for a `wfreg` id that is neither
    *  chain-backed nor a stored row (host-pinned and fixture ids). */
   workflowCatalog?: OrphanScanWorkflowCatalog;
+  /** ORS-4 — every tenant holding an ownership row for a workflow id
+   *  (`workflowOwnerTenants`). A `wfreg` row has no tenant of its own, so without
+   *  this a reference to another tenant's workflow cannot read as cross-tenant.
+   *  One read per found, non-shared id. */
+  workflowOwners?: (workflowId: string) => Promise<readonly string[]>;
 }
 
 type Scannable = { entry: CatalogEntryLike; ref: ReferenceDeclaration; plan: ResolvablePlan; children: string[] };
@@ -509,18 +571,39 @@ export async function scanOrphans(storage: Storage, opts: OrphanScanOptions = {}
     // kv has no multi-key read: point reads, a few in flight at a time.
     for (let i = 0; i < todo.length; i += LOOKUP_CONCURRENCY) {
       await Promise.all(todo.slice(i, i + LOOKUP_CONCURRENCY).map(async (k) => {
-        cache.set(ck(k), await resolveReferencedKey(storage, plan, k, { onRead, ...(opts.workflowCatalog ? { workflowCatalog: opts.workflowCatalog } : {}) }));
+        const hit = await resolveReferencedKey(storage, plan, k, { onRead, ...(opts.workflowCatalog ? { workflowCatalog: opts.workflowCatalog } : {}) });
+        if (hit.exists && plan.kind === 'wfreg' && opts.workflowOwners && !isSharedWorkflowId(k)) {
+          onRead();
+          hit.owners = await opts.workflowOwners(k);
+        }
+        cache.set(ck(k), hit);
       }));
     }
   };
 
   const targetHoldsRows = async (plan: Scannable['plan']): Promise<boolean> => {
     if (plan.kind === 'run') return false;
+    if (plan.kind === 'hostext' && plan.keying === 'resolver') {
+      onRead();
+      return (await TARGET_RESOLVERS.get(plan.target)?.holdsRows?.()) ?? false;
+    }
     if (plan.kind === 'wfreg' && listChainBackedWorkflows().length > 0) return true;
     if (!storage.kvListPage) return false;
-    onRead();
     const prefix = plan.kind === 'wfreg' ? 'wfreg:' : `hostext:${plan.target}:`;
-    return (await storage.kvListPage(prefix, { limit: 1 })).length > 0;
+    // ORS-5 — rows of a namespace nested under the target (`t:order:line` under
+    // `t:order`) share its key prefix and are not the target's rows. Read a few
+    // bounded pages for one of its own; if they run out unanswered, say it holds
+    // rows, which keeps the reference out of cleanup (suspect), never in.
+    const nested = plan.kind === 'wfreg' ? [] : [...names].filter((n) => n.startsWith(`${plan.target}:`)).map((n) => `hostext:${n}:`);
+    let after: string | undefined;
+    for (let page = 0; page < TARGET_HOLDS_ROWS_MAX_PAGES; page += 1) {
+      onRead();
+      const rows = await storage.kvListPage(prefix, { limit: TARGET_HOLDS_ROWS_PAGE, ...(after !== undefined ? { after } : {}) });
+      if (rows.some((r) => !nested.some((n) => r.key.startsWith(n)))) return true;
+      if (rows.length < TARGET_HOLDS_ROWS_PAGE) return false;
+      after = rows[rows.length - 1]!.key;
+    }
+    return true;
   };
 
   const total = scannable.length;
@@ -547,15 +630,17 @@ export async function scanOrphans(storage: Storage, opts: OrphanScanOptions = {}
     const perRow: Array<{ id: string; tenant?: string; keys: string[] }> = [];
     let budget = cap;
     for (const { id, row } of src.rows) {
-      const { values: raw, skipped } = valuesAt(row, ref.field);
-      r.skipped += skipped;
+      // ADR 1222 D7 — a row whose discriminator names another target is not this reference's.
+      if (!referenceApplies(ref, row)) { r.notApplicable = (r.notApplicable ?? 0) + 1; continue; }
       // DEL-1 — a prefixed field (`conn:<id>`): a value without the prefix
       // points at something else and is not this reference's; strip it off the rest.
-      const values = ref.valuePrefix === undefined ? raw : stripValuePrefix(raw, ref.valuePrefix);
+      // ADR 1222 D7 — a composite value (`<id>#<anchor>`) is cut to its id.
+      const { values, skipped } = referenceIdsOf(ref, row);
+      r.skipped += skipped;
       if (values.length === 0) continue;
       const tenant = tenantOfRow(row);
       let keys = values;
-      if (plan.kind === 'hostext' && plan.keying === 'tenant-id') {
+      if (plan.kind === 'hostext' && (plan.keying === 'tenant-id' || plan.keying === 'resolver')) {
         if (!tenant) { r.skipped += values.length; continue; }
         keys = values.map((v) => referenceKeyFor(plan, v, tenant)!);
       }
@@ -576,6 +661,7 @@ export async function scanOrphans(storage: Storage, opts: OrphanScanOptions = {}
         if (!hit?.exists) { missing = true; continue; }
         found += 1;
         if (p.tenant && hit.tenantId && hit.tenantId !== p.tenant) r.crossTenant += 1;
+        else if (p.tenant && hit.owners && workflowForeignTo(k, hit.owners, p.tenant)) r.crossTenant += 1;
       }
       if (missing) {
         missingRows += 1;
@@ -775,7 +861,7 @@ async function readCursor(storage: Storage): Promise<number> {
   return Number.isInteger(n) && n >= 0 ? n : 0;
 }
 
-export type OrphanScanRunOptions = Pick<OrphanScanOptions, 'budgetMs' | 'maxReads' | 'clock' | 'entries' | 'rowsPerSource' | 'workflowCatalog'>;
+export type OrphanScanRunOptions = Pick<OrphanScanOptions, 'budgetMs' | 'maxReads' | 'clock' | 'entries' | 'rowsPerSource' | 'workflowCatalog' | 'workflowOwners'>;
 
 /**
  * The nightly pass: once per UTC day across instances. Logs totals only and

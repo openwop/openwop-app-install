@@ -30,6 +30,7 @@
  */
 
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
+import { actingPersonOnce, type ActingPerson } from '../../host/actingRun.js';
 import { type FeatureSurface, surfaceStr, surfaceOptStr } from '../../host/featureSurfaces.js';
 import { listStrategies, getStrategy, resolveStrategyContext, resolveStrategyHealth, orgReadPredicate, canSubjectReadStrategy, canSubjectWriteStrategy } from './strategyService.js';
 import { appendCheckIn, listCheckIns, listCheckInsByStrategy, computeStrategyProgress, DEFAULT_STALE_DAYS } from './checkIns.js';
@@ -76,9 +77,13 @@ const refOf = (s: Strategy) => ({
  * the tenant-trusted `isShared` posture documented at the top of this file —
  * unchanged here, and recorded as a residual in ADR 0597 rather than widened
  * inside a fix for something else.
+ *
+ * ADR 0845 D1 (2026-12-24) — `person` is who the run acts for: its actor, or, in a
+ * sub-workflow, the person the run that started it acts for (`actingPersonBehind`). A
+ * cadence fire has neither, so it keeps the fallback, and so does its sub-workflow.
  */
-const runOrgReadPredicate = (scope: BundleScope): ((orgId: string) => Promise<boolean>) =>
-  (scope.actingUserId ? orgReadPredicate(scope.tenantId, scope.actingUserId) : async () => true);
+const runOrgReadPredicate = (tenantId: string, person: string | undefined): ((orgId: string) => Promise<boolean>) =>
+  (person ? orgReadPredicate(tenantId, person) : async () => true);
 
 /**
  * ADR 0845 D1 — the STRATEGY-ROW lane asks who started the run.
@@ -92,7 +97,8 @@ const runOrgReadPredicate = (scope: BundleScope): ((orgId: string) => Promise<bo
  * person. ADR 0842's `PMX4WF-1`, one feature over.
  *
  * Human-started run ⇒ the route's own predicates (one rule, `strategyService`).
- * Actorless run (the strategy cadence) ⇒ the tenant-trusted shared view, unchanged:
+ * A sub-workflow asks as the person behind the run that started it (`actingPersonBehind`).
+ * A run nobody is behind (the strategy cadence) ⇒ the tenant-trusted shared view, unchanged:
  * the scheduled digests depend on it (`strategy-cross-org.test.ts` witnesses it).
  * `isShared` stays in both: a run never saw user-scoped drafts, even its creator's.
  *
@@ -110,11 +116,15 @@ export const SURFACE_VERB_ACCESS = {
   listStaleKrs: 'read',
 } as const;
 
-function runRowAccess(scope: BundleScope) {
-  const actor = scope.actingUserId;
+function runRowAccess(tenantId: string, behind: () => Promise<ActingPerson | null>) {
+  const allowed = async (s: Strategy, may: typeof canSubjectReadStrategy): Promise<boolean> => {
+    if (!isShared(s)) return false;
+    const who = await behind();
+    return !who || may(tenantId, who.subject, s);
+  };
   return {
-    canRead: async (s: Strategy): Promise<boolean> => isShared(s) && (!actor || await canSubjectReadStrategy(scope.tenantId, actor, s)),
-    canWrite: async (s: Strategy): Promise<boolean> => isShared(s) && (!actor || await canSubjectWriteStrategy(scope.tenantId, actor, s)),
+    canRead: (s: Strategy): Promise<boolean> => allowed(s, canSubjectReadStrategy),
+    canWrite: (s: Strategy): Promise<boolean> => allowed(s, canSubjectWriteStrategy),
   };
 }
 
@@ -129,7 +139,8 @@ const runActor = (scope: BundleScope, argActor: string | undefined): string =>
 
 export function buildStrategySurface(scope: BundleScope): FeatureSurface {
   const tenantId = scope.tenantId;
-  const access = runRowAccess(scope);
+  const behind = actingPersonOnce(scope);
+  const access = runRowAccess(tenantId, behind);
   const readableShared = async (): Promise<Strategy[]> =>
     filterAsync(await listStrategies(tenantId, { includeArchived: false }), access.canRead);
   return {
@@ -178,8 +189,9 @@ export function buildStrategySurface(scope: BundleScope): FeatureSurface {
       // their own member-scoped access") was false. This passed a hard-coded `undefined`,
       // which the project resolver read as the tenant OWNER, so every run's strategy
       // context carried private projects' status and milestones. It now passes the run's
-      // actor; a run with none gets no project links (counted as unreadable drops).
-      const strategies = await resolveStrategyContext(tenantId, linked, scope.actingUserId, runOrgReadPredicate(scope));
+      // actor; a run with none gets no project links (counted as unreadable drops), a
+      // sub-workflow included: the person behind it only narrows here.
+      const strategies = await resolveStrategyContext(tenantId, linked, scope.actingUserId, runOrgReadPredicate(tenantId, (await behind())?.subject));
       return { strategies };
     },
 
@@ -188,7 +200,7 @@ export function buildStrategySurface(scope: BundleScope): FeatureSurface {
      *  Strategy Analyst) can reason about gaps without inventing precision. */
     getHealth: async () => {
       const shared = await readableShared();
-      const strategies = await resolveStrategyHealth(tenantId, shared, scope.actingUserId, runOrgReadPredicate(scope)); // ADR 0839 D1 — the run's actor, as above
+      const strategies = await resolveStrategyHealth(tenantId, shared, scope.actingUserId, runOrgReadPredicate(tenantId, (await behind())?.subject)); // ADR 0839 D1 — the run's actor, as above
       return { strategies };
     },
 
@@ -237,8 +249,9 @@ export function buildStrategySurface(scope: BundleScope): FeatureSurface {
     syncMetrics: async (args) => {
       // ADR 0845 D1 — a human-started run syncs only what its starter may write;
       // readable-but-unwritable sourced KRs are reported, not silently dropped.
-      const r = await syncSourcedKrs(tenantId, runActor(scope, surfaceOptStr(args.actor)), scope.actingUserId
-        ? { canWrite: access.canWrite, canRead: access.canRead, canReadSourceOrg: orgReadPredicate(tenantId, scope.actingUserId) }
+      const person = (await behind())?.subject;
+      const r = await syncSourcedKrs(tenantId, runActor(scope, surfaceOptStr(args.actor)), person
+        ? { canWrite: access.canWrite, canRead: access.canRead, canReadSourceOrg: orgReadPredicate(tenantId, person) }
         : undefined);
       return { synced: r.synced, skipped: r.skipped };
     },

@@ -14,6 +14,9 @@
  *  - a cut-out that is NOT this product's photo is refused
  *    `product_depiction_ungrounded`: a plain upload, and an honest
  *    background-remove of another image (the hash half of `verifyCutout`).
+ *  - a photo in a private project (ADR 1211 D5.1): the cut-out and the shot stay in that
+ *    project, for the person's own run and for one they started; a run they only set up
+ *    is refused, and a fork forgets who started its source.
  * Each case owns its product: the re-check repoints one at another photo, which
  * must not reach any other case (a compose after it used to fail under shuffle).
  * The photos differ per product, because an identical composite dedups onto the
@@ -35,12 +38,19 @@ import { composeProductShot, checkFidelity } from '../src/features/creative-brie
 import { getAsset, listAssets } from '../src/features/media/mediaService.js';
 import { getVerdict } from '../src/host/creativeFidelity/index.js';
 import { OpenwopError } from '../src/types.js';
+import type { Storage } from '../src/storage/storage.js';
+import type { HostAdapterSuite } from '../src/host/index.js';
+import { startWorkflowRun } from '../src/host/runStarter.js';
+import { addProjectMember, createProject, setProjectVisibility } from '../src/features/projects/projectsService.js';
+import { invalidatePrivateProjects } from '../src/host/runProjectAccess.js';
 import { getSetCookies } from './headerCookies.js';
 import { bareRunId } from './support/bareRunId.js';
+import { toWireRunId } from '../src/host/v2Ids.js';
 
 const png = (svg: string): string => Buffer.from(new Resvg(svg).render().asPng()).toString('base64');
 const MUG = png('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><rect x="30" y="20" width="120" height="160" fill="#c62828"/></svg>');
 const MUG_TWO = png('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><rect x="30" y="20" width="120" height="160" fill="#ad1457"/></svg>');
+const MUG_THREE = png('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><rect x="30" y="20" width="120" height="160" fill="#4527a0"/></svg>');
 const OTHER = png('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><circle cx="100" cy="100" r="80" fill="#1565c0"/></svg>');
 const SCENE = png('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#2e7d32"/></svg>');
 
@@ -48,7 +58,7 @@ let server: http.Server;
 let BASE = '';
 let cookie = '';
 interface Ev { type: string; nodeId?: string; payload?: { outputs?: Record<string, unknown>; error?: { code?: string } } }
-interface Body { runId?: string; status?: string; error?: unknown; orgId?: string; assetId?: string; serveUrl?: string; assets?: Array<{ assetId: string }>; events?: Ev[] }
+interface Body { user?: { userId: string }; runId?: string; status?: string; error?: unknown; orgId?: string; assetId?: string; serveUrl?: string; assets?: Array<{ assetId: string }>; events?: Ev[] }
 const call = async (method: string, path: string, body?: unknown): Promise<{ status: number; body: Body }> => {
   const res = await fetch(`${BASE}${path}`, { method, headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
   for (const c of getSetCookies(res.headers)) { const m = /(__session=[^;]+)/.exec(c); if (m) cookie = m[1]; }
@@ -73,24 +83,30 @@ const nodeDone = async (runId: string, nodeId: string): Promise<Ev | undefined> 
 
 const TENANT = `org:g945p1-${Date.now()}`;
 let orgId = '';
+let userId = '';
+let storage: Storage;
+let hostSuite: HostAdapterSuite;
 let productId = '';
 let briefId = '';
 let backgroundAssetId = '';
 let otherAssetId = '';
 let otherToken = '';
 const tokenOf = (serveUrl: string): string => serveUrl.split('/').pop()!;
-const upload = async (b64: string, name: string): Promise<{ assetId: string; serveUrl: string }> => {
-  const r = await call('POST', `/host/openwop-app/media/orgs/${encodeURIComponent(orgId)}/assets`, { contentBase64: b64, contentType: 'image/png', name });
+const upload = async (b64: string, name: string, extra: Record<string, unknown> = {}): Promise<{ assetId: string; serveUrl: string }> => {
+  const r = await call('POST', `/host/openwop-app/media/orgs/${encodeURIComponent(orgId)}/assets`, { contentBase64: b64, contentType: 'image/png', name, ...extra });
   expect(r.status, JSON.stringify(r.body)).toBe(201);
   if (!r.body.assetId || !r.body.serveUrl) throw new Error(`upload returned ${JSON.stringify(r.body)}`);
   return { assetId: r.body.assetId, serveUrl: r.body.serveUrl };
 };
 /** Compose `product`'s shot through a real run; the node's recorded outputs. */
 let composeRuns = 0;
-async function composeRun(product: string): Promise<{ runId: string; out: Record<string, unknown> }> {
+function composeWorkflow(product: string): string {
   const workflowId = `g945p1.compose.${Date.now()}.${++composeRuns}`;
   registerWorkflow({ workflowId, nodes: [{ nodeId: 'n1', typeId: 'feature.creative-briefs.nodes.compose-product-shot', inputs: { orgId, productId: product, briefId, templateId: 'meta.feed.1x1', backgroundAssetId, editProvider: 'mock' } }], edges: [] });
-  const runId = await startedRun(workflowId);
+  return workflowId;
+}
+async function composeRun(product: string): Promise<{ runId: string; out: Record<string, unknown> }> {
+  const runId = await startedRun(composeWorkflow(product));
   await completed(runId);
   return { runId, out: (await nodeDone(runId, 'n1'))?.payload?.outputs ?? {} };
 }
@@ -108,9 +124,13 @@ beforeAll(async () => {
   process.env.OPENWOP_TEST_SEAM_ENABLED = 'true';
   delete process.env.OPENWOP_AUTH_DISABLE_COOKIES;
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
+  storage = app.locals.storage as Storage;
+  hostSuite = app.locals.hostSuite as HostAdapterSuite;
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
   for (const id of ['commerce', 'creative-briefs', 'creative-briefs.product-grounded']) await setToggle(id, 'on');
-  expect((await call('POST', '/host/openwop-app/test/login', { email: 'g945p1@acme.test', tenantId: TENANT })).status).toBe(201);
+  const login = await call('POST', '/host/openwop-app/test/login', { email: 'g945p1@acme.test', tenantId: TENANT });
+  expect(login.status).toBe(201);
+  userId = String(login.body.user?.userId);
   const org = await call('POST', '/host/openwop-app/orgs', { name: 'Acme' });
   orgId = String(org.body.orgId);
   const mug = await upload(MUG, 'mug.png');
@@ -166,6 +186,38 @@ describe('compose-product-shot through a run', () => {
     expect((await listAssets(TENANT, orgId)).length, 'the fork minted assets').toBe(assetsBefore);
     expect((await nodeDone(forkId, 'n1'))?.payload?.outputs?.mediaAssetId).toBe(out.mediaAssetId);
   }, 60_000);
+
+  it('a photo in a private project keeps the cut-out and the shot in that project', async () => {
+    const project = { kind: 'project', id: (await createProject(TENANT, orgId, { name: 'Unreleased mug' }, userId)).id };
+    await addProjectMember(TENANT, project.id, `user:${userId}`, 'contributor');
+    await setProjectVisibility(TENANT, project.id, 'private');
+    invalidatePrivateProjects(TENANT);
+    const photo = await upload(MUG_THREE, 'mug-three.png', { ownerSubject: project });
+    const mine = (await createProduct({ tenantId: TENANT, orgId, createdBy: 'u', type: 'physical', name: 'Mug three', price: 12, imageAssetTokens: [tokenOf(photo.serveUrl)] })).productId;
+    const { out } = await composeRun(mine);
+    for (const id of [out.cutoutAssetId, out.mediaAssetId]) expect((await getAsset(TENANT, orgId, String(id)))?.ownerSubject).toEqual(project);
+
+    // With no acting user: the person who started it can open the photo; one who only set it up is not there.
+    const workflowId = composeWorkflow(mine);
+    const run = async (started: boolean): Promise<string> => {
+      const id = await startWorkflowRun({ storage, hostSuite }, { tenantId: TENANT, workflowId, orgScopeSubject: userId, ...(started ? { orgScopeSubjectStartedRun: true as const } : {}) });
+      if (!id) throw new Error('the run did not start');
+      await vi.waitFor(async () => expect(['completed', 'failed']).toContain((await storage.getRun(id))?.status), { timeout: 15_000, interval: 50 });
+      return id;
+    };
+    const startedByThem = await storage.getRun(await run(true));
+    expect(startedByThem?.status, JSON.stringify(startedByThem?.error)).toBe('completed');
+    const setUpByThem = await storage.getRun(await run(false));
+    expect(setUpByThem?.status).toBe('failed');
+    expect(JSON.stringify(setUpByThem?.error)).toContain('This run has no person');
+
+    const fork = await call('POST', `/runs/${encodeURIComponent(toWireRunId(startedByThem!.runId, TENANT))}:fork`, { mode: 'replay' });
+    expect(fork.status, JSON.stringify(fork.body)).toBe(201);
+    await completed(String(fork.body.runId));
+    const forked = await storage.getRun(bareRunId(String(fork.body.runId)));
+    expect(forked?.metadata).toMatchObject({ orgScopeSubject: userId });
+    expect(forked?.metadata).not.toHaveProperty('orgScopeSubjectStartedRun');
+  }, 90_000);
 
   it('the reclassified render node is served on a fork too', async () => {
     const workflowId = `g945p1.render.${Date.now()}`;

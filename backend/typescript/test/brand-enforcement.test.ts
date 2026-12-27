@@ -34,7 +34,7 @@ import {
 import { buildBrandSurface } from '../src/features/brand/surface.js';
 import { resolveVoice, scoreComplianceDeterministic, channelRuleFor } from '../src/features/brand/scoring.js';
 import type { Brand, ComplianceReport } from '../src/features/brand/types.js';
-import { makeAdsAdapter, setAdsComplianceChecker, isBreakerReportableFailure } from '../src/host/adsAdapter.js';
+import { makeAdsAdapter, setAdsAccountHoldersReader, setAdsComplianceChecker, isBreakerReportableFailure } from '../src/host/adsAdapter.js';
 import { getApproval, __resetApprovalStore } from '../src/host/approvalService.js';
 import { setGovernancePolicy, __resetGovernanceStore } from '../src/host/governanceService.js';
 
@@ -265,8 +265,9 @@ describe('adsAdapter compliance gate (BRAND-CODE-1 / INTEL-CODE-2)', () => {
 
   it('a pruned compliance approval is RE-CREATED on retry — never a fall-open dispatch', async () => {
     setAdsComplianceChecker(async () => ({ verdict: 'requires-approval', reason: 'banned phrase in ad content', score: 20 }));
+    setAdsAccountHoldersReader(async () => new Set()); // nobody holds the account here
     try {
-      const adapter = makeAdsAdapter({ storage, tenantId: T, runId: 'run-cmpl-1', actingUserId: 'u1' });
+      const adapter = makeAdsAdapter({ storage, tenantId: T, runId: 'run-cmpl-1', actingUserId: 'u1', orgId: T });
       const r1 = await adapter.publishAd(publishArgs);
       expect(r1.outcome).toBe('requires_approval');
       const firstId = (r1 as { approvalId: string }).approvalId;
@@ -287,6 +288,7 @@ describe('adsAdapter compliance gate (BRAND-CODE-1 / INTEL-CODE-2)', () => {
       expect(await getApproval(secondId)).toBeTruthy();
     } finally {
       setAdsComplianceChecker(null);
+      setAdsAccountHoldersReader(null);
     }
   });
 

@@ -244,6 +244,27 @@ Nothing reads the table until ANA-3.
   `SubjectEraser` deleting by `(tenant_id, subject_ref)` MUST land and move
   the table to `ERASED`, and the export must carry an erasure manifest the
   object store honours.
+
+  > **UPDATED 2026-12-26 (ANA-7a): the outbox half is built.**
+  > `eraseAnalyticsOutboxSubject` (in `host/analytics/analyticsExporter.ts`, beside
+  > the purge hook) deletes the tenant's rows whose `subject_ref` is one of the
+  > subject key's PREFIXED forms (`subjectKeyForms`, filtered to `<kind>:<id>`),
+  > exported or not, on an exact match: `user:u1` never matches `user:u10`, and a
+  > bare id never matches anything. Its export mirror `exportAnalyticsOutboxSubject`
+  > reads the same rows first. Storage: `listAnalyticsOutboxForSubject` and
+  > `deleteAnalyticsOutboxForSubject` on both adapters, served by
+  > `idx_analytics_outbox_tenant` with the subject as a residual filter (an erasure,
+  > not a hot path; no migration). The table is now ERASED in
+  > `sql-table-erasure-classification.test.ts`. Still open (ANA-7b): the Parquet
+  > files already exported keep the subject's rows until the D8 rewrite lands, and
+  > the erasure manifest the export would honour. Today every writer uses
+  > `run:<id>` subjects, so no person row has been written yet.
+  >
+  > **UPDATED 2026-12-26 (ANA-7b): the files half is built** (ADR 1192 D8 note):
+  > `eraseAnalyticsFilesSubject` rewrites each of the tenant's part files without
+  > the subject's rows, under the export lease, and `exportAnalyticsFilesSubject`
+  > mirrors it. The erasure manifest moves to ANA-2b: the reconciler is the only
+  > thing that could re-offer an erased row, so it must skip erased subjects.
 - **Tenant isolation (ANA-8, obligation).** Every read the exporter makes is
   per tenant, and the exported files are partitioned by tenant so one
   tenant's files can be deleted or handed over whole.
@@ -268,10 +289,10 @@ Nothing reads the table until ANA-3.
 | ANA-2 | Table + run events in the same transaction, behind the flag | implemented: PG mig 55, SQLite mig 57, both adapters, `adr1186-analytics-event-outbox.test.ts` |
 | ANA-2 review | Lifecycle allowlist (D3a), fork copies and replay forks skipped (D3b), outbox savepoint (D3), pending cap (D6) | implemented: `adr1186-analytics-event-outbox.test.ts` cases 9–13, `adr1186-analytics-outbox-fork.test.ts` |
 | ANA-2a | Behavioral, CDP collect, email engagement write through `appendAnalyticsOutbox` (D3, D4) | planned |
-| ANA-2b | Reconciler that re-offers KV-stream rows since a watermark (closes the D3 gap) | planned |
+| ANA-2b | Reconciler that re-offers KV-stream rows since a watermark (closes the D3 gap); it must not re-offer a subject erased since the watermark (the ADR 1192 D8 erasure manifest) | planned |
 | ANA-3 | Exporter to Parquet in object storage; retention and cap (D6) | planned |
 | ANA-4 | Embedded engine over the Parquet files | planned |
-| ANA-7 | Subject eraser on the outbox and the exported files | planned, required before ANA-2a ships |
+| ANA-7 | Subject eraser on the outbox and the exported files | **ANA-7a implemented 2026-12-26** (the outbox: `eraseAnalyticsOutboxSubject` + `exportAnalyticsOutboxSubject`, `analytics_event_outbox` moved TORN_DOWN → ERASED); **ANA-7b implemented 2026-12-26** (the exported Parquet files: `eraseAnalyticsFilesSubject` + `exportAnalyticsFilesSubject`, ADR 1192 D8). ANA-2b must skip erased subjects |
 | ANA-8 | Tenant-partitioned export and per-tenant reads | planned, with ANA-3 |
 
 > **UPDATED 2026-11-29 (ADR 1192):** ANA-3 and ANA-4 are implemented by ADR 1192

@@ -13,7 +13,10 @@ import {
   listDomains, addDomain, removeDomain, verifyDomain, retryDomainEdge, domainStatus, forceRemoveDomain,
 } from '../../host/customDomains.js';
 import { loadEdgeConfig } from '../../host/edgeCertificates/index.js';
-import { getSiteBrandId, listSiteBrandChoices, setSiteBrandId } from '../../host/siteBrand.js';
+import { getOrg } from '../../host/accessControlService.js';
+import { assertMayDesign, readDesignPolicy } from '../../host/designPolicy.js';
+import { discardSiteLookDraft, getSiteBrandId, listSiteBrandChoices, publishSiteLook, readSiteLook, saveSiteLookDraft, setSiteBrandId } from '../../host/siteBrand.js';
+import { requireGovernanceAuthority } from '../brand/routes.js';
 
 const FEATURE = { toggleId: 'custom-domains', label: 'Custom domains' };
 const BASE = '/host/openwop-app/custom-domains/orgs/:orgId';
@@ -48,6 +51,58 @@ export function registerCustomDomainsRoutes(deps: RouteDeps): void {
       res.json({ brandId });
     } catch (err) { next(err); }
   });
+
+  // ADR 1363 — the site's whole look. A save is a draft; publishing it takes the same
+  // right as publishing a page, plus the brand's own lock when its colours change.
+  const LOOK = `${BASE}/site-look`;
+  // ADR 1365 D5 — the whole site style is design.
+  const holdsDesign = async (req: Request): Promise<boolean> => {
+    try { await authorizeOrgScope(req, FEATURE, 'host:content:design'); return true; } catch (err) {
+      if (err instanceof OpenwopError && err.code === 'forbidden_scope') return false;
+      throw err;
+    }
+  };
+  const mayStyle = (req: Request, tenantId: string, orgId: string): Promise<void> => assertMayDesign(tenantId, orgId, () => holdsDesign(req), 'site-style');
+  app.get(LOOK, async (req: Request, res: Response, next) => {
+    try {
+      const { orgId, tenantId } = await authorizeOrgScope(req, FEATURE, 'workspace:read');
+      const mayDesign = !(await readDesignPolicy(tenantId, orgId)) || (await holdsDesign(req));
+      res.json({ ...(await readSiteLook(tenantId, orgId)), mayDesign });
+    } catch (err) { next(err); }
+  });
+
+  app.put(`${LOOK}/draft`, async (req: Request, res: Response, next) => {
+    try {
+      const { user, orgId, tenantId } = await authorizeOrgScope(req, FEATURE, 'workspace:write');
+      await mayStyle(req, tenantId, orgId);
+      await saveSiteLookDraft(tenantId, orgId, req.body, user.userId);
+      res.json(await readSiteLook(tenantId, orgId));
+    } catch (err) { next(err); }
+  });
+
+  app.delete(`${LOOK}/draft`, async (req: Request, res: Response, next) => {
+    try {
+      const { orgId, tenantId } = await authorizeOrgScope(req, FEATURE, 'workspace:write');
+      await mayStyle(req, tenantId, orgId);
+      await discardSiteLookDraft(tenantId, orgId);
+      res.json(await readSiteLook(tenantId, orgId));
+    } catch (err) { next(err); }
+  });
+
+  for (const action of ['publish', 'undo'] as const) {
+    app.post(`${LOOK}/${action}`, async (req: Request, res: Response, next) => {
+      try {
+        const { user, orgId, tenantId } = await authorizeOrgScope(req, FEATURE, 'host:content:publish');
+        await mayStyle(req, tenantId, orgId);
+        await publishSiteLook(tenantId, orgId, {
+          baseVersion: (req.body ?? {}).baseVersion, by: user.userId, undo: action === 'undo',
+          siteName: (await getOrg(orgId))?.name ?? orgId,
+          mayEditBrand: (brand) => requireGovernanceAuthority(req, brand),
+        });
+        res.json(await readSiteLook(tenantId, orgId));
+      } catch (err) { next(err); }
+    });
+  }
 
   // ADR 0906 P3 — one domain, its edge state refreshed when stale (≤ 1 provider read/min).
   app.get(`${BASE}/domains/:hostname/status`, async (req: Request, res: Response, next) => {

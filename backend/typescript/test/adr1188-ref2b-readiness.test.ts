@@ -330,24 +330,26 @@ describe('ADR 1188 P2 / REF-2b — the evidence bar', () => {
   it('(8b) a seam the CI edge-coverage test does not show covered is never ready, however clean its census', () => {
     const at = new Date(SCAN_AT).toISOString();
     const seams: CatalogEntryLike[] = [
-      { namespace: 'chat:conversation', declaration: decl('field') },
+      { namespace: 'campaign-orchestration:campaign', declaration: decl('field') },
       { namespace: 'roster', declaration: decl('field') },
-      { namespace: 'r2:convchild', declaration: decl('field', [{ field: 'conversationId', target: 'chat:conversation', onDelete: 'cascade' }]) },
+      { namespace: 'r2:convchild', declaration: decl('field', [{ field: 'conversationId', target: 'campaign-orchestration:campaign', onDelete: 'cascade' }]) },
       { namespace: 'r2:rosterchild', declaration: decl('field', [{ field: 'rosterId', target: 'roster', onDelete: 'cascade' }]) },
     ];
-    const keys = [referenceTrustKey('r2:convchild', 'conversationId', 'chat:conversation'), referenceTrustKey('r2:rosterchild', 'rosterId', 'roster')];
+    const keys = [referenceTrustKey('r2:convchild', 'conversationId', 'campaign-orchestration:campaign'), referenceTrustKey('r2:rosterchild', 'rosterId', 'roster')];
     const report: OrphanScanReport = {
       version: 1, generatedAt: at, rowsPerSource: 2000, needsRowKey: [], references: [], verified: keys, cleanAt: Object.fromEntries(keys.map((k) => [k, at])), cleanWithRows: keys,
       totals: { references: 2, resolvable: 2, unresolvable: 0, unsupported: 0, rowsRead: 0, orphans: 0, referencesWithOrphans: 0, keptDangling: 0, crossTenant: 0, suspect: 0, truncated: 0 },
     };
-    const r = ref2bReadiness(seams, report, null, SCAN_AT + HOUR, true, ['chat:conversation', 'roster']);
+    const r = ref2bReadiness(seams, report, null, SCAN_AT + HOUR, true, ['campaign-orchestration:campaign', 'roster']);
     expect(REF2B_EDGE_COVERED).toContain('roster');
     expect(REF2B_BEHAVIOUR_CHANGE).not.toHaveProperty('roster');
-    expect(REF2B_EDGE_COVERED).not.toContain('chat:conversation');
+    expect(REF2B_EDGE_COVERED).not.toContain('campaign-orchestration:campaign');
     expect(of(r, 'roster')).toMatchObject({ ready: true, reasons: [] });
-    expect(of(r, 'chat:conversation')).toMatchObject({ ready: false, census: { required: 1, clean: 1 } });
-    // ADR 1235 A2: chat:conversation's bespoke delete also changes behaviour.
-    expect(codes(of(r, 'chat:conversation'))).toEqual(['behaviour-change', 'edge-uncovered']);
+    expect(of(r, 'campaign-orchestration:campaign')).toMatchObject({ ready: false, census: { required: 1, clean: 1 } });
+    // ADR 1235 A2: the campaign's bespoke delete also changes behaviour (ADR 1222 D7 made chat:conversation covered, so it no longer serves as the example).
+    // Every seam still uncovered is also census-blind (REF2B_CENSUS_BLIND), so a third code rides along.
+    expect(codes(of(r, 'campaign-orchestration:campaign'))).toEqual(expect.arrayContaining(['behaviour-change', 'edge-uncovered']));
+    expect(codes(of(r, 'campaign-orchestration:campaign'))).toHaveLength(3);
   });
 
   it('(9) Data Health carries the readiness on the delete-engine check, before and after the first compare', async () => {
@@ -480,7 +482,7 @@ describe('ADR 1188 P2 / REF-2b — the evidence bar', () => {
     expect(codes(c)).toEqual(['behaviour-change']);
     expect(ref2bState(c)).toBe('blocked');
     // ADR 1235 A2 added the three the edge-coverage test's whole-store diff found.
-    expect(Object.keys(REF2B_BEHAVIOUR_CHANGE).sort()).toEqual(['access-orgs', 'campaign-orchestration:campaign', 'chat:conversation', 'connections:connection', 'crm:contact', 'wfreg']);
+    expect(Object.keys(REF2B_BEHAVIOUR_CHANGE).sort()).toEqual(['access-orgs', 'campaign-orchestration:campaign', 'chat:conversation', 'connections:connection', 'crm:contact']);
     for (const k of Object.keys(REF2B_BEHAVIOUR_CHANGE)) expect(REF2B_SEAM_COLLECTIONS).toContain(k);
   });
 
@@ -534,12 +536,19 @@ describe('ADR 1188 P2 / REF-2b — the evidence bar', () => {
     expect(contact?.state).toBe('blocked');
     expect(contact?.reasons.find((r) => r.code === 'census-orphans')).toEqual({ code: 'census-orphans', kind: 'needs-action', references: [`${ref.source}.${ref.field}`] });
     for (const seam of check?.seams ?? []) for (const r of seam.reasons) expect(r.kind).toBe(REF2B_REASON_KIND[r.code]);
-    // Kernel-backed and not edge-covered: blocked whatever this file's catalog holds.
-    expect(check?.seams?.find((x) => x.collection === 'crm:company')?.state).toBe('blocked');
+    // Not edge-covered and a behaviour change: blocked whatever this file's catalog holds.
+    expect(check?.seams?.find((x) => x.collection === 'campaign-orchestration:campaign')?.state).toBe('blocked');
+    // ADR 1222 D8: crm:company is edge-covered and no longer census-blind. D9 declared
+    // its inbound references (crm:activity.companyId, crm:task.companyId), so with no
+    // scan read yet it waits on the census, and is never blocked.
+    const company = check?.seams?.find((x) => x.collection === 'crm:company');
+    expect(company?.state).toBe('waiting');
+    expect(company?.reasons.map((r) => r.code)).toEqual(['census-not-read']);
+    expect(company?.reasons[0]?.references).toEqual(expect.arrayContaining(['crm:activity.companyId', 'crm:task.companyId']));
     // The doctor prints `detail`: it names each path that is not ready.
     expect(check?.detail).toContain('need(s) action:');
     expect(check?.detail).toContain('Not ready: ');
-    expect(check?.detail).toContain('crm:company (blocked: ');
+    expect(check?.detail).toContain('campaign-orchestration:campaign (blocked: ');
     await s.close();
   });
 });

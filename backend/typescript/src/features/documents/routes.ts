@@ -15,6 +15,7 @@ import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { authorizeOrgScope, requireFeatureEnabled, requireString, optionalString, tenantOf, toggleSubjectOf } from '../featureRoute.js';
 import { resolveCallerUser } from '../users/usersGuards.js';
+import { callerSubject } from '../../host/requestSubject.js';
 import { getOrg, resolveEffectiveAccess } from '../../host/accessControlService.js';
 import type { Subject, SubjectKind } from '../../host/subject.js';
 import { ingestDocument } from '../kb/kbService.js';
@@ -388,7 +389,7 @@ export function registerDocumentsRoutes(deps: RouteDeps): void {
       const doc = await getDocument(tenantId, orgId, req.params.documentId);
       if (!doc) throw notFound(req.params.documentId);
       await assertOwnerReadable(tenantId, doc.ownerSubject, user.userId, req.params.documentId);
-      const result = await renderDocument(tenantId, orgId, req.params.documentId, user.userId, format as RenderFormat);
+      const result = await renderDocument(tenantId, orgId, req.params.documentId, user.userId, format as RenderFormat, callerSubject(req));
       res.status(201).json(result);
     } catch (err) { next(err); }
   });

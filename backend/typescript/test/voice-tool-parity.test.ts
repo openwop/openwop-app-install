@@ -58,7 +58,7 @@ beforeAll(async () => {
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
 
   registerFeatureAgentTool({
-    contentTrust: 'trusted',
+    contentTrust: 'trusted', contentOrigin: 'workspace',
     effect: 'read', // test probe (ADR 0784)
     def: { name: CAPTURE_TOOL, description: 'test probe — captures the execution scope', inputSchema: { type: 'object' } },
     run: async (_input, scope) => { captured.push(scope); return { content: 'captured-ok' }; },

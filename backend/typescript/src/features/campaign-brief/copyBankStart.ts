@@ -90,10 +90,10 @@ export async function startCopyBankRun(deps: StartRunDeps, req: {
   // The lines argue the APPROVED, current kernel: refuse before a run starts.
   const current = await getBrief(req.tenantId, req.briefId);
   if (!current?.kernel) {
-    return { ok: false, code: 'kernel_required', message: 'This brief has no approved messaging kernel yet. Generate and approve the kernel first; every copy-bank line argues it.' };
+    return { ok: false, code: 'kernel_required', message: 'This brief has no approved core message yet. Generate and approve it first; every copy-bank line argues it.' };
   }
   if (current.kernelStale) {
-    return { ok: false, code: 'kernel_stale', message: 'The brief changed after its messaging kernel was approved. Regenerate and approve the kernel first.' };
+    return { ok: false, code: 'kernel_stale', message: 'The brief changed after its core message was approved. Regenerate and approve it first.' };
   }
   const key = ignitionKey('campaign-brief.copy-bank', req.briefId, COPY_BANK_COUNT_INPUTS.map((k) => String(counts[k] ?? '')).join(','));
   const claim = await claimIgnition(req.tenantId, key);

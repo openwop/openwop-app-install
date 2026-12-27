@@ -16,6 +16,7 @@
  * the send is refused, and nobody records an outage as a person's choice (fold-in B5).
  */
 import { getContact } from './contactsService.js';
+import { campaignClientOf } from '../../host/campaignClients.js';
 import { normalizeChannelAddress, suppressionCheck } from './suppressionService.js';
 import { senderPaused } from './senderHealth.js';
 import { isAllowed, type MarketingChannel } from '../consent/consentService.js';
@@ -85,6 +86,14 @@ export async function checkChannelEligibility(
   const no = (reason: ChannelIneligibleReason): ChannelEligibility => ({ eligible: false, channel, reason });
   const contact = opts.contact && opts.contact.contactId === contactId && opts.contact.tenantId === tenantId ? opts.contact : await getContact(contactId);
   if (!contact || contact.tenantId !== tenantId) return no('contact_not_found');
+  // ADR 1256 P4 — a sender never reaches ANOTHER client's contact: a contact assigned to a
+  // Campaign Studio client is answered as a missing one to every sender but that client,
+  // so a send neither mails it nor learns that it exists. Not-assigned contacts and
+  // contacts of an org that is not a client are unchanged here: whether a client's
+  // single-contact send (a welcome journey for a fresh lead) may still reach a
+  // not-assigned contact is ADR 1256 Q2's open half for this lane, a product decision
+  // (the segment fan-outs already apply Q2 through `orgAudience`).
+  if (contact.orgId && contact.orgId !== orgId && (await campaignClientOf(tenantId, contact.orgId)) !== null) return no('contact_not_found');
   const address = addressFor(contact, channel);
   if (!address) return no('no_address');
   if (purpose === 'marketing') {

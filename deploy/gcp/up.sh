@@ -14,15 +14,18 @@
 # Common optional env:
 #   OPENWOP_SESSION_SECRET_NAME   default: openwop-session-secret
 #   OPENWOP_ADMIN_TOKEN_NAME      default: openwop-admin-token
+#   OPENWOP_BYOK_KEY_SECRET_NAME  default: openwop-byok-encryption-key (64 hex, generated once; keep a copy)
 #   OPENWOP_SSE_BASE_URL          default: Cloud Run service URL
 #   OPENWOP_RUNTIME_SA            default: project-number compute SA
 #   OPENWOP_RUN_EXTRA_ARGS        appended to gcloud run deploy
 #   OPENWOP_FRONTEND_DIR          default: frontend/react
 #   OPENWOP_DEPLOY_POSTURE        default: cookie-per-visitor
 #   OPENWOP_SKIP_BRAND_CHECK      1 = skip check-branding.sh (stock-brand deploys)
-#   OPENWOP_RECOVERY_TIER         small-team (default) | production — ADR 1201. Set on the
-#                                 service, and the matching Cloud SQL flags are printed.
+#   OPENWOP_RECOVERY_TIER         small-team | production — ADR 1201. Set on the service,
+#                                 and the matching Cloud SQL flags are printed. Unset: keep
+#                                 what the live service declares (small-team for a new one).
 #   OPENWOP_RECOVERY_PITR         small-team only: true when the instance has PITR on
+#                                 (unset: kept from the live service, like the tier)
 #
 # This script intentionally uses merge-style `--update-secrets` /
 # `--update-env-vars` for existing services. It does not use the dangerous
@@ -46,10 +49,12 @@ FIREBASE_TARGET="${OPENWOP_FIREBASE_TARGET:-}"
 PUBLIC_BASE_URL="${OPENWOP_PUBLIC_BASE_URL:-}"
 SESSION_SECRET_NAME="${OPENWOP_SESSION_SECRET_NAME:-openwop-session-secret}"
 ADMIN_TOKEN_NAME="${OPENWOP_ADMIN_TOKEN_NAME:-openwop-admin-token}"
+BYOK_KEY_NAME="${OPENWOP_BYOK_KEY_SECRET_NAME:-openwop-byok-encryption-key}"
 CONFIRM="${OPENWOP_DEPLOY_CONFIRM:-0}"
 DEPLOY_POSTURE="${OPENWOP_DEPLOY_POSTURE:-cookie-per-visitor}"
 RECOVERY_TIER="${OPENWOP_RECOVERY_TIER:-small-team}"
 RECOVERY_PITR="${OPENWOP_RECOVERY_PITR:-false}"
+TIER_SOURCE=""
 # ADR 1201 D1b — a typo fails closed here as it does in the app, before any cloud call.
 case "$RECOVERY_TIER" in
   small-team|production) ;;
@@ -157,6 +162,31 @@ require_cmd curl
 require_cmd openssl
 require_cmd npm
 
+# RT-11 (grade fix) — a re-run without OPENWOP_RECOVERY_TIER took the default
+# (small-team), and the merge-style --update-env-vars below wrote it over a
+# production service's declared tier, with nothing said. Unset now means "keep
+# what the live service declares". A read only, so it runs in dry-run too; a
+# service that does not exist yet reads as empty and keeps the default.
+live_env_value() {
+  gcloud run services describe "$SERVICE" --project="$PROJECT" --region="$REGION" --format=json 2>/dev/null \
+    | node -e 'let s="";process.stdin.on("data",(d)=>{s+=d;}).on("end",()=>{try{const c=JSON.parse(s).spec.template.spec.containers[0];const e=(c.env||[]).find((x)=>x.name===process.argv[1]);process.stdout.write(e&&typeof e.value==="string"?e.value:"");}catch{}});' "$1"
+}
+if [ -z "${OPENWOP_RECOVERY_TIER:-}" ]; then
+  LIVE_TIER="$(live_env_value OPENWOP_RECOVERY_TIER || true)"
+  case "$LIVE_TIER" in
+    production)
+      [ "${OPENWOP_RECOVERY_PITR:-true}" = "true" ] || { echo "error: the live service declares the production tier, which requires point-in-time recovery; unset OPENWOP_RECOVERY_PITR or set OPENWOP_RECOVERY_TIER." >&2; exit 2; }
+      RECOVERY_TIER=production
+      RECOVERY_PITR=true
+      TIER_SOURCE=" — kept from the live service; set OPENWOP_RECOVERY_TIER to change it"
+      ;;
+    small-team)
+      if [ -z "${OPENWOP_RECOVERY_PITR:-}" ] && [ "$(live_env_value OPENWOP_RECOVERY_PITR || true)" = "true" ]; then RECOVERY_PITR=true; fi
+      TIER_SOURCE=" — kept from the live service"
+      ;;
+  esac
+fi
+
 cd "$REPO_ROOT"
 
 echo "== White-label deploy =="
@@ -166,7 +196,7 @@ echo "run region:      $REGION"
 echo "firebase target: $FIREBASE_TARGET"
 echo "public base:     $PUBLIC_BASE_URL"
 echo "deploy posture:  $DEPLOY_POSTURE"
-echo "recovery tier:   $RECOVERY_TIER$([ "$RECOVERY_TIER" = small-team ] && echo " (point-in-time recovery: $RECOVERY_PITR)")"
+echo "recovery tier:   $RECOVERY_TIER$([ "$RECOVERY_TIER" = small-team ] && echo " (point-in-time recovery: $RECOVERY_PITR)")$TIER_SOURCE"
 if [ "$CONFIRM" != "1" ]; then
   echo "mode:            dry-run (set OPENWOP_DEPLOY_CONFIRM=1 to execute)"
 else
@@ -183,6 +213,16 @@ if [ "$RECOVERY_TIER" = "production" ]; then
 else
   echo "  --availability-type=ZONAL --retained-backups-count=7 --deletion-protection --backup-start-time=04:00$([ "$RECOVERY_PITR" = true ] && echo " --enable-point-in-time-recovery --retained-transaction-log-days=7")"
 fi
+# ADR 1218 D3 (P6) — the media bucket keeps old versions as long as the
+# database keeps backups. Printed, never run: an existing bucket is the
+# operator's, and versioning is storage spend.
+VERSION_DAYS=$([ "$RECOVERY_TIER" = "production" ] && echo 30 || echo 7)
+echo
+echo "Media bucket for the $RECOVERY_TIER tier, if OPENWOP_SURFACE_BLOB=gcs (this script does not touch it):"
+echo "  gcloud storage buckets update gs://<bucket> --versioning"
+echo "  gcloud storage buckets update gs://<bucket> --lifecycle-file=<file>, where <file> holds:"
+echo "  {\"rule\":[{\"action\":{\"type\":\"Delete\"},\"condition\":{\"isLive\":false,\"daysSinceNoncurrentTime\":$VERSION_DAYS}}]}"
+echo "  Check it with: gcloud storage buckets describe gs://<bucket> --format='value(versioning_enabled,lifecycle_config)'"
 echo
 
 PROJECT_NUMBER="${OPENWOP_PROJECT_NUMBER:-$(capture project_number 000000000000)}"
@@ -202,7 +242,11 @@ echo
 echo "== Ensure runtime secrets =="
 ensure_secret "$SESSION_SECRET_NAME" "openssl rand -hex 32"
 ensure_secret "$ADMIN_TOKEN_NAME" "openssl rand -hex 16"
-for secret in "$SESSION_SECRET_NAME" "$ADMIN_TOKEN_NAME"; do
+# ADR 1217 D1 — the local BYOK key seals host-wide secrets (billing keys, OAuth
+# client secrets); the app never generates one in production. Secret Manager keeps
+# it apart from the database, so a restored backup can still open them.
+ensure_secret "$BYOK_KEY_NAME" "openssl rand -hex 32"
+for secret in "$SESSION_SECRET_NAME" "$ADMIN_TOKEN_NAME" "$BYOK_KEY_NAME"; do
   run gcloud secrets add-iam-policy-binding "$secret" \
     --project="$PROJECT" \
     --member="serviceAccount:$RUNTIME_SA" \
@@ -236,7 +280,7 @@ run gcloud run deploy "$SERVICE" \
   --project "$PROJECT" \
   --region "$REGION" \
   --allow-unauthenticated \
-  --update-secrets "OPENWOP_SESSION_SECRET=$SESSION_SECRET_NAME:latest,OPENWOP_ADMIN_TOKEN=$ADMIN_TOKEN_NAME:latest" \
+  --update-secrets "OPENWOP_SESSION_SECRET=$SESSION_SECRET_NAME:latest,OPENWOP_ADMIN_TOKEN=$ADMIN_TOKEN_NAME:latest,OPENWOP_BYOK_ENCRYPTION_KEY=$BYOK_KEY_NAME:latest" \
   --update-env-vars "NODE_ENV=production,OPENWOP_COOKIE_SECURE=true,OPENWOP_DEPLOY_POSTURE=$DEPLOY_POSTURE,OPENWOP_RECOVERY_TIER=$RECOVERY_TIER,OPENWOP_RECOVERY_PITR=$RECOVERY_PITR,OPENWOP_CORS_ORIGINS=${OPENWOP_CORS_ORIGINS:-https://app.openwop.dev}" \
   --quiet \
   ${OPENWOP_RUN_EXTRA_ARGS:-}

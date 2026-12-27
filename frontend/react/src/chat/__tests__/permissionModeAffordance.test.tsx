@@ -13,7 +13,7 @@ import { render, screen, fireEvent, within } from '@testing-library/react';
 import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (k: string) => k }) }));
-vi.mock('../ModelSwitcher.js', () => ({ ModelSwitcher: () => null }));
+vi.mock('../ModelSwitcher.js', () => ({ ModelSwitcher: (p: { emptyOptionLabel?: string }) => <span data-testid="switcher">{p.emptyOptionLabel ?? 'plain'}</span> }));
 vi.mock('../../conversationTools/ConversationToolsControl.js', () => ({ default: () => null }));
 vi.mock('../../ui/icons/index.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../ui/icons/index.js')>()),
@@ -63,5 +63,19 @@ describe('permission mode affordance (ADR 0724 / PMU-1)', () => {
     expect(screen.queryByTestId('permission-bypass-hint')).toBeNull();
     expect(screen.getByTestId('mode').textContent).toBe('safe');
     expectIcon('key');
+  });
+});
+
+describe('the composer\'s model switcher and a retired saved model', () => {
+  function Switcher({ model }: { model: string }): JSX.Element {
+    return <>{useComposerModifiers({ sessionId: 's1', supportsWebSearch: false, supportsTools: false, activeProvider: 'google', activeModel: model }).modelSwitcher}</>;
+  }
+  it.each([
+    ['gemini-3.5-flash', 'modelSwitcherDefaultRetired'],
+    ['gemini-3.8-flash', 'plain'],
+    ['my-tuned-model', 'plain'],
+  ])('saved %s: the default option reads %s', async (model, label) => {
+    render(<Switcher model={model} />);
+    expect((await screen.findByTestId('switcher')).textContent).toBe(label);
   });
 });

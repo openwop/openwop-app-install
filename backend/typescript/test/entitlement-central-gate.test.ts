@@ -33,6 +33,7 @@ import { isSellableBundleFeature } from '../src/host/featureBundles.js';
 import { __resetBilling, processStripeEvent } from '../src/features/billing/billingService.js';
 import { createOrg } from '../src/host/accessControlService.js';
 import { createPage, transitionPage } from '../src/features/cms/cmsService.js';
+import { createSyncSource } from '../src/features/knowledge-sync/knowledgeSyncService.js';
 import { createFunnel, publishFunnel } from '../src/features/funnels/funnelsService.js';
 
 let server: http.Server;
@@ -49,7 +50,7 @@ beforeAll(async () => {
   process.env.OPENWOP_BILLING_PLAN_FEATURES = JSON.stringify({ free: ['billing'], pro: ['billing'] });
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
-  for (const id of ['users', 'billing', 'webinars', 'cdp', 'destination-sync', 'crm', 'funnels', 'cms']) {
+  for (const id of ['users', 'billing', 'webinars', 'cdp', 'destination-sync', 'crm', 'funnels', 'cms', 'knowledge-sync']) {
     const d = getToggleDefault(id);
     if (d) await saveConfig({ ...d, status: 'on' }, 'test');
   }
@@ -113,6 +114,22 @@ describe('ADR 0419 Option D — the central gate BITES a feature with no per-fea
     await expectPlanRefusal(await authed(`/host/openwop-app/webinars/orgs/${orgId}/events`));
     await processStripeEvent('t-central', subEvent('evt_c1', 'marketing'));
     await expectServed(await authed(`/host/openwop-app/webinars/orgs/${orgId}/events`));
+  });
+});
+
+describe('ADR 1101 D5 — a plan without knowledge sync does not hold the data it added', () => {
+  it('an existing sync source is listed and removed; everything else is the plan refusal', async () => {
+    const KS = '/host/openwop-app/knowledge-sync';
+    const orgId = (await (await authed('/host/openwop-app/orgs', { method: 'POST', body: JSON.stringify({ name: 'Synced' }) })).json() as { orgId: string }).orgId;
+    await expectPlanRefusal(await authed(`${KS}?orgId=${orgId}`)); // nothing to remove
+    const s = await createSyncSource('t-central', orgId, { connectionId: 'c', provider: 'google', externalFolderId: 'F', collectionId: 'col', cadence: 'daily' }, new Date().toISOString());
+    const listed = await authed(`${KS}?orgId=${orgId}`);
+    expect(listed.status).toBe(200);
+    expect(((await listed.json()) as { sources: unknown[] }).sources).toMatchObject([{ id: s.id, removeOnly: true }]);
+    await expectPlanRefusal(await authed(`${KS}/${s.id}/sync`, { method: 'POST', body: '{}' }));
+    await expectPlanRefusal(await authed(`${KS}/${s.id}/resume`, { method: 'POST', body: '{}' }));
+    await expectServed(await authed(`${KS}/${s.id}`, { method: 'DELETE' }));
+    await expectPlanRefusal(await authed(`${KS}?orgId=${orgId}`));
   });
 });
 

@@ -51,7 +51,7 @@ import { compileAgentTools, runChatToolLoop, type AgentEvent, type ToolLoopCarry
 import { resolveAgentToolPermissionSet } from './agentProfileService.js';
 import { resolveAgentIdentity } from './agentIdentity.js';
 import { agentOffersToolBaseline, effectiveToolAllowlist, resolveAgentToolAllowlistOverride } from './agentToolAllowlistService.js';
-import { isManagedCredentialRef, managedProviderIdFromRef, dispatchManagedToolsRound } from '../providers/managedProvider.js';
+import { isManagedCredentialRef, managedProviderIdFromRef, dispatchManagedToolsRound, ManagedProviderError } from '../providers/managedProvider.js';
 import { featureForToolName } from './managedCredits.js';
 import { dietToolSurface } from '../providers/toolSchemaCompaction.js';
 import { resolveConversationModelTarget, unchosenModelTarget, type ConversationModelTierInput, type ConversationModelTargetInput, type RoutingTarget } from './conversationModelTarget.js';
@@ -59,6 +59,8 @@ import { resolveUserNamedSecret } from '../byok/userNamedSecret.js';
 import { createLogger } from '../observability/logger.js';
 import { scrubSecretShaped } from './redactSecrets.js';
 import { listToolApprovals, dropApprovalsWithoutAuthority, recordToolApprovalRequested, claimApprovedToolApprovals, claimApprovedCallsToRun, dropLapsedSealedInputs, returnUnspentToolApprovals, makeApprovalGrant, deleteSpentCallApprovals, scopeFoldRows, type ApprovalGrant, type ApprovalLine, type ToolApprovalRecord } from './conversationTools/approvalLedger.js';
+import { holdModeFor } from './untrustedWriteHold.js';
+import { runHasUntrustedContext } from './approvalTrust.js';
 import { computeFirewallStamp } from '../features/capability-firewall/firewallHook.js';
 import { buildLaneFirewall, safeModeBaseline } from './laneFirewall.js';
 import { resolveConversationToolGate } from './conversationToolScope.js';
@@ -71,7 +73,11 @@ import type { ProviderPolicyResolver } from './index.js';
 import type { RunRecord } from '../types.js';
 import type { Storage } from '../storage/storage.js';
 import { resolveWebSearchPreference } from './webSearchPreference.js';
+import { createModelCallLog, modelsCalledSuffix, type NoteModelCall } from './exchange/modelsCalled.js';
 import { planExemptOfRunMetadata } from './operatorPlanExemption.js';
+
+/** ADR 1009 P2b — owner spellings that are not a person (cf. `NON_PERSON_PREFIX`, `autonomyPolicy/selfApproval.ts`). */
+const NON_PERSON_OWNER = /^(agent|bearer|apikey|workload|service|system|anon|collab):/i;
 
 const log = createLogger('host.conversationToolLoop');
 
@@ -252,6 +258,9 @@ export interface AgentToolTurnParams {
   /** ADR 0834 D3 — the HTTP caller as `req.userId ?? principalId` (the derivation
    *  `actingUserId` was stamped with). Absent ⇒ a `bypass` is not honoured. */
   callerPrincipal?: string;
+  /** Told each model this turn calls on the member's own key, in order, before the
+   *  call. The managed tier is not reported (its model is never exposed). */
+  onModelCall?: NoteModelCall;
   /** ADR 0124 Phase 3 / CS-GB-1 — the per-exchange model switch, now honored on
    *  tool-loop turns exactly as on the single-completion path. */
   modelOverride?: { provider?: string; model?: string };
@@ -309,16 +318,15 @@ export function conversationToolTurnEligible(run: RunRecord, _agent: ResolvedAge
  */
 /** Is this failure an upstream rate limit? Matches the TYPED
  *  `provider_rate_limited` (the BYOK adapter's aiProvidersHost mapping) AND
- *  the RAW `<provider>_429:` dispatcher shape — the managed tier
- *  (dispatchMiniMaxToolsRound / dispatchManagedChat) propagates upstream 429s
- *  unmapped, so an instanceof-only check silently exempted the whole free
- *  tier from the retry (grade-pass RESIL-2). Exported for dispatchTurn's
+ *  the RAW `<provider>_429:` dispatcher shape (grade-pass RESIL-2) AND the free
+ *  tier's own error, which hides the provider and carries only the status. Exported for dispatchTurn's
  *  single-completion seam and for tests. */
 export function isProviderRateLimited(err: unknown): boolean {
   // The DAILY allowance is not a burst: a retry four seconds later meets the
   // same wall, so it is excluded here and surfaced as what it is.
   if (managedLimitCode(err)) return false;
   if (err instanceof AiProviderError) return err.code === 'provider_rate_limited';
+  if (err instanceof ManagedProviderError) return err.status === 429;
   if (!(err instanceof Error)) return false;
   return /^[a-z][a-z0-9-]*_429:/i.test(err.message);
 }
@@ -334,8 +342,8 @@ const TRANSIENT_5XX = new Set([500, 502, 503, 504]);
 /** A failure worth exactly ONE retry: an upstream rate limit (above), a
  *  transient 5xx, or a stream the provider closed before its finish reason
  *  (ADR 1026). Same two shapes as the 429 check — the TYPED
- *  `provider_unavailable` from aiProvidersHost (BYOK) and the RAW error the
- *  managed dispatchers propagate. Retrying is safe for the same reason the 429
+ *  `provider_unavailable` from aiProvidersHost (BYOK) and the RAW dispatcher
+ *  error, plus the free tier's own error. Retrying is safe for the same reason the 429
  *  retry is: the retried call is the model request alone, and no tool has run
  *  for it. */
 export function isTransientProviderFailure(err: unknown): boolean {
@@ -345,6 +353,7 @@ export function isTransientProviderFailure(err: unknown): boolean {
     return err.code === 'provider_unavailable'
       && (TRANSIENT_5XX.has(Number(err.details.status)) || err.details.reason === 'stream_incomplete');
   }
+  if (err instanceof ManagedProviderError) return TRANSIENT_5XX.has(Number(err.status)) || err.reason === 'stream_incomplete';
   if (isStreamIncompleteError(err)) return true;
   if (!(err instanceof Error)) return false;
   const m = /^[a-z][a-z0-9-]*_(\d{3}):/i.exec(err.message);
@@ -363,6 +372,9 @@ export function providerFailureFields(err: unknown): Record<string, unknown> {
       ...(typeof err.details.reason === 'string' ? { reason: err.details.reason } : {}),
       ...(typeof up === 'string' && up ? { upstreamMessage: up.slice(0, 200) } : {}),
     };
+  }
+  if (err instanceof ManagedProviderError) {
+    return { code: err.code, ...(err.status !== undefined ? { status: err.status } : {}), ...(err.reason ? { reason: err.reason } : {}) };
   }
   const msg = err instanceof Error ? err.message : String(err);
   const m = /^[a-z][a-z0-9-]*_(\d{3}):\s*([\s\S]*)$/i.exec(msg);
@@ -395,13 +407,13 @@ export function withRateLimitRetry(
         throw err;
       }
       log.warn(isProviderRateLimited(err) ? 'provider_rate_limited_retrying_once' : 'provider_unavailable_retrying_once',
-        { backoffMs, ...providerFailureFields(err) });
+        { provider: r.provider, model: r.model, backoffMs, ...providerFailureFields(err) });
       await new Promise((resolve) => setTimeout(resolve, backoffMs));
       try {
         return await call(r);
       } catch (again) {
         // The turn fails now; say why, or the next reader sees only "Provider 5xx."
-        log.warn('provider_retry_failed', providerFailureFields(again));
+        log.warn('provider_retry_failed', { provider: r.provider, model: r.model, ...providerFailureFields(again) });
         throw again;
       }
     }
@@ -699,6 +711,10 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
   // tier has no native search, so it degrades to no grounding (ADR 0101).
   let loopWebSearch = false;
 
+  // The models this turn really called: a fallback adds the second one, a retry of the
+  // same one does not. For the managed tier it holds the tier's name, for the error text
+  // only; `onModelCall` is never told, because its model is not exposed.
+  const modelCalls = createModelCallLog();
   if (isManagedCredentialRef(credentialRef)) {
     const userFacingProvider = managedProviderIdFromRef(credentialRef);
     loopProvider = userFacingProvider;
@@ -712,6 +728,7 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
       const featureId = roundFeature;
       const round = await dispatchManagedToolsRound({
         userFacingProvider,
+        onProviderCall: () => modelCalls.note(userFacingProvider, userFacingProvider),
         tenantId: run.tenantId,
         featureId,
         // ADR 0693 — the acting participant, so a shared workspace does not pool
@@ -757,6 +774,7 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
       secrets: { [credentialRef]: apiKey },
       policyResolver,
       ...(params.turnAbandoned ? { turnAbandoned: params.turnAbandoned } : {}),
+      onToolModelCall: (p: string, m: string) => { modelCalls.note(p, m); params.onModelCall?.(p, m); },
     };
     const adapter = createAiProvidersAdapter(adapterScope);
     // ADR 0975/1002: direct BYOK Google ONLY. Each fallback owns a fresh epoch;
@@ -864,6 +882,18 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
     if (md) { try { await params.storage.updateRun(run.runId, { metadata: md }); run.metadata = md; } catch { /* best-effort */ } }
   }
 
+  // ADR 1009 P2b (RFC 0256 §C) — the untrusted-write hold on the chat lane. A held
+  // call joins this turn's held calls, and the conversation's owner decides it on
+  // the ADR 1156 card, which only a signed-in person who owns the conversation can
+  // answer (`requireToolAuthority`). A turn that does not act as a person who owns
+  // the conversation (a participant, a fork, a conversation a key created) has no
+  // one to ask, so the call is refused. A channel message is outside content.
+  const ownerIsPerson = typeof gate.ownerUserId === 'string' && gate.ownerUserId !== '' && !NON_PERSON_OWNER.test(gate.ownerUserId);
+  const untrustedHold = {
+    mode: holdModeFor(actsAsOwner && ownerIsPerson && run.forkMode === undefined ? 'card' : false),
+    startUntrusted: channelTurn || runHasUntrustedContext((run.metadata ?? {}) as Record<string, unknown>),
+  };
+
   // ADR 0604 (TOCC-1 / TOCWF-3) — the CHAT lane's compaction decision.
   //
   // `runChatToolLoop` has accepted a `compaction` option since ADR 0099 Phase 1
@@ -915,6 +945,7 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
       ...(toolPermissions ? { toolPermissions } : {}),
       ...(capabilityScope ? { capabilityScope } : {}),
       firewall, // decisions are logged by the hook itself (ADR 0834 D1)
+      untrustedHold, // ADR 1009 P2b
       approvalGrant: turnApprovals.grant, // FW2-D1 — the same grant answers the ADR 0132 scope gate
       // The host runs the approved calls once, in the first attempt (which always finishes
       // them before its model is asked); a fallback reads their results.
@@ -972,12 +1003,12 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
     text: loop.finalText,
     events: loop.events,
     served: { provider: loopProvider, model: modelUsed, ...(isManagedCredentialRef(credentialRef) ? { managed: true as const } : {}) },
-    // Name the provider/model in the surfaced failure — a bare "Provider
+    // Name every model that was called in the surfaced failure — a bare "Provider
     // rate-limited." hid WHICH model was rejected and cost real debugging
     // hours (the class-bumped model differs from the tenant's selection).
     // Provider/model already appear in agent.reasoned events, so no new
     // information is exposed.
-    ...(loop.error ? { error: { ...loop.error, message: `${loop.error.message} (${loopProvider}/${modelUsed})` } } : {}),
+    ...(loop.error ? { error: { ...loop.error, message: `${loop.error.message}${modelsCalledSuffix(modelCalls.called)}` } } : {}),
     ...(pendingApprovals.length ? { pendingApprovals } : {}),
     ...(heldCalls.length ? { heldCalls } : {}),
     ...(settledApprovals.length ? { settledApprovals } : {}),

@@ -33,6 +33,7 @@ import { appendStrategyRevision, listStrategyRevisions } from '../src/features/s
 import type { Strategy } from '../src/features/strategy/types.js';
 import { recordEmbedUsage, checkEmbedBudget } from '../src/features/kb/embedBudget.js';
 import { postSystemNotice } from '../src/host/projectConversations.js';
+import { restoreEnv } from './helpers/restoreEnv.js';
 
 const SRC = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
 /** Strip comment lines before asserting on source — a prose mention is not a mechanism. */
@@ -45,7 +46,7 @@ const many = <T>(n: number, f: (i: number) => Promise<T>): Promise<T[]> => Promi
 
 const savedEnv = { ...process.env };
 beforeAll(async () => { initHostExtPersistence(await openStorage('memory://')); });
-afterEach(() => { process.env = { ...savedEnv }; });
+afterEach(() => { restoreEnv(savedEnv); });
 
 describe('ADR 0695 sweep — concurrent increments are not lost', () => {
   it('analytics nav counts: N concurrent beacons for one route count N', async () => {

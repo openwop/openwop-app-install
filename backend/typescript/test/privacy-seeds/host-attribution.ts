@@ -5,6 +5,9 @@
  *  the user id and a probe the export returns. */
 import { setGovernancePolicy } from '../../src/host/governanceService.js';
 import { addDomain } from '../../src/host/customDomains.js';
+import { generateKeyPairSync } from 'node:crypto';
+import { createWorkspaceSsoConnection } from '../../src/host/auth/workspaceSso.js';
+import { selfSignedCert } from '../helpers/selfSignedCert.js';
 import { createHostEventBinding } from '../../src/host/hostEventDispatcher.js';
 import { upsertA2aTask } from '../../src/host/a2aTaskStore.js';
 import { activeWorkspacePrefsForSubjectExport, setActiveWorkspace } from '../../src/host/activeWorkspacePref.js';
@@ -12,10 +15,12 @@ import { setSiteBrandId } from '../../src/host/siteBrand.js';
 import { createBrand } from '../../src/features/brand/brandService.js';
 import { updateContentLanguageSettings } from '../../src/host/contentLocales.js';
 import { createPage } from '../../src/features/cms/cmsService.js';
+import { createRedirect } from '../../src/features/cms/redirectService.js';
 import { createExperiment } from '../../src/features/cms/pageExperimentsService.js';
 import { revokePack } from '../../src/host/packRevocations.js';
 import { tombstonePack } from '../../src/host/packTombstones.js';
 import { setSiteConfig } from '../../src/host/siteConfig/service.js';
+import { saveConfig as saveToggleConfig } from '../../src/host/featureToggles/service.js';
 import { setSecret } from '../../src/byok/secretResolver.js';
 import { setHeadlessAiDefault } from '../../src/host/headlessAi.js';
 import type { SubjectExportSections } from '../../src/host/subjectExport.js';
@@ -70,6 +75,21 @@ export const customDomainSeed: PrivacySeed = {
   },
 };
 
+/** ADR-1345 — a workspace's own sign-on connection names the admin who added it. */
+export const workspaceSsoSeed: PrivacySeed = {
+  id: 'host-workspace-sso',
+  owner: 'host',
+  covers: ['auth:workspace-sso'],
+  async run(ctx) {
+    const { tenantId, userId } = ctx.subject;
+    await createWorkspaceSsoConnection(tenantId, userId, {
+      displayName: ctx.probe('auth:workspace-sso'),
+      saml: { ssoUrl: 'https://idp.prv5.test/sso', idpEntityId: 'urn:prv5', certs: [selfSignedCert(generateKeyPairSync('rsa', { modulusLength: 2048 }))] },
+    });
+    return [subjectEvidence(ctx, 'auth:workspace-sso')];
+  },
+};
+
 export const hostEventBindingSeed: PrivacySeed = {
   id: 'host-event-binding',
   owner: 'host',
@@ -102,7 +122,7 @@ export const activeWorkspacePrefSeed: PrivacySeed = {
   async run(ctx) {
     const { tenantId, userId } = ctx.subject;
     await quiet();
-    await setActiveWorkspace(userId, tenantId);
+    await setActiveWorkspace(userId, tenantId, 'switch');
     await quiet();
     // The row is {subject, workspaceId, updatedAt}: the time is the probe.
     const at = sectionField({ prefs: await activeWorkspacePrefsForSubjectExport(tenantId, new Set([userId])) }, 'prefs', 'updatedAt');
@@ -133,6 +153,17 @@ export const cmsLanguageSettingsSeed: PrivacySeed = {
     const s = await updateContentLanguageSettings(tenantId, orgId, { baseLocale: 'en', supportedLocales: ['fr'] }, userId);
     await quiet();
     return [mintedProbe('cms:langsettings', s.updatedAt)];
+  },
+};
+
+export const cmsRedirectSeed: PrivacySeed = {
+  id: 'cms-redirect',
+  owner: 'cms',
+  covers: ['cms:redirect'],
+  async run(ctx) {
+    const { tenantId, orgId, userId } = ctx.subject;
+    await createRedirect({ tenantId, orgId, createdBy: userId, approvalGateOn: false, fromPath: `/${ctx.probe('cms:redirect')}`, target: { path: '/new' } });
+    return [subjectEvidence(ctx, 'cms:redirect')];
   },
 };
 
@@ -174,6 +205,22 @@ export const packTombstoneSeed: PrivacySeed = {
   async run(ctx) {
     await tombstonePack(`prv5.${ctx.probe('pack-tombstone')}`, ctx.subject.userId);
     return [subjectEvidence(ctx, 'pack-tombstone')];
+  },
+};
+
+/** A closed-beta feature toggle that admits the subject and that they saved last
+ *  (`betaCohort` + `updatedBy`, ADR 1182 P4b). The rows are host-global and the
+ *  eraser takes the person out of every cohort, so there is no second workspace.
+ *  The toggle id carries the probe (the export lists it as `featureId`). */
+export const featureToggleSeed: PrivacySeed = {
+  id: 'host-feature-toggle',
+  owner: 'host',
+  covers: ['feature-toggle'],
+  otherTenant: false,
+  async run(ctx) {
+    const id = `prv5.${ctx.probe('feature-toggle')}`;
+    await saveToggleConfig({ id, status: 'beta', bucketUnit: 'user', salt: id, betaCohort: [ctx.subject.userId] }, ctx.subject.userId);
+    return [subjectEvidence(ctx, 'feature-toggle')];
   },
 };
 

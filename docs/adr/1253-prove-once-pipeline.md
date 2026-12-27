@@ -255,9 +255,9 @@ if p90 must-run does not fall well below 58–62%. Known risk: the worst hubs
 | --- | --- | --- | --- |
 | P0 | Per-stage timing written by every gate | one week of baseline on the gate host, warm pool included | writer on main (#6980, 2026-12-19); the daemon writes rows too (#7148, 2026-12-20): see the 2026-12-20 status note |
 | P1 | D1 in shadow, then reuse; D5's slot order and duplicate removal | a single-side PR runs no stage of the other side; `pre-pr` wait below its run time | P1a in review: stage keys and the shadow replay (`scripts/stage-verdicts.mjs`, `scripts/stage-inputs.json`). Nothing is reused yet. Every narrowed scope is a `candidate`: no read trace, no witness. On main since 2026-12-19 (#6980), with D5's beside-shadow measurement (#6983). Whole-gate repeat log reviewed, measurement only (#7035). Not started: read tracing, per-stage reuse, D5 admission. |
-| P2 | D4 | blocking deploy p50 under 6 min; rollback proven by a forced bad revision | prebuilt bundles on main and switched on at the deploy host (#6997, 2026-12-20); first prebuilt Cloud Build 2 min 01 s against 4 min 09-17 s, every deploy since 23:27Z took it (1 min 36 s to 2 min 15 s); deploy p50 and the forced rollback not yet measured |
+| P2 | D4 | ~~blocking deploy p50 under 6 min~~ time to verified p50 under 10 min, canary reported apart (2026-12-23 decision); ~~rollback proven by a forced bad revision~~ rollback proven by a real one (2026-12-25 decision) | prebuilt bundles on main and switched on at the deploy host (#6997, 2026-12-20); first prebuilt Cloud Build 2 min 01 s against 4 min 09-17 s, every deploy since 23:27Z took it (1 min 36 s to 2 min 15 s); **rollback proven 2026-12-25:** four real canary breaches rolled both halves back; after the 16:49Z one, both halves were read serving the previous commit 1d86a591. Time to verified p50 about 18 min over 7 deploys that day, so the bar is **not met** |
 | P3 | D2 | backend median must-run ≤ 20% of files, zero untriaged misses over 14 days | per-package key in shadow on the diff rule (#6986) |
-| P4 | D3 | ~~replay over the recorded red packets~~ forward scoring (see D3's correction) names one culprit with no gate in ≥ 80%; p50 train gate under 5 min | advisory blame on main (#6990); no red train scored yet |
+| P4 | D3 | ~~replay over the recorded red packets~~ forward scoring (see D3's correction) names one culprit with no gate in ≥ 80%; p50 train gate under 5 min | advisory blame on main (#6990); **0 red trains scorable through 12-22** (see the 2026-12-23 correction): answers now logged per batch, and stage reds blamed by stage |
 | P5 | D6 | no stall over 15 min unalerted; skill under 300 lines | watchdog installed on the gate host; role retired, skill 298 lines (#7048); store = the read-only `release-state.mjs` (#7043) |
 | E4 | early-cutoff replay | p90 must-run well below 58%, or dropped | dropped 2026-12-19 (see E4) |
 
@@ -369,6 +369,67 @@ measurements.
 >   say where the time is: the backend suite, at three times the 14–21 min this
 >   repo's notes cite.
 
+> **CORRECTION 2026-12-23 (P4): the instrument was blind, so nothing was scored.**
+> Read from the gate host's shared `blame-MacBook-Pro-48.tsv` (pulled with
+> `stage-times-share.mjs pull`, #7212). 12-20 to 12-22: 9 red trains, 46 predictions,
+> 3 bisect answers, all for one-PR trains, so `train-blame.mjs score` scored 0.
+> - **No answer for batched trains.** `merge-train.sh` logged the bisect's answer
+>   only for a train of ONE batch. The drain runs ADR 1229's adaptive batches, so
+>   none of its trains was ever settled. **Fixed:** each batch now predicts and
+>   settles under its own key (`<train>-b<n>`); a batch that stopped, did not build a
+>   half, or met a conflict still settles nothing.
+> - **"No red packet" was a red outside the test lanes.** 18 of the 35 `unknown`
+>   predictions said "no red packet for this commit". The stage log shows each was a
+>   static stage: test admission (3 trains), the frontend lint and build (2), the
+>   selftests lane (2). Those leave no Tracegate packet. **Fixed:** `predict` then reads
+>   the stage log for the gated head's latest red run and names the cars that change
+>   what the failed stage checks (rules in `scripts/lib/train-blame.mjs`
+>   `STAGE_RULES`); a stage with no rule stays `unknown`. Replayed on those six heads
+>   against main as of each gate: 2 named, 3 narrowed, 1 not-a-car.
+> - **The other 17 `unknown`s** are one failing test file with no footprint, which
+>   voids the whole answer. Left as is: it shrinks as Tracegate records more files,
+>   and loosening it should wait until the answers above can be scored.
+> - **What the data already says about the gate, beyond P4:** all 38 completed full
+>   gates on the gate host since 12-20 were red (4 more were killed), and the
+>   selftests lane was red in 29 of 36. Its daily backstop line reads "last complete
+>   green run 95h ago". Landings since then came through quick-check `land/` batches,
+>   not the drain. A full gate that cannot go green blocks every phase measured on it
+>   (P0's baseline is a baseline of red runs), so that is the first thing to fix.
+
+> **DECIDED 2026-12-23 (P2 target): the user took the proposal below.** Item 1's
+> `verified` event is in `deploy.sh`; items 2 and 3 are not built. P2's bar was
+> "blocking deploy p50 under 6 min". MEASURED from the release bus's deploy events,
+> Cloud Build and Cloud Run revision times, the 11 verified openwop-app deploys of
+> 12-21 to 12-23 (both deploying Macs):
+>
+> | part | median | note |
+> | --- | --- | --- |
+> | start to build submitted | 5.8 min | 4.7 at best; preflight, bus wait, frontend build, the major-2 conformance ratchet |
+> | image build | 2.3 min | 1.6 to 2.3 on the gate host (prebuilt), 3.1 to 4.3 on the Air |
+> | build done to end | 19.5 min | about 1.5 min rollout, then the canary; the frontend, verify and smoke run inside its window |
+> | **whole deploy** | **28.8 min** | 26.2 to 49.5 |
+>
+> - **The canary blocks for 18 min, not 15:** `OPENWOP_CANARY_MIN` (15) plus
+>   `OPENWOP_CANARY_LAG_S` (180 s), counted from the traffic shift.
+> - **Detaching it does not reach 6 min.** Total less 18 min is the time until the new
+>   revision serves: median 10.8 min, best 8.2. Frontend, verify and smoke come after.
+> - **Four of the 11 waited 13 to 28 min before the build.** Their start times fit the
+>   ADR 0802 hour hold (no boot from :50 to :15); not confirmed from a deploy log.
+> - **Detaching would not raise throughput either.** The canary must keep the
+>   per-target lease and lock until it ends. If the next deploy shipped inside the
+>   window, its rollback target would be a revision no canary had passed.
+>
+> **Proposal.**
+> 1. Replace the bar with two numbers: **time to verified** (start until verify and
+>    smoke pass) p50 under 10 min, and the canary reported on its own, still blocking
+>    and still able to roll back. Write a `verified` event to the bus so the first
+>    number is measured, not derived.
+> 2. Then cut the time before the build: skip the major-2 ratchet when a green gate
+>    already ran it on the same tree (D4's certify lookup). This needs green gates.
+> 3. Re-measure the hour hold on `db-custom-1-3840` (already listed in D4).
+> 4. Leave the canary attached. A detached one frees only the waiting script, and
+>    adds a way for the judge to die with nobody watching.
+
 ## Open decisions
 
 - [x] **Detach the canary (D4).** User said yes on 2026-12-19, on my estimate of
@@ -376,6 +437,11 @@ measurements.
       outside the heavy slot (ADR 1232) and land hours apart, so detaching saves
       only an interactive `deploy.sh`'s wait. Recommended to the user not to build
       it; build only if the user repeats the ask.
+- [x] **P2's deploy bar.** Time to verified p50 under 10 min, canary reported
+      apart and still blocking. User, 2026-12-23.
+- [x] **Forced rollback drill (P2).** Dropped: production proved it four times on
+      2026-12-25. Those four breaches were p95 on 98 or fewer requests, so the p95
+      rule was changed too (ADR 1169 F5 correction). User, 2026-12-25.
 - [ ] **Frontend enforce now (D2).** User asked for a recommendation (2026-12-19).
       Recommendation: leave it to Tracegate's own entry bar. The count is per
       machine; MacBook-Pro-4 reads 12 of 20 and no longer gates openwop-app, so

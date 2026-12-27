@@ -123,7 +123,7 @@ async function normalizeDrawing(tenantId: string, drawing: unknown): Promise<{ p
 export function registerDrawingsAgentTools(): void {
   // ── The canvas-state read path: the model READS the current drawing. ──────
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     // ADR 0604 (TOCC-2) — closed world: an elided enum/id list here makes the
     // model author against a catalog that is not this host's.
@@ -172,7 +172,7 @@ export function registerDrawingsAgentTools(): void {
 
   // ── The deliverable path: normalize → validate → persist → real reference. ─
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: DRAWINGS_RENDER_TOOL_ID,

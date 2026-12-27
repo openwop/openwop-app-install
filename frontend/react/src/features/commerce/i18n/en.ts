@@ -272,6 +272,7 @@ export const messages = {
   loadErrorBody: 'Something went wrong fetching this. Check your connection and retry.',
   retry: 'Retry',
   reportsFiguresLabel: 'Revenue figures',
+  storeFiguresFailed: "Sales figures could not be loaded. The tabs below still work.",
   reportsFiguresLabelForCurrency: '{{currency}} revenue figures',
   status_pending: 'pending',
   status_paid: 'paid',

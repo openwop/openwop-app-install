@@ -48,6 +48,7 @@ import { dispatcherForTenant } from '../src/routes/uiPlugins.js';
 import { UI_PLUGIN_PROTOCOL } from '../src/host/uiPluginRpc.js';
 import { createLink, listLinks } from '../src/features/sharing/sharingService.js';
 import { buildAppBuilderSurface } from '../src/features/app-builder/surface.js';
+import { stepInSubWorkflow } from './helpers/subWorkflowStep.js';
 import { getNodeRegistry } from '../src/executor/nodeRegistry.js';
 import { MCP_NODE_PREFIX } from '../src/features/app-builder/mcpControlNodes.js';
 import type { NodeContext } from '../src/executor/types.js';
@@ -104,7 +105,7 @@ async function privateProject() {
   await createMember({ tenantId, orgId, subject: b.userId, displayName: 'B', roles: ['viewer'] });
   const canvas = async (canvasTypeId: string, name = 'Secret'): Promise<string> =>
     (await createCanvasForTenant(tenantId, { canvasTypeId, name, ownerSubject: { kind: 'project', id: projectId }, initialState: { name, title: name } })).canvasId;
-  return { tenantId, orgId, a, b, canvas };
+  return { tenantId, orgId, projectId, a, b, canvas };
 }
 
 describe('agent tools read through the shared predicate', () => {
@@ -240,6 +241,43 @@ describe('app-builder workflow surface + MCP node', () => {
     await expect(buildAppBuilderSurface({ tenantId: f.tenantId, actingUserId: f.b.userId }).getDesign!({ canvasId: id })).rejects.toMatchObject({ httpStatus: 404 });
     await expect(buildAppBuilderSurface({ tenantId: f.tenantId }).getDesign!({ canvasId: id })).rejects.toMatchObject({ httpStatus: 404 });
     await expect(buildAppBuilderSurface({ tenantId: f.tenantId, actingUserId: f.a.userId }).getDesign!({ canvasId: id })).resolves.toMatchObject({ version: 1 });
+  });
+
+  it('a sub-workflow reads and changes only the app designs the person behind it can (ADR 1160 D2)', async () => {
+    const tenantId = `org:cap-sub-${Date.now()}-${n++}`;
+    const owner = await loginTo(tenantId, 'owner');
+    const member = await loginTo(tenantId, 'member');
+    const org = async (name: string): Promise<string> => (await owner.post<{ orgId: string }>('/host/openwop-app/orgs', { name })).body.orgId;
+    const [orgA, orgB] = [await org('Alpha'), await org('Bravo')];
+    await createMember({ tenantId, orgId: orgA, subject: member.userId, displayName: 'M', roles: ['editor'] });
+    const app = { name: 'Demo', theme: 'light', screens: [{ id: 'home', name: 'Home', isInitial: true, components: [{ type: 'text', props: { text: 'Hello' } }] }] };
+    const design = async (orgId: string): Promise<string> =>
+      (await createCanvasForTenant(tenantId, { canvasTypeId: 'canvas.app-builder', orgId, initialState: app })).canvasId;
+    const [inA, inB] = [await design(orgA), await design(orgB)];
+    const read = async (parent: Record<string, unknown>, canvasId: string): Promise<string> =>
+      (await stepInSubWorkflow(tenantId, parent, 'feature.app-builder.nodes.propose-kanban-work', { canvasId })).status;
+    const change = async (parent: Record<string, unknown>, canvasId: string): Promise<string> =>
+      (await stepInSubWorkflow(tenantId, parent, 'feature.app-builder.nodes.apply-repair', { canvasId, baseVersion: 1, approval: true, artifact: { payload: { ...app, name: 'Changed' } } })).status;
+    const nameOf = async (id: string): Promise<unknown> => ((await getCanvasForTenant(tenantId, id))?.state as { name?: unknown }).name;
+
+    const own = { actingUserId: member.userId };
+    expect([await read(own, inA), await read(own, inB)]).toEqual(['completed', 'failed']);
+    expect([await change(own, inA), await change(own, inB)]).toEqual(['completed', 'failed']);
+    expect([await nameOf(inA), await nameOf(inB)]).toEqual(['Changed', 'Demo']);
+    // Nobody behind the run (a webhook, a trigger that names who armed it): unchanged.
+    for (const parent of [{}, { orgScopeSubject: member.userId }]) expect(await read(parent, inB)).toBe('completed');
+    expect(await change({}, inB)).toBe('completed');
+  });
+
+  it('a sub-workflow opens a private project\'s app design only for a person in the project', async () => {
+    const f = await privateProject();
+    const app = { name: 'Demo', theme: 'light', screens: [{ id: 'home', name: 'Home', isInitial: true, components: [{ type: 'text', props: { text: 'Hello' } }] }] };
+    const { canvasId } = await createCanvasForTenant(f.tenantId, { canvasTypeId: 'canvas.app-builder', ownerSubject: { kind: 'project', id: f.projectId }, initialState: app });
+    const read = async (parent: Record<string, unknown>): Promise<string> =>
+      (await stepInSubWorkflow(f.tenantId, parent, 'feature.app-builder.nodes.propose-kanban-work', { canvasId })).status;
+    expect(await read({ actingUserId: f.a.userId })).toBe('completed');
+    expect(await read({ actingUserId: f.b.userId }), 'an org viewer outside the project').toBe('failed');
+    expect(await read({}), 'nobody behind the run').toBe('failed');
   });
 
   it('the MCP get-design node refuses a non-member principal', async () => {

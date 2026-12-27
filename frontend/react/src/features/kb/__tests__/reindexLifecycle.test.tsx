@@ -302,7 +302,7 @@ describe('KBX-5 — a locked collection disables and explains its writes', () =>
     api.getReindexJob.mockResolvedValue(job({ status: 'running' }));
     await view();
     fireEvent.change(screen.getByLabelText('Ask a question…'), { target: { value: 'pto' } });
-    expect(screen.getByRole('button', { name: /Search/ }).hasAttribute('disabled')).toBe(false);
+    expect(screen.getByRole('button', { name: 'Search' }).hasAttribute('disabled')).toBe(false);
   });
 });
 

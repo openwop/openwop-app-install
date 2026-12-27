@@ -53,8 +53,8 @@ export const campaignBriefFeature: BackendFeature = {
           tenantId,
           type: 'campaign.kernel-stale',
           priority: 'normal',
-          title: 'Campaign kernel is out of date',
-          message: `The knowledge document "${title}" changed. The messaging kernel for "${brief.name}" cites it — regenerate to stay grounded.`,
+          title: 'Campaign core message is out of date',
+          message: `The knowledge document "${title}" changed. The core message for "${brief.name}" cites it — regenerate to stay grounded.`,
           actionUrl: `/campaign-brief?brief=${encodeURIComponent(brief.id)}`,
         });
       }

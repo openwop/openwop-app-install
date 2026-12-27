@@ -89,6 +89,15 @@ describe('ApprovalsInboxTile (representative tile contract)', () => {
     expect(container.querySelector('a')?.getAttribute('href')).toBe('/cms/p/org-7/page-42');
   });
 
+  it('a review of a whole site release opens the release (ADR 1366)', async () => {
+    listApprovals.mockResolvedValue([
+      { approvalId: 'ap3', kind: 'content-publish', orgId: 'org-7', releaseId: 'rel-9', pageTitle: 'Spring launch', proposal: 'Publish the release', status: 'pending', createdAt: new Date().toISOString(), rosterId: '', persona: '', workflowId: '' },
+    ]);
+    const { getByText, container } = renderTile();
+    await waitFor(() => expect(getByText('Spring launch')).toBeTruthy());
+    expect(container.querySelector('a')?.getAttribute('href')).toBe('/cms/releases/org-7/rel-9');
+  });
+
   it('renders the designed empty state on zero approvals', async () => {
     listApprovals.mockResolvedValue([]);
     const { findByText } = renderTile();

@@ -33,9 +33,9 @@ import { hostExtStorage } from '../../host/hostExtPersistence.js';
 import { CampaignRunWrongClientError, readCampaignRunTag, type CampaignRunTag } from '../../host/campaignRefs.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { forwardedPlanExemption, launchPlanExemptSubject, planExemptScopeOfRun, tenantToggleSubject } from '../../host/operatorPlanExemption.js';
-import { runOrgScopeFilter, type Scope } from '../../host/accessControlService.js';
+import { runFileReader, runOrgScopeFilter, type Scope } from '../../host/accessControlService.js';
 import { getBrief } from '../campaign-brief/briefService.js';
-import { attachCampaignAssets, getCampaign, getCampaignByBrief, listCampaigns, finalizeFromBrief, recordChannelOutcome } from './campaignService.js';
+import { attachCampaignAssets, getCampaign, getCampaignByBrief, listCampaigns, finalizeFromBrief, isSampleActor, recordChannelOutcome } from './campaignService.js';
 import { CAMPAIGN_CHANNELS } from '../campaign-brief/types.js';
 import { readCampaignLinks } from './campaignLinks.js';
 import { channelRunDeps, startChannel } from './channelRetry.js';
@@ -232,7 +232,7 @@ export function buildCampaignStudioSurface(scope: BundleScope): FeatureSurface {
     campaignContext: async () => {
       const r = await taggedCampaign(scope);
       if (!r.ok) return { found: false, error: { code: r.code, message: r.message } };
-      const links = await readCampaignLinks(r.campaign, enabled);
+      const links = await readCampaignLinks(r.campaign, enabled, runFileReader(scope).subject);
       const c = r.campaign;
       return {
         found: true,
@@ -254,7 +254,7 @@ export function buildCampaignStudioSurface(scope: BundleScope): FeatureSurface {
     links: async () => {
       const r = await taggedCampaign(scope);
       if (!r.ok) return { found: false, error: { code: r.code, message: r.message } };
-      return { found: true, campaignId: r.campaign.id, links: await readCampaignLinks(r.campaign, enabled) };
+      return { found: true, campaignId: r.campaign.id, links: await readCampaignLinks(r.campaign, enabled, runFileReader(scope).subject) };
     },
 
     /**
@@ -276,7 +276,13 @@ export function buildCampaignStudioSurface(scope: BundleScope): FeatureSurface {
       if (!(await mayUseOrg(r.campaign.orgId, undefined, 'workspace:write'))) {
         return { recorded: false, error: { code: 'campaign_not_found', message: 'The campaign this run belongs to no longer exists.' } };
       }
-      const out = await recordChannelOutcome(tenantId, r.campaign.id, channel, { runId: scope.runId, state });
+      // CMP-06 (ADR 1274 D3) — the core message the brief holds now: a channel run
+      // generates only from a current one (a stale core is refused upstream), so at
+      // the run's first record this is the core its draft was made from. A brief of
+      // another client, or an unreadable one, records nothing (unknown, never wrong).
+      const brief = r.campaign.briefId ? await getBrief(tenantId, r.campaign.briefId).catch(() => null) : null;
+      const kernelAt = brief && brief.orgId === r.campaign.orgId && brief.kernel && !brief.kernelStale ? brief.kernel.generatedAt : undefined;
+      const out = await recordChannelOutcome(tenantId, r.campaign.id, channel, { runId: scope.runId, state, ...(kernelAt ? { kernelAt } : {}) });
       if (!out) return { recorded: false, error: { code: 'campaign_not_found', message: 'The campaign this run belongs to no longer exists.' } };
       return { recorded: true, changed: out.changed, campaignId: out.campaign.id, channel, state };
     },
@@ -306,8 +312,10 @@ export function buildCampaignStudioSurface(scope: BundleScope): FeatureSurface {
         }
       }
       const runId = `channel-start-${createHash('sha256').update([tenantId, scope.runId, channel].join('\u0000')).digest('hex').slice(0, 32)}`;
+      // ADR 1347 D4 — labels go through the routes' own parser inside `startChannel`.
+      const labels = { personaId: args.personaId, buyerStage: args.buyerStage, pain: args.pain, tone: args.tone };
       const out = await startChannel(deps, {
-        tenantId, campaign: r.campaign, channel, actingUserId, runId,
+        tenantId, campaign: r.campaign, channel, actingUserId, runId, labels,
         launchSubject: { userId: actingUserId, ...launchPlanExemptSubject(scope) },
         ...forwardedPlanExemption(scope),
       });
@@ -358,7 +366,9 @@ export function buildCampaignStudioSurface(scope: BundleScope): FeatureSurface {
         productionPlanId = mine[0]?.planId;
       } catch { /* production off / absent — no link */ }
       try {
-        const campaign = await finalizeFromBrief(tenantId, brief, str(args.createdBy) || 'workflow', {
+        // `createdBy` is node input; only a seeder may sign as sample data (ADR-1346).
+        const createdBy = str(args.createdBy);
+        const campaign = await finalizeFromBrief(tenantId, brief, createdBy && !isSampleActor(createdBy) ? createdBy : 'workflow', {
           ...(productionPlanId ? { productionPlanId } : {}),
           ...(read.kind === 'tagged' ? { expectedCampaignId: read.tag.campaignId } : {}),
         });

@@ -126,6 +126,15 @@ export const messages = {
   newRoleAriaLabel: 'Nome do novo papel personalizado',
   createRole: 'Criar papel',
   createRoleRequiresScope: 'Requer host:roles:manage',
+  roleStartersLabel: "Começar de:",
+  roleStarterPublisher: "Publicador",
+  roleStarterReviewer: "Revisor",
+  roleStarterDesigner: "Design",
+  roleStarterSpender: "Responsável por gastos",
+  scopeContentPublish: "Publicar páginas: publicar, agendar, retirar, restaurar e aprovar páginas",
+  scopeContentDesign: "Mudar a aparência das páginas e dos sites",
+  scopeAdsSpend: "Aprovar gastos com anúncios",
+  scopeCommentsWrite: "Comentar e anotar",
   noCustomRolesYet: 'Nenhum papel personalizado ainda.',
   deleteRoleAriaLabel: 'Excluir papel {{name}}',
   noScopes: 'sem escopos',
@@ -137,7 +146,7 @@ export const messages = {
   roleLabelOwner: 'proprietário',
 
   // useOrgsController — confirm dialogs
-  confirmDeleteOrg: 'Excluir a organização "{{name}}" e todas as suas equipes + membros? Isso não pode ser desfeito.',
+  confirmDeleteOrg: 'Excluir a organização "{{name}}" com suas equipes, membros, estilo do site, componentes de página e lançamentos do site? Isso não pode ser desfeito.',
   confirmDeleteTeam: 'Excluir a equipe "{{name}}"?',
   confirmRemoveMember: 'Remover o membro "{{name}}"?',
   confirmDeleteGroup: 'Excluir o grupo "{{name}}"? Os membros mantêm seus papéis diretos.',
@@ -247,4 +256,6 @@ export const messages = {
   // ADR 1034 — OrgAccessNotice
   accessReadFailed: 'Não conseguimos verificar o que você pode alterar aqui, então os controles de gestão estão ocultos por enquanto.',
   accessReadRetry: 'Verificar de novo',
+  inviteWorkspaceOnly: 'Você entrou pelo login próprio deste espaço de trabalho, então não pode convidar pessoas. Peça a um proprietário ou administrador que entre diretamente.',
+  errorWorkspaceOnlySession: 'Você entrou pelo login próprio deste espaço de trabalho, então não pode dar a alguém um acesso que dure mais do que ele. Peça a um proprietário ou administrador que entre diretamente.',
 } as const;

@@ -58,7 +58,7 @@ export interface CadMeshAsset {
 
 const meshes = new DurableCollection<CadMeshAsset>('cad:mesh', (m) => m.meshId, undefined, (m) => m.tenantId);
 declareCollection('cad:mesh', { // ADR 1169 P2
-  owner: 'cad', description: 'One content-addressed imported CAD mesh: hash, storage ref and serve token of its canonical STL bytes, size, triangle count, bounding box, source format, dropped features, name and the importing user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no delete path exists; capped at 100 distinct meshes per tenant and removed only by tenant teardown' },
+  owner: 'cad', description: 'One content-addressed imported CAD mesh: hash, storage ref and serve token of its canonical STL bytes, size, triangle count, bounding box, source format, dropped features, name and the importing user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseCadMeshSubject', retention: { kind: 'permanent', reason: 'no delete path exists; capped at 100 distinct meshes per tenant and removed only by tenant teardown' },
   references: [{ field: 'storageRef', target: 'media:asset', onDelete: 'keep' }],
 });
 

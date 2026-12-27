@@ -19,16 +19,19 @@
  */
 
 import http from 'node:http';
+import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { getSetCookies } from './headerCookies.js';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import type { Request } from 'express';
 import { contactViewer, contactViewerForRequest } from '../src/features/crm/contactVisibility.js';
-import { ensureContact, findContactByEmail, getContactKeyClaim } from '../src/features/crm/contactsService.js';
-import { createContact } from '../src/features/crm/contactsService.js';
+import { ensureContact, findContactByEmail, getContact, getContactKeyClaim } from '../src/features/crm/contactsService.js';
+import { addContactIdentifier, createContact, removeContactIdentifier } from '../src/features/crm/contactsService.js';
+import { mergeContacts } from '../src/features/crm/crmMergeService.js';
+import { exportCrmSubject } from '../src/features/crm/erasure.js';
 import { createSegment } from '../src/features/crm/segmentsService.js';
 import { createClient } from '../src/features/campaign-ops/clientService.js';
 import { campaignAudienceDetail, createCampaign, createTemplate, getCampaign, sendCampaign, setEmailSender, type EmailMessage } from '../src/features/email/emailService.js';
@@ -43,6 +46,11 @@ import { isSuppressed, suppressionCheck } from '../src/features/crm/suppressionS
 import { resolveContactIdByIdentifier, resolveContactIdsByIdentifier } from '../src/features/crm/contactIdentityService.js';
 import { resolveIdentityWithAccess } from '../src/features/cdp/identityService.js';
 import { buildHostSurfaceBundle } from '../src/host/inMemorySurfaces.js';
+import { hostExtStorage } from '../src/host/hostExtPersistence.js';
+import { applyBoardCommand } from '../src/host/kanbanService.js';
+import { registerWorkflow } from '../src/host/workflowsRegistry.js';
+import { dispatchSubWorkflow } from '../src/executor/subWorkflowDispatcher.js';
+import type { RunRecord } from '../src/types.js';
 import { LEAD_INTEL_TOGGLE } from '../src/features/crm/leadIntel/constants.js';
 
 let BASE: string;
@@ -388,19 +396,21 @@ describe('crm org surface — custom fields + import (Phase 3)', () => {
     expect(leap.body.customFields.renewal).toBe('2024-02-29');
   });
 
-  it('ADR 0257 seam adoption — a string custom field is still bounded + secret-scrubbed (unchanged)', async () => {
+  it('ADR 0257 seam adoption — a string custom field is bounded by refusal, never cut, and refuses a secret', async () => {
     await enableCrm('on');
     const { owner, orgId } = await ownerWithMember('viewer');
     expect((await owner.post(c(orgId, '/fields'), { entityType: 'company', key: 'note', label: 'Note', type: 'string' })).status).toBe(201);
-    // The seam caps values at 120 (the content lane: no rewrite, see below).
-    // BOUNDED: a long value of SHORT words — not a 40+-char run, which the scrub
-    // would redact first and so hide whether the cap applies at all (the old
-    // `'x'.repeat(200)` fixture was exactly that: it came back as the 24-char
-    // redaction marker, and the length check passed with or without the cap).
-    const long = 'word '.repeat(60).trim();
-    const co = await owner.post(c(orgId, '/companies'), { name: 'Bounded', customFields: { note: long } });
-    expect(co.status, JSON.stringify(co.body)).toBe(201);
-    expect(co.body.customFields.note, 'capped at exactly 120 chars').toBe(long.slice(0, 120));
+    // ADR 1367 D1 — 120 characters are stored whole; one more is refused, naming the field
+    // and the limit, and nothing is stored: a value is never cut without a word. Short
+    // words, not a 40+-char run, so no secret rule can be what answers.
+    const whole = `${'word '.repeat(23)}ended`; // 120 characters
+    const over = await owner.post(c(orgId, '/companies'), { name: 'Bounded', customFields: { note: `${whole}s` } });
+    expect([over.status, over.body.error], JSON.stringify(over.body)).toEqual([400, 'validation_error']);
+    expect((over.body as unknown as { details?: unknown }).details).toMatchObject({ reason: 'value_too_long', key: 'note', limit: 120, length: 121 });
+    expect((await owner.get(c(orgId, '/companies'))).body.companies).toEqual([]);
+    const full = await owner.post(c(orgId, '/companies'), { name: 'Bounded', customFields: { note: whole } });
+    expect(full.status, JSON.stringify(full.body)).toBe(201);
+    expect(full.body.customFields.note, 'kept whole at the limit').toBe(whole);
     // Content lane (custom field VALUES are served on the public storefront): a
     // pasted credential is a typed refusal and nothing is stored, never a silent
     // rewrite; a long opaque run (a hash) is kept byte for byte.
@@ -1196,6 +1206,350 @@ describe('crm contacts per client — the surface, import and lead paths (#7117 
     expect((await surfaceFor(tenantId, memberId).findContactByEmail({ email: loose })).contactId).toBeNull();
     // A run with no person (the Gmail sync's own lane) still matches.
     expect((await surfaceFor(tenantId).findContactByEmail({ email: onlyB })).contactId).toBe(inB.body.contactId);
+  });
+
+  // A sub-workflow follows the run that started it (ADR 1256 D2).
+  const putRun = async (tenantId: string, metadata: Record<string, unknown>, parentRunId?: string, forkMode?: 'branch'): Promise<string> => {
+    const now = new Date().toISOString();
+    const run: RunRecord = { runId: randomUUID(), workflowId: 'wf.crm-sub.parent', tenantId, status: 'running', inputs: {}, metadata, configurable: {}, ...(parentRunId ? { parentRunId } : {}), ...(forkMode ? { forkMode } : {}), createdAt: now, updatedAt: now };
+    await hostExtStorage().insertRun(run);
+    return run.runId;
+  };
+  /** Dispatch a REAL child of `parentRunId` that reads a contact, then moves its stage. */
+  const childReadsAndChanges = async (tenantId: string, parentRunId: string, contactId: string): Promise<{ read: string | null; status: string; runId: string }> => {
+    const childWorkflowId = `wf.crm-sub.${randomUUID()}`;
+    registerWorkflow({
+      workflowId: childWorkflowId,
+      nodes: [
+        { nodeId: 'read', typeId: 'feature.crm.nodes.get-contact', config: { contactId } },
+        { nodeId: 'change', typeId: 'feature.crm.nodes.update-contact-stage', config: { contactId, stage: 'customer' } },
+      ],
+      edges: [{ edgeId: 'e1', sourceNodeId: 'read', targetNodeId: 'change' }],
+    });
+    const out = await dispatchSubWorkflow({ parentRunId, parentTenantId: tenantId, childWorkflowId, parentNodeId: 'call' });
+    const done = (await hostExtStorage().listEvents(out.childRunId)).find((e) => e.type === 'node.completed' && e.nodeId === 'read');
+    expect(done, 'the read step ran').toBeDefined();
+    const contact = (done!.payload as { outputs?: { contact?: { contactId?: string } | null } }).outputs?.contact;
+    return { read: contact?.contactId ?? null, status: out.childStatus, runId: out.childRunId };
+  };
+  const stageOf = async (owner: Client, id: string): Promise<string | undefined> =>
+    ((await owner.get(`${contacts}/${encodeURIComponent(id)}`)).body as unknown as { stage?: string }).stage;
+
+  it('a sub-workflow of a client-A member\'s run neither reads nor changes client B\'s contact', async () => {
+    const { owner, memberId, tenantId, a, b, none } = await setup();
+    const parent = await putRun(tenantId, { actingUserId: memberId });
+    for (const id of [b, none]) {
+      expect(await childReadsAndChanges(tenantId, parent, id)).toMatchObject({ read: null, status: 'failed' });
+      expect(await stageOf(owner, id)).not.toBe('customer');
+    }
+    expect(await childReadsAndChanges(tenantId, parent, a), 'their own client\'s contact').toMatchObject({ read: a, status: 'completed' });
+    expect(await stageOf(owner, a)).toBe('customer');
+  });
+
+  it('a sub-workflow for a member of both clients reaches both', async () => {
+    const { owner, memberId, orgB, tenantId, a, b, none } = await setup();
+    const add = await owner.post(`/host/openwop-app/test/orgs/${encodeURIComponent(orgB)}/members`, { displayName: 'M', subject: memberId, roles: ['editor'] });
+    expect(add.status, JSON.stringify(add.body)).toBe(201);
+    const parent = await putRun(tenantId, { actingUserId: memberId });
+    for (const id of [a, b]) expect(await childReadsAndChanges(tenantId, parent, id)).toMatchObject({ read: id, status: 'completed' });
+    expect(await childReadsAndChanges(tenantId, parent, none), 'a not-assigned one is still the workspace\'s').toMatchObject({ read: null, status: 'failed' });
+  });
+
+  it('a sub-workflow of a run nobody acts for keeps every contact', async () => {
+    const { memberId, tenantId, a, b, none } = await setup();
+    for (const [who, meta] of [['a webhook', {}], ['a trigger, which names who armed it', { orgScopeSubject: memberId }]] as const) {
+      const parent = await putRun(tenantId, meta);
+      for (const id of [a, b, none]) expect(await childReadsAndChanges(tenantId, parent, id), who).toMatchObject({ read: id, status: 'completed' });
+    }
+  });
+
+  it('the owner of a personal workspace keeps their contacts, in their run and its sub-workflow; nobody else gets them', async () => {
+    await enableCrm('on');
+    const own = `user:${randomUUID()}`;
+    const me = 'user:crm-sub-owner';
+    const { contactId } = await createContact({ tenantId: own, name: 'Mine', stage: 'lead' });
+    const readAs = async (runId: string, scope: { actingUserId?: string; orgScopeSubject?: string; personalTenant?: string }) =>
+      (await (buildHostSurfaceBundle({ tenantId: own, runId, ...scope }).features.crm!.getContact!({ contactId })) as { contact: { contactId: string } | null }).contact?.contactId ?? null;
+    const owned = await putRun(own, { actingUserId: me, personalTenant: own });
+    expect(await readAs(owned, { actingUserId: me, personalTenant: own }), 'their own run').toBe(contactId);
+    const child = await childReadsAndChanges(own, owned, contactId);
+    expect(child.read, 'a real sub-workflow').toBe(contactId);
+    expect((await hostExtStorage().getRun(child.runId))?.metadata, 'the stamp is not copied').not.toHaveProperty('personalTenant');
+    const cause = { orgScopeSubject: me };
+    expect(await readAs(await putRun(own, cause, child.runId), cause), 'a sub-workflow of that one').toBe(contactId);
+
+    const { tenantId: elsewhere } = await setup();
+    const fork = await putRun(own, { actingUserId: me }, owned, 'branch');
+    for (const [why, parent] of [
+      ['the parent does not own the workspace', await putRun(own, { actingUserId: me })],
+      ['the parent runs for someone else', await putRun(own, { actingUserId: 'user:crm-sub-other', personalTenant: own })],
+      ['the parent was caused by someone else', await putRun(own, { orgScopeSubject: 'user:crm-sub-other' }, owned)],
+      ['the parent is in another workspace', await putRun(elsewhere, { actingUserId: me, personalTenant: own })],
+      ['the parent is a fork without the stamp', fork],
+      ['the parent is a fork with no actor', await putRun(own, cause, owned, 'branch')],
+    ] as const) {
+      expect(await readAs(await putRun(own, cause, parent), cause), why).toBeNull();
+    }
+    expect(await readAs('run-with-no-row', cause), 'the chain cannot be read').toBeNull();
+  });
+
+  it('the owner of a personal workspace changes a contact in their own run, with no member row', async () => {
+    await enableCrm('on');
+    const own = `user:${randomUUID()}`;
+    const me = 'user:crm-own-change';
+    const { contactId } = await createContact({ tenantId: own, name: 'Mine', stage: 'lead' });
+    const change = (scope: { actingUserId: string; personalTenant?: string }, stage: string) =>
+      buildHostSurfaceBundle({ tenantId: own, runId: `run-own-${n++}`, ...scope }).features.crm!.updateContactStage!({ contactId, stage });
+    expect(await change({ actingUserId: me, personalTenant: own }, 'customer')).toMatchObject({ success: true, contact: { stage: 'customer' } });
+    await expect(change({ actingUserId: me }, 'lead'), 'no owner stamp').rejects.toMatchObject({ httpStatus: 403 });
+
+    // The stamp counts in a personal workspace only.
+    const { tenantId, memberId, b } = await setup();
+    const shared = buildHostSurfaceBundle({ tenantId, runId: `run-own-${n++}`, actingUserId: memberId, personalTenant: tenantId }).features.crm!;
+    expect(await shared.getContact!({ contactId: b })).toEqual({ contact: null });
+  });
+
+  it('creating a contact at an id already in use answers only with one the person can see, or the run made', async () => {
+    const { owner, memberId, orgId, orgB, tenantId, a, b, none } = await setup();
+    const surfaceOf = (scope: Record<string, unknown>) => buildHostSurfaceBundle({ tenantId, ...scope }).features.crm!;
+    const cause = { orgScopeSubject: memberId };
+    const child = await putRun(tenantId, cause, await putRun(tenantId, { actingUserId: memberId }));
+    for (const scope of [{ runId: `run-create-${n++}`, actingUserId: memberId }, { runId: child, ...cause }]) {
+      const crm = surfaceOf(scope);
+      const before = [await getContact(b), await getContact(none)];
+      for (const contactId of [b, none]) await expect(crm.createContact!({ contactId, name: 'Taken' })).rejects.toMatchObject({ httpStatus: 404, message: 'Contact not found.' });
+      expect([await getContact(b), await getContact(none)], 'unchanged').toEqual(before);
+      expect(await crm.createContact!({ contactId: a, name: 'Taken' }), 'one they can see').toMatchObject({ contact: { contactId: a } });
+
+      // The same step again gets the contact it made, though the person cannot see it (not assigned).
+      const contactId = `crm:made-${n++}`;
+      const made = await crm.createContact!({ contactId, name: 'Made' }) as { contact: Record<string, unknown> };
+      expect(made.contact).not.toHaveProperty('createdByRun');
+      expect(await crm.createContact!({ contactId, name: 'Again' }), 'a retry').toEqual(made);
+      await expect(surfaceOf({ runId: `run-create-${n++}`, actingUserId: memberId }).createContact!({ contactId, name: 'Other run' })).rejects.toMatchObject({ httpStatus: 404 });
+
+      // No answer and no export names the run, and a later change keeps it on the row.
+      const twin = `crm:made-${n++}`;
+      await crm.createContact!({ contactId: twin, name: 'Twin' });
+      const phone = { type: 'phone', value: '+15550104444' };
+      const answers = [await addContactIdentifier(contactId, tenantId, phone), await removeContactIdentifier(contactId, tenantId, phone.type, phone.value), await mergeContacts(tenantId, contactId, twin)];
+      expect(answers.map((c) => c?.contactId)).toEqual([contactId, contactId, contactId]);
+      const exported = await exportCrmSubject(tenantId, contactId);
+      expect(exported).toMatchObject({ contact: [{ contactId }], mergedContacts: [{ contactId: twin }] });
+      expect(JSON.stringify([answers, exported])).not.toContain('createdByRun');
+      expect(await crm.createContact!({ contactId, name: 'Again' }), 'a retry after a change').toMatchObject({ contact: { contactId } });
+
+      // Given to a client since: that client's rule decides, for the run that made it too.
+      for (const [client, seen] of [[orgId, true], [orgB, false]] as const) {
+        const moved = `crm:made-${n++}`;
+        await crm.createContact!({ contactId: moved, name: 'Moved' });
+        expect((await owner.post(`${contacts}/assign`, { contactIds: [moved], orgId: client })).status).toBe(200);
+        expect(await orgOf(owner, moved)).toBe(client);
+        const again = crm.createContact!({ contactId: moved, name: 'Again' });
+        if (seen) expect(await again).toMatchObject({ contact: { contactId: moved } });
+        else await expect(again).rejects.toMatchObject({ httpStatus: 404, message: 'Contact not found.' });
+      }
+    }
+    // Two attempts at once: the one that loses is asked the same question.
+    const contactId = `crm:race-${n++}`;
+    const attempt = () => createContact({ tenantId, name: 'Race', contactId, mayReturnExisting: async () => false });
+    const raced = await Promise.allSettled([attempt(), attempt()]);
+    expect(raced.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected']);
+    expect(raced.find((r) => r.status === 'rejected')).toMatchObject({ reason: { httpStatus: 404, message: 'Contact not found.' } });
+    // A run nobody acts for sees every contact, as before.
+    expect(await surfaceOf({ runId: `run-create-${n++}` }).createContact!({ contactId: b, name: 'Taken' })).toMatchObject({ contact: { contactId: b } });
+  });
+
+  /** Press Run on a board card, over HTTP, for a workflow that reads a contact and moves its
+   *  stage, itself or in a sub-workflow. Resolves when the run has ended. */
+  const pressRun = async (who: Client, contactId: string, nested = false): Promise<{ read: string | null; run: RunRecord }> => {
+    const steps = `wf.crm-card.${randomUUID()}`;
+    registerWorkflow({
+      workflowId: steps,
+      nodes: [
+        { nodeId: 'read', typeId: 'feature.crm.nodes.get-contact', config: { contactId } },
+        { nodeId: 'change', typeId: 'feature.crm.nodes.update-contact-stage', config: { contactId, stage: 'customer' } },
+      ],
+      edges: [{ edgeId: 'e1', sourceNodeId: 'read', targetNodeId: 'change' }],
+    });
+    const outer = `wf.crm-card.outer.${randomUUID()}`;
+    registerWorkflow({ workflowId: outer, nodes: [{ nodeId: 'call', typeId: 'core.subWorkflow', config: { workflowId: steps } }], edges: [] });
+    const board = (await who.post('/host/openwop-app/kanban/boards', { name: 'Cards' })) as unknown as Res<{ id: string; tenantId: string }>;
+    expect(board.status, JSON.stringify(board.body)).toBe(201);
+    const plan = await applyBoardCommand({
+      type: 'work-items.materialize', tenantId: board.body.tenantId, boardId: board.body.id,
+      scope: { kind: 'canvas.any', externalRef: 'doc-1' }, source: { kind: 'reviewed.plan', id: 'plan-1', revision: '1' }, idempotencyKey: `card-${n++}`,
+      items: [{ key: 'one', title: 'One', columnId: 'todo', workflowId: nested ? outer : steps, execution: { mode: 'manual', maxAttempts: 1 } }],
+    });
+    const started = (await who.post(`/host/openwop-app/kanban/boards/${board.body.id}/work-items/${plan.workItems[0]!.workItemId}/run`)) as unknown as Res<{ runId: string }>;
+    expect(started.status, JSON.stringify(started.body)).toBe(202);
+    const run = await vi.waitFor(async () => {
+      const row = await hostExtStorage().getRun(started.body.runId);
+      expect(['completed', 'failed']).toContain(row?.status);
+      return row!;
+    }, { timeout: 10_000 });
+    const reader = nested ? (await hostExtStorage().listRunsByParent(run.runId))[0]!.runId : run.runId;
+    const done = (await hostExtStorage().listEvents(reader)).find((e) => e.type === 'node.completed' && e.nodeId === 'read');
+    expect(done, 'the read step ran').toBeDefined();
+    return { read: (done!.payload as { outputs?: { contact?: { contactId?: string } | null } }).outputs?.contact?.contactId ?? null, run };
+  };
+
+  it('pressing Run on a board card reaches the contacts that person can reach, there and in its sub-workflow', async () => {
+    const { owner, member, tenantId, a, b, none } = await setup();
+    for (const nested of [false, true]) {
+      for (const id of [b, none]) {
+        const out = await pressRun(member, id, nested);
+        expect([out.read, out.run.status], nested ? 'sub-workflow' : 'run').toEqual([null, 'failed']);
+        expect(await stageOf(owner, id)).not.toBe('customer');
+      }
+      expect(await pressRun(member, a, nested), 'their own client\'s contact').toMatchObject({ read: a, run: { status: 'completed' } });
+    }
+    const mine = await pressRun(member, a);
+    expect(mine.run.metadata, 'a shared workspace is nobody\'s own').not.toHaveProperty('kanbanWorkItem.startedByOwner');
+    expect(mine.run.tenantId).toBe(tenantId);
+  });
+
+  it('pressing Run on a board card as a workspace admin reaches every contact, as before', async () => {
+    const { owner, b, none } = await setup();
+    for (const id of [b, none]) expect(await pressRun(owner, id)).toMatchObject({ read: id, run: { status: 'completed' } });
+  });
+
+  it('an approved proposal, and a card nobody pressed Run on, keep every contact', async () => {
+    const { memberId, tenantId, a, b, none } = await setup();
+    const card = { kanbanWorkItem: { workItemId: 'w1' } };
+    for (const [why, meta] of [
+      ['an approval', { orgScopeSubject: memberId, orgScopeSubjectStartedRun: true, approval: { approvalId: 'ap1' } }],
+      ['the board daemon, for whoever filed the card', { orgScopeSubject: memberId, ...card }],
+    ] as const) {
+      const runId = await putRun(tenantId, meta);
+      const crm = buildHostSurfaceBundle({ tenantId, runId, orgScopeSubject: memberId }).features.crm!;
+      for (const id of [a, b, none]) expect(await crm.getContact!({ contactId: id }), why).toMatchObject({ contact: { contactId: id } });
+    }
+  });
+
+  it('a personal workspace\'s owner who pressed Run keeps their contacts with no member row; an invited person does not get them', async () => {
+    await enableCrm('on');
+    const own = `user:${randomUUID()}`;
+    const me = 'user:crm-card-owner';
+    const { contactId } = await createContact({ tenantId: own, name: 'Mine', stage: 'lead' });
+    const started = { orgScopeSubject: me, orgScopeSubjectStartedRun: true };
+    const readIn = async (runId: string): Promise<unknown> => (await buildHostSurfaceBundle({ tenantId: own, runId, orgScopeSubject: me }).features.crm!.getContact!({ contactId }) as { contact: unknown }).contact;
+    const pressed = await putRun(own, { ...started, kanbanWorkItem: { startedByOwner: true } });
+    expect(await readIn(pressed), 'the run').toMatchObject({ contactId });
+    expect(await readIn(await putRun(own, started, pressed)), 'its sub-workflow').toMatchObject({ contactId });
+    expect(await readIn(await putRun(own, { ...started, kanbanWorkItem: {} })), 'not the owner').toBeNull();
+
+    // Over HTTP the owner's own Run is recorded as theirs.
+    const c1 = client();
+    await signup(c1);
+    const made = await c1.post(contacts, { name: 'Pat', email: uniqEmail('pat') });
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    const out = await pressRun(c1, made.body.contactId);
+    expect(out).toMatchObject({ read: made.body.contactId, run: { status: 'completed', metadata: { kanbanWorkItem: { startedByOwner: true } } } });
+    expect(out.run.metadata).not.toHaveProperty('personalTenant');
+  });
+
+  it('every contact path of a sub-workflow follows the same rule', async () => {
+    const { owner, memberId, orgId, tenantId, a, b } = await setup();
+    const cdp = getToggleDefault('cdp');
+    if (cdp) await saveConfig({ ...cdp, status: 'on' }, 'test');
+    const onlyB = ((await owner.get(`${contacts}/${encodeURIComponent(b)}`)).body as unknown as { email: string }).email;
+    const { segmentId } = await createSegment({ tenantId, name: 'Leads', filters: [{ field: 'stage', op: 'eq', value: 'lead' }], createdBy: memberId });
+    const cause = { orgScopeSubject: memberId };
+    const runId = await putRun(tenantId, cause, await putRun(tenantId, { actingUserId: memberId }));
+    const { crm, cdp: identity } = buildHostSurfaceBundle({ tenantId, runId, ...cause }).features;
+    const members = (await crm!.listSegmentMembers!({ segmentId }) as { members: Array<{ contactId: string }> }).members.map((m) => m.contactId);
+    expect(members, 'segment').toEqual([a]);
+    expect(await crm!.findContactByEmail!({ email: onlyB }), 'email match').toEqual({ contactId: null });
+    await expect(crm!.convertContact!({ orgId, contactId: b }), 'convert').rejects.toMatchObject({ httpStatus: 404 });
+    await expect(crm!.updateContactOwner!({ contactId: b, owner: 'x' }), 'owner').rejects.toMatchObject({ httpStatus: 404 });
+    expect(await identity!.resolveIdentity!({ type: 'email', value: onlyB }), 'customer lookup').toMatchObject({ resolved: null });
+  });
+
+  it('a deal, task or activity links only a contact the caller can see, in the row\'s own client', async () => {
+    const { owner, member, memberId, orgId, orgB, tenantId, a, b, none } = await setup();
+    const answer = (r: { status: number; body: unknown }): unknown => [r.status, (r.body as { error?: string }).error, (r.body as { message?: string }).message];
+    const bodies: Array<[string, Record<string, unknown>]> = [['/deals', { title: 'D' }], ['/tasks', { title: 'T' }], ['/activities', { kind: 'note', body: 'N' }]];
+    for (const [path, body] of bodies) {
+      const as = (who: Client, contactId: string, org = orgId) => who.post(c(org, path), { ...body, contactId });
+      const missing = answer(await as(member, 'crm:does-not-exist'));
+      expect(missing, path).toEqual([404, 'not_found', 'Linked contact not found in this tenant.']);
+      for (const id of [b, none]) expect(answer(await as(member, id)), `${path} as a member`).toEqual(missing);
+      expect(answer(await as(owner, b)), `${path} as an admin, another client's contact`).toEqual(missing);
+      expect((await as(member, a)).status, path).toBe(201);
+      expect((await as(owner, none)).status, `${path} as an admin, not assigned`).toBe(201);
+      expect((await as(owner, b, orgB)).status, `${path} in the contact's own client`).toBe(201);
+    }
+    // Moving a deal's link asks the same; saving it with the link it has does not.
+    const deal = await owner.post(c(orgId, '/deals'), { title: 'Linked', contactId: none });
+    const at = c(orgId, `/deals/${encodeURIComponent((deal.body as unknown as { dealId: string }).dealId)}`);
+    expect((await member.patch(at, { title: 'Renamed', contactId: none })).status).toBe(200);
+    expect((await member.patch(at, { contactId: b })).status).toBe(404);
+    expect((await member.patch(at, { contactId: a })).status).toBe(200);
+
+    // The workflow steps answer as the routes do, in the run and in its sub-workflow.
+    const cause = { orgScopeSubject: memberId };
+    const child = await putRun(tenantId, cause, await putRun(tenantId, { actingUserId: memberId }));
+    for (const scope of [{ runId: `run-link-${n++}`, actingUserId: memberId }, { runId: child, ...cause }]) {
+      const crm = buildHostSurfaceBundle({ tenantId, ...scope }).features.crm!;
+      const verbs: Array<(contactId: string) => Promise<unknown>> = [
+        (contactId) => crm.createDeal!({ orgId, title: 'D', contactId }),
+        (contactId) => crm.logActivity!({ orgId, kind: 'note', body: 'N', contactId }),
+      ];
+      for (const verb of verbs) {
+        for (const id of [b, none]) await expect(verb(id)).rejects.toMatchObject({ httpStatus: 404, message: 'Linked contact not found in this tenant.' });
+        await expect(verb(a)).resolves.toBeDefined();
+      }
+      const mail = (contactId: string) => crm.logGmailActivity!({ orgId, contactId, messageId: `m-${n++}`, threadId: 't', direction: 'in', at: new Date().toISOString() });
+      expect([await mail(b), await mail(a)]).toMatchObject([{ outcome: 'failed' }, { outcome: 'logged' }]);
+    }
+    // A run nobody acts for links a not-assigned contact, and still not another client's.
+    const system = buildHostSurfaceBundle({ tenantId, runId: `run-link-${n++}` }).features.crm!;
+    await expect(system.createDeal!({ orgId, title: 'T', contactId: none })).resolves.toBeDefined();
+    await expect(system.createDeal!({ orgId, title: 'T', contactId: b })).rejects.toMatchObject({ httpStatus: 404 });
+  });
+
+  it('a custom field that points at a contact follows the same rule, on a deal, a company, a contact and an import', async () => {
+    const { owner, member, orgId, a, b, none } = await setup();
+    for (const entityType of ['deal', 'company', 'contact']) {
+      const def = await owner.post(entityType === 'contact' ? '/host/openwop-app/crm/fields' : c(orgId, '/fields'), { entityType, key: 'referrer', label: 'Referrer', type: 'reference', refEntityType: 'contact' });
+      expect(def.status, `${entityType}: ${JSON.stringify(def.body)}`).toBe(201);
+      const note = await owner.post(entityType === 'contact' ? '/host/openwop-app/crm/fields' : c(orgId, '/fields'), { entityType, key: 'note', label: 'Note', type: 'string' });
+      expect(note.status, `${entityType}: ${JSON.stringify(note.body)}`).toBe(201);
+    }
+    const fields = (id: string) => ({ customFields: { referrer: id } });
+    const lanes: Array<[string, (who: Client, id: string) => Promise<Res>]> = [
+      ['deal', (who, id) => who.post(c(orgId, '/deals'), { title: 'D', ...fields(id) })],
+      ['company', (who, id) => who.post(c(orgId, '/companies'), { name: `Co ${n++}`, ...fields(id) })],
+      ['contact', (who, id) => who.post(contacts, { name: 'C', email: uniqEmail('ref'), orgId, ...fields(id) })],
+    ];
+    for (const [what, make] of lanes) {
+      const missing = await make(member, 'crm:does-not-exist');
+      expect(missing.status, what).toBe(400);
+      for (const [who, id] of [[member, b], [member, none], [owner, b]] as const) {
+        const r = await make(who, id);
+        expect([r.status, r.body.error], what).toEqual([400, missing.body.error]);
+      }
+      expect((await make(member, a)).status, what).toBe(201);
+      // An admin points at a not-assigned contact; a member saves the row as it is, and cannot point it elsewhere.
+      const row = (await make(owner, none)).body as unknown as { dealId?: string; companyId?: string; contactId?: string };
+      const at = what === 'deal' ? c(orgId, `/deals/${encodeURIComponent(row.dealId!)}`) : what === 'company' ? c(orgId, `/companies/${encodeURIComponent(row.companyId!)}`) : `${contacts}/${encodeURIComponent(row.contactId!)}`;
+      expect((await member.patch(at, fields(none))).status, `${what}, unchanged`).toBe(200);
+      expect((await member.patch(at, fields(b))).status, `${what}, changed`).toBe(400);
+      // An id typed into a text field first is still a new link in the contact field.
+      expect((await member.patch(at, { customFields: { referrer: none, note: b } })).status, `${what}, as text`).toBe(200);
+      expect((await member.patch(at, { customFields: { referrer: b, note: b } })).status, `${what}, after text`).toBe(400);
+      // A contact deleted since does not block a save.
+      const gone = (await owner.post(contacts, { name: 'Gone', email: uniqEmail('gone'), orgId })).body.contactId;
+      expect((await owner.patch(at, fields(gone))).status, what).toBe(200);
+      expect((await owner.del(`${contacts}/${encodeURIComponent(gone)}`)).status, what).toBeLessThan(300);
+      expect((await owner.patch(at, fields(gone))).status, `${what}, deleted since`).toBe(200);
+    }
+    const imported = (entityType: string, id: string) => member.post(c(orgId, '/import'), { entityType, rows: [{ name: `I ${n++}`, ...fields(id) }] });
+    for (const entityType of ['company', 'contact']) {
+      expect((await imported(entityType, b)).body).toMatchObject({ created: 0, errors: [{ index: 0 }] });
+      expect((await imported(entityType, a)).body).toMatchObject({ created: 1, errors: [] });
+    }
   });
 
   it('B3: the import dedupe counts only the client imported into', async () => {

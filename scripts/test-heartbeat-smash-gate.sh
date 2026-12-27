@@ -94,11 +94,14 @@ check "busy slot: gate not run" '[ -z "$(calls)" ]' "$out"
 check "busy slot: hold kept" '[ -f "$H/app" ]'
 echo free > "$TMP/slot"
 
-# 2. Drain loop live: NOT gated (the drain owns the slot's trains).
+# 2. Drain loop live, slot free: the smash hold IS gated. The drain owns trains, not
+#    smash gates; it runs 24/7, so waiting for "no drain" never gated (2026-12-20..24).
 mkdir -p "$CFG/night-reports/drain.lock"; echo $$ > "$CFG/night-reports/drain.lock/pid"
+echo 1 > "$TMP/gate-rc"
 out=$(hb)
-check "drain loop live: gate not run" '[ -z "$(calls)" ]' "$out"
-check "drain loop live: hold kept" '[ -f "$H/app" ]'
+check "drain loop live, slot free: gate runs" '[ "$(calls)" = "app $TMP/app" ]' "$out"
+check "drain loop live: red gate keeps the hold" '[ -f "$H/app" ]'
+rm -f "$TMP/gate-rc" "$CFG/night-reports/smash-gate-red.tsv"
 rm -rf "$CFG/night-reports/drain.lock"
 
 # 3. Dry run: says it would gate, runs nothing.
@@ -190,6 +193,21 @@ FAKE_CI_RC=0 bash "$R2/scripts/smash-gate.sh" gated "$TMP/gated" >/dev/null 2>&1
 check "smash-gate green: exit 0" '[ "$rc" -eq 0 ]' "rc=$rc; $(tail -3 "$CFG/night-reports/smash/gated.gate.log" 2>/dev/null)"
 check "smash-gate green: hold lifted" '[ ! -e "$H/gated" ]'
 git -C "$TMP/gated" worktree remove --force "$TMP/gated-smashgate" >/dev/null 2>&1
+
+# An adopter with its own distribution gate (<name>/scripts/ci.sh, as casavoga/scripts/ci.sh):
+# smash-gate.sh runs THAT, not `npm run ci`, which builds the generic distribution and
+# refused CasaVoga's tree in minutes every time (2026-12-20..24: no GATE GREEN for 4 days).
+mkrepo cvlike '{"scripts":{"ci":"exit 1"}}'
+mkdir -p "$TMP/cvlike.work/cvlike/scripts"
+printf '#!/usr/bin/env bash\nexit ${FAKE_ADOPTER_CI_RC:-0}\n' > "$TMP/cvlike.work/cvlike/scripts/ci.sh"
+git -C "$TMP/cvlike.work" add cvlike/scripts/ci.sh && git -C "$TMP/cvlike.work" commit -q -m adopter-gate && git -C "$TMP/cvlike.work" push -q origin HEAD:main
+git -C "$TMP/cvlike" fetch -q origin
+printf 'smash 2026-11-30T00:00:00Z\n' > "$H/cvlike"
+FAKE_ADOPTER_CI_RC=1 bash "$R2/scripts/smash-gate.sh" cvlike "$TMP/cvlike" >/dev/null 2>&1; rc=$?
+check "adopter gate red: non-zero exit, hold kept" '[ "$rc" -ne 0 ] && [ -f "$H/cvlike" ]'
+FAKE_ADOPTER_CI_RC=0 bash "$R2/scripts/smash-gate.sh" cvlike "$TMP/cvlike" >/dev/null 2>&1; rc=$?
+check "adopter gate green: runs <name>/scripts/ci.sh (not npm run ci), hold lifted" '[ "$rc" -eq 0 ] && [ ! -e "$H/cvlike" ]' "rc=$rc; $(tail -3 "$CFG/night-reports/smash/cvlike.gate.log" 2>/dev/null)"
+git -C "$TMP/cvlike" worktree remove --force "$TMP/cvlike-smashgate" >/dev/null 2>&1
 
 echo "  $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

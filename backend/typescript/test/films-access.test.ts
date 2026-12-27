@@ -9,6 +9,9 @@ import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { createMember } from '../src/host/accessControlService.js';
+import { createAsset } from '../src/features/media/mediaService.js';
+import { addProjectMember, createProject, setProjectVisibility } from '../src/features/projects/projectsService.js';
+import { invalidatePrivateProjects } from '../src/host/runProjectAccess.js';
 import { blankFilm } from '../../../contracts/films.js';
 import { getSetCookies } from './headerCookies.js';
 import { createCanvasForTenant } from '../src/host/canvasSurface.js';
@@ -124,6 +127,35 @@ describe('revision-bound private rehearsal takes', () => {
 });
 
 describe('reviewed automatic film playback', () => {
+  // ADR 1211 D5.1 — a film everyone in the organization may open can hold a private project's image.
+  it('the presenter and an approved playback give an image address only to someone who can open the image', async () => {
+    const { filmPlaybackHash } = await import('../../../contracts/filmPlayback.js');
+    for (const id of ['films', 'documents', 'projects']) await saveConfig({ ...getToggleDefault(id)!, status: 'on' }, 'test');
+    const tenant = 'org:film-images'; const owner = await login(tenant, 'image-owner');
+    const orgId = (await owner.call('POST', '/host/openwop-app/orgs', { name: 'Image client' })).body.orgId!;
+    const seat = async (name: string) => { const who = await login(tenant, name); await createMember({ tenantId: tenant, orgId, subject: who.userId, displayName: name, roles: ['viewer'] }); return who; };
+    const inside = await seat('image-inside'), outside = await seat('image-outside');
+    const shared = (await createProject(tenant, orgId, { name: 'Open' }, owner.userId)).id, hidden = (await createProject(tenant, orgId, { name: 'Private' }, owner.userId)).id;
+    await addProjectMember(tenant, hidden, `user:${inside.userId}`, 'observer');
+    await setProjectVisibility(tenant, hidden, 'private'); invalidatePrivateProjects(tenant);
+    const image = async (name: string, projectId?: string) => (await createAsset({ tenantId: tenant, orgId, name, contentType: 'image/png', sizeBytes: 10, storageRef: 'mem://x', serveToken: `tok-${name}`, uploadedBy: owner.userId, ...(projectId ? { ownerSubject: { kind: 'project' as const, id: projectId } } : {}) })).assetId;
+    const open = await image('open'), secret = await image('secret', hidden);
+    const film = blankFilm('Pictures');
+    for (const [id, assetId] of [['picture-open', open], ['picture-secret', secret]] as const) film.scenes[0]!.elements.push({ id, kind: 'image', assetId, alt: 'A picture', width: 0.2, height: 0.2, initial: { x: 0.1, y: 0.1, opacity: 1, scale: 1 } });
+    const canvas = await createCanvasForTenant(tenant, { canvasTypeId: 'canvas.film', ownerSubject: { kind: 'project', id: shared }, initialState: film as unknown as Record<string, unknown> });
+    const root = `/host/openwop-app/films/orgs/${orgId}/canvases/${canvas.canvasId}`;
+    const performance: FilmPerformance = { version: 1, filmHash: await filmTimingHash(film), durationMs: 1000, events: [performanceEvent(film, { step: 0, progress: 1, blank: false }, 0)] };
+    const take = await owner.call('POST', `${root}/performances?revision=1`, { requestId: randomUUID(), name: 'Take', performance }); expect(take.status, JSON.stringify(take.body)).toBe(201);
+    const made = await owner.call('POST', `${root}/performances/playbacks?revision=1`, { requestId: randomUUID(), takeId: take.body.id!, reviewed: true, reviewHash: await filmPlaybackHash(film, null) }); expect(made.status, JSON.stringify(made.body)).toBe(201);
+    const images = async (who: typeof owner, path: string) => { const r = await who.call('GET', path); expect(r.status, JSON.stringify(r.body)).toBe(200); const b = r.body as unknown as { assetUrls: Record<string, string>; missingMedia?: number }; return { ids: Object.keys(b.assetUrls).sort(), missing: b.missingMedia }; };
+    const both = [open, secret].sort();
+    expect(await images(outside, `${root}/presenter`)).toEqual({ ids: [open], missing: undefined });
+    expect(await images(inside, `${root}/presenter`)).toEqual({ ids: both, missing: undefined });
+    const playback = `${root}/performances/playbacks/${made.body.id!}?revision=1`;
+    expect(await images(outside, playback)).toEqual({ ids: [open], missing: 1 });
+    expect(await images(inside, playback)).toEqual({ ids: both, missing: 0 });
+  }, 60_000);
+
   it('copies only a caller-owned saved take, preserves its source and grants no extra source authority', async () => {
     const { filmPlaybackHash } = await import('../../../contracts/filmPlayback.js');
     const { getCanvasForTenant } = await import('../src/host/canvasSurface.js');

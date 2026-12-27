@@ -247,6 +247,31 @@ describe('ADR 0952 P0 — setDeliveryStatus', () => {
     if (again.outcome === 'requires_approval') expect(again.approvalId).not.toBe(first.approvalId);
   });
 
+  // ADR 0952 D10 — a write that cannot be logged does not happen, unless it lowers spend.
+  it('ADR 0952 D10 — with the audit log down a launch makes no call and keeps its approval; a pause goes ahead, marked not logged', async () => {
+    state['g515'] = 'PAUSED';
+    const asked = await adapter().setDeliveryStatus(google('515', 'active'));
+    if (asked.outcome !== 'requires_approval') throw new Error(JSON.stringify(asked));
+    await resolveApproval(asked.approvalId, { status: 'approved' });
+    const down = vi.spyOn(storage, 'appendAudit').mockRejectedValue(new Error('audit store down'));
+    try {
+      expect(await adapter().setDeliveryStatus(google('515', 'active'))).toEqual({ outcome: 'refused', error: 'audit_unavailable' });
+      expect(writes()).toHaveLength(0);
+      expect(state['g515']).toBe('PAUSED');
+      state['116'] = 'ACTIVE';
+      expect(await adapter().setDeliveryStatus(meta('116', 'paused'))).toEqual({ outcome: 'updated', platform: 'meta', status: 'paused', auditPending: true });
+      expect(writes()).toHaveLength(1);
+      expect(down.mock.calls.filter(([r]) => r.action === 'campaign.ads.intent')).toHaveLength(1 + 3); // the launch once, the pause three times
+    } finally { down.mockRestore(); }
+    // The approval was not used: with the log back, the same launch goes ahead, intent first.
+    expect(await adapter().setDeliveryStatus(google('515', 'active'))).toEqual({ outcome: 'updated', platform: 'google', status: 'active' });
+    const rows = await storage.listAudit({ actionPrefix: 'campaign.ads.', resource: '515', tenantId: T, limit: 20 });
+    const intent = rows.find((r) => r.action === 'campaign.ads.intent');
+    const result = rows.find((r) => r.action === 'campaign.ads.delivery-activated');
+    expect(intent?.payload).toMatchObject({ action: 'delivery-activated', from: 'paused', to: 'active', cause: { reason: 'cap', reasonRef: 'cap-1', approvalId: asked.approvalId } });
+    expect((result?.payload as { changeId?: string } | undefined)?.changeId).toBe((intent?.payload as { changeId: string }).changeId);
+  });
+
   it('ADR 0952 P1 — a cap refuses a launch BEFORE any approval opens; a throwing cap check refuses; pause ignores caps', async () => {
     state['g404'] = 'PAUSED';
     state['g405'] = 'ENABLED';

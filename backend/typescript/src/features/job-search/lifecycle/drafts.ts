@@ -68,7 +68,7 @@ export const drafts = new DurableCollection<Draft>(
   (d) => d.tenantId,
 );
 declareCollection('job-search:draft', { // ADR 1169 P2
-  owner: 'job-search', description: 'A proposed reply, prep sheet or warm intro for one person\'s job application, with the fenced source text it was grounded in and who approved it', tenantKey: 'indexed', pii: ['subjectId', 'body', 'groundedIn', 'approvedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it' }, references: [{ field: 'dealId', target: 'crm:deal', onDelete: 'cascade' }],
+  owner: 'job-search', description: 'A proposed reply, prep sheet or warm intro for one person\'s job application, with the fenced source text it was grounded in and who approved it', tenantKey: 'indexed', pii: ['subjectId', 'body', 'groundedIn', 'approvedBy'], erasure: 'eraser', eraser: 'eraseSubjectDrafts', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it' }, references: [{ field: 'dealId', target: 'crm:deal', onDelete: 'cascade' }],
 });
 
 declarePiiFields('job-search.draft', ['body', 'groundedIn']);

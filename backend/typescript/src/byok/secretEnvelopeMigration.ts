@@ -54,8 +54,9 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Storage } from '../storage/storage.js';
 import { createLogger } from '../observability/logger.js';
 import {
-  assertBackfillsDone,
+  assertShapeRetired,
   BackfillIncompleteError,
+  isBackfillDone,
   listRegisteredBackfills,
   registerBackfill,
   type BackfillJob,
@@ -659,15 +660,18 @@ export class LegacySecretsNotRetiredError extends BackfillIncompleteError {
  * {@link LegacySecretsNotRetiredError} (a {@link BackfillIncompleteError}) otherwise.
  */
 export async function assertLegacySecretsRetired(storage: Storage): Promise<void> {
-  let done = true;
+  // ADR 1216 D2 / P3 — the shared gate: the live count is the authority, and an
+  // install where the conversion was never registered passes on a zero count.
+  const counts = await countSecretEnvelopeWork(storage);
   try {
-    await assertBackfillsDone(storage, [SECRET_ENVELOPE_JOB_ID]);
+    await assertShapeRetired(storage, {
+      ids: [SECRET_ENVELOPE_JOB_ID],
+      countOldShape: async () => counts.legacy + counts.quarantined + counts.duplicateCopies,
+      // No finishOn here: the refusal below names it (one literal, MAN-W4-3).
+    });
   } catch (err) {
     if (!(err instanceof BackfillIncompleteError)) throw err;
-    done = false;
-  }
-  const counts = await countSecretEnvelopeWork(storage);
-  if (!done || counts.legacy > 0 || counts.quarantined > 0 || counts.duplicateCopies > 0) {
+    const done = await isBackfillDone(storage, SECRET_ENVELOPE_JOB_ID);
     throw new LegacySecretsNotRetiredError({ ...counts, done }, SECRET_ENVELOPE_FINISH_ON ?? undefined);
   }
 }

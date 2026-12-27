@@ -8,6 +8,12 @@
  * server's reason dropped reds 2; an over-limit selection cut to the limit reds 3;
  * the parent refreshed when nothing was stored reds 4; files sent together reds 1,
  * 2 and 5; a retried file not re-sent reds 2.
+ *
+ * ADR 0352 D7 (MED-01), case 6: the picker offers video and SVG; an SVG goes up as
+ * the PNG it was converted to and never as SVG; one that cannot be converted fails
+ * with the reason and no retry. Plus the size reading the conversion uses. Sabotage:
+ * sending the SVG as picked reds 6; reading only width/height (no viewBox) reds the
+ * size case.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, cleanup, screen, fireEvent, waitFor } from '@testing-library/react';
@@ -17,7 +23,11 @@ import type * as Client from '../mediaClient.js';
 const api = vi.hoisted(() => ({ uploadAssetItem: vi.fn<typeof Client.uploadAssetItem>() }));
 vi.mock('../mediaClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), ...api }));
 
-const { MediaUploadQueue, MAX_FILES_PER_BATCH } = await import('../MediaUploadQueue.js');
+const svg = vi.hoisted(() => ({ svgToPng: vi.fn<(f: File) => Promise<File>>() }));
+vi.mock('../svgToPng.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), ...svg }));
+
+const { MediaUploadQueue, MAX_FILES_PER_BATCH, MEDIA_UPLOAD_ACCEPT } = await import('../MediaUploadQueue.js');
+const { svgIntrinsicSize, scaledSize, withRootSize } = await vi.importActual<typeof import('../svgToPng.js')>('../svgToPng.js');
 
 const file = (name: string): File => new File(['x'], name, { type: 'image/png' });
 const asset = { assetId: 'a1' } as Client.MediaAsset;
@@ -84,5 +94,35 @@ describe('MED-02 — media upload queue', () => {
     await waitFor(() => expect(api.uploadAssetItem).toHaveBeenCalledTimes(2));
     release[1]!();
     await waitFor(() => expect(screen.getAllByTestId('media-upload-added')).toHaveLength(2));
+  });
+
+  it('6. ADR 0352 D7: video and SVG can be chosen; an SVG goes up as its PNG, never as SVG', async () => {
+    for (const type of ['video/mp4', 'video/webm', 'image/svg+xml', '.svg']) expect(MEDIA_UPLOAD_ACCEPT.split(',')).toContain(type);
+    svg.svgToPng.mockImplementation(async (f) => {
+      if (f.name === 'broken.svg') throw new Error('svg_no_size');
+      return new File(['png'], 'logo.png', { type: 'image/png' });
+    });
+    api.uploadAssetItem.mockResolvedValue({ status: 'created', asset });
+    render(<MediaUploadQueue orgId="o1" onAdded={onAdded} />);
+    pick([new File(['<svg/>'], 'logo.svg', { type: 'image/svg+xml' }), new File(['<svg/>'], 'broken.svg', { type: '' })]);
+    await waitFor(() => expect(screen.getByTestId('media-upload-added').textContent).toContain('logo.svg (sent as logo.png)'));
+    await waitFor(() => expect(screen.getByTestId('media-upload-failed').textContent).toContain('could not be turned into a picture'));
+    expect(api.uploadAssetItem).toHaveBeenCalledTimes(1);
+    const sent = api.uploadAssetItem.mock.calls[0]![1];
+    expect([sent.name, sent.type]).toEqual(['logo.png', 'image/png']);
+    expect(screen.queryByRole('button', { name: /Retry/ })).toBeNull();
+  });
+
+  it('the SVG size: width/height, else viewBox, scaled to a 2048 px long edge and written on the root', () => {
+    expect(svgIntrinsicSize('<svg xmlns="http://www.w3.org/2000/svg" width="120px" height="40">')).toEqual({ w: 120, h: 40 });
+    expect(svgIntrinsicSize('<svg viewBox="0 0 300 150">')).toEqual({ w: 300, h: 150 });
+    expect(svgIntrinsicSize('<svg width="100%" viewBox="0,0,50,200">')).toEqual({ w: 50, h: 200 });
+    expect(svgIntrinsicSize('<svg width="60" viewBox="0 0 30 15">')).toEqual({ w: 60, h: 30 });
+    expect(svgIntrinsicSize('<svg>')).toBeNull();
+    expect(svgIntrinsicSize('not an svg')).toBeNull();
+    expect(scaledSize(300, 150)).toEqual({ w: 2048, h: 1024 });
+    expect(scaledSize(50, 200)).toEqual({ w: 512, h: 2048 });
+    expect(withRootSize('<svg width="1" height=\'2\' viewBox="0 0 3 4"><g width="9"/></svg>', { w: 10, h: 20 }))
+      .toBe('<svg width="10" height="20" viewBox="0 0 3 4"><g width="9"/></svg>');
   });
 });

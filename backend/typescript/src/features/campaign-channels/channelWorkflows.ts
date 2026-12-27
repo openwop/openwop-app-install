@@ -1,5 +1,5 @@
 /**
- * The five channel child workflows (ADR 0157 Phase 2), each
+ * The channel child workflows (ADR 0157 Phase 2; `sms` added by ADR 1347 D9), each
  *   generate(channel) → approve (HITL) → create the approved draft in the real tool
  * and skipped without an approval when the brief does not enable the channel
  * (ADR 1020 D3: the edge is `falsy(skipped)`). The post-approval step is
@@ -25,8 +25,9 @@
 
 import type { ChainBackedRoleMap } from '../../host/chainBackedWorkflows.js';
 
-/** The five channels, in fan-out order. */
-const CHANNELS = ['landing_page', 'ad_variants', 'email_sequence', 'creative_briefs', 'social_posts'] as const;
+/** The channels, in fan-out order (`sms` since ADR 1347 D9: its post-approval step
+ *  saves SMS templates and sends nothing). */
+const CHANNELS = ['landing_page', 'ad_variants', 'email_sequence', 'creative_briefs', 'social_posts', 'sms'] as const;
 
 /** Each channel chain's output roles: the draft and the approval are secondary,
  *  and the post-approval step is primary: what it created (the briefs, the page,

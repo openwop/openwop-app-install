@@ -187,6 +187,23 @@ say "a few seconds" with `retryAfterMs: 2000`, whatever the provider asked for.
 | D6 | `host/instanceId.ts` | `test/adr1238-instance-id.test.ts` |
 | D7 | `providers/dispatch.ts` `fetchWith429Retry` | `test/adr1238-rate-limit-wait.test.ts` |
 
+> **ADDED 2026-12-23 (campaign-brief "Read and propose", run eeeb88f1):** a call that brings
+> its own signal is recorded the same way as the floor-guarded one. `provider_call_timed_out`
+> now names the provider and model, and for a chat call the structured mode, the phase, the
+> chunk count and the time since the last chunk. Headers and chunks are counted for every
+> chat provider; only Google was counted before, so another provider's stall always read
+> `awaiting_response`. A stream that has sent its finish reason is read for at most 5 s
+> after its last event, then its connection is released (`provider_stream_left_open`); before, a
+> provider that did not close it turned a complete reply into a timeout. Tests:
+> `adr1238-provider-timeout-logging.test.ts`, `adr1026-stream-incomplete.test.ts`.
+>
+> Each refused request made by `ctx.callAI` is now logged too (`provider_call_failed`: code,
+> status, the provider's own code words). The structured loop retried a 5xx with only a run
+> event to show for it, so the server log had the timeouts and not the 5xx between them. Two
+> ways a 5xx was reported as a timeout are closed: an error body that never ends (read for 2 s
+> at most), and an `error` sent inside a 200 stream that stays open (every chat provider).
+> Tests: `adr0911-provider-refusal-retry.test.ts`.
+
 ## Open questions
 
 - [ ] Server-side abort through a host-extension route (D5).

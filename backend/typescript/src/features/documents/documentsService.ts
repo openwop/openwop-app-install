@@ -35,9 +35,10 @@ import { getUser } from '../users/usersService.js';
 import { getRosterEntry } from '../../host/rosterService.js';
 import { getSeedTemplate } from './seedTemplates.js';
 import { renderMarkdownToPdf, renderMarkdownToPptx, renderMarkdownToCsv, renderMarkdownToDocx, renderMarkdownToEpub, renderMarkdownToOdt, renderMarkdownToLatex, probeImageDims, type ExportImageResolver } from './render.js';
-import { mediaOwnerOf, resolveMediaAsset, storeMediaAsset } from '../../host/inMemorySurfaces.js';
+import { mediaOwnerOf, storeMediaAsset } from '../../host/inMemorySurfaces.js';
+import { ownerOfExport, type AssetOwnerFields } from '../../host/assetAccess.js';
 import * as mediaStorage from '../media/mediaStorage.js';
-import { createAsset } from '../media/mediaService.js';
+import { createAsset, readTokenAs } from '../media/mediaService.js';
 import { assertNoRetentionHold } from '../../host/retentionHold.js';
 import { createLogger } from '../../observability/logger.js';
 import { isRegisteredArtifactType } from '../../host/artifactTypes.js';
@@ -193,7 +194,7 @@ const MAX = {
 
 const docs = new DurableCollection<DocumentRecord>('documents:doc', (d) => d.documentId);
 declareCollection('documents:doc', { // ADR 1169 P2
-  owner: 'documents', description: 'One business document of an org: kind, format, title, status, current and approved version, optional owner subject, template and provenance', tenantKey: 'field', pii: ['createdBy', 'updatedBy', 'ownerSubject', 'provenance'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'org content, kept until the document is deleted' }, references: [{ field: 'templateId', target: 'documents:template', onDelete: 'keep' }, { field: 'promotedCanvasId', target: 'canvas', onDelete: 'keep' }],
+  owner: 'documents', description: 'One business document of an org: kind, format, title, status, current and approved version, optional owner subject, template and provenance', tenantKey: 'field', pii: ['createdBy', 'updatedBy', 'ownerSubject', 'provenance'], erasure: 'eraser', eraser: 'eraseDocumentSubject', retention: { kind: 'permanent', reason: 'org content, kept until the document is deleted' }, references: [{ field: 'templateId', target: 'documents:template', onDelete: 'keep' }, { field: 'promotedCanvasId', target: 'canvas', onDelete: 'keep' }],
 });
 
 /** ADR 0838 A2 — test seam: runs between a document writer's read and its swap,
@@ -236,7 +237,7 @@ export async function _putDocumentForTest(d: DocumentRecord): Promise<void> {
 
 const versions = new DurableCollection<DocumentVersion>('documents:version', (v) => v.versionId);
 declareCollection('documents:version', { // ADR 1169 P2
-  owner: 'documents', description: 'One immutable version of a document: its content, rendered media tokens per format and who produced it', tenantKey: 'field', pii: ['content', 'producedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the current and approved versions are kept with the document; older versions are aged out by the operator retention window' }, references: [{ field: 'documentId', target: 'documents:doc', onDelete: 'cascade' }],
+  owner: 'documents', description: 'One immutable version of a document: its content, rendered media tokens per format and who produced it', tenantKey: 'field', pii: ['content', 'producedBy'], erasure: 'eraser', eraser: 'eraseDocumentSubject', retention: { kind: 'permanent', reason: 'the current and approved versions are kept with the document; older versions are aged out by the operator retention window' }, references: [{ field: 'documentId', target: 'documents:doc', onDelete: 'cascade' }],
 });
 
 /** Test seam — write a version row in a LEGACY shape (e.g. a pre-WF-DOC-4 row
@@ -247,7 +248,7 @@ export async function _putVersionForTest(v: DocumentVersion): Promise<void> {
 }
 const templates = new DurableCollection<DocumentTemplate>('documents:template', (t) => t.templateId);
 declareCollection('documents:template', { // ADR 1169 P2
-  owner: 'documents', description: 'One document template of an org: generator prompt body, parameter spec, output schema, bound artifact type and catalog origin', tenantKey: 'field', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'org content, kept until the template is deleted' },
+  owner: 'documents', description: 'One document template of an org: generator prompt body, parameter spec, output schema, bound artifact type and catalog origin', tenantKey: 'field', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseDocumentSubject', retention: { kind: 'permanent', reason: 'org content, kept until the template is deleted' },
 });
 // ADR 0056 — deterministic (tenant,org,canvas) → documentId mapping so re-materializing
 // a canvas updates its document (a new version) rather than spawning duplicates.
@@ -968,18 +969,20 @@ const EXPORT_FORMATS: ReadonlySet<RenderFormat> = new Set(['docx', 'epub', 'odt'
 const EXPORT_TTL_SECONDS = 60 * 60; // 1 hour — the slides/code-export posture
 const MAX_EXPORT_BYTES = 25 * 1024 * 1024;
 
-/** Markdown image src → embeddable bytes, tenant-checked (ADR 0400): only a
+/** Markdown image src → embeddable bytes the reader may open (ADR 0400, ADR 1211 D5.1): only a
  *  HOST asset serve URL/token resolves; external URLs return null (the walker
- *  degrades them to linked text — never fetched, the SSRF posture). */
-function exportImageResolver(tenantId: string): ExportImageResolver {
+ *  degrades them to linked text — never fetched, the SSRF posture). `embedded` collects the
+ *  owners of what it returned. */
+function exportImageResolver(tenantId: string, orgId: string, subject: string | undefined, embedded: AssetOwnerFields[]): ExportImageResolver {
   return async (src) => {
     const m = src.match(/\/assets\/([A-Za-z0-9_-]{1,512})\/?(?:[?#]|$)/);
     if (!m) return null;
-    const entry = await resolveMediaAsset(m[1] ?? '');
-    if (!entry || entry.tenantId !== tenantId) return null;
+    const entry = await readTokenAs(tenantId, orgId, m[1] ?? '', subject);
+    if (!entry) return null;
     const data = Buffer.from(entry.contentBase64, 'base64');
     const dims = probeImageDims(data);
     if (!dims) return null;
+    embedded.push(entry);
     return { data, kind: dims.kind, width: dims.width, height: dims.height };
   };
 }
@@ -987,11 +990,13 @@ function exportImageResolver(tenantId: string): ExportImageResolver {
 /**
  * Render the document's CURRENT version (ADR 0057). Deterministic + provider-free,
  * so callable synchronously (route) AND from the run-scoped node via the surface.
+ * `subject` is the person the file is for: an image they may not open stays a link
+ * (absent: no private project's image).
  * Stores the bytes as a Media asset (RFC 0055). For `pdf` (the canonical shareable
  * representation) it stamps the version's `renderedMediaToken`; `slides`/`sheet`
  * return their URL without overwriting that pointer.
  */
-export async function renderDocument(tenantId: string, orgId: string, documentId: string, actor: string, format: RenderFormat = 'pdf'): Promise<RenderResult> {
+export async function renderDocument(tenantId: string, orgId: string, documentId: string, actor: string, format: RenderFormat = 'pdf', subject?: string): Promise<RenderResult> {
   const doc = await getDocument(tenantId, orgId, documentId);
   if (!doc) throw new OpenwopError('not_found', 'Document not found.', 404, { documentId });
   const version = doc.currentVersionId ? await getVersion(tenantId, orgId, documentId, doc.currentVersionId) : null;
@@ -1012,16 +1017,18 @@ export async function renderDocument(tenantId: string, orgId: string, documentId
     }
   }
 
+  const embedded: AssetOwnerFields[] = [];
+  const resolveImage = exportImageResolver(tenantId, orgId, subject, embedded);
   const bytes = format === 'slides'
     ? await renderMarkdownToPptx(version.content, { title: doc.title })
     : format === 'sheet'
       ? renderMarkdownToCsv(version.content)
       : format === 'docx'
-        ? await renderMarkdownToDocx(version.content, { title: doc.title, resolveImage: exportImageResolver(tenantId) })
+        ? await renderMarkdownToDocx(version.content, { title: doc.title, resolveImage })
         : format === 'epub'
-          ? await renderMarkdownToEpub(version.content, { title: doc.title, identifier: `urn:openwop:doc:${version.versionId}`, modifiedAt: version.createdAt, resolveImage: exportImageResolver(tenantId) })
+          ? await renderMarkdownToEpub(version.content, { title: doc.title, identifier: `urn:openwop:doc:${version.versionId}`, modifiedAt: version.createdAt, resolveImage })
           : format === 'odt'
-            ? await renderMarkdownToOdt(version.content, { title: doc.title, resolveImage: exportImageResolver(tenantId) })
+            ? await renderMarkdownToOdt(version.content, { title: doc.title, resolveImage })
             : format === 'latex'
               ? Buffer.from(await renderMarkdownToLatex(version.content, { title: doc.title }), 'utf8')
               : await renderMarkdownToPdf(version.content, { title: doc.title });
@@ -1033,7 +1040,7 @@ export async function renderDocument(tenantId: string, orgId: string, documentId
   // canonical shareable rep) stays a durable library asset with the stamped
   // version pointer, exactly as before.
   if (EXPORT_FORMATS.has(format)) {
-    const scratch = await storeMediaAsset(tenantId, { contentBase64: bytes.toString('base64'), contentType: spec.contentType, ttlSeconds: EXPORT_TTL_SECONDS, owner: mediaOwnerOf(tenantId, { orgId, ownerSubject: doc.ownerSubject }) }); // ADR 1211 D4
+    const scratch = await storeMediaAsset(tenantId, { contentBase64: bytes.toString('base64'), contentType: spec.contentType, ttlSeconds: EXPORT_TTL_SECONDS, owner: await ownerOfExport(tenantId, mediaOwnerOf(tenantId, { orgId, ownerSubject: doc.ownerSubject }), embedded) }); // ADR 1211 D4
     return { versionId: version.versionId, format, renderedMediaToken: scratch.token, url: mediaStorage.serveUrl(scratch.token), sizeBytes: scratch.bytes };
   }
   // WF-DOC-4 — a LEGACY pdf stamp (pre-`renderedTokens` rows): honor the

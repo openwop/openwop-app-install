@@ -4,7 +4,8 @@
  * P1 — bounded opt-in node retry: `config.retry.maxAttempts` re-queues a
  * failing node (each attempt = its own node.started/node.failed pair in the
  * event log; existing vocabulary), the budget caps the attempts, and a node
- * with no retry config makes exactly one attempt. (Non-retryable error classes
+ * with no retry config makes exactly one attempt. A code after which another attempt could
+ * repeat a tool call (ADR 1011) also makes exactly one. (The other non-retryable classes
  * and the recursion cap are NOT exercised here — CORRECTED in w70: this header
  * used to claim both.)
  *
@@ -44,13 +45,29 @@ import { createApp } from '../src/index.js';
 import { getNodeRegistry } from '../src/executor/nodeRegistry.js';
 import { publishRunEventTick, subscribeRunEventTicks } from '../src/host/runEventBus.js';
 import { bareRunId } from './support/bareRunId.js';
-import type { AiCallRequest } from '../src/executor/types.js';
+import type { AiCallRequest, NodeContext, NodeOutcome } from '../src/executor/types.js';
+import { executeRun } from '../src/executor/executor.js';
+import { PARENT_STEP_KEY } from '../src/host/runLinkage.js';
+import { stripReservedRunMetadata } from '../src/host/runDispatch.js';
+import { registerWorkflow } from '../src/host/workflowsRegistry.js';
+import { getEventLog } from '../src/executor/eventLog.js';
+import { getAgentRegistry } from '../src/executor/agentRegistry.js';
+import { runChatToolLoop } from '../src/host/agentDispatch.js';
+import agentRunnerNode from '../src/host/agentRunnerNode.js';
+import { ASK_USER_TOOL } from '../src/host/clarificationLift.js';
+import { createReplayToolGuard, replayMissFailure } from '../src/host/replayToolResults.js';
+import { runClarifyingDispatch } from '../src/host/agentClarificationTurn.js';
+import { CLARIFICATION_CHECKPOINT_MAX_BYTES } from '../src/host/clarificationCheckpoint.js';
+import type { AgentDispatchResult } from '../src/host/agentDispatch.js';
+import type { Storage } from '../src/storage/storage.js';
+import type { RunRecord } from '../src/types.js';
 import type { ProviderPolicyResolver } from '../src/host/index.js';
 
 const NO_POLICIES: ProviderPolicyResolver = { async resolveForRun() { return []; } };
 const TERMINAL = ['completed', 'failed', 'cancelled'];
 
 let server: http.Server;
+let appStorage: Storage;
 let BASE: string;
 const H = { 'content-type': 'application/json', authorization: 'Bearer dev-token' };
 
@@ -59,6 +76,7 @@ beforeAll(async () => {
   process.env.OPENWOP_AUTH_DISABLE_COOKIES = 'true';
   process.env.OPENWOP_TEST_SEAM_ENABLED = 'true'; // the mock provider for the SSE exchange leg
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
+  appStorage = app.locals.storage as Storage;
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
 
   // A node that fails until its Nth call (per-run isolation via input marker).
@@ -142,6 +160,331 @@ describe('ADR 0326 P1 — bounded opt-in node retry', () => {
     ]);
     expect(status).toBe('failed');
     expect(events.filter((e) => e.type === 'node.started' && e.nodeId === 'flaky').length).toBe(1);
+  });
+});
+
+describe('ADR 1011 — a failure after which another attempt could repeat a tool call is not retried', () => {
+  type Body = (ctx: NodeContext, write: () => void) => Promise<NodeOutcome>;
+  let n = 0;
+
+  /** Runs one step with `retry: { maxAttempts: 2 }`. `cutOff`: an earlier execution made the
+   *  write and died before recording it, and this one is its recovery. `source`: how each
+   *  execution of the step ended in an earlier run, which this run replays (a code = failed). */
+  async function attempts(body: Body, opts: { cutOff?: boolean; before?: (runId: string) => void; source?: string[]; unregistered?: boolean } = {}) {
+    n += 1;
+    const [typeId, runId] = [`test.in-doubt-${n}`, `run-in-doubt-${n}`];
+    const writes: string[] = [];
+    let bodies = 0;
+    if (!opts.unregistered) getNodeRegistry().register({
+      typeId,
+      version: '1.0.0',
+      async execute(ctx) { bodies += 1; const attempt = bodies; return body(ctx, () => { writes.push(`attempt ${attempt}`); }); },
+    });
+    const now = new Date().toISOString();
+    const run: RunRecord = { runId, workflowId: `wf-in-doubt-${n}`, tenantId: '_anon', status: 'running', inputs: {}, metadata: {}, configurable: {}, createdAt: now, updatedAt: now };
+    const sourceRunId = opts.source ? `${runId}-source` : undefined;
+    if (sourceRunId) {
+      await appStorage.insertRun({ ...run, runId: sourceRunId, status: opts.source?.at(-1) === 'completed' ? 'completed' : 'failed' });
+      for (const end of opts.source ?? []) {
+        await getEventLog().append({ runId: sourceRunId, nodeId: 'turn', type: 'node.started', payload: { nodeId: 'turn', typeId } });
+        await getEventLog().append({ runId: sourceRunId, nodeId: 'turn', ...(end === 'completed'
+          ? { type: 'node.completed', payload: { nodeId: 'turn', outputs: {} } }
+          : { type: 'node.failed', payload: { nodeId: 'turn', error: { code: end, message: 'as recorded' } } }) });
+      }
+      Object.assign(run, { forkMode: 'replay', parentRunId: sourceRunId, parentSeq: 0 });
+    }
+    await appStorage.insertRun(run);
+    if (opts.cutOff) {
+      await getEventLog().append({ runId, nodeId: 'turn', type: 'node.started', payload: { nodeId: 'turn', typeId } });
+      writes.push('cut-off execution');
+    }
+    opts.before?.(runId);
+    await executeRun(appStorage, run, { workflowId: run.workflowId, nodes: [{ nodeId: 'turn', typeId, config: { retry: { maxAttempts: 2 } } }], edges: [] },
+      { executionPreclaimed: true, ...(opts.cutOff ? { reclaimRecovery: true } : {}), ...(sourceRunId ? { replayInvocationsFromRunId: sourceRunId } : {}) });
+    const row = await appStorage.getRun(runId);
+    return { writes, bodies, status: row?.status, code: row?.error?.code };
+  }
+
+  /** One guarded write, the way the agent runner makes it. */
+  const guardedWrite: Body = async (_ctx, write) => {
+    const guard = createReplayToolGuard(async () => { write(); return { content: 'written' }; });
+    await guard.executeTool({ name: 'demo_write', input: { title: 'Follow up' }, callId: 'c1' });
+    const miss = guard.miss();
+    return miss ? replayMissFailure(miss) : { status: 'success', outputs: {} };
+  };
+
+  /** A turn that made its write, then stopped for the reason `stop` gives. */
+  const stoppedTurn = (stop: Partial<AgentDispatchResult>, approver?: string): Body => async (ctx, write) => {
+    const out = await runClarifyingDispatch({
+      ctx,
+      stamp: approver ? null : { v: 1, cap: 1 },
+      ...(approver ? { approver } : {}),
+      emitEvents: async () => undefined,
+      dispatch: async () => {
+        write();
+        return { agentId: 'demo', persona: 'Demo', modelClass: 'chat', status: 'failed', toolSurface: [], confidence: 0, threshold: 0, events: [], ...stop };
+      },
+    });
+    return out.kind === 'failure' ? out.outcome : { status: 'success', outputs: {} };
+  };
+
+  it('tool_outcome_unknown: a recovered write in doubt is not made again', async () => {
+    const r = await attempts(guardedWrite, { cutOff: true });
+    expect(r).toEqual({ writes: ['cut-off execution'], bodies: 1, status: 'failed', code: 'tool_outcome_unknown' });
+  });
+
+  it('tool_result_record_failed: a write whose result could not be recorded is not made again', async () => {
+    const real = appStorage.putInvocation.bind(appStorage);
+    let failing = '';
+    const spy = vi.spyOn(appStorage, 'putInvocation').mockImplementation(async (...args) => {
+      if (args[0].runId === failing) { failing = ''; throw new Error('storage blip'); }
+      return real(...args);
+    });
+    try {
+      const r = await attempts(guardedWrite, { before: (runId) => { failing = runId; } });
+      expect(failing, 'the record write failed once').toBe('');
+      expect(r).toEqual({ writes: ['attempt 1'], bodies: 1, status: 'failed', code: 'tool_result_record_failed' });
+    } finally { spy.mockRestore(); }
+  });
+
+  it('cap_breached: a turn past its question limit does not make its earlier writes again', async () => {
+    const r = await attempts(stoppedTurn({ error: { code: 'cap_breached', message: 'round 2 refused' }, capBreach: { kind: 'clarification', limit: 1, observed: 2 } }));
+    expect(r).toEqual({ writes: ['attempt 1'], bodies: 1, status: 'failed', code: 'cap_breached' });
+  });
+
+  it('trust_hold_unavailable: a turn too large to pause for approval does not make its earlier writes again', async () => {
+    const r = await attempts(stoppedTurn({
+      status: 'escalated',
+      trustHold: {
+        call: { id: 'c2', name: 'demo_send', input: {} }, digest: 'd',
+        messages: [{ role: 'user', content: 'first' }, { role: 'user', content: 'x'.repeat(CLARIFICATION_CHECKPOINT_MAX_BYTES + 1) }],
+      },
+    }, 'user:owner'));
+    expect(r).toEqual({ writes: ['attempt 1'], bodies: 1, status: 'failed', code: 'trust_hold_unavailable' });
+  });
+
+  it('clarification_ask_invalid: a turn whose question was refused twice does not make its earlier writes again', async () => {
+    const r = await attempts(async (_ctx, write) => {
+      const badAsk = { name: ASK_USER_TOOL, input: { questions: [] } };
+      const rounds = [{ name: 'demo_write', input: { title: 'Follow up' } }, badAsk, badAsk];
+      let round = 0;
+      const out = await runChatToolLoop({
+        provider: 'mock', model: 'mock-1', credentialRef: 'mock', systemPrompt: 'You write.', agentId: 'demo', persona: 'Demo',
+        messages: [{ role: 'user', content: 'go' }],
+        tools: [{ def: { name: 'demo_write', description: 'write', inputSchema: { type: 'object', properties: {} } }, validate: () => ({ ok: true }) }],
+        toolOrigin: () => 'workspace',
+        clarification: { roundsUsed: 0, cap: 5, runId: 'r', nodeId: 'turn', untrusted: false },
+      }, {
+        callAIWithTools: async () => {
+          const next = rounds[round];
+          round += 1;
+          return next ? { content: '', toolCalls: [{ id: `c${round}`, ...next }] } : { content: 'done', toolCalls: [] };
+        },
+        executeTool: async () => { write(); return { content: 'written' }; },
+      });
+      return out.error ? { status: 'failure', error: out.error } : { status: 'success', outputs: {} };
+    });
+    expect(r).toEqual({ writes: ['attempt 1'], bodies: 1, status: 'failed', code: 'clarification_ask_invalid' });
+  });
+
+  it('conversation_write_refused: a turn whose reply may not be posted is not run again', async () => {
+    getAgentRegistry().register({ agentId: 'test.adr0326-poster', persona: 'Poster', modelClass: 'general', systemPrompt: 'help', packName: 'test', packVersion: '0', toolAllowlist: [] });
+    const r = await attempts(async (ctx, write) => agentRunnerNode.execute({
+      ...ctx,
+      inputs: { agentId: 'test.adr0326-poster', task: 'x', conversationId: 'no-such-conversation' },
+      config: { offerTools: [] },
+      callAI: async () => { write(); return { content: 'the reply' }; },
+      callAIWithTools: async () => { throw new Error('no tools offered'); },
+    }));
+    expect(r).toEqual({ writes: ['attempt 1'], bodies: 1, status: 'failed', code: 'conversation_write_refused' });
+  });
+
+  describe('a replay repeats the attempts its source made, whatever the code set says today', () => {
+    it('a source that retried cap_breached and completed replays to completed', async () => {
+      const breached = stoppedTurn({ error: { code: 'cap_breached', message: 'round 2 refused' }, capBreach: { kind: 'clarification', limit: 1, observed: 2 } });
+      let first = true;
+      const r = await attempts(async (ctx, write) => {
+        if (!first) return { status: 'success', outputs: {} };
+        first = false;
+        return breached(ctx, write);
+      }, { source: ['cap_breached', 'completed'] });
+      expect(r).toMatchObject({ bodies: 2, status: 'completed' });
+    });
+
+    it.each(['tool_outcome_unknown', 'tool_result_record_failed'])('a source that stopped at %s gets no second attempt, though the replay fails with another code', async (code) => {
+      const r = await attempts(guardedWrite, { source: [code] });
+      expect(r).toEqual({ writes: [], bodies: 1, status: 'failed', code: 'replay_source_missing' });
+    });
+
+    it('a step the source completed and visited again (a loop) is not retried when its replay fails', async () => {
+      const r = await attempts(guardedWrite, { source: ['completed', 'completed'] });
+      expect(r).toEqual({ writes: [], bodies: 1, status: 'failed', code: 'replay_source_missing' });
+    });
+
+    it('a step refused before it starts is not an execution, so it is refused once', async () => {
+      let id = '';
+      const r = await attempts(guardedWrite, { source: ['demo_unavailable', 'completed'], unregistered: true, before: (runId) => { id = runId; } });
+      expect(r).toEqual({ writes: [], bodies: 0, status: 'failed', code: 'workflow_not_found' });
+      expect((await getEventLog().list(id)).filter((e) => e.type === 'node.failed')).toHaveLength(1);
+    });
+  });
+
+  it('control: an ordinary failure still uses its second attempt, even one that says retryable: false', async () => {
+    let first = true;
+    const r = await attempts(async (_ctx, write) => {
+      write();
+      if (!first) return { status: 'success', outputs: {} };
+      first = false;
+      return { status: 'failure', retryable: false, error: { code: 'demo_unavailable', message: 'try again' } };
+    });
+    expect(r).toEqual({ writes: ['attempt 1', 'attempt 2'], bodies: 2, status: 'completed', code: undefined });
+  });
+
+  describe('a parent step does not start its child again when the child stopped at one of these codes', () => {
+    /** A parent whose only step runs a child workflow, with two attempts by default. The
+     *  child's step makes its write and then ends as `ends` says, one entry per child
+     *  started; past the list it succeeds. `nested`: a workflow stands between the two. */
+    function family(ends: string[], opts: { nested?: boolean; onChildFailure?: 'continue'; maxAttempts?: number } = {}) {
+      n += 1;
+      const [typeId, child, middle, parent] = [`test.child-step-${n}`, `wf-child-${n}`, `wf-middle-${n}`, `wf-parent-${n}`];
+      const writes: string[] = [];
+      getNodeRegistry().register({
+        typeId, version: '1.0.0',
+        async execute(ctx) {
+          const end = ends[writes.length];
+          writes.push(ctx.runId);
+          return end ? { status: 'failure', error: { code: end, message: 'as told' } } : { status: 'success', outputs: {} };
+        },
+      });
+      const calls = (workflowId: string, config: Record<string, unknown> = {}) => [{ nodeId: 'sub', typeId: 'core.subWorkflow', config: { workflowId, ...config } }];
+      registerWorkflow({ workflowId: child, nodes: [{ nodeId: 'write', typeId, config: {} }], edges: [] });
+      if (opts.nested) registerWorkflow({ workflowId: middle, nodes: calls(child), edges: [] });
+      const definition = { workflowId: parent, edges: [], nodes: calls(opts.nested ? middle : child, { retry: { maxAttempts: opts.maxAttempts ?? 2 }, ...(opts.onChildFailure ? { onChildFailure: opts.onChildFailure } : {}) }) };
+      registerWorkflow(definition);
+      return { writes, parent, child, definition };
+    }
+    const start = async (workflowId: string): Promise<string> => {
+      const r = await api<{ runId: string }>('/runs', { method: 'POST', body: JSON.stringify({ workflowId, inputs: {}, tenantId: '_anon' }) });
+      expect(r.status, JSON.stringify(r.body)).toBe(201);
+      return r.body.runId;
+    };
+    const starts = async (runId: string): Promise<number> => (await getEventLog().list(bareRunId(runId))).filter((e) => e.type === 'node.started').length;
+    const childrenOf = async (runId: string) => (await appStorage.listRunsByParent(bareRunId(runId))).filter((r) => r.forkMode === undefined);
+
+    it.each([['its child', false], ['a run further down', true]])('stopped by %s: one child, the code clients read is unchanged, and nothing about it is visible', async (_who, nested) => {
+      const f = family(['cap_breached'], { nested });
+      const runId = await start(f.parent);
+      expect(await waitForStatus(runId, (s) => TERMINAL.includes(s))).toBe('failed');
+      expect(f.writes, 'the write was made once').toHaveLength(1);
+      expect(await starts(runId)).toBe(1);
+      const children = await childrenOf(runId);
+      expect(children).toHaveLength(1);
+      const childId = children[0]?.runId ?? '';
+
+      const failed = (await getEventLog().list(bareRunId(runId))).filter((e) => e.type === 'node.failed');
+      expect(failed.map((e) => (e.payload as { error?: unknown }).error)).toEqual([{ code: 'subworkflow_child_failed', message: `child run ${childId} terminated failed` }]);
+      expect((await appStorage.getRun(bareRunId(runId)))?.error?.code).toBe('subworkflow_child_failed');
+      // The stamp is on the child's row only.
+      expect(children[0]?.metadata[PARENT_STEP_KEY]).toMatchObject({ nodeId: 'sub' });
+      for (const id of [bareRunId(runId), childId]) {
+        expect(JSON.stringify(await getEventLog().list(id))).not.toContain(PARENT_STEP_KEY);
+        const read = await api(`/runs/${runId.replace(bareRunId(runId), id)}`);
+        expect(read.status).toBe(200);
+        expect(JSON.stringify(read.body)).not.toContain(PARENT_STEP_KEY);
+      }
+    });
+
+    it('control: a child that failed for an ordinary reason is started again', async () => {
+      const f = family(['demo_unavailable']);
+      const runId = await start(f.parent);
+      expect(await waitForStatus(runId, (s) => TERMINAL.includes(s))).toBe('completed');
+      expect(await childrenOf(runId)).toHaveLength(2);
+    });
+
+    it('an ordinary first failure is retried, and a second child that stops in doubt ends it', async () => {
+      const f = family(['demo_unavailable', 'cap_breached'], { maxAttempts: 3 });
+      const runId = await start(f.parent);
+      expect(await waitForStatus(runId, (s) => TERMINAL.includes(s))).toBe('failed');
+      expect(await childrenOf(runId)).toHaveLength(2);
+    });
+
+    it('a caller cannot write the stamp', () => {
+      expect(stripReservedRunMetadata({ [PARENT_STEP_KEY]: { nodeId: 'sub', seq: 1 }, kept: 1 })).toEqual({ kept: 1 });
+    });
+
+    /** The host died after the child failed. `step`: whether the parent's step had already
+     *  recorded its own failure. Returns the run after its recovery. */
+    async function recovered(f: ReturnType<typeof family>, code: string, step: 'open' | 'failed') {
+      const [runId, childId] = [`run-parent-${n}`, `run-child-${n}`];
+      const now = new Date().toISOString();
+      const row = { tenantId: '_anon', inputs: {}, configurable: {}, createdAt: now, updatedAt: now };
+      const run: RunRecord = { ...row, runId, workflowId: f.parent, status: 'running', metadata: {} };
+      await appStorage.insertRun(run);
+      await getEventLog().append({ runId, type: 'run.started', payload: { workflowId: f.parent } });
+      const started = await getEventLog().append({ runId, nodeId: 'sub', type: 'node.started', payload: { nodeId: 'sub', typeId: 'core.subWorkflow' } });
+      await appStorage.insertRun({ ...row, runId: childId, workflowId: f.child, status: 'failed', parentRunId: runId, metadata: { [PARENT_STEP_KEY]: { nodeId: 'sub', seq: started.sequence } } });
+      await getEventLog().append({ runId: childId, nodeId: 'write', type: 'node.started', payload: { nodeId: 'write' } });
+      await getEventLog().append({ runId: childId, nodeId: 'write', type: 'node.failed', payload: { nodeId: 'write', error: { code, message: 'as recorded' } } });
+      if (step === 'failed') await getEventLog().append({ runId, nodeId: 'sub', type: 'node.failed', payload: { nodeId: 'sub', error: { code: 'subworkflow_child_failed', message: 'as recorded' } } });
+      await executeRun(appStorage, run, f.definition, { executionPreclaimed: true, reclaimRecovery: true });
+      return { childId, row: await appStorage.getRun(runId), children: await childrenOf(runId) };
+    }
+
+    it.each(['open', 'failed'] as const)('a restart after the child failed in doubt (the step still %s) reports that child and starts none', async (step) => {
+      const f = family([]);
+      const r = await recovered(f, 'tool_outcome_unknown', step);
+      expect(f.writes, 'no child ran after the restart').toEqual([]);
+      expect(r.children.map((c) => c.runId)).toEqual([r.childId]);
+      expect(r.row?.status).toBe('failed');
+      expect(r.row?.error).toMatchObject({ code: 'subworkflow_child_failed', message: `child run ${r.childId} terminated failed` });
+    });
+
+    it('control: a restart after an ordinary child failure starts a new child', async () => {
+      const f = family([]);
+      const r = await recovered(f, 'demo_unavailable', 'open');
+      expect(f.writes).toHaveLength(1);
+      expect(r.row?.status).toBe('completed');
+    });
+
+    it('a step that continues past a failed child does so after the restart too, without a new child', async () => {
+      const f = family([], { onChildFailure: 'continue' });
+      const r = await recovered(f, 'tool_outcome_unknown', 'open');
+      expect(f.writes).toEqual([]);
+      expect(r.row?.status).toBe('completed');
+    });
+
+    it.each([['cap_breached', 'failed', 0], ['demo_unavailable', 'completed', 1]] as const)('a branch cut right after the step first failed, on a child that stopped at %s, ends %s', async (code, status, started) => {
+      const f = family([code]);
+      const runId = await start(f.parent);
+      expect(await waitForStatus(runId, (s) => TERMINAL.includes(s)), 'the source and the branch end alike').toBe(status);
+      const failed = (await getEventLog().list(bareRunId(runId))).find((e) => e.type === 'node.failed');
+      const fork = await api<{ runId: string }>(`/runs/${runId}:fork`, { method: 'POST', body: JSON.stringify({ fromSeq: (failed?.sequence ?? -1) + 1, mode: 'branch' }) });
+      expect(fork.status, JSON.stringify(fork.body)).toBe(201);
+      expect(await waitForStatus(fork.body.runId, (s) => TERMINAL.includes(s))).toBe(status);
+      expect(await childrenOf(fork.body.runId)).toHaveLength(started);
+    });
+
+    it('a replay of a run that did start a second child follows that run', async () => {
+      const f = family([]);
+      const [sourceId, childId, runId] = [`run-old-parent-${n}`, `run-old-child-${n}`, `run-old-replay-${n}`];
+      const now = new Date().toISOString();
+      const row = { tenantId: '_anon', inputs: {}, configurable: {}, createdAt: now, updatedAt: now };
+      const source: RunRecord = { ...row, runId: sourceId, workflowId: f.parent, status: 'completed', metadata: {} };
+      await appStorage.insertRun(source);
+      for (const [type, payload] of [
+        ['node.started', {}], ['node.failed', { error: { code: 'subworkflow_child_failed', message: 'as recorded' } }],
+        ['node.started', {}], ['node.completed', { outputs: { childRunId: 'second', childStatus: 'completed' } }],
+      ] as const) await getEventLog().append({ runId: sourceId, nodeId: 'sub', type, payload: { nodeId: 'sub', ...payload } });
+      await appStorage.insertRun({ ...row, runId: childId, workflowId: f.child, status: 'failed', parentRunId: sourceId, metadata: { [PARENT_STEP_KEY]: { nodeId: 'sub', seq: 0 } } });
+      await getEventLog().append({ runId: childId, nodeId: 'write', type: 'node.failed', payload: { nodeId: 'write', error: { code: 'tool_outcome_unknown', message: 'as recorded' } } });
+      const replay: RunRecord = { ...source, runId, status: 'running', forkMode: 'replay', parentRunId: sourceId, parentSeq: 0 };
+      await appStorage.insertRun(replay);
+      await executeRun(appStorage, replay, f.definition, { executionPreclaimed: true, replayInvocationsFromRunId: sourceId });
+      expect((await appStorage.getRun(runId))?.status).toBe('completed');
+      expect(await starts(runId)).toBe(2);
+      expect(await childrenOf(runId), 'a replay starts no child').toHaveLength(0);
+      expect(f.writes).toEqual([]);
+    });
   });
 });
 

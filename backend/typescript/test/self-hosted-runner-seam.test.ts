@@ -26,10 +26,11 @@ const H = { authorization: 'Bearer dev-token', 'content-type': 'application/json
 beforeAll(async () => {
   process.env.OPENWOP_STORAGE_DSN = 'memory://';
   process.env.OPENWOP_AUTH_DISABLE_COOKIES = 'true';
+  process.env.OPENWOP_TEST_SEAM_ENABLED = 'true';
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
 });
-afterAll(async () => { await new Promise<void>((res) => server.close(() => res())); });
+afterAll(async () => { delete process.env.OPENWOP_TEST_SEAM_ENABLED; await new Promise<void>((res) => server.close(() => res())); });
 
 const REGISTER = '/host/sample/runner/register';
 const DISPATCH = '/host/sample/runner/dispatch';
@@ -108,6 +109,24 @@ describe('RFC 0122 — dispatch validation', () => {
     const env = assertFlatErrorEnvelope(await res.json(), 'seq refusal');
     expect(errCode(env)).toBe('validation_error');
     expect(env.message).toBe('`seq` (integer dispatch cursor) is required.');
+  });
+});
+
+describe('the runner seam is mounted only with the test seams', () => {
+  it('without OPENWOP_TEST_SEAM_ENABLED neither spelling exists, for an authenticated caller too', async () => {
+    delete process.env.OPENWOP_TEST_SEAM_ENABLED;
+    const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
+    const off = await new Promise<http.Server>((res) => { const s = app.listen(0, '127.0.0.1', () => res(s)); });
+    try {
+      const base = `http://127.0.0.1:${(off.address() as AddressInfo).port}`;
+      for (const path of [REGISTER, DISPATCH, '/host/openwop-app/runner/register', '/host/openwop-app/runner/dispatch']) {
+        const res = await fetch(`${base}${path}`, { method: 'POST', headers: H, body: JSON.stringify({ runnerId: 'r_off', subject: 'subj_off' }) });
+        expect(res.status, path).toBe(404);
+      }
+    } finally {
+      process.env.OPENWOP_TEST_SEAM_ENABLED = 'true';
+      await new Promise<void>((res) => off.close(() => res()));
+    }
   });
 });
 

@@ -36,6 +36,7 @@ const SAME: Partial<Record<SiteFormKey, readonly [keyof typeof FILE, string]>> =
   errEmail: ['runs', 'errEmail'],
   errPhone: ['runs', 'errPhone'],
   errDate: ['runs', 'errDate'],
+  errConsentChanged: ['runs', 'errConsentChanged'],
 };
 /** The "used only when" notes exist only where no script can hide the question,
  *  and the skipped-step refusal (ADR 0558) only where no script can hide the step. */

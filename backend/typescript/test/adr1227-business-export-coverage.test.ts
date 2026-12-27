@@ -24,7 +24,8 @@
 // proofline-kit: feature data exporters (exportableFeatureIds, ADR 1227 D5) are not in the host manifest; dsar.exporters holds only subject exporters. Moving this rule to the kit needs that manifest section first.
 import { beforeAll, describe, expect, it } from 'vitest';
 import { buildDataCatalog } from '../src/host/dataCatalog.js';
-import { exportableFeatureIds } from '../src/host/featureDataExport.js';
+import { exportableFeatureIds, featureDataExporter } from '../src/host/featureDataExport.js';
+import { DurableCollection } from '../src/host/hostExtPersistence.js';
 
 /** Exporter id → catalog owner, where they differ. `twin-recall` exports the
  *  host-owned twin grants (`twin-grant`), and `host` is outside D5.
@@ -41,12 +42,12 @@ const EXPORT_DEBT: readonly string[] = [
   'campaign-connectors', 'campaign-intel', 'campaign-journeys', 'campaign-ops', 'campaign-playbooks', 'campaign-studio',
   'cdp', 'channel-ingress', 'chat-widget', 'cms', 'commerce-connect', 'consent', 'conversation-tools',
   'creative-video', 'csm', 'dashboard', 'discovery', 'documents', 'email', 'entities', 'environments', 'evals', 'forms',
-  'goals', 'intent-ledger', 'kb', 'manual-tests', 'marketplace', 'media', 'notebooks', 'podcasts', 'production',
-  'profiles', 'projects', 'prompts', 'proposals', 'publishing', 'recommendations', 'scheduled-agent-chats',
+  'intent-ledger', 'kb', 'manual-tests', 'marketplace', 'media', 'notebooks', 'podcasts', 'production',
+  'profiles', 'projects', 'publishing', 'recommendations', 'scheduled-agent-chats',
   'service-desk', 'sharing', 'social-publishing', 'structured-handoffs', 'team-intent-ledger', 'users', 'voice',
   'whatsapp',
 ];
-const EXPORT_DEBT_CEILING = 56; // 57 → 56: comments exported (ADR 1157 P1, issue 6184)
+const EXPORT_DEBT_CEILING = 53; // 57 → 56: comments exported (ADR 1157 P1, issue 6184); 56 → 53: goals, prompts, proposals (ADR 1227 P5)
 
 /** Owners whose non-scratch, tenant-keyed rows are settings, caches, credentials
  *  or operational state: nothing a workspace needs handed back to leave. */
@@ -63,6 +64,7 @@ const NO_BUSINESS_ROWS: ReadonlyMap<string, string> = new Map([
   ['model-router', 'settings: the model router configuration'],
   ['navigation-settings', 'settings: the navigation configuration'],
   ['notifications', 'settings: notification preferences'],
+  ['operations', 'operational state: a marker that a workspace\'s admins were told once about webhooks with no recorded registrant (ADR 0755)'],
   ['orgs', 'operational state: pending invitations and their hash index, both operational retention'],
   ['portability', 'operational state: import de-duplication claims'],
   ['sales-maps', 'cache: geocode results (operational retention)'],
@@ -72,10 +74,10 @@ const NO_BUSINESS_ROWS: ReadonlyMap<string, string> = new Map([
   ['walkthroughs', 'operational state: per-person walkthrough progress'],
 ]);
 
-/** The NO_BUSINESS_ROWS owners as reviewed (19, 2026-12-10). Both lists change together. */
+/** The NO_BUSINESS_ROWS owners as reviewed (19, 2026-12-10; `operations` added 2026-12-23). Both lists change together. */
 const NO_BUSINESS_ROWS_PINNED: readonly string[] = [
   'capability-firewall', 'claude-code', 'computer-use', 'connections', 'destination-sync', 'developer-keys', 'insights-suite',
-  'knowledge-sync', 'memory-auto-extract', 'model-router', 'navigation-settings', 'notifications', 'orgs', 'portability',
+  'knowledge-sync', 'memory-auto-extract', 'model-router', 'navigation-settings', 'notifications', 'operations', 'orgs', 'portability',
   'sales-maps', 'settings', 'tutorials', 'usage-analytics', 'walkthroughs',
 ];
 
@@ -130,5 +132,28 @@ describe('ADR 1227 D5 — every owner with business rows has a business exporter
     // Pinned by name: a new NO_BUSINESS_ROWS entry is a reviewed change, never a quiet add.
     expect([...NO_BUSINESS_ROWS.keys()].sort(), 'NO_BUSINESS_ROWS changed: an entry needs review').toEqual([...NO_BUSINESS_ROWS_PINNED].sort());
     for (const [o, why] of NO_BUSINESS_ROWS) expect(why.length, o).toBeGreaterThan(20);
+  });
+});
+
+describe('ADR 1227 P5 — the batch-one exporters return the workspace\'s own rows, never another\'s', () => {
+  it('goals, prompts and proposals: tenant A\'s export holds A\'s rows and none of B\'s', async () => {
+    // Same namespaces and keys as the services, so these rows are what the exporters read.
+    const goals = new DurableCollection<{ id: string; owner: { tenant: string } }>('goals', (g) => `${g.owner.tenant}::${g.id}`, undefined, (g) => g.owner.tenant);
+    const entries = new DurableCollection<{ tenantId: string; orgId: string; entryId: string }>('prompts:entry', (e) => `${e.tenantId}:${e.orgId}:${e.entryId}`, undefined, (e) => e.tenantId);
+    const proposals = new DurableCollection<{ id: string; owner: { tenant: string } }>('proposals', (p) => `${p.owner.tenant}::${p.id}`, undefined, (p) => p.owner.tenant);
+    for (const t of ['exp-a', 'exp-b']) {
+      await goals.put({ id: `g-${t}`, owner: { tenant: t } });
+      await entries.put({ tenantId: t, orgId: 'o', entryId: `e-${t}` });
+      await proposals.put({ id: `p-${t}`, owner: { tenant: t } });
+    }
+    const a = {
+      goals: await featureDataExporter('goals')!('exp-a'),
+      prompts: await featureDataExporter('prompts')!('exp-a'),
+      proposals: await featureDataExporter('proposals')!('exp-a'),
+    };
+    expect(a.goals.goals!.map((g) => (g as { id: string }).id)).toEqual(['g-exp-a']);
+    expect(a.prompts.entries!.map((e) => (e as { entryId: string }).entryId)).toEqual(['e-exp-a']);
+    expect(a.proposals.proposals!.map((p) => (p as { id: string }).id)).toEqual(['p-exp-a']);
+    expect(JSON.stringify(a)).not.toContain('exp-b');
   });
 });

@@ -30,10 +30,10 @@ const log = createLogger('campaign-ops.reports');
 
 const definitions = new DurableCollection<ReportDefinition>('campaign-ops:report-def', (d) => `${d.tenantId}::${d.orgId}::${d.definitionId}`, undefined, (d) => d.tenantId);
 declareCollection('campaign-ops:report', { // ADR 1169 P2
-  owner: 'campaign-ops', description: 'A generated client report: definition and version, period, frozen snapshot and hash, status, run and the generating, publishing and withdrawing users', tenantKey: 'indexed', pii: ['generatedBy', 'publishedBy', 'withdrawnBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'never deleted; a report is withdrawn by status' },
+  owner: 'campaign-ops', description: 'A generated client report: definition and version, period, frozen snapshot and hash, status, run and the generating, publishing and withdrawing users', tenantKey: 'indexed', pii: ['generatedBy', 'publishedBy', 'withdrawnBy'], erasure: 'eraser', eraser: 'eraseCampaignOpsSubject', retention: { kind: 'permanent', reason: 'never deleted; a report is withdrawn by status' },
 });
 declareCollection('campaign-ops:report-def', { // ADR 1169 P2
-  owner: 'campaign-ops', description: 'A client report definition: title, campaigns, sections, period, brand, narrative flag, audience collaborator ids, schedule and the creating user', tenantKey: 'indexed', pii: ['createdBy', 'audience'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'never deleted' },
+  owner: 'campaign-ops', description: 'A client report definition: title, campaigns, sections, period, brand, narrative flag, audience collaborator ids, schedule and the creating user', tenantKey: 'indexed', pii: ['createdBy', 'audience'], erasure: 'eraser', eraser: 'eraseCampaignOpsSubject', retention: { kind: 'permanent', reason: 'never deleted' },
 });
 const reports = new DurableCollection<ClientReport>('campaign-ops:report', (r) => `${r.tenantId}::${r.orgId}::${r.reportId}`, undefined, (r) => r.tenantId);
 // Census wave E (ADR 0464 §9): eraseReportActors re-attributes them.

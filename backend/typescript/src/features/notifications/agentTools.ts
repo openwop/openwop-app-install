@@ -32,7 +32,7 @@ function toolError(error: string, message: string): { content: string; isError: 
 
 export function registerNotificationsAgentTools(): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: NOTIFY_ME_TOOL_ID,

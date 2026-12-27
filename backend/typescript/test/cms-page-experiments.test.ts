@@ -46,10 +46,12 @@ import { createApp } from '../src/index.js';
 import { experimentTimeLimitMs } from '../src/features/publishing/publishingService.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
+import { __resetCustomDomains, addDomain, invalidateHostCache, verifyDomain } from '../src/host/customDomains.js';
 import { __hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { hasPendingApprovalForPage } from '../src/host/approvalService.js';
 import { assignWeightedVariant, bucketOf, type AssignmentHash } from '../src/host/variantAssignment.js';
-import { twoProportionZ, findRunningExperiment, assignVariantForVisitor } from '../src/features/cms/pageExperimentsService.js';
+import { twoProportionZ, findRunningExperiment, assignVariantForVisitor, createOneChangeVersion } from '../src/features/cms/pageExperimentsService.js';
+import { createPage, transitionPage, updatePage, listVersionSummaries } from '../src/features/cms/cmsService.js';
 import { recordEvent, listEvents, __putRawEventForTests } from '../src/features/analytics/analyticsService.js';
 
 let BASE: string;
@@ -362,6 +364,48 @@ describe('public page read — consent-gated assignment seam', () => {
     const after = await anon.get(variantUrl);
     expect(after.body.title).toBe('V1 Title');
     expect(after.body.experiment).toEqual({ experimentId: e.experimentId, variant: 'legacy' });
+  });
+
+  // ADR 1362 D6 — on a customer's own domain the server draws the page, so the key
+  // arrives in the `owp_vk` cookie and the consent check runs on that request.
+  it('a customer domain serves the arm to a consenting cookie, the published page to anyone else', async () => {
+    const { owner, orgId, tenantId } = await ownerOrg();
+    const { pageId, slug, v1 } = await pageWithHistory(owner, orgId);
+    const e = (await owner.post(exps(orgId, pageId), fiftyFifty(v1))).body;
+    await owner.post(exps(orgId, pageId, `/${e.experimentId}/start`));
+    let vk = '';
+    for (let i = 0; i < 500 && !vk; i++) {
+      const k = `vk-00000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+      if (assignWeightedVariant(k, e.experimentId, e.salt, e.variants, e.assignmentHash) === 'legacy') vk = k;
+    }
+    await __resetCustomDomains();
+    const host = `px-${n++}.acme.test`;
+    const d = await addDomain({ tenantId, orgId, createdBy: 'u', hostname: host });
+    await verifyDomain(tenantId, orgId, host, async () => [[d.verificationToken]]);
+    invalidateHostCache();
+    await setToggle('custom-domains', 'on');
+    const open = (cookie?: string): Promise<{ body: string; cache: string }> => new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port: (server.address() as AddressInfo).port, path: `/p/${slug}`, headers: { host, ...(cookie ? { cookie } : {}) } }, (res) => {
+        let body = ''; res.on('data', (c) => (body += c)); res.on('end', () => resolve({ body, cache: String(res.headers['cache-control']) }));
+      });
+      req.on('error', reject); req.end();
+    });
+    try {
+      const arm = await open(`other=1; owp_vk=${vk}`);
+      expect(arm.body).toContain('Version One Heading');
+      expect(arm.cache).toBe('private, no-store');
+      const plain = await open();
+      expect(plain.body).toContain('Version Two Heading');
+      expect(plain.cache).toMatch(/^public/);
+      for (const bad of ['nonsense', `${vk}%7Cforged-token`, '%E0%A4%A']) expect((await open(`owp_vk=${bad}`)).body, bad).toContain('Version Two Heading');
+      // The choice is judged again on the server: no recorded yes, no test.
+      await setToggle('consent', 'on');
+      expect((await open(`owp_vk=${vk}`)).body).toContain('Version Two Heading');
+    } finally {
+      await setToggle('consent', 'off');
+      await setToggle('custom-domains', 'off');
+      await __resetCustomDomains();
+    }
   });
 
   it('consent regime ON: no analytics consent ⇒ plain published page; granted ⇒ variant', async () => {
@@ -785,3 +829,145 @@ describe('audit — cms.experiment.* rows carry payload.tenantId', () => {
     for (const row of mine) expect((row.payload as { tenantId?: string }).tenantId).toBe(tenantId);
   });
 });
+
+// ─── ADR 1290 (EXP-02) — A/B/n with a one-change version ─────────────────────
+// Sabotage (each red): the base taken from an old snapshot instead of the live page;
+// a field the section lacks, or a changed kind, accepted; an unchanged version
+// accepted; the route open to an Editor; a publish promoting or evicting the
+// test version; the experiment gate not treating it as unreviewed.
+
+describe('EXP-02 — a version that changes one section, in a three-way test', () => {
+  const oneChange = (orgId: string, pageId: string): string => cms(orgId, `/pages/${encodeURIComponent(pageId)}/one-change-versions`);
+  const liveSection = async (owner: Client, orgId: string, pageId: string): Promise<{ sectionId: string; data: Record<string, unknown> }> => {
+    const page = await owner.get(cms(orgId, `/pages/${pageId}`));
+    expect(page.status).toBe(200);
+    return (page.body.sections as unknown as Array<{ sectionId: string; data: Record<string, unknown> }>)[0]!;
+  };
+
+  it('serves the live page with only that section changed, as the third arm', async () => {
+    const { owner, orgId } = await ownerOrg();
+    const { pageId, slug, v1 } = await pageWithHistory(owner, orgId);
+    const sec = await liveSection(owner, orgId, pageId);
+    const made = await owner.post(oneChange(orgId, pageId), { sectionId: sec.sectionId, fields: { heading: 'A Sharper Heading' } });
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    const oneId = (made.body as unknown as { versionId: string; fields: string[] }).versionId;
+    expect((made.body as unknown as { fields: string[] }).fields).toEqual(['heading']);
+
+    const created = await owner.post(exps(orgId, pageId), { name: 'Three ways', variants: [
+      { key: 'control', versionId: null, weight: 34 },
+      { key: 'legacy', versionId: v1, weight: 33 },
+      { key: 'sharper', versionId: oneId, weight: 33 },
+    ] });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const e = created.body;
+    expect((await owner.post(exps(orgId, pageId, `/${e.experimentId}/start`))).status).toBe(200);
+
+    const anon = client();
+    const served = await anon.get(pub(orgId, `/pages/${slug}?vk=${encodeURIComponent(visitorFor(e, 'sharper'))}`));
+    expect(served.status).toBe(200);
+    expect(served.body.title).toBe('V2 Title'); // the live page, not an old snapshot
+    expect(served.body.sections[0]?.data.heading).toBe('A Sharper Heading');
+    expect((served.body.sections as unknown as Array<{ sectionId: string }>)[0]?.sectionId).toBe(sec.sectionId); // heat and section metrics line up
+    expect(served.body.experiment).toEqual({ experimentId: e.experimentId, variant: 'sharper' });
+
+    // A later publish neither takes the test version as its own snapshot nor evicts it.
+    expect((await owner.post(cms(orgId, `/pages/${pageId}/unpublish`))).status).toBe(200);
+    expect((await owner.post(cms(orgId, `/pages/${pageId}/publish`))).status).toBe(200);
+    const versions = (await owner.get(cms(orgId, `/pages/${pageId}/versions?summary=1`))).body.versions as unknown as Array<{ versionId: string; origin?: string; variantOf?: { sectionId: string; fields: string[] } }>;
+    const kept = versions.find((v) => v.versionId === oneId);
+    expect(kept?.origin).toBe('variant');
+    expect(kept?.variantOf).toMatchObject({ sectionId: sec.sectionId, fields: ['heading'] });
+  });
+
+  it('refuses what is not one honest change, with a typed field', async () => {
+    const { owner, orgId } = await ownerOrg();
+    const draft = await owner.post(cms(orgId, '/pages'), { title: 'Draft', sections: [{ type: 'hero', data: { heading: 'Hi' } }] });
+    const draftSec = (draft.body.sections as unknown as Array<{ sectionId: string }>)[0]!.sectionId;
+    const unpublished = await owner.post(oneChange(orgId, draft.body.pageId), { sectionId: draftSec, fields: { heading: 'Yo' } });
+    expect([unpublished.status, (unpublished.body as unknown as { details?: { reason?: string } }).details?.reason]).toEqual([409, 'not_published']);
+
+    const { pageId } = await pageWithHistory(owner, orgId);
+    const sec = await liveSection(owner, orgId, pageId);
+    const field = async (body: unknown): Promise<[number, unknown]> => {
+      const r = await owner.post(oneChange(orgId, pageId), body);
+      return [r.status, (r.body as unknown as { details?: { field?: string } }).details?.field];
+    };
+    expect(await field({ sectionId: 'sec:nope', fields: { heading: 'x' } })).toEqual([400, 'sectionId']);
+    expect(await field({ sectionId: sec.sectionId, fields: { subheading_new: 'x' } })).toEqual([400, 'fields.subheading_new']);
+    // Refused as a field the section lacks, not merely as a change of kind.
+    const unknown = await owner.post(oneChange(orgId, pageId), { sectionId: sec.sectionId, fields: { subheading_new: 'x' } });
+    expect((unknown.body as unknown as { message?: string }).message).toMatch(/is not a field this section has/);
+    expect(await field({ sectionId: sec.sectionId, fields: { heading: 7 } })).toEqual([400, 'fields.heading']);
+    expect(await field({ sectionId: sec.sectionId, fields: { heading: sec.data.heading } })).toEqual([400, 'fields']);
+  });
+
+  it('keeps at most 20 per page: the oldest unused goes, one a test uses stays', async () => {
+    const { owner, orgId } = await ownerOrg();
+    const { pageId } = await pageWithHistory(owner, orgId);
+    const sec = await liveSection(owner, orgId, pageId);
+    const ids: string[] = [];
+    for (let i = 0; i < 20; i++) {
+      const r = await owner.post(oneChange(orgId, pageId), { sectionId: sec.sectionId, fields: { heading: `Try ${i}` } });
+      expect(r.status, JSON.stringify(r.body)).toBe(201);
+      ids.push((r.body as unknown as { versionId: string }).versionId);
+    }
+    // The oldest is in a draft test, so it is kept; the next oldest goes.
+    expect((await owner.post(exps(orgId, pageId), { name: 'Uses the first', variants: [
+      { key: 'control', versionId: null, weight: 50 }, { key: 'b', versionId: ids[0], weight: 50 },
+    ] })).status).toBe(201);
+    expect((await owner.post(oneChange(orgId, pageId), { sectionId: sec.sectionId, fields: { heading: 'Try 20' } })).status).toBe(201);
+    const left = ((await owner.get(cms(orgId, `/pages/${pageId}/versions?summary=1`))).body.versions as unknown as Array<{ versionId: string; origin?: string }>);
+    const tests = left.filter((v) => v.origin === 'variant').map((v) => v.versionId);
+    expect(tests).toHaveLength(20);
+    expect(tests).toContain(ids[0]);
+    expect(tests).not.toContain(ids[1]);
+    // The page's own history is untouched by any of this.
+    expect(left.filter((v) => v.origin !== 'variant')).toHaveLength(2);
+  });
+
+  it('a run of publishes past the 50-version history cap never deletes a test version', async () => {
+    const tenantId = `t-cap-${n++}`; const orgId = 'o-cap';
+    const page = await createPage({ tenantId, orgId, title: 'Cap', createdBy: 'u', sections: [{ type: 'hero', data: { heading: 'H0' } }] });
+    await transitionPage(tenantId, orgId, page.pageId, 'publish', 'u');
+    const live = await import('../src/features/cms/cmsService.js').then((m) => m.getPage(tenantId, orgId, page.pageId));
+    const made = await createOneChangeVersion({ tenantId, orgId, pageId: page.pageId, sectionId: live!.sections[0]!.sectionId, fields: { heading: 'Test' }, actor: 'u' });
+    for (let i = 1; i <= 52; i++) {
+      await transitionPage(tenantId, orgId, page.pageId, 'unpublish', 'u');
+      await updatePage(tenantId, orgId, page.pageId, { sections: [{ type: 'hero', data: { heading: `H${i}` } }] }, 'u');
+      await transitionPage(tenantId, orgId, page.pageId, 'publish', 'u');
+    }
+    const all = await listVersionSummaries(tenantId, orgId, page.pageId);
+    expect(all.filter((v) => v.origin !== 'variant')).toHaveLength(50);
+    expect(all.find((v) => v.versionId === made.versionId)?.origin).toBe('variant');
+  }, 60_000);
+
+  it('needs publish rights: an Editor is refused', async () => {
+    const { owner, orgId, tenantId } = await ownerOrg();
+    const { pageId } = await pageWithHistory(owner, orgId);
+    const sec = await liveSection(owner, orgId, pageId);
+    const editor = client();
+    const who = await editor.post('/host/openwop-app/test/login', { email: `px-ed-${Date.now()}-${n++}@acme.test`, tenantId });
+    expect(who.status).toBe(201);
+    const add = await owner.post(`/host/openwop-app/test/orgs/${encodeURIComponent(orgId)}/members`, { displayName: 'E', subject: who.body.user!.userId, roles: ['editor'] });
+    expect(add.status, JSON.stringify(add.body)).toBe(201);
+    expect((await editor.post(oneChange(orgId, pageId), { sectionId: sec.sectionId, fields: { heading: 'Mine' } })).status).toBe(403);
+    expect((await owner.post(oneChange(orgId, pageId), { sectionId: sec.sectionId, fields: { heading: 'Mine' } })).status).toBe(201);
+  });
+
+  it('approval gate on: the one-change version is unreviewed and cannot be an arm', async () => {
+    const { owner, orgId } = await ownerOrg();
+    const { pageId } = await pageWithHistory(owner, orgId);
+    const sec = await liveSection(owner, orgId, pageId);
+    const made = await owner.post(oneChange(orgId, pageId), { sectionId: sec.sectionId, fields: { heading: 'Gated' } });
+    expect(made.status).toBe(201);
+    await setToggle('cms-approval-gate', 'on');
+    try {
+      const r = await owner.post(exps(orgId, pageId), { name: 'Gated', variants: [
+        { key: 'control', versionId: null, weight: 50 },
+        { key: 'b', versionId: (made.body as unknown as { versionId: string }).versionId, weight: 50 },
+      ] });
+      expect([r.status, (r.body as unknown as { details?: { reason?: string } }).details?.reason]).toEqual([409, 'unreviewed_variant']);
+    } finally { await setToggle('cms-approval-gate', 'off'); }
+  });
+});
+

@@ -37,6 +37,7 @@ import { fireRosterMemberDeleted } from '../src/host/rosterLifecycle.js';
 import { enqueueActionWithApproval } from '../src/host/actionQueue/approval.js';
 import { assertApprovalEligibility, getApproval } from '../src/host/approvalService.js';
 import { createOrg, createMember } from '../src/host/accessControlService.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 const TENANT = 'org:assistant-authority';
 
@@ -68,7 +69,7 @@ describe('AST2-B1 — deciding an assistant action needs write authority on EVER
 
     // The generic lanes call exactly this before dispatching. Before the fix it
     // returned silently for `assistant-action` and the send went out.
-    await expect(assertApprovalEligibility(TENANT, 'u:viewer', approval))
+    await expect(assertApprovalEligibility(TENANT, actor('u:viewer'), approval))
       .rejects.toMatchObject({ code: 'forbidden_scope' });
   });
 
@@ -85,7 +86,7 @@ describe('AST2-B1 — deciding an assistant action needs write authority on EVER
     const org = await createOrg({ tenantId: TENANT, name: 'Acme2', createdBy: 'u:owner' });
     await createMember({ tenantId: TENANT, orgId: org.orgId, subject: 'u:editor', displayName: 'E', roles: ['editor'] });
     const approval = await draftedApproval();
-    await expect(assertApprovalEligibility(TENANT, 'u:editor', approval)).resolves.toBeUndefined();
+    await expect(assertApprovalEligibility(TENANT, actor('u:editor'), approval)).resolves.toBeUndefined();
   });
 
   it('ALLOWS the wildcard OPERATOR — the escape the routes already grant', async () => {
@@ -96,11 +97,11 @@ describe('AST2-B1 — deciding an assistant action needs write authority on EVER
     // silently narrows admin access instead of closing the viewer hole: the
     // opposite defect, and the existing inbox-claim test caught it in one run.
     const approval = await draftedApproval();
-    await expect(assertApprovalEligibility(TENANT, 'operator-principal', approval, { isOperator: true }))
+    await expect(assertApprovalEligibility(TENANT, actor('operator-principal'), approval, { isOperator: true }))
       .resolves.toBeUndefined();
     // …and the SAME subject without the operator flag is still refused, so the
     // arm above is testing the flag rather than the subject.
-    await expect(assertApprovalEligibility(TENANT, 'operator-principal', approval))
+    await expect(assertApprovalEligibility(TENANT, actor('operator-principal'), approval))
       .rejects.toMatchObject({ code: 'forbidden_scope' });
   });
 
@@ -114,11 +115,11 @@ describe('AST2-B1 — deciding an assistant action needs write authority on EVER
     // The owner exit is a fact about the REQUEST, so it is threaded like the
     // operator one, and asserted here as the flag it now is.
     const approval = await draftedApproval();
-    await expect(assertApprovalEligibility(TENANT, 'session:anon-sid', approval, { isPersonalOwner: true }))
+    await expect(assertApprovalEligibility(TENANT, actor('session:anon-sid'), approval, { isPersonalOwner: true }))
       .resolves.toBeUndefined();
     // …and the same subject WITHOUT the flag is still refused, so this tests the
     // flag rather than the subject.
-    await expect(assertApprovalEligibility(TENANT, 'session:anon-sid', approval))
+    await expect(assertApprovalEligibility(TENANT, actor('session:anon-sid'), approval))
       .rejects.toMatchObject({ code: 'forbidden_scope' });
   });
 

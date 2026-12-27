@@ -41,6 +41,8 @@ const client = vi.hoisted(() => ({
   deleteSubmission: vi.fn<FC['deleteSubmission']>(), releaseSubmission: vi.fn<FC['releaseSubmission']>(),
   retrySubmissionContact: vi.fn<FC['retrySubmissionContact']>(),
   listFormTemplates: vi.fn<FC['listFormTemplates']>(), createFormFromTemplate: vi.fn<FC['createFormFromTemplate']>(),
+  // ADR 1323 D5 — read once the contact map is on screen (this fixture makes contacts).
+  listContactFieldOptions: vi.fn<FC['listContactFieldOptions']>(),
 }));
 vi.mock('../formsClient.js', async (orig) => ({ ...(await orig<FC>()), ...client }));
 vi.mock('../../../featureToggles/FeatureAccessContext.js', () => ({
@@ -80,6 +82,7 @@ beforeEach(() => {
   client.listSubmissionsPage.mockResolvedValue({ submissions: [], nextCursor: null, flaggedCount: 0, droppedCount: 0 });
   client.listFormTemplates.mockResolvedValue([]);
   client.deleteForm.mockResolvedValue(undefined);
+  client.listContactFieldOptions.mockResolvedValue([]);
 });
 // `captureCsv` stubs the global Blob and spies on URL — never let either
 // outlive its case (they used to leak into every later case in the file).
@@ -97,6 +100,23 @@ describe('the collection page', () => {
     renderList();
     await screen.findByRole('link', { name: /Contact Us/ });
     expect(screen.queryByRole('button', { name: /delete/i })).toBeNull();
+  });
+
+  // Red when: the create card shows over a non-empty list, a status chip's count or
+  // filter is wrong, or New form / Cancel stop opening and closing the card.
+  it('matches the board: New form in the header, status chips with counts', async () => {
+    client.listForms.mockResolvedValue([form({ formId: 'f1', title: 'Quote form', status: 'published' }), form({ formId: 'f2', title: 'Pump size calculator', status: 'draft' })]);
+    renderList();
+    await screen.findByRole('link', { name: /Quote form/ });
+    expect(screen.queryByRole('button', { name: 'Start from a template' }), 'the create card waits for New form').toBeNull();
+    expect(screen.getByRole('button', { name: 'All 2' }).getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(screen.getByRole('button', { name: 'Draft 1' }));
+    expect(screen.queryByRole('link', { name: /Quote form/ })).toBeNull();
+    expect(screen.getByRole('link', { name: /Pump size calculator/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /^New form$/ }));
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.getByRole('button', { name: /^New form$/ })).toBeTruthy();
   });
 
   it('renders a designed no-match state with a clear-filters action, not a blank region', async () => {
@@ -184,7 +204,7 @@ describe('the submissions inbox — held rows (FORM-CSV-1 / FORM-UX-1b / FORM-BU
       nextCursor: null, flaggedCount: 1, droppedCount: 0,
     });
     const csv = captureCsv();
-    renderDetail();
+    renderDetail('/forms/f1?org=o1&tab=submissions');
     const exportBtn = await screen.findByRole('button', { name: /download csv/i });
     fireEvent.click(exportBtn);
     await waitFor(() => expect(csv.text()).toContain('Ada'));
@@ -203,7 +223,7 @@ describe('the submissions inbox — held rows (FORM-CSV-1 / FORM-UX-1b / FORM-BU
       nextCursor: null, flaggedCount: 1, droppedCount: 0,
     });
     const csv = captureCsv();
-    renderDetail();
+    renderDetail('/forms/f1?org=o1&tab=submissions');
     const optIn = await screen.findByLabelText(/include held/i);
     fireEvent.click(optIn);
     fireEvent.click(screen.getByRole('button', { name: /download csv/i }));
@@ -216,7 +236,7 @@ describe('the submissions inbox — held rows (FORM-CSV-1 / FORM-UX-1b / FORM-BU
       submissions: [sub({ submissionId: 's1', values: { name: 'Ada' } }), sub({ submissionId: 's2', values: { name: 'Botly' }, flagged: 'guard' })],
       nextCursor: null, flaggedCount: 1, droppedCount: 0,
     });
-    renderDetail();
+    renderDetail('/forms/f1?org=o1&tab=submissions');
     const chip = await screen.findByRole('button', { name: /held \(1\)/i });
     expect(chip.getAttribute('aria-pressed')).toBe('false');
     fireEvent.click(chip);
@@ -229,7 +249,7 @@ describe('the submissions inbox — held rows (FORM-CSV-1 / FORM-UX-1b / FORM-BU
       submissions: [sub({ submissionId: 's1', values: { name: 'Ada' } })],
       nextCursor: null, flaggedCount: 0, droppedCount: 0,
     });
-    const clean = renderDetail();
+    const clean = renderDetail('/forms/f1?org=o1&tab=submissions');
     await screen.findAllByText(/Ada/);
     expect(screen.queryByRole('button', { name: /^discard$/i }), 'a real lead must not grow a one-click delete').toBeNull();
     clean.unmount();
@@ -238,7 +258,7 @@ describe('the submissions inbox — held rows (FORM-CSV-1 / FORM-UX-1b / FORM-BU
       submissions: [sub({ submissionId: 's2', values: { name: 'Botly' }, flagged: 'honeypot' })],
       nextCursor: null, flaggedCount: 1, droppedCount: 0,
     });
-    renderDetail();
+    renderDetail('/forms/f1?org=o1&tab=submissions');
     expect(await screen.findByRole('button', { name: /^discard$/i })).toBeTruthy();
   });
 });

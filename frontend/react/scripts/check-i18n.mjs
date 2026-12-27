@@ -230,7 +230,8 @@ for (const file of walk(SRC, ['.ts', '.tsx'])) {
   // hand-rolled character scanner could do this job.
   const code = stripComments(src, file);
 
-  const nsMatch = code.match(/useTranslation\(\s*\[?\s*['"]([a-zA-Z0-9_-]+)['"]/);
+  // A helper that is handed its translator names the namespace in the type: `t: TFunction<'cms'>`.
+  const nsMatch = code.match(/useTranslation\(\s*\[?\s*['"]([a-zA-Z0-9_-]+)['"]/) ?? code.match(/\bt: TFunction<\s*['"]([a-zA-Z0-9_-]+)['"]\s*>/);
   const fileNs = nsMatch ? nsMatch[1] : 'common';
 
   // `tt(` is the chassis's TYPE-namespace translator (ADR 0340 — PropertyField

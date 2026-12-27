@@ -19,9 +19,9 @@ import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { resolveEffectiveAccess, resolveTenantLevelScopes, type Scope } from '../../host/accessControlService.js';
 import { actingMemberId, narrowToCaller } from '../../host/actingAccess.js';
-import { entityLocaleContext } from './common.js';
+import { entityLocaleContext, pictureReader } from './common.js';
 import { filterReadableNamespaces, namespaceAllows } from './namespaceAccess.js';
-import { readPublicEntities, readPublicEntity, resolveEntityPublicLocale } from './publicRead.js';
+import { entityDetailResolver, entityListResolver, readPublicEntities, readPublicEntity, resolveEntityPublicLocale } from './publicRead.js';
 import { requireFeatureEnabled, requireString, optionalString, tenantOf } from '../featureRoute.js';
 import { verifyApiKey } from '../developer-keys/apiKeyService.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
@@ -297,9 +297,9 @@ export function registerEntitiesRoutes({ app }: RouteDeps): void {
 
   app.patch(`${BASE}/types/:name`, async (req, res, next) => {
     try {
-      const { subject, tenantId } = await requireEntitiesScope(req, 'host:members:manage');
+      const { subject, tenantId, subjects } = await requireEntitiesScope(req, 'host:members:manage');
       const body = (req.body ?? {}) as {
-        displayName?: unknown; description?: unknown; fields?: unknown; status?: unknown; publicRead?: unknown; projectId?: unknown;
+        displayName?: unknown; description?: unknown; fields?: unknown; status?: unknown; publicRead?: unknown; projectId?: unknown; confirm?: unknown;
       };
       const rec = await updateEntityType({
         tenantId,
@@ -314,6 +314,12 @@ export function registerEntitiesRoutes({ app }: RouteDeps): void {
           ...(body.publicRead !== undefined ? { publicRead: body.publicRead } : {}),
         },
         actor: subject,
+        // ADR 1367 D4 — page titles only for people (under act-as: both) who may read them.
+        confirmImpact: {
+          count: typeof body.confirm === 'number' ? body.confirm : undefined,
+          mayRead: async (orgId) => (await Promise.all(subjects.map(async (s) =>
+            s !== undefined && (await resolveEffectiveAccess(tenantId, { subject: s, orgId })).scopes.includes('workspace:read')))).every(Boolean),
+        },
       });
       if (!rec) throw new OpenwopError('not_found', 'Entity type not found.', 404, { name: req.params.name });
       res.json(rec);
@@ -347,7 +353,7 @@ export function registerEntitiesRoutes({ app }: RouteDeps): void {
 
   app.post(`${BASE}/types/:name/entities`, async (req, res, next) => {
     try {
-      const { subject, tenantId } = await requireEntitiesScope(req, 'workspace:write', { type: { name: req.params.name, projectId: projectOf(req) } });
+      const { subject, tenantId, subjects } = await requireEntitiesScope(req, 'workspace:write', { type: { name: req.params.name, projectId: projectOf(req) } });
       const body = (req.body ?? {}) as { values?: unknown; entityId?: unknown; projectId?: unknown };
       if (body.values === null || typeof body.values !== 'object' || Array.isArray(body.values)) {
         throw new OpenwopError('validation_error', 'Field `values` must be an object.', 400, { field: 'values' });
@@ -364,6 +370,7 @@ export function registerEntitiesRoutes({ app }: RouteDeps): void {
         ...(withTerms.localizations !== undefined ? { localizations: withTerms.localizations } : {}),
         ...(optionalString(body.entityId) !== undefined ? { entityId: optionalString(body.entityId) } : {}),
         createdBy: subject,
+        mayShowPicture: pictureReader(tenantId, subjects),
       });
       res.status(201).json(rec);
     } catch (err) { next(err); }
@@ -417,7 +424,7 @@ export function registerEntitiesRoutes({ app }: RouteDeps): void {
 
   app.post(`${BASE}/types/:name/import`, async (req, res, next) => {
     try {
-      const { subject, tenantId } = await requireEntitiesScope(req, 'workspace:write', { type: { name: req.params.name, projectId: projectOf(req) } });
+      const { subject, tenantId, subjects } = await requireEntitiesScope(req, 'workspace:write', { type: { name: req.params.name, projectId: projectOf(req) } });
       const body = (req.body ?? {}) as { ndjson?: unknown; projectId?: unknown };
       const result = await importEntities({
         tenantId,
@@ -426,6 +433,7 @@ export function registerEntitiesRoutes({ app }: RouteDeps): void {
         ndjson: requireString(body.ndjson, 'ndjson'),
         allowLocalizations: await localizationEnabled(tenantId),
         actor: subject,
+        mayShowPicture: pictureReader(tenantId, subjects),
       });
       res.json(result);
     } catch (err) { next(err); }
@@ -444,7 +452,7 @@ export function registerEntitiesRoutes({ app }: RouteDeps): void {
 
   app.patch(`${BASE}/types/:name/entities/:entityId`, async (req, res, next) => {
     try {
-      const { subject, tenantId } = await requireEntitiesScope(req, 'workspace:write', { type: { name: req.params.name, projectId: projectOf(req) } });
+      const { subject, tenantId, subjects } = await requireEntitiesScope(req, 'workspace:write', { type: { name: req.params.name, projectId: projectOf(req) } });
       const body = (req.body ?? {}) as { values?: unknown; projectId?: unknown };
       if (body.values === undefined) body.values = {}; // termIds-only patch
       if (body.values === null || typeof body.values !== 'object' || Array.isArray(body.values)) {
@@ -462,6 +470,7 @@ export function registerEntitiesRoutes({ app }: RouteDeps): void {
         ...(withTerms.status !== undefined ? { status: withTerms.status } : {}),
         ...(withTerms.localizations !== undefined ? { localizations: withTerms.localizations } : {}),
         actor: subject,
+        mayShowPicture: pictureReader(tenantId, subjects),
       });
       if (!rec) throw new OpenwopError('not_found', 'Entity not found.', 404, { entityId: req.params.entityId });
       res.json(rec);
@@ -677,6 +686,40 @@ export function registerEntitiesRoutes({ app }: RouteDeps): void {
       });
       if (loc) { res.set('Content-Language', loc.negotiated); res.vary('Accept-Language'); }
       res.json(result);
+    } catch (err) { next(err); }
+  });
+
+  // ADR 1367 D3 — what a page's list, or its single record, shows. The page asks with the
+  // section's own stored settings, and gets the same answer the server-drawn page is made from.
+  const sectionSettings = (req: Request): Record<string, unknown> => {
+    const raw = optionalString(req.query.section) ?? '';
+    let data: unknown;
+    try { data = raw.length <= 4096 ? JSON.parse(raw) : null; } catch { data = null; }
+    if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+      throw new OpenwopError('validation_error', '`section` must be the section\'s settings as JSON.', 400, { field: 'section' });
+    }
+    return { ...data };
+  };
+  app.get(`${PUBLIC_BASE}/:tenantId/record`, async (req, res, next) => {
+    try {
+      const accept = req.header('accept-language');
+      const out = await entityDetailResolver({ ...sectionSettings(req), tenantId: req.params.tenantId }, accept ? { locale: accept } : {});
+      if (!out) throw publicNotFound();
+      res.vary('Accept-Language');
+      res.json(out);
+    } catch (err) { next(err); }
+  });
+  app.get(`${PUBLIC_BASE}/:tenantId/list`, async (req, res, next) => {
+    try {
+      const page = Number(req.query.page);
+      const accept = req.header('accept-language');
+      const out = await entityListResolver({ ...sectionSettings(req), tenantId: req.params.tenantId }, {
+        ...(accept ? { locale: accept } : {}),
+        ...(Number.isInteger(page) ? { listPage: page } : {}),
+      });
+      if (!out) throw publicNotFound();
+      res.vary('Accept-Language');
+      res.json(out);
     } catch (err) { next(err); }
   });
 

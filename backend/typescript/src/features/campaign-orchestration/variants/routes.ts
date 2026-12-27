@@ -16,6 +16,7 @@ import type { Request } from 'express';
 import { OpenwopError } from '../../../types.js';
 import type { RouteDeps } from '../../../routes/registerAllRoutes.js';
 import { requireFeatureEnabled } from '../../featureRoute.js';
+import { callerSubject } from '../../../host/requestSubject.js';
 import { loadCampaignScoped } from '../routes.js';
 import {
   createVariantSet, getVariantSet, listVariantSets, listVariantSetVersions, parseVariantSetContent, reviseVariantSet,
@@ -57,7 +58,7 @@ export function registerVariantSetRoutes(deps: RouteDeps): void {
     try {
       await requireVariantFactory(req);
       const campaign = await loadCampaignScoped(req, 'workspace:write');
-      const content = await parseVariantSetContent(campaign.tenantId, campaign.orgId, req.body);
+      const content = await parseVariantSetContent(campaign.tenantId, campaign.orgId, req.body, { subject: callerSubject(req) });
       res.status(201).json({ variantSet: await createVariantSet(campaign, content, actorOf(req)) });
     } catch (err) { next(err); }
   });
@@ -78,9 +79,11 @@ export function registerVariantSetRoutes(deps: RouteDeps): void {
     try {
       await requireVariantFactory(req);
       const campaign = await loadCampaignScoped(req, 'workspace:write');
-      if (!(await getVariantSet(campaign.tenantId, campaign.id, req.params.setId))) throw setNotFound(req.params.setId);
+      const head = await getVariantSet(campaign.tenantId, campaign.id, req.params.setId);
+      if (!head) throw setNotFound(req.params.setId);
       const baseVersion = parseVersion((req.body ?? {}).baseVersion, 'baseVersion');
-      const content = await parseVariantSetContent(campaign.tenantId, campaign.orgId, req.body);
+      const kept = new Set(head.members.flatMap((m) => ('mediaAssetId' in m.ref ? [m.ref.mediaAssetId] : [])));
+      const content = await parseVariantSetContent(campaign.tenantId, campaign.orgId, req.body, { subject: callerSubject(req), kept });
       const out = await reviseVariantSet(campaign, req.params.setId, baseVersion, content, actorOf(req));
       if (!out) throw setNotFound(req.params.setId);
       res.status(out.changed ? 201 : 200).json({ variantSet: out.set, changed: out.changed });

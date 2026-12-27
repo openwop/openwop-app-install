@@ -66,7 +66,7 @@ const facet = (name: string): HTMLElement => within(screen.getByRole('group', { 
 const choose = (name: string, value: string): void => { fireEvent.change(facet(name), { target: { value } }); };
 const ask = async (query: string): Promise<void> => {
   fireEvent.change(screen.getByLabelText('Ask a question…'), { target: { value: query } });
-  await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Search/ })); });
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Search' })); });
 };
 const press = async (root: HTMLElement, name: string): Promise<void> => { await act(async () => { fireEvent.click(within(root).getByRole('button', { name })); }); };
 const tick = async (title: string): Promise<void> => {

@@ -42,12 +42,14 @@ import type { AddressInfo } from 'node:net';
 import http from 'node:http';
 import { createApp } from '../src/index.js';
 import { createTenantTemplate } from '../src/host/tenantPromptTemplates.js';
-import { createOrg } from '../src/host/accessControlService.js';
-import { createRosterEntry, listRoster } from '../src/host/rosterService.js';
-import { upsertAgentProfile } from '../src/host/agentProfileService.js';
+import { createCustomRole, createMember, createOrg, createWorkspace } from '../src/host/accessControlService.js';
+import { createRosterEntry, listRoster, updateRosterEntry } from '../src/host/rosterService.js';
+import { getAgentProfile, setAgentMemoryScope, upsertAgentProfile } from '../src/host/agentProfileService.js';
+import { resolveAgentPolicy } from '../src/host/agentPolicyResolver.js';
 import { createEntry, listEntriesUnfiltered } from '../src/features/prompts/promptLibraryService.js';
 import { getJob, listJobs, registerJob } from '../src/host/schedulingService.js';
 import { getChart, putChart } from '../src/host/orgChartService.js';
+import { userIdFor } from '../src/features/users/usersService.js';
 import { createSecretConnection } from '../src/features/connections/connectionsService.js';
 import {
   applyImport, buildExportBundle, CredentialMaterialError, findLiteralCredential, MalformedBundleError, planImport,
@@ -59,11 +61,13 @@ let BASE: string;
 const TOKEN = 'dev-token';
 const TA = 'porta-src';
 let rosterId = '';
-const savedEnv = { dsn: process.env.OPENWOP_STORAGE_DSN, enabled: process.env.OPENWOP_PORTABILITY_ENABLED };
+const savedEnv = { dsn: process.env.OPENWOP_STORAGE_DSN, enabled: process.env.OPENWOP_PORTABILITY_ENABLED, auth: process.env.OPENWOP_TEST_AUTH_ENABLED, session: process.env.OPENWOP_SESSION_SECRET };
 
 beforeAll(async () => {
   process.env.OPENWOP_STORAGE_DSN = 'memory://';
   process.env.OPENWOP_PORTABILITY_ENABLED = 'true';
+  process.env.OPENWOP_TEST_AUTH_ENABLED = 'true'; // signs in the custom-role members below
+  process.env.OPENWOP_SESSION_SECRET ??= 'test-session-secret-at-least-32-characters-long';
   const app = await createApp({
     port: 0,
     storageDsn: 'memory://',
@@ -101,6 +105,8 @@ afterAll(async () => {
   await new Promise<void>((res) => server.close(() => res()));
   if (savedEnv.dsn === undefined) delete process.env.OPENWOP_STORAGE_DSN; else process.env.OPENWOP_STORAGE_DSN = savedEnv.dsn;
   if (savedEnv.enabled === undefined) delete process.env.OPENWOP_PORTABILITY_ENABLED; else process.env.OPENWOP_PORTABILITY_ENABLED = savedEnv.enabled;
+  if (savedEnv.auth === undefined) delete process.env.OPENWOP_TEST_AUTH_ENABLED; else process.env.OPENWOP_TEST_AUTH_ENABLED = savedEnv.auth;
+  if (savedEnv.session === undefined) delete process.env.OPENWOP_SESSION_SECRET; else process.env.OPENWOP_SESSION_SECRET = savedEnv.session;
 });
 
 /** Response bodies are read as `unknown` and narrowed here, never cast. */
@@ -220,6 +226,29 @@ describe('portability — export/import seam (RFC 0098)', () => {
     expect(await listJobs(tenant)).toEqual(before); // and nothing was written
   });
 
+  it('apply needs workspace:write as well: a custom role with packs:publish alone is denied', async () => {
+    const ws = (await createWorkspace({ name: 'porta roles', ownerSubject: 'oidc:porta-owner' })).tenantId;
+    const importAs = async (name: string, scopes: Parameters<typeof createCustomRole>[0]['scopes']) => {
+      const login = await fetch(`${BASE}/host/openwop-app/test/login`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ subject: `oidc:porta-${name}`, tenantId: ws, sharedWorkspace: true }),
+      });
+      expect(login.status).toBe(201);
+      const role = await createCustomRole({ tenantId: ws, orgId: ws, name, scopes });
+      await createMember({ tenantId: ws, orgId: ws, displayName: name, subject: userIdFor(ws, `oidc:porta-${name}`), roles: [role.roleId] });
+      const res = await fetch(`${BASE}/host/openwop-app/import`, {
+        method: 'POST', headers: { 'content-type': 'application/json', cookie: (login.headers.get('set-cookie') ?? '').split(';')[0] ?? '' },
+        body: JSON.stringify({ bundle: clean }),
+      });
+      const body: unknown = await res.json();
+      return { status: res.status, body };
+    };
+    expect(await importAs('publisher', ['workspace:read', 'packs:publish'])).toMatchObject({
+      status: 403, body: { error: 'forbidden_scope', details: { requiredScope: 'workspace:write' } },
+    });
+    expect((await importAs('writer', ['workspace:read', 'workspace:write', 'packs:publish'])).status).toBe(200); // control
+  });
+
   it('apply of a leaky bundle is 422 before the scope check', async () => {
     const res = await post('/host/openwop-app/import', leaky);
     expect(res.status).toBe(422); // the scope check would have answered 403
@@ -316,10 +345,96 @@ describe('real import — materializes via the owning services, inert + idempote
     // The FIND-EXISTING message, not the claim's: each half of the double guard says its own.
     expect(again.items.find((i) => i.kind === 'roster')).toMatchObject({ status: 'skipped', message: `persona 'ops-lead' already present (${rosterBefore[0]})` });
     expect(again.items.find((i) => i.kind === 'schedule')).toMatchObject({ status: 'skipped', message: `schedule ${importedJobId(TB)} already imported` });
-    // Only the replace-in-place kinds re-apply (an agent profile is an upsert, an
-    // org chart a put); every create-kind is skipped (the prompt here for write
-    // access to TA's org, as in the round trip; its own re-import is the per-item case).
-    expect(again.items.filter((i) => i.status === 'imported').map((i) => i.kind).sort()).toEqual(['agent', 'org-chart']);
+    expect(again.items.find((i) => i.kind === 'agent')).toMatchObject({ status: 'skipped', message: `agent ${rosterId} already has a profile; its settings were kept` });
+    // Only the org chart re-applies (it is a put); every create-kind is skipped, the
+    // agent profile included (the prompt here for write access to TA's org, as in the
+    // round trip; its own re-import is the per-item case).
+    expect(again.items.filter((i) => i.status === 'imported').map((i) => i.kind)).toEqual(['org-chart']);
+  });
+
+  /** What the policy answers for one workflow of an agent on `auto`. */
+  const verdict = async (tenant: string, id: string, actionClass: string) =>
+    resolveAgentPolicy({ profile: await getAgentProfile(tenant, id), actionClass, level: 'auto' });
+  const agentItem = (profileId: string, payload: Record<string, unknown> = {}) => ({
+    bundleVersion: '1', source: { origin: 'adapter:test' },
+    items: [{ kind: 'agent', ref: `agent:${profileId}`, payload: { profileId, roleKey: 'operations', ...payload } }],
+  });
+
+  it('importing over an existing agent keeps every setting it has', async () => {
+    const T = 'porta-dst-keep';
+    const id = (await createRosterEntry({ tenantId: T, persona: 'keeper', agentRef: { agentId: 'assistant' }, autonomyLevel: 'auto' })).rosterId;
+    const before = await upsertAgentProfile(T, id, {
+      roleKey: 'finance', permissions: { read: [], write: [], never: ['wf.pay'] }, hitl: ['wf.refund'], channels: { approval: 'slack' },
+      autonomy: { level: 'auto', specLevel: 'autonomous-within-policy', withinPolicyActions: ['wf.report'] },
+    });
+    const result = await applyImport(T, 'test', agentItem(id, { hitl: [] }));
+    expect(result.items).toEqual([{ ref: `agent:${id}`, kind: 'agent', status: 'skipped', message: `agent ${id} already has a profile; its settings were kept` }]);
+    expect(result.imported).toBe(0);
+    expect(await getAgentProfile(T, id)).toEqual(before);
+    expect(await verdict(T, id, 'wf.pay')).toEqual({ verdict: 'deny', reason: 'permissions.never' });
+    expect(await verdict(T, id, 'wf.other')).toEqual({ verdict: 'review', reason: 'not-within-policy' });
+    expect((await verdict(T, id, 'wf.report')).verdict).toBe('auto'); // control: the allowlist still allows
+  });
+
+  it('a new agent arrives with its limits, and the result names what the bundle left out', async () => {
+    const from = 'porta-src-limits';
+    const to = 'porta-dst-limits';
+    const e = await createRosterEntry({ tenantId: from, persona: 'limited', agentRef: { agentId: 'assistant' }, label: 'Limited' });
+    const init = { roleKey: 'finance', autonomy: { level: 'auto' as const, specLevel: 'autonomous-within-policy' as const, withinPolicyActions: ['wf.report'] } };
+    await upsertAgentProfile(from, e.rosterId, { ...init, permissions: { read: ['crm.read'], write: [], never: ['wf.pay'] }, requiredConnections: ['google'], channels: { approval: 'slack' } });
+    await setAgentMemoryScope(from, e.rosterId, 'per-user', init);
+
+    const result = await applyImport(to, 'test', await buildExportBundle(from, ['roster', 'agent'], 'test'));
+    expect(result.items.find((i) => i.kind === 'agent')).toMatchObject({
+      status: 'imported', message: `profile ${e.rosterId} imported, starting on review; not included, set by hand: channels; not carried over: whose memory it uses`,
+    });
+    const landed = await getAgentProfile(to, e.rosterId);
+    expect(landed).toMatchObject({ permissions: { read: ['crm.read'], write: [], never: ['wf.pay'] }, requiredConnections: ['google'], autonomy: { level: 'review' } });
+    expect(await verdict(to, e.rosterId, 'wf.pay')).toEqual({ verdict: 'deny', reason: 'permissions.never' });
+    expect(await verdict(to, e.rosterId, 'wf.other')).toEqual({ verdict: 'review', reason: 'not-within-policy' });
+  });
+
+  it('a renamed agent gets its limits under the id it lands on, and an agent with no member fails', async () => {
+    const from = 'porta-src-renamed';
+    const e = await createRosterEntry({ tenantId: from, persona: 'before', agentRef: { agentId: 'assistant' } });
+    await updateRosterEntry(from, e.rosterId, { persona: 'after' });
+    await upsertAgentProfile(from, e.rosterId, { roleKey: 'finance', permissions: { read: [], write: [], never: ['wf.pay'] }, autonomy: { specLevel: 'recommend' } });
+    const bundle = await buildExportBundle(from, ['roster', 'agent'], 'test');
+
+    const fresh = await applyImport('porta-dst-renamed', 'test', bundle);
+    expect(fresh.items.find((i) => i.kind === 'agent')).toMatchObject({ status: 'imported', message: 'profile host:after imported, starting on review' });
+    expect(await verdict('porta-dst-renamed', 'host:after', 'wf.pay')).toEqual({ verdict: 'deny', reason: 'permissions.never' });
+    expect(await getAgentProfile('porta-dst-renamed', 'host:before')).toBeNull();
+
+    // A member matched by name keeps its own level, and the result does not claim review.
+    // An unrelated agent that happens to hold the exported id gets nothing.
+    const to = 'porta-dst-renamed-auto';
+    await createRosterEntry({ tenantId: to, persona: 'before', agentRef: { agentId: 'assistant' } });
+    await createRosterEntry({ tenantId: to, persona: 'after', agentRef: { agentId: 'assistant' }, autonomyLevel: 'auto' });
+    const matched = await applyImport(to, 'test', bundle);
+    expect(matched.items.find((i) => i.kind === 'agent')!.message).toBe("profile host:after imported, keeping its member's autonomy level (auto)");
+    expect((await getAgentProfile(to, 'host:after'))?.autonomy.level).toBe('auto');
+    expect(await getAgentProfile(to, 'host:before')).toBeNull();
+
+    const alone = await applyImport('porta-dst-no-member', 'test', agentItem('host:nobody'));
+    expect(alone.items[0]).toMatchObject({ status: 'failed', message: 'agent host:nobody has no matching roster member here, so its settings were not imported' });
+    expect(alone.imported).toBe(0);
+    expect(await getAgentProfile('porta-dst-no-member', 'host:nobody')).toBeNull();
+  });
+
+  it('a limit the profile route would refuse fails the item, and an older bundle says it is incomplete', async () => {
+    const T = 'porta-dst-invalid';
+    for (const persona of ['bad', 'old']) await createRosterEntry({ tenantId: T, persona, agentRef: { agentId: 'assistant' } });
+    for (const [payload, field] of [
+      [{ permissions: { read: [], write: [], never: 'wf.pay' } }, 'permissions.never'],
+      [{ withinPolicyActions: [7] }, 'autonomy.withinPolicyActions'],
+    ] as const) {
+      const bad = await applyImport(T, 'test', agentItem('host:bad', payload));
+      expect(bad.items[0]).toMatchObject({ status: 'failed', message: `Field \`${field}\` MUST be an array of strings.` });
+      expect(await getAgentProfile(T, 'host:bad'), 'nothing lands without its limit').toBeNull();
+    }
+    const old = await applyImport(T, 'test', agentItem('host:old'));
+    expect(old.items[0]).toMatchObject({ status: 'imported', message: expect.stringMatching(/does not list what it left out/) });
   });
 
   it('per-item isolation: a bad item never aborts the rest; the prompt it lands re-imports as a skip', async () => {

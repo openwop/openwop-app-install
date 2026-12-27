@@ -9,6 +9,7 @@
  *     filtered view of the one inbox, never a second queue). Then the client
  *     requests that wait on the agency (ADR 1154 P6: a question to answer, a
  *     change to send for review), each opening the request in Operations.
+ *     A waiting decision and every other item differ in tint, icon and words.
  *   - **Campaigns**: filtered All / In progress / Live / Archived, with the
  *     server's count in each. A row shows the campaign and its goal ("Goal not
  *     set yet" when none is recorded), where it is ("<Step>, step N of 6"),
@@ -18,9 +19,10 @@
  * Then the Library: five described cards for what is set up once per client
  * (ADR 1246 D7). The old hub pages are not repeated here; each keeps its path.
  *
- * The header's primary action is "New campaign", beside "Ask the Strategist"
- * (a deep link to the one chat, scoped to the strategist agent; CLAUDE.md "no
- * second chat").
+ * The start card names the campaign and opens the "New campaign" dialog with that
+ * name filled in, beside "Ask the Strategist" (a deep link to the one chat, scoped
+ * to the strategist agent; CLAUDE.md "no second chat"). It asks for a name, not a
+ * goal: nothing drafts a campaign from a sentence today (ADR 1246 P9).
  *
  * ADR 1154 D3 — the flow starts here, not on the briefs page. "New campaign"
  * creates the brief and its draft campaign together and opens the campaign's
@@ -33,16 +35,17 @@
  * @see docs/adr/1154-campaign-studio-guided-flow.md
  * @see docs/adr/1246-campaign-studio-design-gaps.md
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Button } from '../../ui/Button.js';
 import { InlineState } from '../../ui/InlineState.js';
 import { StateCard } from '../../ui/index.js';
-import { TableScroll } from '../../ui/DataTable.js';
 import { Modal } from '../../ui/Modal.js';
-import { Notice } from '../../ui/Notice.js';
+import { RefusalNotice } from '../../ui/Refusal.js';
+import { refusalOf, type Refusal } from '../../client/planLimit.js';
 import { SelectField, TextField } from '../../ui/Field.js';
+import { ArrowRightIcon, FlagIcon, InboxIcon, PlusIcon, SparklesIcon, UsersIcon } from '../../ui/icons/index.js';
 import { useOrgSelection } from '../../ui/useOrgSelection.js';
 import { formatRelativeTime } from '../../i18n/format.js';
 import { CAMPAIGN_STRATEGIST_AGENT, campaignForBrief, createCampaignWithBrief, listOrgs } from '../campaign-orchestration/campaignStudioClient.js';
@@ -53,7 +56,7 @@ import {
 import { useStepWhy } from '../campaign-orchestration/stepReason.js';
 
 /** A Library card. The hub page decides which are shown (each by its feature). */
-export interface HomeLibraryLink { to: string; label: string; description?: string }
+export interface HomeLibraryLink { to: string; label: string; description?: string; icon?: ReactNode }
 
 /** i18n key suffixes for the server's machine codes. */
 const camel = (code: string): string => code.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
@@ -80,8 +83,9 @@ export function CampaignStudioHome({ library }: { library: readonly HomeLibraryL
   const [view, setView] = useState<HomeView>('all');
   const [list, setList] = useState<ListLoad>({ kind: 'loading' });
   const [creating, setCreating] = useState(false);
+  const [startName, setStartName] = useState('');
   const [opening, setOpening] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<Refusal | null>(null);
   const navigate = useNavigate();
   const seq = useRef(0);
   const listSeq = useRef(0);
@@ -125,7 +129,7 @@ export function CampaignStudioHome({ library }: { library: readonly HomeLibraryL
   const openBrief = async (briefId: string): Promise<void> => {
     setOpening(briefId); setActionError(null);
     try { void navigate(campaignStepPath((await campaignForBrief(briefId)).id, 'brief')); }
-    catch { setActionError(t('homeOpenBriefFailed')); setOpening(null); }
+    catch (e) { setActionError(refusalOf(e, t('homeOpenBriefFailed'))); setOpening(null); }
   };
 
   const needsYou = home.campaigns.filter(needsYouOf);
@@ -137,16 +141,25 @@ export function CampaignStudioHome({ library }: { library: readonly HomeLibraryL
   const nothingYet = view === 'all' && home.campaigns.length === 0 && home.briefsWithoutCampaign.length === 0 && home.sections.briefs === 'ok';
 
   return (
-    <div className="u-grid u-gap-4">
-      <div className="action-bar u-flex u-gap-2 u-justify-end u-wrap">
-        <Link className="btn secondary" to={`/?agent=${encodeURIComponent(CAMPAIGN_STRATEGIST_AGENT)}`}>{t('homeAskStrategist')}</Link>
-        <Button variant="primary" onClick={() => { setActionError(null); setCreating(true); }}>{t('homeNewCampaignTitle')}</Button>
-      </div>
-      {actionError ? <Notice variant="error" announce={actionError}>{actionError}</Notice> : null}
+    <div className="studio-home">
+    <div className="studio-home__stack">
+      {actionError ? <RefusalNotice refusal={actionError} /> : null}
+      <div className="studio-home__top">
+      <section className="studio-start" aria-labelledby="cs-home-start">
+        <h2 id="cs-home-start" className="studio-title">{t('homeStartTitle')}</h2>
+        <p>{t('homeNewCampaignLede')}</p>
+        <form onSubmit={(e) => { e.preventDefault(); setActionError(null); setCreating(true); }}>
+          <TextField label={t('homeFieldName')} value={startName} onChange={(e) => setStartName(e.target.value)} />
+          <div className="studio-start__actions">
+            <Button type="submit" variant="primary"><PlusIcon size={16} aria-hidden /> {t('homeNewCampaignTitle')}</Button>
+            <Link className="btn-ghost" to={`/?agent=${encodeURIComponent(CAMPAIGN_STRATEGIST_AGENT)}`}><SparklesIcon size={16} aria-hidden /> {t('homeAskStrategist')}</Link>
+          </div>
+        </form>
+      </section>
 
-      <section className="surface-card" aria-labelledby="cs-home-needs">
-        <div className="action-bar u-mb-2">
-          <h2 id="cs-home-needs" className="u-m-0 u-fs-16">
+      <section aria-labelledby="cs-home-needs">
+        <div className="studio-section-head">
+          <h2 id="cs-home-needs" className="studio-title">
             {t('homeNeedsYou')}{needsCount > 0 ? <> <span className="muted u-fw-400" data-testid="needs-count">{needsCount}</span></> : null}
           </h2>
           <Link to="/inbox">{t('homeOpenInbox')}</Link>
@@ -162,22 +175,18 @@ export function CampaignStudioHome({ library }: { library: readonly HomeLibraryL
         {needsCount === 0 ? (
           home.sections.waiting === 'unknown' || clientSource?.status === 'failed' ? null : <p className="muted u-m-0">{t('homeNeedsNone')}</p>
         ) : needsYou.length === 0 ? null : (
-          <ul className="list-view u-list-none u-m-0">
+          <ul className="studio-needs">
             {needsYou.map((c) => {
               const step = needsStepOf(c);
               const waiting = c.waiting ?? 0;
               return (
-                <li key={c.id} className="list-row" data-testid="needs-item">
-                  <span className="chip chip--muted">{t(`step_${step}`)}</span>
-                  <span className="list-row-name-wrap">
-                    <span className="list-row-name u-fw-600">
-                      {waiting > 0 ? t('reviewWaiting', { count: waiting }) : t(`next_${camel(c.next)}`)}
-                    </span>
-                    <span className="u-fs-13 muted">{t('homeNeedsWhy', { name: c.name, why: stepWhy(c.steps.find((s) => s.step === step)) })}</span>
-                  </span>
-                  <Link className="btn secondary btn-sm" to={campaignStepPath(c.id, step)}
+                <li key={c.id} className="studio-needs__card" data-tone={waiting > 0 ? 'decision' : 'step'} data-testid="needs-item">
+                  <span className="studio-needs__step">{waiting > 0 ? <InboxIcon size={16} aria-hidden /> : <FlagIcon size={16} aria-hidden />}<span>{t(`step_${step}`)}</span></span>
+                  <span className="studio-needs__what">{waiting > 0 ? t('reviewWaiting', { count: waiting }) : t(`next_${camel(c.next)}`)}</span>
+                  <span className="studio-needs__why">{t('homeNeedsWhy', { name: c.name, why: stepWhy(c.steps.find((s) => s.step === step)) })}</span>
+                  <Link to={campaignStepPath(c.id, step)}
                     aria-label={`${t('homeOpenStep', { step: t(`step_${step}`) })}: ${c.name}`}>
-                    {t('homeOpenStep', { step: t(`step_${step}`) })}
+                    {t('homeOpenStep', { step: t(`step_${step}`) })}<ArrowRightIcon size={16} aria-hidden />
                   </Link>
                 </li>
               );
@@ -186,17 +195,15 @@ export function CampaignStudioHome({ library }: { library: readonly HomeLibraryL
         )}
         {clientItems.length > 0 ? (
           <>
-            <h3 className="u-fs-14 u-mt-3 u-mb-1">{t('homeClientRequests')}</h3>
-            <ul className="list-view u-list-none u-m-0">
+            <h3 className="u-fs-14 u-mt-3 u-mb-0">{t('homeClientRequests')}</h3>
+            <ul className="studio-needs">
               {clientItems.map((i) => (
-                <li key={`${i.orgId}:${i.requestId}`} className="list-row" data-testid="needs-client-request">
-                  <span className="chip chip--muted">{t(`homeClientReason_${i.reason}`)}</span>
-                  <span className="list-row-name-wrap">
-                    <span className="list-row-name u-fw-600">{i.text}</span>
-                    <span className="u-fs-13 muted">{i.clientName}</span>
-                  </span>
-                  <Link className="btn secondary btn-sm" to={clientRequestPath(i)} aria-label={`${t('homeOpenRequest')}: ${i.text}`}>
-                    {t('homeOpenRequest')}
+                <li key={`${i.orgId}:${i.requestId}`} className="studio-needs__card" data-tone="client" data-testid="needs-client-request">
+                  <span className="studio-needs__step"><UsersIcon size={16} aria-hidden /><span>{t(`homeClientReason_${i.reason}`)}</span></span>
+                  <span className="studio-needs__what">{i.text}</span>
+                  <span className="studio-needs__why">{i.clientName}</span>
+                  <Link to={clientRequestPath(i)} aria-label={`${t('homeOpenRequest')}: ${i.text}`}>
+                    {t('homeOpenRequest')}<ArrowRightIcon size={16} aria-hidden />
                   </Link>
                 </li>
               ))}
@@ -204,10 +211,11 @@ export function CampaignStudioHome({ library }: { library: readonly HomeLibraryL
           </>
         ) : null}
       </section>
+      </div>
 
-      <section className="surface-card" aria-labelledby="cs-home-campaigns" data-walkthrough="home-campaigns">
-        <div className="action-bar u-mb-2 u-wrap">
-          <h2 id="cs-home-campaigns" className="u-m-0 u-fs-16">{t('homeCampaigns')}</h2>
+      <section aria-labelledby="cs-home-campaigns" data-walkthrough="home-campaigns">
+        <div className="studio-section-head">
+          <h2 id="cs-home-campaigns" className="studio-title">{t('homeCampaigns')}</h2>
           <div className="segmented" role="group" aria-label={t('homeFilterLabel')}>
             {HOME_VIEWS.map((v) => {
               const count = home.counts?.[v];
@@ -229,21 +237,9 @@ export function CampaignStudioHome({ library }: { library: readonly HomeLibraryL
           <p className="muted u-m-0">{t('homeViewNone')}</p>
         ) : null}
         {shown.kind === 'ready' && shown.home.campaigns.length > 0 ? (
-          <TableScroll label={t('homeCampaigns')}>
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th scope="col">{t('homeColCampaign')}</th>
-                  <th scope="col">{t('homeColWhere')}</th>
-                  <th scope="col">{t('homeColNext')}</th>
-                  <th scope="col">{t('homeColUpdated')}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {shown.home.campaigns.map((c) => <CampaignRow key={c.id} c={c} />)}
-              </tbody>
-            </table>
-          </TableScroll>
+          <ul className="studio-campaigns" aria-label={t('homeCampaigns')}>
+            {shown.home.campaigns.map((c) => <CampaignRow key={c.id} c={c} />)}
+          </ul>
         ) : null}
 
         {view === 'all' || view === 'in-progress' ? (
@@ -252,15 +248,15 @@ export function CampaignStudioHome({ library }: { library: readonly HomeLibraryL
               action={<Button variant="link" size="sm" onClick={() => void load()}>{tc('retry')}</Button>} />
           ) : home.briefsWithoutCampaign.length > 0 ? (
             <>
-              <h3 className="u-fs-13 muted u-mb-1">{t('homeBriefsOnly')}</h3>
-              <ul className="list-view u-list-none u-m-0">
+              <h3 className="u-fs-14 u-mt-4 u-mb-0">{t('homeBriefsOnly')}</h3>
+              <ul className="studio-campaigns">
                 {home.briefsWithoutCampaign.map((b) => (
-                  <li key={b.briefId} className="list-row">
-                    <span className="list-row-name-wrap">
-                      <Button variant="link" size="sm" className="list-row-name u-fw-600" disabled={opening !== null}
+                  <li key={b.briefId} className="studio-campaign">
+                    <span>
+                      <Button variant="link" className="studio-campaign__name" disabled={opening !== null}
                         aria-busy={opening === b.briefId || undefined} onClick={() => void openBrief(b.briefId)}>{b.name}</Button>
-                      <span className="u-fs-13 muted">{t('homeBriefAtStep')}</span>
                     </span>
+                    <span className="u-fs-13 muted">{t('homeBriefAtStep')}</span>
                   </li>
                 ))}
               </ul>
@@ -271,9 +267,10 @@ export function CampaignStudioHome({ library }: { library: readonly HomeLibraryL
 
       <HomeLibrary library={library} />
       {creating ? (
-        <NewCampaignModal onClose={() => setCreating(false)}
+        <NewCampaignModal initialName={startName} onClose={() => setCreating(false)}
           onCreated={(campaignId) => { setCreating(false); void navigate(campaignStepPath(campaignId, 'brief')); }} />
       ) : null}
+    </div>
     </div>
   );
 }
@@ -284,15 +281,18 @@ export function HomeLibrary({ library }: { library: readonly HomeLibraryLink[] }
   const { t } = useTranslation('campaigns');
   if (library.length === 0) return null;
   return (
-    <nav className="surface-card" aria-labelledby="cs-home-library">
-      <h2 id="cs-home-library" className="u-mt-0 u-fs-16">{t('homeLibrary')}</h2>
-      <p className="muted u-fs-13 u-mt-0">{t('homeLibraryLede')}</p>
-      <ul className="card-grid u-list-none u-m-0 u-p-0">
+    <nav aria-labelledby="cs-home-library">
+      <h2 id="cs-home-library" className="studio-title">{t('homeLibrary')}</h2>
+      <p className="muted u-m-0">{t('homeLibraryLede')}</p>
+      <ul className="studio-library">
         {library.map((l) => (
           <li key={l.to}>
-            <Link className="surface-card u-flex u-flex-col u-gap-1" to={l.to}>
-              <span className="u-fw-600">{l.label}</span>
-              {l.description ? <span className="muted u-fs-13">{l.description}</span> : null}
+            <Link to={l.to}>
+              {l.icon ? <span className="studio-library__icon">{l.icon}</span> : null}
+              <span className="studio-library__text">
+                <span className="u-fw-600">{l.label}</span>
+                {l.description ? <span className="muted u-fs-13">{l.description}</span> : null}
+              </span>
             </Link>
           </li>
         ))}
@@ -310,13 +310,14 @@ function CampaignRow({ c }: { c: HomeCampaign }): JSX.Element {
   const stepOfLabel = t('homeStepOfLabel', { step: stepName, n, total: CAMPAIGN_STEPS.length });
   // `goalSet` is absent from an older server: then the objective is all that can be said.
   const goalLine = c.goalSet === false ? t('homeGoalNotSet') : c.objective;
+  const nameId = `cs-home-campaign-${c.id}`;
   return (
-    <tr>
-      <td>
-        <Link className="u-fw-600" to={campaignStepPath(c.id)}>{c.name}</Link>
+    <li className="studio-campaign">
+      <div>
+        <Link id={nameId} className="studio-campaign__name" to={campaignStepPath(c.id)}>{c.name}</Link>
         {goalLine ? <div className="muted u-fs-13">{goalLine}</div> : null}
-      </td>
-      <td>
+      </div>
+      <div>
         <div className="step-bar" role="img" aria-label={stepOfLabel}>
           {/* Each segment is the server's state for that step, never its position:
               an earlier step back at needs-you is not drawn as done (ADR 1154 D9). */}
@@ -329,32 +330,33 @@ function CampaignRow({ c }: { c: HomeCampaign }): JSX.Element {
         <div className="u-fs-13 u-mt-1" aria-hidden="true">
           <span className="u-fw-600">{stepName}</span> <span className="muted">{t('homeStepOf', { n, total: CAMPAIGN_STEPS.length })}</span>
         </div>
-      </td>
-      <td><Link to={campaignStepPath(c.id, nextStepOf(c))}>{t(`next_${camel(c.next)}`)}</Link></td>
-      <td className="muted u-fs-13 u-nowrap">{formatRelativeTime(c.updatedAt)}</td>
-    </tr>
+      </div>
+      <div className="muted u-fs-13" data-testid="campaign-updated">{t('homeColUpdated')} {formatRelativeTime(c.updatedAt)}</div>
+      {/* Many rows share one next step, so the link is described by its campaign's name. */}
+      <Link className="btn-accent" aria-describedby={nameId} to={campaignStepPath(c.id, nextStepOf(c))}>{t(`next_${camel(c.next)}`)}</Link>
+    </li>
   );
 }
 
 /** ADR 1154 D3 — "New campaign": a brief and its draft campaign in one step. */
-function NewCampaignModal({ onClose, onCreated }: { onClose: () => void; onCreated: (campaignId: string) => void }): JSX.Element {
+function NewCampaignModal({ initialName, onClose, onCreated }: { initialName: string; onClose: () => void; onCreated: (campaignId: string) => void }): JSX.Element {
   const { t } = useTranslation('campaigns');
   const { t: tc } = useTranslation('common');
   const { orgs, orgId, setOrgId, orgsFailed, retry: retryOrgs } = useOrgSelection(listOrgs);
-  const [name, setName] = useState('');
+  const [name, setName] = useState(initialName);
   const [productName, setProductName] = useState('');
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Refusal | null>(null);
   const submit = async (): Promise<void> => {
     setBusy(true); setError(null);
     try { onCreated((await createCampaignWithBrief({ orgId, name: name.trim(), ...(productName.trim() ? { productName: productName.trim() } : {}) })).id); }
-    catch (e) { setError(e instanceof Error && e.message ? e.message : t('homeNewCampaignFailed')); setBusy(false); }
+    catch (e) { setError(refusalOf(e, e instanceof Error && e.message ? e.message : t('homeNewCampaignFailed'))); setBusy(false); }
   };
   return (
     <Modal label={t('homeNewCampaignTitle')} onClose={onClose} showClose>
       <h2 className="u-mt-0">{t('homeNewCampaignTitle')}</h2>
       <p className="muted u-fs-13 u-mt-0">{t('homeNewCampaignLede')}</p>
-      {error ? <Notice variant="error" announce={error}>{error}</Notice> : null}
+      {error ? <RefusalNotice refusal={error} /> : null}
       {orgsFailed ? (
         <InlineState kind="failed" message={t('homeOrgsFailed')} announce={t('homeOrgsFailed')} announcePolite
           action={<Button variant="link" size="sm" onClick={retryOrgs}>{tc('retry')}</Button>} />

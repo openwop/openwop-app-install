@@ -28,6 +28,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CATALOG_WALK_TIMEOUT_MS } from './helpers/catalogWalkTimeout.js';
 import {
   scanImportEdges,
   closureEdges,
@@ -126,6 +127,35 @@ describe('the scan (fixture)', () => {
     const found = scanImportEdges({ root: shapes, srcDir: src, registryFile: join(src, 'features', 'index.ts') })
       .filter((e) => e.file === `${SRC}/host/${name}`);
     expect(found.map((e) => [e.target, e.line, e.dynamic])).toEqual([['beta', line, false]]);
+  });
+
+  // 2026-12-22: `mayHaveCrossFeatureEdge` skips the parse for a file whose source
+  // text holds no relative specifier into another feature. An escaped literal's
+  // raw text differs from its cooked text, so the prefilter must parse it, not
+  // skip it; a template may hold a bare `'`, which must not cut its capture short.
+  // Sabotage (witnessed): with `\.\.?\/` in place of `[.\\]`, escInside goes
+  // missing; with one shared quote class, quoteInTemplate does.
+  it('the parse prefilter never hides an edge: escaped and template specifiers are still found', () => {
+    const shapes = mkdtempSync(join(tmp, 'prefilter-'));
+    const src = join(shapes, SRC);
+    mkdirSync(join(src, 'features', 'beta'), { recursive: true });
+    mkdirSync(join(src, 'features', 'alpha'), { recursive: true });
+    mkdirSync(join(src, 'host'), { recursive: true });
+    writeFileSync(join(src, 'features', 'index.ts'), "import { alphaFeature } from './alpha/feature.js';\nimport { betaFeature } from './beta/feature.js';\nexport const all = [alphaFeature, betaFeature];\n");
+    writeFileSync(join(src, 'features', 'beta', 'service.ts'), 'export function load(): string[] { return []; }\n');
+    writeFileSync(join(src, 'host', 'escInside.ts'), "// features/\nimport { load } from '..\\x2ffeatures/beta/service.js';\nexport const a = load;\n");
+    writeFileSync(join(src, 'host', 'escFirst.ts'), "// features/\nimport { load } from '\\x2e./features/beta/service.js';\nexport const b = load;\n");
+    writeFileSync(join(src, 'host', 'template.ts'), 'export const c = () => import(`../features/beta/service.js`);\n');
+    writeFileSync(join(src, 'host', 'quoteInTemplate.ts'), "export const e = () => import(`../features/beta/'svc.js`);\n");
+    // Inside a feature, only `./` and out-of-tree specifiers: nothing to parse, nothing found.
+    writeFileSync(join(src, 'features', 'alpha', 'own.ts'), "import { x } from './x.js';\nimport { y } from '../../host/y.js';\nexport const d = [x, y];\n");
+    const found = scanImportEdges({ root: shapes, srcDir: src, registryFile: join(src, 'features', 'index.ts') });
+    expect(found.map((e) => [e.file.replace(`${SRC}/`, ''), e.target, e.line, e.dynamic]).sort()).toEqual([
+      ['host/escFirst.ts', 'beta', 2, false],
+      ['host/escInside.ts', 'beta', 2, false],
+      ['host/quoteInTemplate.ts', 'beta', 1, true],
+      ['host/template.ts', 'beta', 1, true],
+    ]);
   });
 
   // core-shrink S8 (#6741): a second distribution-filtered registry (the dashboard
@@ -256,7 +286,9 @@ describe('the ceiling history only grows (fixture)', () => {
   });
 });
 
-describe('today\'s tree (the committed allowlist)', () => {
+// Each case walks the whole tree, so it takes the shared walk limit, not the 15 s default
+// (timed out warm under load in KickTodo #201 trains 201g and 201h).
+describe('today\'s tree (the committed allowlist)', { timeout: CATALOG_WALK_TIMEOUT_MS }, () => {
   it('yields exactly the committed allowlist, at its ceiling', () => {
     const r = checkImportClosureList();
     expect(r.unlisted).toEqual([]);

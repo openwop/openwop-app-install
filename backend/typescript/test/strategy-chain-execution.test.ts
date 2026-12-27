@@ -47,7 +47,7 @@ import { __hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { listCheckIns } from '../src/features/strategy/checkIns.js';
 import { listDocuments } from '../src/features/documents/documentsService.js';
 import { getCadenceConfig } from '../src/features/strategy/cadence.js';
-import { listJobs, registerJob, getJob } from '../src/host/schedulingService.js';
+import { listJobs, registerJob, getJob, setJobEnabled } from '../src/host/schedulingService.js';
 import { listOwned } from '../src/host/workflowOwnership.js';
 import type { NodeContext, WorkflowDefinition } from '../src/executor/types.js';
 import type { Organization } from '../src/host/accessControlService.js';
@@ -467,12 +467,23 @@ describe('ADR 0597 §Correction 2 — a refused cadence PUT persists NOTHING', (
       'a cadence fire now carries an acting human, so the surface will scope every scheduled digest to their org reads').toBeUndefined();
   });
 
+  it('saving another cadence leaves a paused one paused; changing its own time starts it', async () => {
+    const { owner, tenantId } = await ownerOrg();
+    const jobId = `strategy-cadence:weeklyCheckin:${slugOf(tenantId)}`;
+    const save = async (body: Record<string, unknown>) => expect((await owner.put('/host/openwop-app/strategy/cadence', body)).status).toBe(200);
+    await save({ weeklyCheckin: { enabled: true, cron: '0 9 * * 1' } });
+    await setJobEnabled(jobId, false);
+    await save({ weeklyCheckin: { enabled: true, cron: '0 9 * * 1' }, metricSync: { enabled: false, cron: '0 6 * * *' } });
+    expect((await getJob(jobId))?.enabled).toBe(false);
+    await save({ weeklyCheckin: { enabled: true, cron: '0 10 * * 1' } });
+    expect((await getJob(jobId))?.enabled).toBe(true);
+  });
+
   /**
    * The one refusal `registerJob` can still produce, hoisted into the validate
-   * phase. `jobIdFor` is `sha256(tenantId)[0..10]`, so this needs a 40-bit
-   * tenant-slug collision — rare, and worth catching rather than shrugging at,
-   * because `deleteJob` is jobId-keyed: left in the write phase, a DISABLE would
-   * have reached into the colliding tenant's job.
+   * phase: the derived id already belongs to another tenant. The scheduler route
+   * reserves the prefix, so this needs a 40-bit slug collision or an older row.
+   * `deleteJob` is jobId-keyed, so a DISABLE compares the tenant too (next case).
    */
   it('refuses BEFORE writing when the deterministic job id belongs to another tenant', async () => {
     const { owner, tenantId } = await ownerOrg();
@@ -487,6 +498,21 @@ describe('ADR 0597 §Correction 2 — a refused cadence PUT persists NOTHING', (
     expect(await cadenceOf(tenantId), 'a refused PUT persisted the config anyway').toBeNull();
     expect(await getRegisteredWorkflowAsync(`wf.cadence.strategy-weekly-checkin.${slug}`)).toBeFalsy();
     expect((await getJob(squatted))?.tenantId, "the other tenant's job was overwritten").toBe('org:someone-else');
+  });
+
+  it('a disable removes this tenant\'s own job and leaves another tenant\'s', async () => {
+    const { owner, tenantId } = await ownerOrg();
+    const slug = slugOf(tenantId);
+    const own = `strategy-cadence:weeklyCheckin:${slug}`;
+    const other = `strategy-cadence:metricSync:${slug}`;
+    expect((await owner.put('/host/openwop-app/strategy/cadence', { weeklyCheckin: { enabled: true, cron: '0 9 * * 1' } })).status).toBe(200);
+    expect((await getJob(own))?.tenantId).toBe(tenantId);
+    expect((await registerJob({ jobId: other, tenantId: 'org:someone-else', cronExpr: '0 3 * * *' })).ok).toBe(true);
+
+    const off = await owner.put('/host/openwop-app/strategy/cadence', { weeklyCheckin: { enabled: false, cron: '0 9 * * 1' } });
+    expect(off.status, JSON.stringify(off.body)).toBe(200);
+    expect(await getJob(own)).toBeNull();
+    expect((await getJob(other))?.tenantId).toBe('org:someone-else');
   });
 
   it('MATCHED POSITIVE CONTROL — the same two entries, both satisfiable, DO all get built', async () => {

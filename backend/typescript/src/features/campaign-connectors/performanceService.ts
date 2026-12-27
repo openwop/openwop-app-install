@@ -152,7 +152,7 @@ onCampaignDeleted('perf-records-by-campaign', async ({ tenantId, orgId, campaign
  *  RECORDS' own captured currencies first (R2 CC-SP-7 — the intake truth),
  *  merged with campaign budget currencies; a campaign filter uses that
  *  campaign's budget currency. */
-async function resolveKpiCurrency(tenantId: string, recordCurrencies: Set<string>, orgId: string, campaignId?: string): Promise<{ currency: string; mixed: boolean; known: boolean }> {
+export async function resolveKpiCurrency(tenantId: string, recordCurrencies: Set<string>, orgId: string, campaignId?: string): Promise<{ currency: string; mixed: boolean; known: boolean }> {
   if (campaignId) {
     const c = await getCampaign(tenantId, campaignId).catch(() => null);
     // ADR 1022 (CP71WF-36) — another org's campaign tells this org nothing.

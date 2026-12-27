@@ -52,4 +52,5 @@ export const messages = {
   noMatchTitle: 'Sin coincidencias',
   noMatchBody: 'Nada coincide con la búsqueda actual.',
   clearFilters: 'Borrar filtros',
+  workspaceOnlyNotice: 'Se inició esta sesión con el acceso propio de este espacio de trabajo, por lo que no permite crear un cliente de agente de compras. Pídeselo a un propietario o administrador que inicie sesión directamente.',
 } as const;

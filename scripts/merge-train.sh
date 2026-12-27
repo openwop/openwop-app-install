@@ -1106,18 +1106,20 @@ train_verdict() {   # train_verdict <gated commit> → VERDICT, VERDICT_REASON
 # bisects exactly as before, and every failure here is swallowed.
 # OPENWOP_TRAIN_BLAME=off skips it.
 BLAME_ASKED=""
+BLAME_KEY="$TRACEGATE_TRAIN_ID"   # one key per batch when a train runs several (…-b<n>), so each batch is scored
 BLAME_VOID=""   # set when a bisect half did not build: it was never gated, so the bisect has no full answer
 blame_note() {   # blame_note <gated commit> <pr>…
   local h="$1" pr entry cars=""; shift
   [ "${OPENWOP_TRAIN_BLAME:-on}" != off ] && [ -f "$ROOT/scripts/train-blame.mjs" ] || return 0
   for pr in "$@"; do entry="$(head_of "$pr" 2>/dev/null)" || continue; cars="${cars:+$cars,}$pr=${entry##*:}"; done
   [ -n "$cars" ] || return 0
-  ( cd "$ROOT" && node scripts/train-blame.mjs predict --head "$h" --base "$BASE_OID" --train "$TRACEGATE_TRAIN_ID" --cars "$cars" --since "${GATE_STARTED:-}" 2>/dev/null | sed 's/^/  /' ) || true
+  ( cd "$ROOT" && node scripts/train-blame.mjs predict --head "$h" --base "$BASE_OID" --train "$BLAME_KEY" --cars "$cars" --since "${GATE_STARTED:-}" 2>/dev/null | sed 's/^/  /' ) || true
   BLAME_ASKED=1
 }
-blame_settle() {   # the bisect is over: log the cars it left open (none = no culprit found)
+blame_settle() {   # blame_settle [--batch <culprit>…] — the bisect is over: log the cars it left open (none = no culprit found)
   [ -n "$BLAME_ASKED" ] && [ -f "$ROOT/scripts/train-blame.mjs" ] || return 0
-  ( cd "$ROOT" && node scripts/train-blame.mjs actual --train "$TRACEGATE_TRAIN_ID" --culprits "$(IFS=,; echo "${CULPRITS[*]:-}")" >/dev/null 2>&1 ) || true
+  local c; if [ "${1:-}" = --batch ]; then shift; c="$(IFS=,; echo "$*")"; else c="$(IFS=,; echo "${CULPRITS[*]:-}")"; fi
+  ( cd "$ROOT" && node scripts/train-blame.mjs actual --train "$BLAME_KEY" --culprits "$c" >/dev/null 2>&1 ) || true
 }
 verdict_stops() {   # verdict_stops <gated commit> <pr>… — 0, and the train stops, on do-not-bisect
   local h="$1"; shift
@@ -1388,8 +1390,15 @@ for batch in "${BATCHES[@]}"; do
     if ! build_train "${B[@]}"; then CONFLICTED+=("${B[@]}"); continue; fi
   fi
   FLAKE_REGATED=0; RED_RETRIED=0; FLAKY_TREE=""; FLAKY_CARRIED=""
-  c0=${#CULPRITS[@]}; n0=${#NOT_A_PR[@]}
+  c0=${#CULPRITS[@]}; n0=${#NOT_A_PR[@]}; k0=${#CONFLICTED[@]}
+  if [ "${#BATCHES[@]}" -gt 1 ]; then BLAME_KEY="$TRACEGATE_TRAIN_ID-b$bi"; BLAME_ASKED=""; BLAME_VOID=""; fi
   ride "${B[@]}"
+  # ADR 1253 P4: settle THIS batch's prediction against THIS batch's bisect. A drain
+  # train runs several batches, and logging one answer per train scored none of them.
+  if [ "${#BATCHES[@]}" -gt 1 ] && [ -z "$STOP_VERDICT" ] && [ "${#NOT_A_PR[@]}" -eq "$n0" ] && [ "$BISECT" = 1 ] \
+     && [ "${#CONFLICTED[@]}" -eq "$k0" ] && [ -z "$BLAME_VOID" ]; then
+    blame_settle --batch ${CULPRITS[@]+"${CULPRITS[@]:$c0}"}
+  fi
   if [ "$ADAPTIVE" -eq 1 ]; then
     outcome=neutral
     if [ "${#CULPRITS[@]}" -gt "$c0" ]; then outcome=red
@@ -1405,9 +1414,9 @@ if [ -n "$GATE_REF" ] && [ "${#CULPRITS[@]}" -gt 0 ]; then
 fi
 # Score a prediction only against a real bisect answer. None of these is one: a
 # stop or a not-a-PR; --no-bisect (it blames every car); a half or batch that did
-# not build (never gated, so an empty CULPRITS would read as "no culprit"); more
-# than one batch (one train id, several predictions). BLAME_VOID covers the bisect
-# halves whose failed build is recorded nowhere else.
+# not build (never gated, so an empty CULPRITS would read as "no culprit"). More
+# than one batch settles each batch inside the loop above, under its own key.
+# BLAME_VOID covers the bisect halves whose failed build is recorded nowhere else.
 if [ -z "$STOP_VERDICT" ] && [ "${#NOT_A_PR[@]}" -eq 0 ] && [ "$BISECT" = 1 ] && [ "${#CONFLICTED[@]}" -eq 0 ] && [ -z "$BLAME_VOID" ] && [ "${#BATCHES[@]}" -le 1 ]; then blame_settle; fi
 if [ -n "$STOP_VERDICT" ]; then
   OPEN_PRS=()

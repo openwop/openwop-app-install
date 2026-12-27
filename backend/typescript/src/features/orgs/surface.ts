@@ -53,6 +53,8 @@ import { OpenwopError } from '../../types.js';
 import { assertOrgScope } from '../../host/accessControlService.js';
 import { isPersonalTenantId } from '../../host/requestSubject.js';
 import { resolveSessionSubject } from '../../host/sessionAuthority.js';
+import { isWorkspaceSsoPrincipal } from '../../host/auth/workspaceSsoPrincipal.js';
+import { lastingAccessRefused } from '../../host/recentAuth.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
 import type { HostEventOrigin } from '../../host/hostEventDispatcher.js';
 import { surfaceOptStr, surfaceStr as str, type FeatureSurface } from '../../host/featureSurfaces.js';
@@ -139,6 +141,8 @@ export function buildOrgsSurface(scope: BundleScope): FeatureSurface {
     invite: async (args) => {
       const orgId = resolveOrgId(args.orgId);
       const actor = await authorize(orgId);
+      // ADR-1345 — a run has no session, but this person can only have come through a workspace's own sign-on.
+      if (isWorkspaceSsoPrincipal(actor.principalId)) throw lastingAccessRefused('invite people');
       const baseUrl = configuredPublicBaseUrl();
       if (!baseUrl) {
         throw new OpenwopError(

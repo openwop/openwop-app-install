@@ -16,6 +16,7 @@ import { declareCollection } from './dataCatalog.js';
 import { LOCALE_RE, hostDefaultLocale } from './i18n/index.js';
 import { OpenwopError } from '../types.js';
 import { createLogger } from '../observability/logger.js';
+import { bumpSiteContent } from './siteState.js';
 
 const log = createLogger('host.contentLocales');
 const nowIso = (): string => new Date().toISOString();
@@ -126,6 +127,7 @@ export async function updateContentLanguageSettings(
   } else {
     await langSettings.put(next);
   }
+  await bumpSiteContent(tenantId, orgId, 'languages'); // ADR 1370
   // ADR 0204 C5 — audit the admin config write (payload.tenantId required).
   try {
     void hostExtStorage()

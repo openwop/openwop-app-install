@@ -16,6 +16,16 @@ import { installPredates } from './appVersion.js';
 import { NEW_INSTALL_RUN_RETENTION_DAYS, RUN_RETENTION_DEFAULT_FROM, setInstallRunRetentionDefault } from '../storage/runRetentionStamp.js';
 import { setChainPackSignatureDefault } from './workflowChainPackLoader.js';
 import { deployProfile } from './deployPosture.js';
+import { setVectorScanLimitDefault, VECTOR_SCAN_LIMIT_DEFAULT_FROM, type VectorScanLimitMode } from './durable/vectorScanLimit.js';
+
+/** ADR 1225 D4 — `enforce` the full-scan vector limit on an install first booted on
+ *  VECTOR_SCAN_LIMIT_DEFAULT_FROM or later; every older install keeps `warn`, so nothing
+ *  that works today starts failing on upgrade. `OPENWOP_VECTOR_SCAN_LIMIT` overrides. */
+export async function applyInstallVectorScanLimitDefault(storage: Storage): Promise<VectorScanLimitMode> {
+  const mode: VectorScanLimitMode = (await installPredates(storage, VECTOR_SCAN_LIMIT_DEFAULT_FROM)) ? 'warn' : 'enforce';
+  setVectorScanLimitDefault(mode);
+  return mode;
+}
 
 /** Resolve and apply the default. Returns the days applied (0 = keep forever). */
 export async function applyInstallRunRetentionDefault(storage: Storage, opts: { durable: boolean }): Promise<number> {

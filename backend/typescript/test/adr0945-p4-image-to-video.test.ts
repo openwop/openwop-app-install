@@ -81,7 +81,7 @@ async function checkedShot(outcome: 'pass' | 'needs_review', mismatch: Partial<P
   return s;
 }
 const go = (sourceAssetId: string, a: VideoAdapter, extra: { productId?: string; prompt?: string } = {}) =>
-  imageToVideo(deps(), { tenantId: T, orgId: ORG, sourceAssetId, prompt: extra.prompt ?? 'Slow turntable spin.', createdBy: 'u', ...(extra.productId ? { productId: extra.productId } : {}) }, a);
+  imageToVideo(deps(), { tenantId: T, orgId: ORG, sourceAssetId, prompt: extra.prompt ?? 'Slow turntable spin.', createdBy: 'u', reader: { subject: 'u' }, ...(extra.productId ? { productId: extra.productId } : {}) }, a);
 
 describe('image-to-video (D7)', () => {
   it('animates a checked product shot on the one pipeline; the video is stamped animate + needs_review, and the publish gate holds it', async () => {

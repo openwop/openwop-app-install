@@ -529,6 +529,39 @@
       }
     },
     {
+      "ratchet": "adr1180-kv-columns",
+      "patchSha256": "b44b03fa86f4768e0ddd87d6fdda4b4470a7762e6a388ce6757604069ddc83cc",
+      "commit": "917075f72915b26b5c59d6fa20fc177621f89e9e",
+      "date": "2026-12-24T19:15:55.394Z",
+      "runner": "openwop-app-campaign",
+      "outcome": "red",
+      "case": "kvCountUnstamped searches its index and never scans the table",
+      "failingCases": [
+        "kvCountUnstamped searches its index and never scans the table",
+        "kvExpiredPage searches its index and never scans the table",
+        "kvCountExpired searches its index and never scans the table",
+        "kvListExpiryUnstamped searches its index and never scans the table",
+        "dropping an index turns the shapes that name it red"
+      ],
+      "firstFailure": {
+        "case": "kvCountUnstamped searches its index and never scans the table",
+        "file": "backend/typescript/test/adr1180-kv-columns.test.ts",
+        "line": 211
+      },
+      "control": {
+        "result": "green",
+        "passed": 35,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 30,
+        "failed": 5,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
       "ratchet": "adr1180-kv-columns-postgres-live",
       "patchSha256": "75bcc4bcb076425844c5084128d9b19ad7fb80f57a3eea84c9a0b2fd3f544c9d",
       "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
@@ -1747,7 +1780,7 @@
       ],
       "firstFailure": {
         "case": "two embedders at the same width: a query from A never returns B's rows",
-        "file": "backend/typescript/test/pgvector-embedder-identity-live.test.ts",
+        "file": "backend/typescript/test/pgvector-embedder-identity-postgres-live.test.ts",
         "line": 86
       },
       "control": {
@@ -1778,7 +1811,7 @@
       ],
       "firstFailure": {
         "case": "the planner uses the partial index for the real query shape on a large namespace, and never runs it for a small one",
-        "file": "backend/typescript/test/pgvector-hnsw-live.test.ts",
+        "file": "backend/typescript/test/pgvector-hnsw-postgres-live.test.ts",
         "line": 179
       },
       "control": {
@@ -2989,6 +3022,302 @@
       "sabotaged": {
         "passed": 6,
         "failed": 4,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1169-data-catalog",
+      "patchSha256": "15c166f8796ac5ae7d7e0508294753c58791b9ebb42792384014ed23dd237767",
+      "commit": "58cf7d701cfd79394a98a8c3cbe142787fb7fb3d",
+      "date": "2026-12-23T04:53:48.350Z",
+      "runner": "land-session",
+      "outcome": "red",
+      "case": "4. malformed declarations are refused",
+      "failingCases": [
+        "4. malformed declarations are refused"
+      ],
+      "firstFailure": {
+        "case": "4. malformed declarations are refused",
+        "file": "backend/typescript/test/adr1169-data-catalog.test.ts",
+        "line": 160
+      },
+      "control": {
+        "result": "green",
+        "passed": 9,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 8,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1179-one-handle-per-namespace",
+      "patchSha256": "00d54def0b785a05d76df08272d60f3348fabbdef5cbacac95a075ae597ec22e",
+      "commit": "58cf7d701cfd79394a98a8c3cbe142787fb7fb3d",
+      "date": "2026-12-23T04:54:16.672Z",
+      "runner": "land-session",
+      "outcome": "red",
+      "case": "1. no namespace gains a second handle",
+      "failingCases": [
+        "1. no namespace gains a second handle"
+      ],
+      "firstFailure": {
+        "case": "1. no namespace gains a second handle",
+        "file": "backend/typescript/test/adr1179-one-handle-per-namespace.test.ts",
+        "line": 56
+      },
+      "control": {
+        "result": "green",
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 2,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1163-migration-lock-postgres-live",
+      "patchSha256": "506a1480d3a59c21b19eabf241b931c7b70caa45b2a19df89cb9823c796c0109",
+      "commit": "58a73523b657da1e3406fe3f5d935785d2e081dd",
+      "date": "2026-12-23T04:54:29.214Z",
+      "runner": "land-session",
+      "outcome": "red",
+      "case": "3. two real boots apply each step exactly once, and a failed step rolls its DDL back",
+      "failingCases": [
+        "3. two real boots apply each step exactly once, and a failed step rolls its DDL back"
+      ],
+      "firstFailure": {
+        "case": "3. two real boots apply each step exactly once, and a failed step rolls its DDL back",
+        "file": "backend/typescript/test/adr1163-migration-lock-postgres-live.test.ts",
+        "line": 127
+      },
+      "control": {
+        "result": "green",
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 4,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1189-execute-run-tenant",
+      "patchSha256": "5de3e25561040866d7fdd345ee1cd3f6b16c79efd2c3e677a6c5e8ca2c1fe927",
+      "commit": "253d1d4122e9799806e1a3173b1991d31512484a",
+      "date": "2026-12-23T09:28:54.935Z",
+      "runner": "land-session",
+      "outcome": "red",
+      "case": "a run of tenant B launched inside a request of tenant A stamps B, and counts no mismatch",
+      "failingCases": [
+        "a run of tenant B launched inside a request of tenant A stamps B, and counts no mismatch"
+      ],
+      "firstFailure": {
+        "case": "a run of tenant B launched inside a request of tenant A stamps B, and counts no mismatch",
+        "file": "backend/typescript/test/adr1189-execute-run-tenant.test.ts",
+        "line": 85
+      },
+      "control": {
+        "result": "green",
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 0,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1181-orphan-scan-catalog",
+      "patchSha256": "f5e6526963d60138fe1ce9b332e4b6f31e8c4b12bb2a3ace79ad22b210377f63",
+      "commit": "13c4948b21ff0cd2c01c122640516d1e181a65a9",
+      "date": "2026-12-23T12:10:52.569Z",
+      "runner": "land-session",
+      "outcome": "red",
+      "case": "the resolvable share does not fall below the measured floor",
+      "failingCases": [
+        "declarations the scan could never resolve are fixed, not counted (grade-data ORS-1/2/3)",
+        "ADR 1222 D7 (REF-9): no field is declared against several targets without a discriminator (cap 0, only goes down)",
+        "the resolvable share does not fall below the measured floor"
+      ],
+      "firstFailure": {
+        "case": "declarations the scan could never resolve are fixed, not counted (grade-data ORS-1/2/3)",
+        "file": "backend/typescript/test/adr1181-orphan-scan-catalog.test.ts",
+        "line": 75
+      },
+      "control": {
+        "result": "green",
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 2,
+        "failed": 3,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "storage-adapter-parity",
+      "patchSha256": "e763ff3fcf6242ea49ceabdcb2f946bed6d15082a0fbf987240c32c5ebf45de2",
+      "commit": "c52ec64bc2dc04e9f4f0a83434896aa379b5c263",
+      "date": "2026-12-24T17:59:15.070Z",
+      "runner": "openwop-app-campaign",
+      "outcome": "red",
+      "case": "every Storage method is exercised by the suite or allowlisted with a reason",
+      "failingCases": [
+        "every Storage method is exercised by the suite or allowlisted with a reason"
+      ],
+      "firstFailure": {
+        "case": "every Storage method is exercised by the suite or allowlisted with a reason",
+        "file": "backend/typescript/test/storage-adapter-parity.test.ts",
+        "line": 1084
+      },
+      "control": {
+        "result": "green",
+        "passed": 200,
+        "failed": 0,
+        "skipped": 61
+      },
+      "sabotaged": {
+        "passed": 199,
+        "failed": 1,
+        "skipped": 61,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1179-one-handle-per-namespace",
+      "patchSha256": "ceec99c91afe70b602e7de66508c601206e67d4e5a72eb73fac769a1c78b7509",
+      "commit": "399ed194bcbbfa63a92a97c969098a2cef071258",
+      "date": "2026-12-25T03:19:38.233Z",
+      "runner": "claude-cms",
+      "outcome": "red",
+      "case": "1. no namespace gains a second handle",
+      "failingCases": [
+        "1. no namespace gains a second handle"
+      ],
+      "firstFailure": {
+        "case": "1. no namespace gains a second handle",
+        "file": "backend/typescript/test/adr1179-one-handle-per-namespace.test.ts",
+        "line": 56
+      },
+      "control": {
+        "result": "green",
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 2,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1179-one-handle-per-namespace",
+      "patchSha256": "4ad493ab2db97a45cf2d8fd1530b21bf0678739f0f1e4a9b0b2668552e43ec3e",
+      "commit": "c5222a65493b66bb4ed336cc419a92b3acd03034",
+      "date": "2026-12-25T11:38:00.906Z",
+      "runner": "cms-server",
+      "outcome": "red",
+      "case": "1. no namespace gains a second handle",
+      "failingCases": [
+        "1. no namespace gains a second handle"
+      ],
+      "firstFailure": {
+        "case": "1. no namespace gains a second handle",
+        "file": "backend/typescript/test/adr1179-one-handle-per-namespace.test.ts",
+        "line": 56
+      },
+      "control": {
+        "result": "green",
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 2,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1192-analytics-grade-fixes",
+      "patchSha256": "3c8af0b7fa4de1f14572880c3f03ce5829108e4f7b4d45f92fedefec619d8295",
+      "commit": "8a530c8ce2a77d879c552fffc0a423ed3e3bd16f",
+      "date": "2026-12-26T05:47:09.688Z",
+      "runner": "openwop-app-1a",
+      "outcome": "red",
+      "case": "outbox rows go before the prefix, so a mid-batch exporter finds the tenant gone",
+      "failingCases": [
+        "outbox rows go before the prefix, so a mid-batch exporter finds the tenant gone"
+      ],
+      "firstFailure": {
+        "case": "outbox rows go before the prefix, so a mid-batch exporter finds the tenant gone",
+        "file": "backend/typescript/test/adr1192-analytics-grade-fixes.test.ts",
+        "line": 379
+      },
+      "control": {
+        "result": "green",
+        "passed": 29,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 28,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1219-media-fold",
+      "patchSha256": "326cea979b9f378a157e0971055a062942baec19c94b038d4673d496b434290f",
+      "commit": "8a530c8ce2a77d879c552fffc0a423ed3e3bd16f",
+      "date": "2026-12-26T05:47:32.146Z",
+      "runner": "openwop-app-1a",
+      "outcome": "red",
+      "case": "3. teardown of the destination tenant removes the object it adopted, and its own",
+      "failingCases": [
+        "1. still resolves for the destination tenant, and the object did not move",
+        "2. deleting the folded asset removes its object",
+        "3. teardown of the destination tenant removes the object it adopted, and its own",
+        "7. purging the OLD tenant after a fold leaves the object the destination still names (MEDIA-1)",
+        "4. bytes the conversion moves out of a row are found after a fold too"
+      ],
+      "firstFailure": {
+        "case": "1. still resolves for the destination tenant, and the object did not move",
+        "file": "backend/typescript/test/adr1219-media-fold.test.ts",
+        "line": 87
+      },
+      "control": {
+        "result": "green",
+        "passed": 9,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 4,
+        "failed": 5,
         "skipped": 0,
         "loadError": false
       }

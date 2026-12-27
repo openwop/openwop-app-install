@@ -29,10 +29,11 @@ import { Client } from 'pg';
 import { openStorage } from '../src/storage/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import type { RunRecord } from '../src/types.js';
+import { stampRunCostOnTerminal } from '../src/observability/costEmitter.js';
 import { __refreshAnalyticsOutboxBudgetsForTests, __setAnalyticsOutboxFaultForTests, analyticsOutboxDropStats, AnalyticsOutboxRowError, type AnalyticsOutboxRow } from '../src/storage/analyticsOutbox.js';
 
 interface OutboxRow {
-  tenant_id: string; subject_ref: string; event_type: string; source: string;
+  id: string; tenant_id: string; subject_ref: string; event_type: string; source: string;
   properties: Record<string, unknown>; dedupe_key: string; exported_at: unknown;
 }
 
@@ -172,7 +173,8 @@ describe.each(BACKENDS)('ADR 1186 — analytics event outbox (%s)', (_name, open
     expect(r.source).toBe('run-events');
     expect(r.dedupe_key).toBe(`run-events:${e1}`);
     expect(r.exported_at).toBeNull();
-    expect(r.properties).toEqual({ runId: 'on-run', sequence: 0, eventId: e1 });
+    // ADR 1226 D5: the run's workflow rides on every lifecycle row, read from the run row.
+    expect(r.properties).toEqual({ runId: 'on-run', sequence: 0, eventId: e1, workflowId: 'wf.on-run' });
     expect(JSON.stringify(r)).not.toContain('user prompt');
   });
 
@@ -232,7 +234,12 @@ describe.each(BACKENDS)('ADR 1186 — analytics event outbox (%s)', (_name, open
     await expect(h.storage.appendAnalyticsOutbox([kvRow('ok-1', 't-bad'), bad])).rejects.toBeInstanceOf(AnalyticsOutboxRowError);
     const nested = { ...kvRow('bad-2', 't-bad'), properties: { blob: { nested: true } } as unknown as AnalyticsOutboxRow['properties'] };
     await expect(h.storage.appendAnalyticsOutbox([nested])).rejects.toBeInstanceOf(AnalyticsOutboxRowError);
+    // OUT-4 — only a full ISO-8601 instant: Date.parse alone took all of these.
+    for (const occurredAt of ['1', 'Dec 25 2026', '2026-12-25', '2026-12-25T10:00:00', '2026-13-45T10:00:00Z']) {
+      await expect(h.storage.appendAnalyticsOutbox([{ ...kvRow('bad-3', 't-bad'), occurredAt }]), occurredAt).rejects.toBeInstanceOf(AnalyticsOutboxRowError);
+    }
     expect(await h.outbox({ tenantId: 't-bad' })).toEqual([]);
+    expect(await h.storage.appendAnalyticsOutbox([{ ...kvRow('ok-2', 't-ok4'), occurredAt: '2026-12-25T10:00:00+01:00' }])).toEqual({ inserted: 1 });
   });
 
   it.skipIf(skip)('8. tenant teardown deletes the tenant\'s outbox rows and only theirs', async () => {
@@ -316,6 +323,27 @@ describe.each(BACKENDS)('ADR 1186 — analytics event outbox (%s)', (_name, open
     expect(await h.outbox({ subjectRef: 'run:cap-run' })).toHaveLength(2);
   });
 
+  it.skipIf(skip)('11b. at the cap, a replay fork\'s events count no drop: they were never rows (OUT-3)', async () => {
+    on();
+    const pending = (await h.outbox()).filter((r) => r.exported_at === null).length;
+    process.env.OPENWOP_ANALYTICS_OUTBOX_MAX_PENDING = String(Math.max(pending, 1));
+    __refreshAnalyticsOutboxBudgetsForTests();
+    if (pending === 0) {
+      await h.storage.insertRun(mkRun('out3-fill', 't-out3'));
+      await h.storage.appendEvent({ eventId: eid(), runId: 'out3-fill', type: 'run.started', payload: {}, timestamp: T0 }); // fills the cap
+    }
+    await h.storage.insertRun({ ...mkRun('out3-replay', 't-out3'), parentRunId: 'out3-src', parentSeq: 0, forkMode: 'replay' });
+    await h.storage.insertRun(mkRun('out3-live', 't-out3'));
+    const fullBefore = analyticsOutboxDropStats().full;
+    await h.storage.appendEvent({ eventId: eid(), runId: 'out3-replay', type: 'run.started', payload: {}, timestamp: T0 });
+    await h.storage.appendEventsBatch([{ eventId: eid(), runId: 'out3-replay', type: 'node.completed', nodeId: 'a', payload: {}, timestamp: T0 }]);
+    expect(analyticsOutboxDropStats().full - fullBefore).toBe(0);
+    // Control: a live run's event at the same cap is a real drop.
+    await h.storage.appendEvent({ eventId: eid(), runId: 'out3-live', type: 'run.started', payload: {}, timestamp: T0 });
+    expect(analyticsOutboxDropStats().full - fullBefore).toBe(1);
+    expect(await h.eventCount('out3-replay')).toBe(2);
+  });
+
   it.skipIf(skip)('12. an outbox insert failure drops that row only: the event commits (appendEvent)', async () => {
     on();
     await h.storage.insertRun(mkRun('oberr-1', 't-oe'));
@@ -363,5 +391,69 @@ describe.each(BACKENDS)('ADR 1186 — analytics event outbox (%s)', (_name, open
     await h.storage.appendEvent({ eventId: `${longId}-2`, runId: 'inv-1', type: 'run.completed', payload: {}, timestamp: T0 });
     expect(await h.outbox({ subjectRef: 'run:inv-1' })).toHaveLength(2);
     expect(analyticsOutboxDropStats().invalid - before).toBe(2);
+  });
+
+  // ADR 1226 D5 / P2 — the cost stamp offers one `run.cost` row per model.
+  const usage = (runId: string, provider: string, model: string, costEstimateUsd: number, inputTokens: number, outputTokens: number) => ({
+    eventId: eid(), runId, type: 'provider.usage', nodeId: 'llm', payload: { provider, model, costEstimateUsd, inputTokens, outputTokens }, timestamp: T0,
+  });
+  const costRows = async (runId: string): Promise<OutboxRow[]> =>
+    (await h.outbox({ subjectRef: `run:${runId}` })).filter((r) => r.event_type === 'run.cost');
+
+  it.skipIf(skip)('15. a stamp that writes offers one run.cost row per model, keyed by the sorted model order; a retried stamp adds none (ADR 1226 D5)', async () => {
+    on();
+    await h.storage.insertRun({ ...mkRun('cost-1', 't-cost'), completedAt: '2026-11-28T12:05:00.000Z' });
+    await h.storage.appendEventsBatch([
+      usage('cost-1', 'openai', 'gpt-x', 0.5, 100, 10),
+      usage('cost-1', 'anthropic', 'claude-y', 0.25, 40, 4),
+      usage('cost-1', 'openai', 'gpt-x', 0.5, 100, 10),
+    ]);
+    expect(await stampRunCostOnTerminal(h.storage, 'cost-1')).toBe(1.25);
+    const rows = await costRows('cost-1');
+    expect(rows.map((r) => [r.dedupe_key, r.tenant_id, r.source])).toEqual([
+      ['run-events:cost:cost-1:0', 't-cost', 'run-events'],
+      ['run-events:cost:cost-1:1', 't-cost', 'run-events'],
+    ]);
+    const byKey = Object.fromEntries(rows.map((r) => [r.dedupe_key, r.properties]));
+    expect(byKey['run-events:cost:cost-1:0']).toEqual({ runId: 'cost-1', workflowId: 'wf.cost-1', provider: 'anthropic', model: 'claude-y', costUsd: 0.25, tokensIn: 40, tokensOut: 4, stampV: 2 });
+    expect(byKey['run-events:cost:cost-1:1']).toEqual({ runId: 'cost-1', workflowId: 'wf.cost-1', provider: 'openai', model: 'gpt-x', costUsd: 1, tokensIn: 200, tokensOut: 20, stampV: 2 });
+    // The never-overwrite stamp skips a second fold, and so does its offer.
+    expect(await stampRunCostOnTerminal(h.storage, 'cost-1')).toBe(0);
+    expect(await costRows('cost-1')).toHaveLength(2);
+  });
+
+  it.skipIf(skip)('16. a replay fork owns no spend and offers no run.cost row; flag off offers none (ADR 1226 D5)', async () => {
+    on();
+    await h.storage.insertRun({ ...mkRun('cost-replay', 't-cost'), parentRunId: 'cost-1', parentSeq: 0, forkMode: 'replay' });
+    await h.storage.appendEvent(usage('cost-replay', 'openai', 'gpt-x', 0.5, 100, 10));
+    await stampRunCostOnTerminal(h.storage, 'cost-replay');
+    expect(await costRows('cost-replay')).toEqual([]);
+    off();
+    await h.storage.insertRun(mkRun('cost-off', 't-cost'));
+    await h.storage.appendEvent(usage('cost-off', 'openai', 'gpt-x', 0.5, 100, 10));
+    expect(await stampRunCostOnTerminal(h.storage, 'cost-off')).toBe(0.5); // the stamp itself is unchanged
+    expect(await costRows('cost-off')).toEqual([]);
+  });
+
+  it.skipIf(skip)('17. deleting a run deletes its pending rows; exported rows and other runs stay (OUT-2)', async () => {
+    on();
+    for (const id of ['out2-del', 'out2-keep']) {
+      await h.storage.insertRun(mkRun(id, 't-out2'));
+      await h.storage.appendEvent({ eventId: eid(), runId: id, type: 'run.started', payload: {}, timestamp: T0 });
+      await h.storage.appendEvent({ eventId: eid(), runId: id, type: 'node.completed', nodeId: 'a', payload: {}, timestamp: T0 });
+    }
+    const [exported] = await h.outbox({ subjectRef: 'run:out2-del' });
+    await h.storage.markAnalyticsOutboxExported([exported!.id], new Date().toISOString());
+    expect(await h.storage.deleteRun('out2-del')).toBe(true);
+    expect((await h.outbox({ subjectRef: 'run:out2-del' })).map((r) => r.id)).toEqual([exported!.id]);
+    expect(await h.outbox({ subjectRef: 'run:out2-keep' })).toHaveLength(2);
+    // The retention prune removes them the same way.
+    await h.storage.insertRun({ ...mkRun('out2-old', 't-out2'), status: 'completed' });
+    await h.storage.appendEvent({ eventId: eid(), runId: 'out2-old', type: 'run.started', payload: {}, timestamp: T0 });
+    expect(await h.outbox({ subjectRef: 'run:out2-old' })).toHaveLength(1);
+    const pruned = await h.storage.pruneTerminalRuns(new Date(Date.now() + 60_000).toISOString(), 100);
+    expect(pruned.runs).toBeGreaterThanOrEqual(1);
+    expect(await h.outbox({ subjectRef: 'run:out2-old' })).toEqual([]);
+    expect(await h.outbox({ subjectRef: 'run:out2-keep' })).toHaveLength(2);
   });
 });

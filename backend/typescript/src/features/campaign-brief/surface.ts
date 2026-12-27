@@ -11,16 +11,19 @@ import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { surfaceStr as str, surfaceOptStr as optStr, type FeatureSurface } from '../../host/featureSurfaces.js';
 import { getPersona, listPersonas } from './personaService.js';
 import { getBrief, listBriefs, markKernelReview, setKernel, validateBrief } from './briefService.js';
-import { assembleBriefContextText } from './briefContext.js';
-import { listVocEvidence, persistVocEvidence, validateVocCandidate, type VocEvidenceInput, type VocSentiment, VOC_SENTIMENTS } from './vocService.js';
+import { assembleBriefContextText, kernelForModel } from './briefContext.js';
+import { listVocEvidence, parseVocSubjectFilter, persistVocEvidence, validateVocCandidate, type VocEvidenceInput, type VocSentiment, VOC_SENTIMENTS } from './vocService.js';
 import { listAngles, persistAngles, deleteAngle, validateAngleCandidate, type AngleCandidateInput } from './angleService.js';
-import { emitCandidateHooks, emitCopyBankLines, listHooks, type CopyBankLineInput, type HookStatus, HOOK_STATUSES } from './hookBankService.js';
+import { channelLabelOptionsFrom } from './channelLabels.js';
+import { emitCandidateHooks, emitCopyBankLines, listAllHooks, listHooks, type CopyBankLineInput, type HookStatus, HOOK_STATUSES } from './hookBankService.js';
 import { getTargetingPack, listTargetingPacks, persistTargetingPack, validateTargetingCandidate, isTargetingPlatform, type TargetingCandidateInput } from './targetingService.js';
 import { OpenwopError } from '../../types.js';
 import { runOrgScopeFilter } from '../../host/accessControlService.js';
 import type { Scope } from '../../host/accessControlService.js';
 import type { CampaignBrief, MessagingKernel } from './types.js';
 import { presentOffer } from './offer.js';
+import { leaveOutRejected, rejectedLinesSection } from './draftVerdicts.js';
+import { CAMPAIGN_CHANNELS } from './types.js';
 
 export function buildCampaignBriefSurface(scope: BundleScope): FeatureSurface {
   const tenantId = scope.tenantId;
@@ -146,7 +149,8 @@ export function buildCampaignBriefSurface(scope: BundleScope): FeatureSurface {
         // is not a usable kernel: every reader here (channels, angles, the
         // production plan) would otherwise build on content the brief no longer
         // says. Readers get null and `kernelStale`, and refuse.
-        kernel: brief.kernelStale ? null : (brief.kernel ?? null),
+        // CMP-06 (ADR 1274 D4) — never the editor's user id.
+        kernel: brief.kernelStale || !brief.kernel ? null : kernelForModel(brief.kernel),
         kernelStale: brief.kernelStale === true,
         // ADR 1020 D11 — the revision this context was assembled from; the kernel
         // promotion refuses `brief_changed` if the brief moved past it.
@@ -161,14 +165,36 @@ export function buildCampaignBriefSurface(scope: BundleScope): FeatureSurface {
         // the projection pin lives in test/campaign-brief-kb-integration.test.ts.
         hooks: (await listHooks(tenantId, brief.orgId, { status: 'tested', limit: 20 }))
           .map((h) => ({ id: h.id, text: h.text, format: h.format, ...(h.angleId ? { angleId: h.angleId } : {}) })),
-        contextText: assembleBriefContextText(brief, personas),
+        // ADR-1347 D3 — with the client's rejected lines and why, for every reader of it.
+        contextText: assembleBriefContextText(brief, personas, rejectedLinesSection(await listAllHooks(tenantId, brief.orgId))),
         // GEN-04 — the persona ids in the order the Audience section of
         // `contextText` lists them (the same `personas` array), so a generator can
         // point at ONE entry by its position. The context names personas by name
         // only; an id is not in it.
         personaOrder: personas.map((p) => p.id),
+        // ADR 1347 D4 (GEN-04) — the labels a draft may be written for, from the same
+        // `personas`. The generate node refuses any value outside them before its model call.
+        labelOptions: channelLabelOptionsFrom(brief, personas),
         ...validateBrief(brief),
       };
+    },
+
+    /**
+     * ADR-1347 D2 — an approved draft without the items a person rejected, for a
+     * publishing step. The verdicts are those of the brief's client AND of the client
+     * named, so naming another client cannot get round a rejection. Throws when the
+     * brief is out of the run's scope, or there is no client to ask: a caller must not publish on an unread verdict.
+     */
+    draftVerdicts: async (args) => {
+      const channel = CAMPAIGN_CHANNELS.find((c) => c === args.channel);
+      if (!channel) throw new OpenwopError('validation_error', 'draftVerdicts needs a campaign channel.', 422, { field: 'channel' });
+      const orgId = optStr(args.orgId);
+      const briefId = optStr(args.briefId);
+      const brief = briefId ? await getBrief(tenantId, briefId) : null;
+      if (brief && !(await mayUseOrg(brief.orgId, undefined, 'workspace:read'))) throw notFound(brief.id);
+      const orgIds = [...new Set([orgId, brief?.orgId].filter((o): o is string => !!o))];
+      if (orgIds.length === 0) throw notFound(briefId ?? '');
+      return { ...(await leaveOutRejected(tenantId, orgIds, channel, args.draft)) };
     },
 
     /** ADR 1020 D8 — note that a staged kernel waits for approval in this run, so
@@ -198,14 +224,17 @@ export function buildCampaignBriefSurface(scope: BundleScope): FeatureSurface {
 
     // ── ADR 0403 — market-intel reads + the nodes' narrow writes ────────────
 
-    /** VOC evidence for a brief (quote-level, citation-carrying). */
+    /** VOC evidence for a brief (quote-level, citation-carrying). Customer quotes,
+     *  unless `subject` asks for competitor or market findings (ADR-1306 D1). */
     listVocEvidence: async (args) => {
       if (!(await scopedBrief(str(args.briefId), optStr(args.orgId)))) return { evidence: [] };
       const sentiment = optStr(args.sentiment);
+      const subject = parseVocSubjectFilter(args.subject);
       return {
         evidence: await listVocEvidence(tenantId, str(args.briefId), {
           ...(sentiment && (VOC_SENTIMENTS as readonly string[]).includes(sentiment) ? { sentiment: sentiment as VocSentiment } : {}),
           ...(optStr(args.theme) ? { theme: optStr(args.theme)! } : {}),
+          subject,
         }),
       };
     },
@@ -215,6 +244,8 @@ export function buildCampaignBriefSurface(scope: BundleScope): FeatureSurface {
      * validated write). Candidates are closed-world validated HERE (the TS
      * SSoT); invalid ones are dropped WITH a finding, and an all-dropped batch
      * is a typed failure — never success-with-empty (the grounding invariant).
+     * Customer quotes only: a candidate with a `subject` is dropped with a finding,
+     * because a person saves those (ADR-1306 D2).
      */
     persistVoc: async (args) => {
       const briefId = str(args.briefId);
@@ -283,13 +314,15 @@ export function buildCampaignBriefSurface(scope: BundleScope): FeatureSurface {
       const emittedHooks: unknown[] = [];
       const hookEmissionErrors: unknown[] = [];
       let skippedExistingHooks = 0;
+      let skippedRejectedHooks = 0;
       for (const angle of survivors) {
         const r = await emitCandidateHooks(tenantId, brief.orgId, angle.id, angle.hookVariants, scope.actingUserId ?? 'agent');
         emittedHooks.push(...r.emitted);
         hookEmissionErrors.push(...r.errors);
         skippedExistingHooks += r.skippedExisting.length;
+        skippedRejectedHooks += r.skippedRejected.length;
       }
-      return { angles: survivors, droppedFindings: dropped, emittedHooks, skippedExistingHooks, hookEmissionErrors };
+      return { angles: survivors, droppedFindings: dropped, emittedHooks, skippedExistingHooks, skippedRejectedHooks, hookEmissionErrors };
     },
 
     /**

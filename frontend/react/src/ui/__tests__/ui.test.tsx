@@ -99,6 +99,33 @@ describe('Modal', () => {
     expect(screen.getByText('body content')).toBeTruthy();
     expect(notice.closest('.alert')?.className).toContain('error');
   });
+
+  it('OVL-7: draws the M3 headline, supporting text and action row in order, and describes the dialog by the text', () => {
+    render(
+      <Modal onClose={() => {}} label="Delete board" headline="Delete this board?" supportingText="Its cards go too." actions={<button type="button">Delete</button>}>
+        <p>body content</p>
+      </Modal>,
+    );
+    const dialog = screen.getByRole('dialog', { name: 'Delete board' });
+    const heading = screen.getByRole('heading', { level: 2, name: 'Delete this board?' });
+    const text = screen.getByText('Its cards go too.');
+    const row = screen.getByRole('button', { name: 'Delete' }).parentElement;
+    expect(row?.className).toBe('modal-actions');
+    expect(dialog.getAttribute('aria-describedby')).toBe(text.id);
+    const order = [heading, text, screen.getByText('body content'), row].map((el) => Array.from(dialog.querySelectorAll('*')).indexOf(el as Element));
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    // An explicit describedBy still wins over the supporting text.
+    cleanup();
+    render(<Modal onClose={() => {}} label="d" supportingText="x" describedBy="warn"><p>y</p></Modal>);
+    expect(screen.getByRole('dialog').getAttribute('aria-describedby')).toBe('warn');
+  });
+
+  it('OVL-7: a dialog that passes no slot renders none of them and no description', () => {
+    render(<Modal onClose={() => {}} label="d"><p>body content</p></Modal>);
+    const dialog = screen.getByRole('dialog', { name: 'd' });
+    expect(dialog.querySelector('.modal-headline, .modal-supporting, .modal-actions')).toBeNull();
+    expect(dialog.getAttribute('aria-describedby')).toBeNull();
+  });
 });
 
 describe('ErrorBoundary', () => {

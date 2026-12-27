@@ -29,7 +29,7 @@ import { loadWorkflowChainPacks, defaultWorkflowChainPackRoots } from '../src/ho
 
 vi.mock('../src/features/connections/connectionsService.js', () => ({ getConnection: vi.fn() }));
 vi.mock('../src/host/knowledgeSourceFetch.js', () => ({ listFolder: vi.fn(), fetchKnowledgeSource: vi.fn(), fetchKnowledgeSourceBytes: vi.fn(), MAX_LIST_FILES: 1000 }));
-vi.mock('../src/features/kb/kbService.js', () => ({ upsertDocument: vi.fn(), deleteDocument: vi.fn(), getCollection: vi.fn(async () => ({ collectionId: 'col' })) }));
+vi.mock('../src/features/kb/kbService.js', () => ({ KB_MAINTENANCE_CALLER: { preAuthorized: true }, upsertDocument: vi.fn(), deleteDocument: vi.fn(), getCollection: vi.fn(async () => ({ collectionId: 'col' })) }));
 vi.mock('../src/features/knowledge-sync/knowledgeSyncAccess.js', () => ({ passActorMayWrite: vi.fn(async () => true), holdsOrgScope: vi.fn(async () => true) }));
 
 import { getConnection, type Connection } from '../src/features/connections/connectionsService.js';
@@ -40,9 +40,9 @@ import { syncNow } from '../src/features/knowledge-sync/knowledgeSyncRunner.js';
 import {
   createSyncSource, getSyncSource, listFileStates, upsertFileState, syncDocumentId, setSyncStatus,
   knowledgeSyncJobId, pauseSourcesForRevokedConnection, eraseKnowledgeSyncSubject, deleteSyncSource,
-  mutateSource, ERASED_CREATOR, type SyncSource,
+  mutateSource, rebindSyncSource, ERASED_CREATOR, type SyncSource,
 } from '../src/features/knowledge-sync/knowledgeSyncService.js';
-import { getJob } from '../src/host/schedulingService.js';
+import { deleteJob, getJob, setJobEnabled } from '../src/host/schedulingService.js';
 import { OpenwopError } from '../src/types.js';
 
 const mConn = vi.mocked(getConnection);
@@ -141,6 +141,77 @@ describe('D1 — a pause made DURING a pass survives it (`KS2WF-1`)', () => {
     expect(after?.status).toBe('paused');
     expect(after?.pausedReason).toBe('creator-erased');
     expect(after?.createdBy).toBe(ERASED_CREATOR);
+  });
+});
+
+describe('a source is not called running unless its schedule started', () => {
+  /** Every scheduler write fails; the source's own rows still save. Injected at the
+   *  storage swap, under the store: the scheduler wraps `jobs.compareAndSwap` on the
+   *  instance (ADR 0803), so a prototype spy on DurableCollection never sees it. */
+  const isJobWrite = (next: string): boolean => typeof (JSON.parse(next) as { cronExpr?: unknown }).cronExpr === 'string';
+  const schedulerDown = () => {
+    const real = storage.kvCompareAndSwap.bind(storage);
+    return vi.spyOn(storage, 'kvCompareAndSwap').mockImplementation(async (...args: Parameters<typeof storage.kvCompareAndSwap>) => {
+      if (isJobWrite(args[2])) throw new Error('injected scheduler write failure');
+      return real(...args);
+    });
+  };
+  const NOT_STARTED = { httpStatus: 503, details: { reason: 'schedule_not_started' } };
+
+  it('a Resume that could not start the schedule fails, and leaves the source as it was', async () => {
+    await setSyncStatus(T, source.id, 'paused', NOW, { pausedReason: 'connection-revoked', lastError: 'Reconnect', lastErrorCode: 'connection_revoked' });
+    const spy = schedulerDown();
+    try { await expect(setSyncStatus(T, source.id, 'active', NOW, { lastError: undefined })).rejects.toMatchObject(NOT_STARTED); }
+    finally { spy.mockRestore(); }
+    expect(await getSyncSource(T, source.id)).toMatchObject({ status: 'paused', pausedReason: 'connection-revoked', lastErrorCode: 'connection_revoked' });
+    await setSyncStatus(T, source.id, 'active', NOW);
+    expect(await jobEnabled(source.id)).toBe(true);
+  });
+
+  it('a Resume of a source that already says active still writes the schedule, also when it is gone', async () => {
+    await setJobEnabled(knowledgeSyncJobId(source.id), false);
+    await setSyncStatus(T, source.id, 'active', NOW);
+    expect(await jobEnabled(source.id)).toBe(true);
+    await deleteJob(knowledgeSyncJobId(source.id));
+    await setSyncStatus(T, source.id, 'active', NOW);
+    expect(await jobEnabled(source.id)).toBe(true);
+  });
+
+  it('a rebind that could not start the schedule fails, and leaves the new account paused', async () => {
+    await setSyncStatus(T, source.id, 'paused', NOW, { pausedReason: 'user' });
+    const spy = schedulerDown();
+    try { await expect(rebindSyncSource(T, source.id, { connectionId: 'c2', createdBy: 'user:next' }, NOW)).rejects.toMatchObject(NOT_STARTED); }
+    finally { spy.mockRestore(); }
+    expect(await getSyncSource(T, source.id)).toMatchObject({ status: 'paused', pausedReason: 'user', connectionId: 'c2', createdBy: 'user:next' });
+    await setSyncStatus(T, source.id, 'active', NOW);
+    expect(await jobEnabled(source.id)).toBe(true);
+  });
+
+  it('a source removed while its schedule is being started leaves no schedule behind', async () => {
+    await setSyncStatus(T, source.id, 'paused', NOW, { pausedReason: 'user' });
+    await deleteJob(knowledgeSyncJobId(source.id));
+    const real = storage.kvCompareAndSwap.bind(storage);
+    const spy = vi.spyOn(storage, 'kvCompareAndSwap').mockImplementation(async (...args: Parameters<typeof storage.kvCompareAndSwap>) => {
+      if (isJobWrite(args[2]) && (JSON.parse(args[2]) as { jobId?: unknown }).jobId === knowledgeSyncJobId(source.id)) {
+        spy.mockRestore();
+        await deleteSyncSource(T, source.id);
+      }
+      return real(...args);
+    });
+    try { await setSyncStatus(T, source.id, 'active', NOW); } finally { spy.mockRestore(); }
+    expect(await getSyncSource(T, source.id)).toBeNull();
+    expect(await getJob(knowledgeSyncJobId(source.id))).toBeNull();
+  });
+
+  it('a Sync now that brings a stopped source back says so when the schedule did not start, and keeps the pass', async () => {
+    await setSyncStatus(T, source.id, 'error', NOW, { lastError: 'x', lastErrorCode: 'sync_failed' });
+    mList.mockResolvedValue(listing(doc('a', 'r1')));
+    const spy = schedulerDown();
+    try { await expect(syncNow(deps(), T, source.id, NOW)).rejects.toMatchObject(NOT_STARTED); }
+    finally { spy.mockRestore(); }
+    const after = await getSyncSource(T, source.id);
+    expect(after).toMatchObject({ status: 'error', lastErrorCode: 'sync_failed', lastRun: { ingested: 1 } });
+    expect(after?.syncStartedAt, 'the pass kept its lease').toBeUndefined();
   });
 });
 

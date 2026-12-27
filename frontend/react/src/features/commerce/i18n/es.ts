@@ -272,6 +272,7 @@ export const messages = {
   loadErrorBody: 'Algo salió mal al obtener esto. Revisa tu conexión e inténtalo de nuevo.',
   retry: 'Reintentar',
   reportsFiguresLabel: 'Cifras de ingresos',
+  storeFiguresFailed: "No se pudieron cargar las cifras de ventas. Las pestañas de abajo siguen funcionando.",
   reportsFiguresLabelForCurrency: 'Cifras de ingresos en {{currency}}',
   status_pending: 'pendiente',
   status_paid: 'pagado',

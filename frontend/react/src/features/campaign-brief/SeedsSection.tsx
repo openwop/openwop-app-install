@@ -19,6 +19,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '../../ui/Button.js';
 import { Notice } from '../../ui/Notice.js';
 import { TextField, CheckboxField } from '../../ui/Field.js';
+import { announce } from '../../ui/announce.js';
 import { toast } from '../../ui/toast.js';
 import { SparklesIcon } from '../../ui/icons/index.js';
 import { fileToBase64, inferContentType, KB_UPLOAD_ACCEPT, withinUploadCap, MAX_UPLOAD_MB } from '../../client/fileToBase64.js';
@@ -78,6 +79,29 @@ export function SeedsSection({ briefId, blocked, onError, onApplied }: {
     return () => clearTimeout(timer);
   }, [running, state, refresh]);
 
+  const failure = last?.error
+    ? last.error.code === 'grounding_insufficient' ? t('seedsStillReading')
+      : last.error.code === 'generation_empty' ? t('seedsNothingFound')
+        : last.error.code === 'provider_timed_out' || last.error.code === 'provider_unavailable'
+          ? last.error.provider ? t('seedsProviderSilent', { provider: last.error.provider }) : t('seedsProviderSilentUnnamed')
+          : last.error.message
+    : null;
+
+  // The start is said through the shell's off-screen status, which keeps its last
+  // message. How a read watched here ended must replace it, whatever the end was.
+  // The visible block below is not a live region: it said the same thing again.
+  const watched = useRef<string | null>(null);
+  const lastId = last?.runId ?? null;
+  const lastStatus = last?.status;
+  useEffect(() => {
+    if (running) { watched.current = lastId; return; }
+    if (lastId === null || watched.current !== lastId) return;
+    watched.current = null;
+    announce(lastStatus === 'completed' ? t('seedsReadDone')
+      : lastStatus === 'failed' ? [t('seedsReadFailed'), failure].filter(Boolean).join(' ')
+        : t('seedsReadStopped'));
+  }, [running, lastId, lastStatus, failure, t]);
+
   // A new run's proposals start unticked.
   const runId = last?.runId;
   useEffect(() => { setPersonas(new Set()); setCompetitors(new Set()); setSummary(false); }, [runId]);
@@ -96,6 +120,7 @@ export function SeedsSection({ briefId, blocked, onError, onApplied }: {
         : { contentBase64: await fileToBase64(file!), contentType: inferContentType(file!), title: file!.name };
       const out = await startBriefSeeds(briefId, source);
       toast.success(out.reused ? t('seedsReused') : t('seedsStarted'));
+      watched.current = out.runId; // it can have failed before the first refresh
       await refresh();
     } catch (e) {
       onError(e instanceof Error ? e.message : t('actionFailed'));
@@ -126,11 +151,6 @@ export function SeedsSection({ briefId, blocked, onError, onApplied }: {
   };
 
   const toggle = (set: Set<number>, i: number): Set<number> => { const next = new Set(set); if (next.has(i)) next.delete(i); else next.add(i); return next; };
-  const failure = last?.error
-    ? last.error.code === 'grounding_insufficient' ? t('seedsStillReading')
-      : last.error.code === 'generation_empty' ? t('seedsNothingFound')
-        : last.error.message
-    : null;
 
   return (
     <section className="surface-card u-mb-4" aria-labelledby="brief-seeds-title">
@@ -172,7 +192,7 @@ export function SeedsSection({ briefId, blocked, onError, onApplied }: {
       </form>
 
       {last ? (
-        <div className="u-mb-3" aria-live="polite">
+        <div className="u-mb-3">
           <div className="u-flex u-items-center u-gap-2">
             <strong>{t('seedsLastRun')}</strong>
             <span className={`chip ${runChip(last.status)}`}>{t(`seedsRun_${ACTIVE.has(last.status) ? 'running' : last.status === 'completed' ? 'completed' : last.status === 'failed' ? 'failed' : 'other'}`)}</span>

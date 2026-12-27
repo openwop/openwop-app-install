@@ -176,12 +176,21 @@ const UNDER_RATED = {
     'features/app-builder/agentTools.ts', 'features/cad/agentTools.ts', 'features/campaign-studio/agentTools.ts', 'features/cms/agentTools.ts',
     'features/drawings/agentTools.ts', 'features/email/agentTools.ts', 'features/funnels/agentTools.ts', 'features/podcasts/agentTools.ts',
     'features/production/agentTools.ts', 'features/slides/agentTools.ts',
+    // 2026-12-23: which workspace may save, restore or launch a workflow id
+    'host/workflowOwnership.ts', 'host/workflowId.ts', 'host/resolveLaunchDefinition.ts', 'routes/workflows.ts',
   ],
   'erasure-tenant': [
     'features/crm/contactVisibility.ts', 'features/crm/linkedVisibility.ts', 'features/crm/routes.ts', 'features/crm/orgRoutes.ts',
     'features/crm/surface.ts', 'features/crm/leadIntel/routes.ts', 'features/crm/bookingRoutes.ts', 'features/crm/signRoutes.ts',
     'features/crm/shareResolver.ts', 'features/crm/orgScopeRetenant.ts',
     'host/clientOrgGate.ts', 'host/runClientOrg.ts', 'host/externalCollaborators.ts',
+    // 2026-12-22 (#7266): the services that pick whose contacts a run may touch
+    'features/crm/channelEligibility.ts', 'features/crm/segmentsService.ts',
+    'features/cdp/segmentEntryDaemon.ts', 'features/cdp/identityService.ts', 'features/cdp/routes.ts', 'features/cdp/surface.ts',
+    'features/promotions/promotionsService.ts', 'features/promotions/routes.ts', 'features/promotions/surface.ts',
+    'features/recommendations/recommendationsService.ts', 'features/recommendations/routes.ts', 'features/recommendations/surface.ts',
+    'features/crm/contactAudience.ts', 'host/campaignClients.ts', 'features/campaign-connectors/audienceService.ts',
+    'features/campaign-journeys/journeyService.ts', 'features/email/emailService.ts', 'features/email/engagementService.ts',
   ],
   approvals: [
     'features/campaign-ops/approval.ts', 'features/cms/contentApproval.ts', 'features/crm/contactMergeApproval.ts',
@@ -197,7 +206,18 @@ for (const [area, paths] of Object.entries(UNDER_RATED)) {
   }
 }
 
-for (const p of ['scripts/heavy.sh', 'scripts/heavy-priority.sh', 'scripts/heavy-queue.sh', 'scripts/check-heavy-canonical.sh', 'scripts/lib/heavy-lease.sh']) {
+for (const p of ['host/a2aCaller.ts', 'host/a2aServer.ts', 'host/a2aServer10.ts', 'host/a2aService.ts', 'host/a2aTaskStore.ts', 'routes/agents.ts']) {
+  test(`under-rated 2026-12-23: ${p} is auth and erasure-tenant`, () => {
+    assert.deepEqual(classify([SRC_ + p], { lane: 'review' }).areas, ['auth', 'erasure-tenant']);
+    assert.deepEqual(classify([SRC_ + p], { lane: 'batch' }).areas, [], 'review lane only');
+  });
+}
+
+test('under-rated 2026-12-23: host/a2aPushDelivery.ts is egress', () => {
+  assert.deepEqual(classify([SRC_ + 'host/a2aPushDelivery.ts'], { lane: 'review' }).areas, ['egress']);
+});
+
+for (const p of ['scripts/heavy.sh', 'scripts/heavy-priority.sh', 'scripts/heavy-queue.sh', 'scripts/check-heavy-canonical.sh', 'scripts/lib/heavy-lease.sh', 'scripts/migration-guard.mjs']) {
   test(`under-rated 2026-12-20: ${p} is gate`, () => {
     assert.deepEqual(classify([p], { lane: 'review' }).areas, ['gate']);
   });
@@ -206,7 +226,9 @@ for (const p of ['scripts/heavy.sh', 'scripts/heavy-priority.sh', 'scripts/heavy
 test('under-rated 2026-12-20: the new rules stay narrow', () => {
   const areaOf = (f) => classify([SRC_ + f], { lane: 'review' }).areas;
   for (const f of ['host/contentRules/creative/accessibility.ts', 'features/crm/contactsService.ts', 'features/crm/demoCrmSeed.ts',
-    'features/campaign-ops/approvalLinkMail.ts', 'features/kanban/agentTools.ts', 'features/tutorials/routes.ts']) {
+    'features/campaign-ops/approvalLinkMail.ts', 'features/kanban/agentTools.ts', 'features/tutorials/routes.ts',
+    'features/cdp/demoCdpSeed.ts', 'features/promotions/dataExport.ts', 'features/recommendations/affinityRebuild.ts',
+    'host/a2aCard.ts', 'host/a2aCodec10.ts', 'routes/agentsExtra.ts']) {
     assert.deepEqual(areaOf(f), [], `${f} stays low risk`);
   }
   assert.deepEqual(classify(['scripts/heavyweight.sh', 'scripts/test-heavy.sh'], { lane: 'review' }).areas, [], 'only the slot scripts, not every name with heavy in it');

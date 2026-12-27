@@ -23,7 +23,9 @@ import type { AnalyticsOutboxRow } from '../src/storage/analyticsOutbox.js';
 import { batchIdFor, decodeTenantSegment, encodeTenantSegment, isPartFileKeyFor, partFileKey, partitionPrefix, daysInRange, AnalyticsRangeError } from '../src/host/analytics/analyticsLayout.js';
 import { loadAnalyticsEngine, analyticsEngineSlotsInUse, __setAnalyticsEngineForTests, __openLockedForTests, type AnalyticsEngine, type AnalyticsParquetRow } from '../src/host/analytics/analyticsEngine.js';
 import { createLocalAnalyticsStore, createBlobAnalyticsStore, resolveAnalyticsStorePlan, deleteAnalyticsPrefix, AnalyticsBudgetError, AnalyticsDeadlineError, ANALYTICS_BLOB_ROOT, type AnalyticsFileStore } from '../src/host/analytics/analyticsFileStore.js';
-import { analyticsExportSettings, exportAnalyticsBatch, runAnalyticsExportTick, readAnalyticsExportState, maybePrune, purgeTenantAnalyticsFiles, parseLease, ANALYTICS_EXPORT_LEASE_KEY } from '../src/host/analytics/analyticsExporter.js';
+import { analyticsExportSettings, exportAnalyticsBatch, runAnalyticsExportTick, readAnalyticsExportState, maybePrune, purgeTenantAnalyticsFiles, parseLease, ANALYTICS_EXPORT_LEASE_KEY, ANALYTICS_EXPORT_STATE_KEY, eraseAnalyticsFilesSubjectWith, exportAnalyticsFilesSubjectWith, type AnalyticsFileEraseDeps } from '../src/host/analytics/analyticsExporter.js';
+import { ANALYTICS_ROLLUPS_PREFIX, ANALYTICS_ROOTS, ROLLUP_NAMES, rollupDayPrefix, rollupFileKey, tenantPrefixes } from '../src/host/analytics/analyticsLayout.js';
+import { buildTenantDayRollups, lastClosedDay, runAnalyticsRollupTick } from '../src/host/analytics/analyticsRollups.js';
 import { tenantPrefix } from '../src/host/analytics/analyticsLayout.js';
 import { buildHostSurfaceBundle, initInMemorySurfaces } from '../src/host/inMemorySurfaces.js';
 import { ANALYTICS_DEAD_LETTER_AT } from '../src/storage/analyticsOutbox.js';
@@ -538,5 +540,227 @@ describe('ADR 1192 review H1 — query bounds', () => {
     expect(b.cached).toBe(true);
     expect(b.rows).toEqual(a.rows);
     expect(engine.queried).toHaveLength(calls); // the engine was not asked again
+  });
+});
+
+// ── ADR 1226 D3 (P3) — daily rollups beside the events ──────────────────────
+
+const ROLLUP_ENV = { OPENWOP_ANALYTICS_EXPORT: 'on', OPENWOP_ANALYTICS_EXPORT_ANON_HOLD_HOURS: '0' } as NodeJS.ProcessEnv;
+const runRow = (tenantId: string, n: string, eventType: string, occurredAt: string, workflowId: string): AnalyticsOutboxRow => ({
+  tenantId, subjectRef: `run:r${n}`, eventType, occurredAt, source: 'run-events',
+  properties: { runId: `r${n}`, workflowId }, dedupeKey: `run-events:e${n}`,
+});
+const costRow = (tenantId: string, n: string, occurredAt: string, model: string, usd: number, tin: number, tout: number): AnalyticsOutboxRow => ({
+  tenantId, subjectRef: `run:r${n}`, eventType: 'run.cost', occurredAt, source: 'run-events',
+  properties: { runId: `r${n}`, workflowId: 'wf-1', provider: 'anthropic', model, costUsd: usd, tokensIn: tin, tokensOut: tout, stampV: 2 },
+  dedupeKey: `run-events:cost:r${n}:0`,
+});
+async function markExported(s: Storage, at: string): Promise<void> {
+  await s.setAppMeta(ANALYTICS_EXPORT_STATE_KEY, JSON.stringify({ ...(await readAnalyticsExportState(s)), lastExportAt: at }));
+}
+
+describe('ADR 1226 D3 — rollups: layout, closed days, isolation, teardown', () => {
+  it('R1. the roots list is every analytics/ prefix the layout defines, and lists them all', async () => {
+    const src = await readFile(path.join(__dirname, '..', 'src', 'host', 'analytics', 'analyticsLayout.ts'), 'utf8');
+    const declared = [...src.matchAll(/export const ANALYTICS_[A-Z_]+_PREFIX = '(analytics\/[^']*)'/g)].map((m) => m[1]).sort();
+    expect(declared.length).toBeGreaterThanOrEqual(2);
+    expect([...ANALYTICS_ROOTS].sort()).toEqual(declared);
+    expect(tenantPrefixes('t-a')).toEqual(ANALYTICS_ROOTS.map((r) => `${r}tenant=t-a/`));
+  });
+
+  it('R2. teardown deletes the tenant under every root, and nothing of a neighbour', async () => {
+    const store = fakeStore();
+    for (const t of ['t-a', 't-b']) {
+      await store.put(partFileKey(DAY1, t, batchIdFor([{ id: '1', createdAt: `${DAY1}T10:00:00.000Z` }])), Buffer.from('x'));
+      for (const r of ROLLUP_NAMES) await store.put(rollupFileKey(DAY1, t, r), Buffer.from('x'));
+    }
+    await purgeTenantAnalyticsFiles('t-a', store, { storage });
+    expect([...store.files.keys()].filter((k) => k.includes('tenant=t-a/'))).toEqual([]);
+    expect([...store.files.keys()].filter((k) => k.includes('tenant=t-b/'))).toHaveLength(1 + ROLLUP_NAMES.length);
+  });
+
+  it('R3. only closed days: before today, and past the last export minus the anon hold', () => {
+    expect(lastClosedDay(null, 0, new Date('2026-11-29T12:00:00.000Z'))).toBeNull();
+    expect(lastClosedDay('2026-11-29T11:00:00.000Z', 0, new Date('2026-11-29T12:00:00.000Z'))).toBe('2026-11-28');
+    expect(lastClosedDay('2026-11-28T23:00:00.000Z', 0, new Date('2026-11-29T12:00:00.000Z'))).toBe('2026-11-27');
+    expect(lastClosedDay('2026-11-29T11:00:00.000Z', 24, new Date('2026-11-29T12:00:00.000Z'))).toBe('2026-11-27');
+  });
+
+  it('R4. a file outside the tenant-day is refused before anything is read', async () => {
+    const store = fakeStore();
+    const foreign = partFileKey(DAY1, 't-b', batchIdFor([{ id: '1', createdAt: `${DAY1}T10:00:00.000Z` }]));
+    await store.put(foreign, Buffer.from('x'));
+    let read = false;
+    const engine: AnalyticsEngine = { ...stubEngine(), async buildRollups() { read = true; } };
+    await expect(buildTenantDayRollups({ engine, store, candidate: { tenantId: 't-a', day: DAY1, files: [{ key: foreign, sizeBytes: 1 }], fingerprint: '0123456789abcdef' } }))
+      .rejects.toThrow(/refused/);
+    expect(read).toBe(false);
+    expect(await store.list(ANALYTICS_ROLLUPS_PREFIX)).toEqual([]);
+  });
+
+  it('R6. teardown wins: a tenant purged while its rollups build keeps none of them, and a neighbour keeps its own', async () => {
+    const store = fakeStore();
+    const part = (t: string): string => partFileKey(DAY1, t, batchIdFor([{ id: '1', createdAt: `${DAY1}T10:00:00.000Z` }]));
+    for (const t of ['t-a', 't-b']) await store.put(part(t), Buffer.from('x'));
+    for (const r of ROLLUP_NAMES) await store.put(rollupFileKey(DAY1, 't-b', r), Buffer.from('b'));
+    const engine: AnalyticsEngine = {
+      ...stubEngine(),
+      async buildRollups({ out }) {
+        // The purge lands mid-build, after the part files were read.
+        await purgeTenantAnalyticsFiles('t-a', store, { storage });
+        for (const r of ROLLUP_NAMES) await writeFile(out[r], 'late');
+      },
+    };
+    await buildTenantDayRollups({ engine, store, candidate: { tenantId: 't-a', day: DAY1, files: [{ key: part('t-a'), sizeBytes: 1 }], fingerprint: '0123456789abcdef' } });
+    expect([...store.files.keys()].filter((k) => k.includes('tenant=t-a/'))).toEqual([]);
+    expect(await store.list(rollupDayPrefix(DAY1, 't-b'))).toHaveLength(ROLLUP_NAMES.length);
+  });
+});
+
+describe.skipIf(!runRealEngine)('ADR 1226 D3 — rollups on the real engine (DuckDB)', () => {
+  let dir: string;
+  beforeEach(async () => { dir = await mkdtemp(path.join(tmpdir(), 'adr1226-rollup-')); });
+  afterEach(async () => { if (dir) await rm(dir, { recursive: true, force: true }); });
+
+  async function readRollup(store: AnalyticsFileStore, tenantId: string, day: string, r: (typeof ROLLUP_NAMES)[number]): Promise<Record<string, unknown>[]> {
+    return store.withLocalFiles([rollupFileKey(day, tenantId, r)], async ([p]) => {
+      const conn = await __openLockedForTests([p]);
+      if (!conn) throw new Error('engine did not load');
+      try { return (await conn.readRows(`SELECT * EXCLUDE (day) FROM read_parquet('${p}', hive_partitioning = false)`)).map((row) => Object.fromEntries(Object.entries(row).map(([k, v]) => [k, typeof v === 'bigint' ? Number(v) : v]))); } finally { conn.close(); }
+    });
+  }
+
+  it('R5. builds the three rollups of a closed day; counts equal a hand count; a late part file rebuilds by overwrite', async () => {
+    const engine = requireRealEngine();
+    const store = createLocalAnalyticsStore(dir);
+    const at = (h: number): string => `${DAY1}T${String(h).padStart(2, '0')}:00:00.000Z`;
+    await storage.appendAnalyticsOutbox([
+      row('t-a', '1', at(9)), row('t-a', '2', at(10)), row('t-a', '3', at(11), 'click'),
+      runRow('t-a', '1', 'run.started', at(9), 'wf-1'), runRow('t-a', '2', 'run.completed', at(10), 'wf-1'),
+      runRow('t-a', '3', 'run.failed', at(10), 'wf-2'), runRow('t-a', '4', 'run.dead-lettered', at(11), 'wf-2'),
+      costRow('t-a', '5', at(10), 'claude-x', 0.25, 100, 20), costRow('t-a', '6', at(11), 'claude-x', 0.5, 300, 40),
+      row('t-b', '9', at(9)), // a neighbour's row: its own files, never in t-a's rollups
+      row('t-a', '7', `${DAY2}T09:00:00.000Z`), // DAY2 is not closed yet
+    ]);
+    await exportAnalyticsBatch({ storage, engine, store, now: NOW }, settings);
+    // The same event re-delivered in a second part file is counted once.
+    await storage.appendAnalyticsOutbox([row('t-a', '1', at(9))]);
+    await exportAnalyticsBatch({ storage, engine, store, now: NOW }, settings);
+    await markExported(storage, `${DAY2}T06:00:00.000Z`);
+
+    const first = await runAnalyticsRollupTick({ storage, env: ROLLUP_ENV, now: NOW, engine, store });
+    expect(first).toMatchObject({ outcome: 'built', built: 2, failed: 0 });
+    expect(await readRollup(store, 't-a', DAY1, 'event_counts_daily')).toEqual([
+      { source: 'behavioral', event_type: 'click', count: 1 },
+      { source: 'behavioral', event_type: 'pageview', count: 2 },
+      { source: 'run-events', event_type: 'run.completed', count: 1 },
+      { source: 'run-events', event_type: 'run.cost', count: 2 },
+      { source: 'run-events', event_type: 'run.dead-lettered', count: 1 },
+      { source: 'run-events', event_type: 'run.failed', count: 1 },
+      { source: 'run-events', event_type: 'run.started', count: 1 },
+    ]);
+    expect(await readRollup(store, 't-a', DAY1, 'run_outcomes_daily')).toEqual([
+      { workflow_id: 'wf-1', started: 1, completed: 1, failed: 0, cancelled: 0, dead_lettered: 0 },
+      { workflow_id: 'wf-2', started: 0, completed: 0, failed: 1, cancelled: 0, dead_lettered: 1 },
+    ]);
+    expect(await readRollup(store, 't-a', DAY1, 'run_cost_daily')).toEqual([
+      { workflow_id: 'wf-1', provider: 'anthropic', model: 'claude-x', runs: 2, cost_usd: 0.75, tokens_in: 400, tokens_out: 60 },
+    ]);
+    expect(await store.list(rollupDayPrefix(DAY2, 't-a'))).toEqual([]);
+    expect(await readRollup(store, 't-b', DAY1, 'event_counts_daily')).toEqual([{ source: 'behavioral', event_type: 'pageview', count: 1 }]);
+
+    // Nothing changed: the next tick builds nothing.
+    expect(await runAnalyticsRollupTick({ storage, env: ROLLUP_ENV, now: NOW, engine, store })).toMatchObject({ outcome: 'idle', built: 0 });
+
+    // A late export for DAY1: the fingerprint moves, the day rebuilds, the same three files are overwritten.
+    await storage.appendAnalyticsOutbox([row('t-a', '8', at(15), 'click')]);
+    await exportAnalyticsBatch({ storage, engine, store, now: NOW }, settings);
+    expect(await runAnalyticsRollupTick({ storage, env: ROLLUP_ENV, now: NOW, engine, store })).toMatchObject({ built: 1 });
+    expect((await readRollup(store, 't-a', DAY1, 'event_counts_daily'))[0]).toEqual({ source: 'behavioral', event_type: 'click', count: 2 });
+    const dayFiles = (await store.list(rollupDayPrefix(DAY1, 't-a'))).map((e) => e.key.slice(rollupDayPrefix(DAY1, 't-a').length)).sort();
+    expect(dayFiles.filter((k) => k.endsWith('.parquet'))).toEqual(ROLLUP_NAMES.map((r) => `${r}.parquet`).sort());
+    expect(dayFiles.filter((k) => k.startsWith('built-'))).toHaveLength(1);
+
+    // OPENWOP_ANALYTICS_ROLLUPS=off stops the builder.
+    expect(await runAnalyticsRollupTick({ storage, env: { ...ROLLUP_ENV, OPENWOP_ANALYTICS_ROLLUPS: 'off' }, now: NOW, engine, store })).toMatchObject({ outcome: 'off' });
+  });
+});
+
+describe.skipIf(!runRealEngine)('ADR 1192 D8 / ANA-7b — a subject erased from the exported files (DuckDB)', () => {
+  let dir: string;
+  beforeEach(async () => { dir = await mkdtemp(path.join(tmpdir(), 'ana7b-')); });
+  afterEach(async () => { if (dir) await rm(dir, { recursive: true, force: true }); });
+
+  const subj = (tenantId: string, key: string, occurredAt: string, subjectRef: string): AnalyticsOutboxRow => ({ ...row(tenantId, key, occurredAt), subjectRef });
+  const deps = (store: AnalyticsFileStore, extra: Partial<AnalyticsFileEraseDeps> = {}): AnalyticsFileEraseDeps => ({
+    storage, stores: [store], loadEngine: async () => realEngine, env: {} as NodeJS.ProcessEnv, waitMs: 300, ...extra,
+  });
+  /** Every subject ref left in a tenant's part files, by dedupe key. */
+  async function refsIn(store: AnalyticsFileStore, tenantId: string): Promise<string[]> {
+    const keys = (await store.list(tenantPrefix(tenantId))).map((e) => e.key).filter((k) => k.includes('/part-'));
+    if (keys.length === 0) return [];
+    return store.withLocalFiles(keys, async (paths) => {
+      const conn = await __openLockedForTests(paths);
+      if (!conn) throw new Error('engine did not load');
+      try {
+        return (await conn.readRows(`SELECT subject_ref FROM read_parquet([${paths.map((p) => `'${p}'`).join(', ')}], hive_partitioning = false) ORDER BY dedupe_key`)).map((r) => String(r.subject_ref));
+      } finally { conn.close(); }
+    });
+  }
+  async function seed(store: AnalyticsFileStore): Promise<void> {
+    await storage.appendAnalyticsOutbox([
+      subj('t-a', '1', `${DAY1}T09:00:00.000Z`, 'visitor:abc'),
+      subj('t-a', '2', `${DAY1}T10:00:00.000Z`, 'visitor:zzz'),
+      subj('t-a', '3', `${DAY2}T09:00:00.000Z`, 'visitor:abc'), // DAY2 holds only the subject
+      subj('t-b', '4', `${DAY1}T09:00:00.000Z`, 'visitor:abc'), // a neighbour with the same ref
+    ]);
+    await exportAnalyticsBatch({ storage, engine: requireRealEngine(), store, now: NOW }, settings);
+  }
+
+  it('E1. removes this tenant\'s rows of the subject and nothing else; a file left empty goes with its day\'s rollups; a re-run finds nothing', async () => {
+    const store = createLocalAnalyticsStore(dir);
+    await seed(store);
+    await store.put(rollupFileKey(DAY2, 't-a', 'event_counts_daily'), Buffer.from('stale'));
+    const bBefore = await store.list(tenantPrefix('t-b'));
+    // Two outbox rows and two file rows of t-a's subject.
+    expect(await eraseAnalyticsFilesSubjectWith(deps(store), 't-a', 'visitor:abc')).toEqual({ rowsTouched: 4 });
+    expect(await refsIn(store, 't-a')).toEqual(['visitor:zzz']);
+    expect(await store.list(partitionPrefix(DAY2, 't-a'))).toEqual([]);
+    expect(await store.list(rollupDayPrefix(DAY2, 't-a'))).toEqual([]);
+    expect(await store.list(tenantPrefix('t-b'))).toEqual(bBefore);
+    expect(await refsIn(store, 't-b')).toEqual(['visitor:abc']);
+    expect(await eraseAnalyticsFilesSubjectWith(deps(store), 't-a', 'visitor:abc')).toEqual({ rowsTouched: 0 });
+    expect(await storage.kvGet(ANALYTICS_EXPORT_LEASE_KEY)).toBeNull();
+  });
+
+  it('E2. the access export reads the same rows, this tenant only, and is empty after the erasure', async () => {
+    const store = createLocalAnalyticsStore(dir);
+    await seed(store);
+    const before = await exportAnalyticsFilesSubjectWith(deps(store), 't-a', 'visitor:abc');
+    expect(before.analyticsFileEvents?.map((e) => [(e as { subjectRef: string }).subjectRef, (e as { occurredAt: string }).occurredAt]))
+      .toEqual([['visitor:abc', `${DAY1}T09:00:00.000Z`], ['visitor:abc', `${DAY2}T09:00:00.000Z`]]);
+    await eraseAnalyticsFilesSubjectWith(deps(store), 't-a', 'visitor:abc');
+    expect(await exportAnalyticsFilesSubjectWith(deps(store), 't-a', 'visitor:abc')).toEqual({});
+  });
+
+  it('E3. a live export lease held by another worker makes it fail, and nothing is touched', async () => {
+    const store = createLocalAnalyticsStore(dir);
+    await seed(store);
+    await storage.kvCompareAndSwap(ANALYTICS_EXPORT_LEASE_KEY, null, JSON.stringify({ holder: 'another-worker', expiresAt: Date.now() + 60_000 }));
+    const filesBefore = await store.list(tenantPrefix('t-a'));
+    await expect(eraseAnalyticsFilesSubjectWith(deps(store, { waitMs: 50 }), 't-a', 'visitor:abc')).rejects.toThrow(/export lease stayed busy/);
+    expect(await store.list(tenantPrefix('t-a'))).toEqual(filesBefore);
+    expect(await refsIn(store, 't-a')).toEqual(['visitor:abc', 'visitor:zzz', 'visitor:abc']);
+  });
+
+  it('E4. files and no engine is a failure, never an empty success; no files needs no engine', async () => {
+    const store = createLocalAnalyticsStore(dir);
+    await seed(store);
+    const noEngine = async (): Promise<{ available: false; reason: string }> => ({ available: false, reason: 'not installed' });
+    await expect(eraseAnalyticsFilesSubjectWith(deps(store, { loadEngine: noEngine }), 't-a', 'visitor:abc')).rejects.toThrow(/engine is unavailable/);
+    await expect(exportAnalyticsFilesSubjectWith(deps(store, { loadEngine: noEngine }), 't-a', 'visitor:abc')).rejects.toThrow(/engine is unavailable/);
+    const never = async (): Promise<never> => { throw new Error('the engine was loaded with no file to read'); };
+    expect(await eraseAnalyticsFilesSubjectWith(deps(store, { loadEngine: never }), 't-none', 'visitor:abc')).toEqual({ rowsTouched: 0 });
+    expect(await exportAnalyticsFilesSubjectWith(deps(store, { loadEngine: never }), 't-none', 'visitor:abc')).toEqual({});
   });
 });

@@ -42,7 +42,9 @@ import { registerExperimentStampResolver } from '../analytics/experimentStampRes
 import { goalOf, tallyExperiment } from './experimentConversions.js';
 import { isApprovalGateOn, liveEditGateActive, queueContentApproval } from './contentApproval.js';
 import type { PlanExemptScope } from '../../host/operatorPlanExemption.js';
-import { advancePagePromotion, preparePagePromotion, assertNoPublishBlockers, assertResolvedPageFits, recordPageUnpublishedByRestore, getPage, getVersion, restoreVersion, transitionPage, type Page } from './cmsService.js';
+import { assertComponentsExist } from './componentStore.js';
+import type { MayDesign } from '../../host/designPolicy.js';
+import { advancePagePromotion, captureOneChangeVersion, preparePagePromotion, assertNoPublishBlockers, assertResolvedPageFits, recordPageUnpublishedByRestore, getPage, getVersion, restoreVersion, transitionPage, type Page, type PageVersion } from './cmsService.js';
 
 const log = createLogger('feature.cms.experiments');
 
@@ -107,7 +109,7 @@ export interface PageExperiment {
  */
 const legacyMirror = new DurableCollection<PageExperiment>('cms:pageexperiment', (e) => e.experimentId);
 declareCollection('cms:pageexperiment', { // ADR 1169 P2
-  owner: 'cms', description: 'A legacy CMS page experiment from before the experiment engine: page, variants, status, salt and the creating user', tenantKey: 'field', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a contracted rollback mirror nothing writes; every boot imports its rows into the experiment engine and deletes them' },
+  owner: 'cms', description: 'A legacy CMS page experiment from before the experiment engine: page, variants, status, salt and the creating user', tenantKey: 'field', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseCmsSubject', retention: { kind: 'permanent', reason: 'a contracted rollback mirror nothing writes; every boot imports its rows into the experiment engine and deletes them' },
 });
 
 /** The engine surface kind for a CMS page experiment. */
@@ -353,7 +355,7 @@ async function assertVariantSnapshotReviewed(
   tenantId: string,
   orgId: string,
   variantKey: string,
-  version: { versionId: string; version: number; origin?: 'publish' | 'submit' | 'seed'; promotionBaseline?: unknown },
+  version: { versionId: string; version: number; origin?: PageVersion['origin'] | undefined; promotionBaseline?: unknown },
   exemption?: PlanExemptScope,
 ): Promise<void> {
   if (version.promotionBaseline) {
@@ -370,7 +372,9 @@ async function assertVariantSnapshotReviewed(
       { reason: 'seed_offer', key: variantKey, versionId: version.versionId },
     );
   }
-  if (version.origin !== 'submit') return; // 'publish' ⇒ reviewed; undefined ⇒ unidentifiable, see above
+  // ADR 1290 — a one-change version never went live by itself: gated like a submission.
+  // ADR 1368 — nor did a page kept before an agent's changes.
+  if (version.origin !== 'submit' && version.origin !== 'variant' && version.origin !== 'agent') return; // 'publish' ⇒ reviewed; undefined ⇒ unidentifiable, see above
   // ADR 0593 §C9 (review F3) — `liveEditGateActive`, NOT a fourth hand-written
   // composition of "is the gate in force". This called `isApprovalGateOn`
   // directly and was therefore the ONLY gate in the feature that did not
@@ -380,9 +384,11 @@ async function assertVariantSnapshotReviewed(
   if (!(await liveEditGateActive(tenantId, orgId, exemption))) return;
   throw new OpenwopError(
     'conflict',
-    `Publishing is gated on approval — variant \`${variantKey}\` points at version ${version.version}, which was captured when the page was submitted for review and never approved. Point the variant at a published version, or use the holdout.`,
+    version.origin === 'variant'
+      ? `Publishing is gated on approval — variant \`${variantKey}\` is a one-change version of the page that was never approved. Edit the page, have the change approved, and test the published version.`
+      : `Publishing is gated on approval — variant \`${variantKey}\` points at version ${version.version}, which was ${version.origin === 'agent' ? 'kept before an agent changed the page' : 'captured when the page was submitted for review'} and never approved. Point the variant at a published version, or use the holdout.`,
     409,
-    { gate: 'cms-approval-gate', reason: 'unreviewed_snapshot', key: variantKey, versionId: version.versionId },
+    { gate: 'cms-approval-gate', reason: version.origin === 'variant' ? 'unreviewed_variant' : 'unreviewed_snapshot', key: variantKey, versionId: version.versionId },
   );
 }
 
@@ -739,6 +745,7 @@ export async function checkArmPromotable(tenantId: string, orgId: string, pageId
   const version = await getVersion(tenantId, orgId, pageId, versionId);
   if (!version) return { ok: false, reason: 'version_missing' };
   try {
+    await assertComponentsExist(tenantId, orgId, [], version.snapshot.sections);
     await assertVariantSnapshotReviewed(tenantId, orgId, armKey, version, exemption);
     assertNoPublishBlockers({ pageId, sections: version.snapshot.sections });
     await assertVariantFits(tenantId, orgId, pageId, version.snapshot.sections);
@@ -774,6 +781,13 @@ export async function findRunningExperiment(tenantId: string, orgId: string, pag
   return (await listExperiments(tenantId, orgId, pageId)).find((e) => e.status === 'running') ?? null;
 }
 
+/** Whether the organisation runs any page test now (ADR 1362 D6): only then does a
+ *  customer page keep the visitor's key where the server can read it. */
+export async function orgRunsPageTest(tenantId: string, orgId: string): Promise<boolean> {
+  await ensureOrgMigrated(tenantId, orgId);
+  return (await listExperimentRows(tenantId, orgId, { kind: CMS_PAGE_SURFACE })).some((row) => fromEngineExperiment(row)?.status === 'running');
+}
+
 // ── Promote winner (EXISTING CMS verbs — no republish machinery) ────────────
 
 export interface PromoteResult {
@@ -801,7 +815,10 @@ async function publishVersionAsPage(
   let page: Page | null = null;
   let pendingApproval = false;
   const winner = await getVersion(tenantId, orgId, pageId, versionId);
-  if (winner) assertNoPublishBlockers({ pageId, sections: winner.snapshot.sections });
+  if (winner) {
+    assertNoPublishBlockers({ pageId, sections: winner.snapshot.sections });
+    await assertComponentsExist(tenantId, orgId, [], winner.snapshot.sections); // ADR 1365 D2
+  }
   // ADR 0593 (CMSA-4 / CMSAWF-2) — ONE gate predicate (`isApprovalGateOn`),
   // and the gated arm queues UNCONDITIONALLY. This was the last caller of
   // `queueContentApprovalIfGated`, and it re-read the toggle four lines after
@@ -1039,3 +1056,48 @@ export function registerCmsExperimentStampResolver(): void {
     return v ? { ok: true, id: exp.experimentId, variant: v.key } : { ok: false, reason: 'not_running', id: exp.experimentId };
   });
 }
+
+/** ADR 1290 — how many fields one one-change version may change. */
+const MAX_CHANGED_FIELDS = 12;
+
+/**
+ * ADR 1290 (EXP-02) — a test version that changes ONE section of the live page:
+ * its headline, its text, the form or the offer it shows. The base is what the
+ * public page serves now: the page's own content while it is published (a live
+ * edit with the approval gate off changes it without a new snapshot). Only fields the section already has may change, each to a
+ * value of the same kind (closed world), and at least one must differ. The
+ * result is validated like any page write and is gated like a submission when
+ * an experiment uses it (`assertVariantSnapshotReviewed`).
+ */
+export async function createOneChangeVersion(input: { tenantId: string; orgId: string; pageId: string; sectionId: unknown; fields: unknown; actor: string; mayDesign?: MayDesign }): Promise<{ versionId: string; version: number; sectionId: string; fields: string[] }> {
+  const page = await requirePage(input.tenantId, input.orgId, input.pageId);
+  if (page.status !== 'published') throw new OpenwopError('conflict', 'Publish the page first: a one-change version copies the live page.', 409, { reason: 'not_published', pageId: input.pageId });
+  if (typeof input.sectionId !== 'string' || !input.sectionId) throw new OpenwopError('validation_error', 'Choose the section to change.', 400, { field: 'sectionId' });
+  const at = page.sections.findIndex((x) => x.sectionId === input.sectionId);
+  const section = page.sections[at];
+  if (!section) throw new OpenwopError('validation_error', 'That section is not on the live page.', 400, { field: 'sectionId' });
+  if (section.ref) throw new OpenwopError('validation_error', 'A shared section is changed where it is shared, not in one page\'s test.', 400, { field: 'sectionId', reason: 'shared_section' });
+  const raw = input.fields;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new OpenwopError('validation_error', '`fields` must be an object of the section\'s fields.', 400, { field: 'fields' });
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length === 0 || entries.length > MAX_CHANGED_FIELDS) throw new OpenwopError('validation_error', `Change 1 to ${MAX_CHANGED_FIELDS} fields.`, 400, { field: 'fields' });
+  const data = { ...(section.data as Record<string, unknown>) };
+  const changed: string[] = [];
+  for (const [k, v] of entries) {
+    const was = data[k];
+    if (!Object.prototype.hasOwnProperty.call(data, k) || was === null || typeof was === 'object') {
+      throw new OpenwopError('validation_error', `\`${k}\` is not a field this section has.`, 400, { field: `fields.${k}` });
+    }
+    if (typeof v !== typeof was) throw new OpenwopError('validation_error', `\`${k}\` must stay a ${typeof was}.`, 400, { field: `fields.${k}` });
+    if (v !== was) { data[k] = v; changed.push(k); }
+  }
+  if (changed.length === 0) throw new OpenwopError('validation_error', 'Nothing changed: the version would be the live page.', 400, { field: 'fields', reason: 'no_change' });
+  const sections = page.sections.map((x, i) => (i === at ? { ...x, data } : x));
+  const inUse = new Set<string>();
+  for (const e of await listExperiments(input.tenantId, input.orgId, input.pageId)) {
+    if (e.status === 'draft' || e.status === 'running') for (const v of e.variants) if (v.versionId) inUse.add(v.versionId);
+  }
+  const v = await captureOneChangeVersion(page, sections, { sectionId: section.sectionId, fields: changed }, inUse, input.actor, input.mayDesign);
+  return { versionId: v.versionId, version: v.version, sectionId: section.sectionId, fields: changed };
+}
+

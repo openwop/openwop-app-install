@@ -276,6 +276,21 @@
       "seed": "scan"
     },
     {
+      "id": "adr1180-kv-columns",
+      "test": "backend/typescript/test/adr1180-kv-columns.test.ts",
+      "case": "kvCountUnstamped searches its index and never scans the table",
+      "adr": "1220",
+      "planTask": "DOC-11",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/storage/sqlite/schema.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1180-kv-columns.patch",
+      "why": "Puts expires_at first in host_ext_kv_ns_expires, so `ns IS NULL` can no longer search that index and the plan assertion for kvCountUnstamped fails.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
       "id": "adr1180-kv-columns-postgres-live",
       "test": "backend/typescript/test/adr1180-kv-columns-postgres-live.test.ts",
       "case": "the columns and indexes exist with the declared types",
@@ -332,7 +347,7 @@
         "backend/typescript/src/storage/postgres/index.ts"
       ],
       "sabotage": "docs/qualification/sabotage/adr1180-kv-version-cas-postgres-live.patch",
-      "why": "The Postgres versioned CAS replaces `AND version = $9` with a no-op `$9::bigint IS NOT NULL`, so the stale-version swap after a text ABA succeeds and `refused` is {swapped: true}.",
+      "why": "The Postgres versioned CAS replaces `AND version = $10` with a no-op `$10::bigint IS NOT NULL`, so the stale-version swap after a text ABA succeeds and `refused` is {swapped: true}.",
       "confidence": "high",
       "seed": "scan",
       "open": "pending-run"
@@ -889,7 +904,7 @@
     },
     {
       "id": "pgvector-embedder-identity-live",
-      "test": "backend/typescript/test/pgvector-embedder-identity-live.test.ts",
+      "test": "backend/typescript/test/pgvector-embedder-identity-postgres-live.test.ts",
       "case": "two embedders at the same width: a query from A never returns B's rows",
       "adr": "1184",
       "planTask": "VEC-2",
@@ -906,7 +921,7 @@
     },
     {
       "id": "pgvector-hnsw-live",
-      "test": "backend/typescript/test/pgvector-hnsw-live.test.ts",
+      "test": "backend/typescript/test/pgvector-hnsw-postgres-live.test.ts",
       "case": "the planner uses the partial index for the real query shape on a large namespace, and never runs it for a small one",
       "adr": "1184",
       "planTask": "VEC-4",
@@ -1462,6 +1477,14 @@
   ],
   "excluded": [
     {
+      "test": "backend/typescript/test/adr1186-analytics-event-outbox.test.ts",
+      "reason": "Guards ADR 1186 (analytics event outbox), not a plan ADR. The prose scan finds it because the sabotage line of ADR 1226 P2 names it: its cases check what the outbox stores, and it pins no list, count or ceiling."
+    },
+    {
+      "test": "backend/typescript/test/adr1242-alert-coverage.test.ts",
+      "reason": "Guards ADR 1242 (data alerts), not a plan ADR. The prose scan finds it because the sabotage line of ADR 1226 P5b names it."
+    },
+    {
       "test": "backend/typescript/test/adr1193-workspace-identity.test.ts",
       "reason": "Guards ADR 1193 (workspace logo), not a plan ADR."
     },
@@ -1632,6 +1655,38 @@
     {
       "test": "backend/typescript/test/adr1163-migration-lock.test.ts",
       "reason": "Behaviour test of the migration runner (ADR 1163 lock, ADR 1169 F6 contract grant, #7165). Its 'sabotage witness' line names an in-file case, not a no-growth ratchet."
+    },
+    {
+      "test": "backend/typescript/test/s3-blob.test.ts",
+      "reason": "Behaviour tests of the S3 and Azure Blob adapters (ADR 1219 D8 added the Azure cases, #7430). Its 'sabotage witnessed' line names an in-file case, not a no-growth ratchet."
+    },
+    {
+      "test": "backend/typescript/test/adr1181-orphan-scan.test.ts",
+      "reason": "Keyword false positive: \"census-blind\" is a seam state the orphan scan and cleanup preview report (ADR 1222 D5/D7/D8, #7437 #7438 #7441). Its cases are behaviour tests of the scan, with no shrink-only list."
+    },
+    {
+      "test": "backend/typescript/test/kb-reindex-scheduled-drain.test.ts",
+      "reason": "Behaviour test of the knowledge base. ADR 1225's plan for P8 and P9 names it on a 'Sabotage' line for work not yet built; it is not a no-growth ratchet."
+    },
+    {
+      "test": "backend/typescript/test/kb-reindex.test.ts",
+      "reason": "Behaviour test of the knowledge base. ADR 1225's plan for P8 and P9 names it on a 'Sabotage' line for work not yet built; it is not a no-growth ratchet."
+    },
+    {
+      "test": "backend/typescript/test/kb-route.test.ts",
+      "reason": "Behaviour test of the knowledge base. ADR 1225's plan for P8 and P9 names it on a 'Sabotage' line for work not yet built; it is not a no-growth ratchet."
+    },
+    {
+      "test": "backend/typescript/test/pgvector-postgres-live.test.ts",
+      "reason": "Guards the pgvector adapter and the KB eval's recall floor on real Postgres (ADR 1225 P6). The scans find it because that ADR's prose names it: it pins no list, count or ceiling of the plan."
+    },
+    {
+      "test": "backend/typescript/test/adr1177-retention-class-report.test.ts",
+      "reason": "Behaviour test of the retention class report, sweep and confirmations (ADR 1177, ADR 1221). The header scan finds it because its comment names its sabotage witnesses; it pins no list, count or ceiling."
+    },
+    {
+      "test": "backend/typescript/test/reaper-fold-key-coverage.test.ts",
+      "reason": "Behaviour test of the reaper's fold-key coverage. The header scan finds it because its comment names its sabotage witness (/grade-tests 8f wave 1); it pins no list, count or ceiling."
     }
   ]
 }

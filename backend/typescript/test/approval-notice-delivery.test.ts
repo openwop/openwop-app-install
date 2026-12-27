@@ -10,6 +10,10 @@
  * suppression leg, reds the refused-recipients case (each recipient is asserted on its
  * own, so the failure names the guard); dropping the idempotency key or signing the
  * links for another voter reds the first case; hard-wiring `smtp` reds the Postmark case.
+ *
+ * ADR 0330 addition A1 (FRM-11): a form's response alert is mailed only when the form
+ * asked (`metadata.email`) and only to a person whose own preference is on, with the
+ * form copy and the form link. Sabotage: ignore `metadata.email`, or the preference.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SmtpDialOptions, SmtpMessage } from '../src/host/smtpSend.js';
@@ -17,7 +21,7 @@ import type { Storage } from '../src/storage/storage.js';
 import { createApp } from '../src/index.js';
 import { createSecretConnection, __resetConnectionsStore } from '../src/features/connections/connectionsService.js';
 import { createMember, deleteMember } from '../src/host/accessControlService.js';
-import { deliverApprovalEmail, setEmailApprovalPref } from '../src/host/emailApprovalDelivery.js';
+import { deliverApprovalEmail, deliverEmailForNotificationRecord, setEmailApprovalPref } from '../src/host/emailApprovalDelivery.js';
 import { verifyVoterBinding } from '../src/host/interruptVoterBinding.js';
 import { priorSend } from '../src/host/emailSentLedger.js';
 import { registerEmailEgressGuard } from '../src/features/email/egressGuard.js';
@@ -181,5 +185,26 @@ describe('approval notice delivery through tenant SMTP', () => {
       if (savedBase === undefined) delete process.env.OPENWOP_POSTMARK_API_BASE; else process.env.OPENWOP_POSTMARK_API_BASE = savedBase;
       await new Promise<void>((r) => pm.close(() => r()));
     }
+  });
+
+  it('ADR 0330 A1: a form response alert is mailed only when the form asked, and only to a person with email on', async () => {
+    const on = await recipient('form-alert-on');
+    const off = await recipient('form-alert-off', false);
+    const record = (userId: string, id: string, metadata: Record<string, unknown>) => ({
+      tenantId, recipientUserId: userId, notificationId: id, type: 'form.submitted', title: 'New response: Demo', message: 'Someone filled in “Demo”.',
+      actionUrl: '/forms/f-1', metadata: { kind: 'forms.submission', formId: 'f-1', ...metadata },
+    });
+    // Named form, person's email on, but the form did not ask: nothing is sent.
+    await deliverEmailForNotificationRecord(record(on.userId, 'form-no-mail', { formTitle: 'Demo' }));
+    expect(capture.messages).toHaveLength(0); // the form did not ask for email
+    await deliverEmailForNotificationRecord(record(off.userId, 'form-pref-off', { email: true, formTitle: 'Demo' }));
+    expect(capture.messages).toHaveLength(0); // the person's email notifications are off
+    await deliverEmailForNotificationRecord(record(on.userId, 'form-mail', { email: true, formTitle: 'Demo' }));
+    expect(capture.messages).toHaveLength(1);
+    expect(capture.messages[0]).toMatchObject({ to: 'form-alert-on@notices.example', subject: 'New response: Demo' });
+    expect(links(capture.messages[0]!)).toEqual([new URL('https://notices.example/forms/f-1')]);
+    expect(capture.messages[0]?.text).not.toContain('more than');
+    await deliverEmailForNotificationRecord(record(on.userId, 'form-mail-last', { email: true, formTitle: 'Demo', emailLast: true }));
+    expect(capture.messages[1]?.text).toContain('more than 20 responses in the last hour');
   });
 });

@@ -12,7 +12,8 @@ import type { Experiment } from '../../host/experiments/types.js';
 import { getPage } from '../cms/cmsService.js';
 import { collectedEventsRetainedSince, listCollectedEvents } from '../cdp/collectService.js';
 import { attachStepExperiment, coerceExperimentVariants, findFunnelStep, getFunnel, reconcileStepPromotion } from './funnelsService.js';
-import { stepExperimentUnits } from './funnelStats.js';
+import { stepExperimentUnits, stepOrdersOf } from './funnelStats.js';
+import { listOrders } from '../commerce/commerceService.js';
 import { FUNNEL_STEP_SURFACE, stepFromEngine } from './stepExperimentsEngine.js';
 
 const notFound = (): never => { throw new OpenwopError('not_found', 'Funnel step not found.', 404, {}); };
@@ -89,8 +90,10 @@ export function registerFunnelExperimentSurface(): void {
       await reconcileStepPromotion(e.tenantId, e.orgId, funnelId, stepId, e.experimentId, ref, 'rollback');
     },
     async observe(e: Experiment) {
-      const { stepId } = splitRef(e.surface.ref);
-      const units = stepExperimentUnits(await listCollectedEvents(e.tenantId, Number.MAX_SAFE_INTEGER), stepId, e.experimentId);
+      const { funnelId, stepId } = splitRef(e.surface.ref);
+      // ADR 1290 — a paid order from the step counts too (the offer step's conversion).
+      const units = stepExperimentUnits(await listCollectedEvents(e.tenantId, Number.MAX_SAFE_INTEGER), stepId, e.experimentId,
+        stepOrdersOf(await listOrders(e.tenantId, e.orgId), funnelId, stepId));
       const retainedSince = await collectedEventsRetainedSince(e.tenantId);
       const since = e.startedAt ?? e.createdAt;
       return { units, coverage: retainedSince && retainedSince > since ? 'partial' : 'complete', sourceRetainedSince: retainedSince };

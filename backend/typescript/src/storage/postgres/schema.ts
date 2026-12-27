@@ -1354,7 +1354,116 @@ export const MIGRATIONS: Record<number, (client: Queryable) => Promise<void>> = 
     await client.query(`SET LOCAL lock_timeout = '5s'`);
     await client.query(`DROP TABLE IF EXISTS envelope_correlations;`);
   },
+  62: async (client) => {
+    // migration-kind: expand
+    // ADR 1221 P2 — `host_ext_kv_ns_expires`, the class sweep's selection
+    // index: `kvExpiredPage` / `kvCountExpired` read `ns = $1 AND expires_at <
+    // $2` ordered by `expires_at`. Mirrors sqlite mig 64.
+    //
+    // A FULL index, not `WHERE expires_at IS NOT NULL`: pg-mem (the hermetic
+    // harness) answers a query through a partial index without applying the
+    // index's predicate (the mig 57 measurement), and a partial index LED BY
+    // `ns` would be picked for every `ns = …` query and hide rows with no
+    // expiry. Most rows have no expiry (permanent classes), so their entries
+    // are small.
+    //
+    // EXPAND ONLY: nothing older reads it. A plain CREATE INDEX blocks writes to
+    // `host_ext_kv` for one scan of the table, the mig 54 trade (seconds on the
+    // reference install's ~316k rows). An operator with a much larger table can
+    // pre-build it without the write lock before deploying, and this is then a
+    // no-op:
+    //   CREATE INDEX CONCURRENTLY IF NOT EXISTS host_ext_kv_ns_expires ON host_ext_kv (ns, expires_at);
+    // The lock wait is bounded like migs 56–61: a contended step rolls back
+    // whole and the next boot retries it.
+    await client.query(`SET LOCAL lock_timeout = '5s'`);
+    await client.query(`CREATE INDEX IF NOT EXISTS host_ext_kv_ns_expires ON host_ext_kv (ns, expires_at);`);
+  },
+  63: async (client) => {
+    // migration-kind: expand
+    // Who registered a webhook (ADR 0755 correction 2026-12-23). Mirrors sqlite mig
+    // 65; see it for why NULL is kept. `ADD COLUMN` with no DEFAULT rewrites nothing.
+    // The lock wait is bounded like migs 53 and 56–62.
+    await client.query(`SET LOCAL lock_timeout = '5s'`);
+    await client.query(`ALTER TABLE webhooks ADD COLUMN IF NOT EXISTS created_by TEXT;`);
+  },
+  64: async (client) => {
+    // migration-kind: expand
+    // ADR 1226 P5a — `idx_runs_completed`, for `listRunsCompletedBetween`: the
+    // daily run-cost reconcile pages yesterday's terminal runs by
+    // `completed_at DESC, run_id DESC`. Mirrors sqlite mig 66.
+    //
+    // EXPAND ONLY: nothing older reads it. A plain CREATE INDEX blocks writes to
+    // `runs` for one scan of the table, the mig 54 trade. An operator with a
+    // large `runs` table can pre-build it without the write lock first, and
+    // this is then a no-op:
+    //   CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_runs_completed ON runs (completed_at, run_id);
+    // The lock wait is bounded like migs 56–63.
+    await client.query(`SET LOCAL lock_timeout = '5s'`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_runs_completed ON runs (completed_at, run_id);`);
+  },
+  65: async (client) => {
+    // migration-kind: expand
+    // ADR 1219 D3 (BLOB-10) — `media_bytes`: a media asset's raw bytes for an
+    // install with no object store, so they leave the feature store's scans,
+    // lists and JSONB copies. Mirrors sqlite mig 67. EXPAND ONLY: this release
+    // reads `bytesAt: 'table'` rows; no write path targets the table yet.
+    // `content` is STORAGE EXTERNAL: media is already compressed, and an
+    // uncompressed TOAST value lets `substring` read only the chunks a range needs.
+    // A new, empty table: no lock on any existing table. Bounded like migs 53–64.
+    await client.query(`SET LOCAL lock_timeout = '5s'`);
+    await client.query(`CREATE TABLE IF NOT EXISTS media_bytes (
+      tenant_id TEXT NOT NULL,
+      token TEXT NOT NULL,
+      content BYTEA NOT NULL,
+      size_bytes BIGINT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (tenant_id, token)
+    );`);
+    try {
+      await client.query(`ALTER TABLE media_bytes ALTER COLUMN content SET STORAGE EXTERNAL;`);
+    } catch (err) {
+      // pg-mem (the hermetic vitest harness) cannot parse SET STORAGE, the mig 56
+      // situation. Real Postgres always accepts it and never reaches this branch;
+      // any other error still throws. Not silent: the column then compresses.
+      if (!(err instanceof Error) || !/failed to parse[\s\S]*SET STORAGE EXTERNAL/i.test(err.message)) throw err;
+      console.warn('[storage] mig 65: SET STORAGE EXTERNAL is unavailable (pg-mem); media_bytes.content keeps the default storage');
+    }
+  },
+  66: async (client) => {
+    // migration-kind: contract expands=pg:59
+    // A CONTRACT under ADR 1169 F6: ADD CONSTRAINT tightens, even NOT VALID (an old
+    // binary's new row can be refused), so the migration guard runs it only once
+    // mig 59, the step that made `workflow_id` nullable, has been live and healthy
+    // for the contract window. The route already refuses a rule with neither
+    // target, so no binary depends on this step having run.
+    // MSG-2 (data A+ assessment) — a routing rule names a workflow or an agent.
+    // The route enforces exactly one (`features/messaging`), and mig 59 made
+    // `workflow_id` nullable for agent-only rules, so nothing in the database
+    // stopped a rule with neither. Mirrors sqlite mig 68.
+    //
+    // NOT VALID: new and updated rows are checked, existing rows are not scanned,
+    // and the ACCESS EXCLUSIVE lock is held for a catalog change only. A row that
+    // already breaks it stays readable. `VALIDATE CONSTRAINT` is a later migration,
+    // once PROBE-28 reads 0. DROP IF EXISTS first, so a retried step is a no-op.
+    // The lock wait is bounded like migs 53–65.
+    await client.query(`SET LOCAL lock_timeout = '5s'`);
+    await client.query(`ALTER TABLE messaging_routing_rules DROP CONSTRAINT IF EXISTS messaging_routing_rules_target;`);
+    try {
+      await client.query(`ALTER TABLE messaging_routing_rules ADD CONSTRAINT messaging_routing_rules_target CHECK (workflow_id IS NOT NULL OR agent_id IS NOT NULL) NOT VALID;`);
+    } catch (err) {
+      // pg-mem (the hermetic vitest harness) cannot parse NOT VALID, the mig 56
+      // situation. Real Postgres parses it, so anything else still throws, and the
+      // constraint is witnessed on real Postgres (storage-contract-postgres-live).
+      if (!(err instanceof Error) || !/failed to parse/i.test(err.message)) throw err;
+      console.warn('[storage] mig 66: NOT VALID is unparseable here (pg-mem); the messaging_routing_rules_target check was NOT created');
+    }
+  },
 };
+
+/** The step that adds `webhooks.created_by`. The writer names the column only once the
+ *  database is at this version: a boot that was not granted the contract at 61 stops at
+ *  60 and must still register webhooks. Renumber it WITH the step above. */
+export const WEBHOOK_CREATOR_VERSION = 63;
 
 /** Highest defined migration — DERIVED from MIGRATIONS, never a hand-bumped cap.
  *  A separate literal silently skipped a newly-added migration (the `recipient_role`
@@ -1378,6 +1487,7 @@ export const LATEST_SCHEMA_VERSION = Math.max(...Object.keys(MIGRATIONS).map(Num
  */
 export const PG_CONTRACTS: Readonly<Record<number, { readonly expands: number }>> = {
   61: { expands: 60 },
+  66: { expands: 59 },
 };
 
 /**

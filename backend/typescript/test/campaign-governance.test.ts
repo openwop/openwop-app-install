@@ -31,7 +31,7 @@ import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { __hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { setGovernancePolicy } from '../src/host/governanceService.js';
 import { listApprovals, resolveApproval } from '../src/host/approvalService.js';
-import { makeAdsAdapter, setAdsCampaignOwnershipChecker } from '../src/host/adsAdapter.js';
+import { makeAdsAdapter, setAdsCampaignOwnershipChecker, setAdsComplianceChecker } from '../src/host/adsAdapter.js';
 import { setKernel } from '../src/features/campaign-brief/briefService.js';
 
 const FINALIZE_KERNEL = {
@@ -243,5 +243,81 @@ describe('B3 — ad-spend governance gate in the ads adapter', () => {
     // dryRun preview is side-effect-free and bypasses the gate.
     const b2 = await adapter.updateBudget({ platform: 'meta', adAccountId: 'act_123', campaignId: 'c1', dailyBudgetMinor: 2_000, dryRun: true });
     expect(b2.outcome).toBe('preview');
+  });
+
+  // ADR 1154 D5 follow-up (2026-12-23): outside a campaign run the gate knows
+  // only the brief. The approval is labelled with that brief's campaign for the
+  // campaign's review list; never across clients, and never in the spend key.
+  it('a threshold approval outside a campaign run carries its brief\'s campaign, only for that client', async () => {
+    const { owner, orgId, tenantId } = await ownerWithOrg();
+    const briefId = await confirmedBrief(owner, orgId, tenantId);
+    const fin = await owner.post(`${ORCH}/finalize`, { briefId });
+    expect(fin.status, JSON.stringify(fin.body)).toBe(201);
+    const campaignId: string = fin.body.campaign.id;
+    await setGovernancePolicy(tenantId, { adSpend: { approvalThresholdMinor: 5_000 } }, 'test');
+
+    const mine = makeAdsAdapter({ storage: storageOrThrow(), tenantId, runId: `hostext:d5-${n++}`, actingUserId: 'user-1', orgId });
+    const r1 = await mine.publishAd({ ...publishArgs, briefId });
+    expect(r1.outcome).toBe('requires_approval');
+    const labelled = (await listApprovals(tenantId, 'pending')).find((a) => a.approvalId === (r1 as { approvalId: string }).approvalId);
+    expect(labelled?.campaignId).toBe(campaignId);
+    expect(labelled?.spendIdemKey).not.toContain(campaignId);
+
+    // The same brief named by an adapter acting for ANOTHER client is refused, so no
+    // approval is opened for a label to cross on (ADR 1022 follow-up).
+    const open = (await listApprovals(tenantId, 'pending')).length;
+    const other = makeAdsAdapter({ storage: storageOrThrow(), tenantId, runId: `hostext:d5-${n++}`, actingUserId: 'user-1', orgId: 'org:another-client' });
+    expect(await other.publishAd({ ...publishArgs, briefId, campaignName: 'Other client' })).toEqual({ outcome: 'failed', error: 'forbidden_scope' });
+    expect(await listApprovals(tenantId, 'pending')).toHaveLength(open);
+
+    // A brief with no campaign: no label, and the gate still asks.
+    const r3 = await mine.publishAd({ ...publishArgs, briefId: `brief-none-${n++}`, campaignName: 'No campaign' });
+    expect(r3.outcome).toBe('requires_approval');
+    const bare = (await listApprovals(tenantId, 'pending')).find((a) => a.approvalId === (r3 as { approvalId: string }).approvalId);
+    expect(bare).not.toHaveProperty('campaignId');
+  });
+
+  // The brand-compliance approval is the second place that knows only the brief
+  // (review note on #7511): the same label, the same client rule, never in its key.
+  it('a brand-compliance approval outside a campaign run carries its brief\'s campaign, only for that client', async () => {
+    const { owner, orgId, tenantId } = await ownerWithOrg();
+    const briefId = await confirmedBrief(owner, orgId, tenantId);
+    const fin = await owner.post(`${ORCH}/finalize`, { briefId });
+    expect(fin.status, JSON.stringify(fin.body)).toBe(201);
+    const campaignId: string = fin.body.campaign.id;
+    // No spend threshold: the spend gate passes, so the compliance gate raises the approval.
+    setAdsComplianceChecker(async () => ({ verdict: 'requires-approval', reason: 'banned phrase in ad content', score: 20 }));
+    try {
+      const mine = makeAdsAdapter({ storage: storageOrThrow(), tenantId, runId: `hostext:d5c-${n++}`, actingUserId: 'user-1', orgId });
+      const r1 = await mine.publishAd({ ...publishArgs, briefId, campaignName: 'Compliance mine' });
+      expect(r1.outcome).toBe('requires_approval');
+      const labelled = (await listApprovals(tenantId, 'pending')).find((a) => a.approvalId === (r1 as { approvalId: string }).approvalId);
+      expect(labelled?.proposal).toMatch(/^BRAND COMPLIANCE:/);
+      expect(labelled?.campaignId).toBe(campaignId);
+      expect(labelled?.spendIdemKey?.startsWith('cmpl:')).toBe(true);
+
+      // A second client of the workspace may not publish on the first one's brief, and nothing
+      // is opened for its label to cross on (ADR 1022 follow-up).
+      const org2 = await owner.post('/host/openwop-app/orgs', { name: 'Other client' });
+      expect(org2.status).toBe(201);
+      const other = makeAdsAdapter({ storage: storageOrThrow(), tenantId, runId: `hostext:d5c-${n++}`, actingUserId: 'user-1', orgId: org2.body.orgId });
+      const open = (await listApprovals(tenantId, 'pending')).length;
+      expect(await other.publishAd({ ...publishArgs, briefId, campaignName: 'Compliance other client' })).toEqual({ outcome: 'failed', error: 'forbidden_scope' });
+      expect(await listApprovals(tenantId, 'pending')).toHaveLength(open);
+
+      // On its own brief it reaches the compliance gate, and the approval carries its own
+      // campaign, never the first client's.
+      const brief2 = await confirmedBrief(owner, org2.body.orgId, tenantId);
+      const fin2 = await owner.post(`${ORCH}/finalize`, { briefId: brief2 });
+      expect(fin2.status, JSON.stringify(fin2.body)).toBe(201);
+      expect(fin2.body.campaign.id).not.toBe(campaignId);
+      const r2 = await other.publishAd({ ...publishArgs, briefId: brief2, campaignName: 'Compliance other client' });
+      expect(r2.outcome).toBe('requires_approval');
+      const theirs = (await listApprovals(tenantId, 'pending')).find((a) => a.approvalId === (r2 as { approvalId: string }).approvalId);
+      expect(theirs?.proposal).toMatch(/^BRAND COMPLIANCE:/);
+      expect(theirs?.campaignId).toBe(fin2.body.campaign.id);
+    } finally {
+      setAdsComplianceChecker(null);
+    }
   });
 });

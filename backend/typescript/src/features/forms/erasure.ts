@@ -116,6 +116,14 @@ const log = createLogger('features.forms.erasure');
  *  `crm/erasure.ts`'s `ERASED_VALUE`. */
 export const ERASED_VALUE = ERASED_SUBMISSION_VALUE;
 
+/** Whether one stored answer is the subject's (case-folded) email. ADR 1323 D1 — a
+ *  multiple-choice answer is a list, so each member is compared too: an eraser that only
+ *  read strings would leave the subject in every list answer. */
+function answerHolds(v: unknown, key: string): boolean {
+  if (typeof v === 'string') return fold(v) === key;
+  return Array.isArray(v) && v.some((m) => typeof m === 'string' && fold(m) === key);
+}
+
 // The SAME namespace + key function as the owning service — this module reads and
 // writes the same rows. Declared here rather than exported from `formsService` so
 // the erasure seam does not widen that module's public surface (the documents
@@ -146,7 +154,7 @@ export async function eraseFormsSubject(tenantId: string, subjectKey: string): P
     const byContact = !!s.contactId && s.contactId === subjectKey;
     const bySession = !!s.meta?.sessionKey && s.meta.sessionKey === subjectKey;
     const byValue = emailShaped
-      && Object.values(s.values ?? {}).some((v) => typeof v === 'string' && fold(v) === key);
+      && Object.values(s.values ?? {}).some((v) => answerHolds(v, key));
     if (!byContact && !bySession && !byValue) continue;
     erased.add(s.submissionId);
 
@@ -171,9 +179,13 @@ export async function eraseFormsSubject(tenantId: string, subjectKey: string): P
       lastBuilt = null;
       const alreadyErased = Object.values(cur.values ?? {}).every((v) => v === ERASED_VALUE);
       const metaEmpty = Object.keys(cur.meta ?? {}).length === 0;
-      if (alreadyErased && metaEmpty && cur.erasedAt && !cur.sinkRetry) return null; // idempotent — nothing left to do
+      // ADR 1323 D2 — a consent record keeps which words, the answer and the time; the copy
+      // of the words goes with the rest of the row's content.
+      const consentWords = (cur.consents ?? []).some((c) => c.text !== undefined);
+      if (alreadyErased && metaEmpty && cur.erasedAt && !cur.sinkRetry && !consentWords) return null; // idempotent — nothing left to do
       const values = Object.fromEntries(Object.keys(cur.values ?? {}).map((k) => [k, ERASED_VALUE]));
       lastBuilt = { ...cur, values, meta: {}, erasedAt: cur.erasedAt ?? new Date().toISOString() };
+      if (cur.consents) lastBuilt.consents = cur.consents.map(({ text: _words, ...kept }) => kept);
       delete lastBuilt.sinkRetry; // an erased lead is never delivered (ADR 0330 correction 2026-12-15)
       return lastBuilt;
     });
@@ -209,7 +221,7 @@ export async function exportFormsSubject(tenantId: string, subjectKey: string): 
     const byContact = !!s.contactId && s.contactId === subjectKey;
     const bySession = !!s.meta?.sessionKey && s.meta.sessionKey === subjectKey;
     const byValue = emailShaped
-      && Object.values(s.values ?? {}).some((v) => typeof v === 'string' && fold(v) === key);
+      && Object.values(s.values ?? {}).some((v) => answerHolds(v, key));
     if (!byContact && !bySession && !byValue) continue;
     const { releasedBy: _operator, ...rest } = s;
     rows.push(rest);

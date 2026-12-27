@@ -14,7 +14,7 @@ import type { Express, Request } from 'express';
 import { OpenwopError } from '../types.js';
 import { isListedSuperadmin, isListedSuperadminTenant } from '../host/superadmin.js';
 import { isPersonalTenantId, personalTenantOf } from '../host/requestSubject.js';
-import { isDelegatedSubject } from '../host/delegatedSubject.js';
+import { RECENT_AUTH_WINDOW_S, requireRecentAuth as requireRecentAuthWithin, requireSignedInPerson } from '../host/recentAuth.js';
 import { declaredDefaultWorkspaceTargets } from '../host/workspaceJoinLedger.js';
 import { resolveOne } from '../host/featureToggles/service.js';
 import { clientIp } from '../host/clientIp.js';
@@ -22,7 +22,7 @@ import { activateOperatorAccess, assertOperatorTarget, listOperatorActivations, 
 import { removeParticipant } from '../host/participantRemoval.js';
 
 /** G4 — the ID token's `auth_time` must be at most this old. */
-export const OPERATOR_REAUTH_WINDOW_S = 900;
+export const OPERATOR_REAUTH_WINDOW_S = RECENT_AUTH_WINDOW_S;
 
 /** G1 — eligible: the PERSON's own personal tenant is on the allowlist. A listed
  *  ACTIVE tenant alone is not enough (every member of a listed workspace would
@@ -38,12 +38,7 @@ function eligibilityTenantOf(req: Request): string {
 /** G2 — a person (a bound session), acting for THEMSELVES. Keys, env keys,
  *  anonymous sessions and delegated subjects are refused. */
 function personOf(req: Request): string {
-  const userId = req.userId;
-  const kind = req.principal?.auth?.kind;
-  if (!userId || !userId.startsWith('user:') || kind !== 'subject' || isDelegatedSubject(userId)) {
-    throw new OpenwopError('forbidden', 'Operator access must be activated by a signed-in person.', 403, { code: 'person_required' });
-  }
-  return userId;
+  return requireSignedInPerson(req, 'Operator access must be activated by a signed-in person.');
 }
 
 /** G3 — MFA step-up. */
@@ -56,11 +51,7 @@ function requireMfa(req: Request): void {
 /** G4 — a FRESH ID token on this request (`auth_time` ≤ 15 min). The cookie's
  *  `authAt` cannot prove a recent sign-in (it is re-stamped up to daily). */
 function requireRecentAuth(req: Request, nowMs: number): number {
-  const at = req.oidcAuthTime;
-  if (typeof at !== 'number' || Math.floor(nowMs / 1000) - at > OPERATOR_REAUTH_WINDOW_S) {
-    throw new OpenwopError('forbidden', 'Sign in again to activate operator access.', 403, { code: 'reauth_required' });
-  }
-  return at;
+  return requireRecentAuthWithin(req, nowMs, 'Sign in again to activate operator access.');
 }
 
 /** G6 (feature half) — the target's declaring feature must be on there. */

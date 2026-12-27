@@ -43,9 +43,12 @@ import { sendError } from '../../middleware/errorEnvelope.js';
 import { requireSuperadmin, superadminMfaRequired } from '../../host/superadmin.js';
 import { hostEventDeadLetterSummary } from '../../host/hostEventLog.js';
 import { profileCensusReport } from '../../host/profileCensus.js';
-import { isAuthorizationEnforced } from '../../host/protocolAuthorization.js';
+import { isAuthorizationEnforced, mayManageWebhooksIn, requireProtocolScope, requireProtocolScopeIn } from '../../host/protocolAuthorization.js';
+import { isPersonalTenantId } from '../../host/requestSubject.js';
+import { isErasedRegistrant } from '../../host/webhookRegistrants.js';
 import { authorizeOrgScope, requireFeatureEnabled, requireTenantScope } from '../featureRoute.js';
 import { callerSubject, tenantOf } from '../../host/requestSubject.js';
+import { runClientReader } from '../../host/runClientAccess.js';
 import { verifyChain } from '../../host/auditChainService.js';
 import {
   compensationStatusForRunTree,
@@ -111,8 +114,9 @@ function projectDelivery(d: WebhookDeliveryRecord): Record<string, unknown> {
   };
 }
 
-/** The batched webhook-health summary for one set of tenants (or all). */
-async function buildWebhookSummary(storage: Storage, tenantId?: string): Promise<Record<string, unknown>> {
+/** The batched webhook-health summary for one set of tenants (or all). `reviewIn` is the
+ *  workspace the caller may keep or delete webhooks in, if any. */
+async function buildWebhookSummary(storage: Storage, tenantId: string | undefined, reviewIn: string | undefined): Promise<Record<string, unknown>> {
   const subscriptions = await storage.listWebhooks(tenantId !== undefined ? { tenantId } : {});
   const subIds = subscriptions.map((s) => s.subscriptionId);
   const DELIVERY_SAMPLE = 500;
@@ -134,6 +138,11 @@ async function buildWebhookSummary(storage: Storage, tenantId?: string): Promise
       url: sanitizeUrl(s.url),
       events: s.events,
       ...(s.tags ? { tags: s.tags } : {}),
+      // Registered before the creator was recorded. Still delivered; an admin is
+      // asked to review it. A personal workspace has one possible registrant.
+      ...(s.createdBy === undefined && !isPersonalTenantId(s.tenantId) ? { unknownRegistrant: true, ...(s.tenantId === reviewIn ? { canReview: true } : {}) } : {}),
+      // Known once, then erased on request. Still delivered; only the label is left.
+      ...(isErasedRegistrant(s.createdBy) ? { formerRegistrant: true } : {}),
       counts: {
         pending: rows.filter((d) => d.status === 'pending').length,
         dead: rows.filter((d) => d.status === 'dead').length,
@@ -168,7 +177,9 @@ export function registerOperationsRoutes(deps: RouteDeps): void {
     try {
       requireSuperadmin(req);
       const tenantId = typeof req.query.tenantId === 'string' && req.query.tenantId ? req.query.tenantId : undefined;
-      res.json(await buildWebhookSummary(storage, tenantId));
+      // This view crosses workspaces; the two review actions run in the open one only.
+      const active = tenantOf(req);
+      res.json(await buildWebhookSummary(storage, tenantId, (await mayManageWebhooksIn(req, active)) ? active : undefined));
     } catch (err) { next(err); }
   });
 
@@ -242,7 +253,41 @@ export function registerOperationsRoutes(deps: RouteDeps): void {
   app.get(`${BASE}/orgs/:orgId/webhooks/summary`, async (req, res, next) => {
     try {
       const { tenantId } = await authorizeOrgScope(req, FEATURE, 'webhooks:manage');
-      res.json(await buildWebhookSummary(storage, tenantId));
+      // The org gate alone is not enough: this summary covers the whole workspace,
+      // and an owner of one sub-org need not be an admin of it (ADR 0815 D1b).
+      await requireProtocolScopeIn(req, tenantId, 'webhooks:manage');
+      res.json(await buildWebhookSummary(storage, tenantId, tenantId));
+    } catch (err) { next(err); }
+  });
+
+  // ── "Keep it" (ADR 0755): an admin takes on a webhook nobody is recorded for.
+  //    Runs in the open workspace. Deleting one is the protocol's own
+  //    `DELETE /webhooks/{id}`, behind the same scope. ─────────────────────────
+  app.post(`${BASE}/webhooks/:subscriptionId/keep`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, FEATURE.toggleId, FEATURE.label);
+      await requireProtocolScope(req, 'webhooks:manage');
+      const tenantId = tenantOf(req);
+      const admin = callerSubject(req);
+      if (!admin) throw new OpenwopError('forbidden', 'Keeping a webhook records who did it, so it needs a signed-in admin.', 403);
+      const subscriptionId = req.params.subscriptionId!;
+      const sub = await storage.getWebhook(subscriptionId);
+      if (!sub || sub.tenantId !== tenantId) throw new OpenwopError('not_found', 'Webhook not found.', 404);
+      // Someone is recorded already (another admin was first): nothing to change.
+      if (sub.createdBy === undefined) {
+        const kept = await storage.setWebhookCreator(tenantId, subscriptionId, null, admin);
+        if (kept) {
+          await storage.appendAudit({
+            timestamp: new Date().toISOString(), principalId: admin,
+            action: 'operations.webhook.keep', resource: subscriptionId, outcome: 'success', payload: {},
+          });
+        } else {
+          const now = await storage.getWebhook(subscriptionId);
+          if (!now) throw new OpenwopError('not_found', 'Webhook not found.', 404);
+          if (now.createdBy === undefined) throw new OpenwopError('conflict', 'This host cannot record who keeps a webhook until its database upgrade is finished.', 409);
+        }
+      }
+      res.json({ kept: true });
     } catch (err) { next(err); }
   });
 
@@ -714,7 +759,8 @@ function registerCompensationRecoveryRoutes(deps: RouteDeps): void {
       const run = await storage.getRun(runId);
       // Cross-tenant and non-existent answer IDENTICALLY (RFC 0132 §A.2).
       // Distinguishing them rebuilds the existence oracle the rule closes.
-      if (!run || run.tenantId !== tenantOf(req)) {
+      // So does a run whose client or private project the caller may not read (ADR 1121 / 1133).
+      if (!run || run.tenantId !== tenantOf(req) || !(await (await runClientReader(req, run.tenantId))(run))) {
         sendError(res, 404, 'not_found', 'run not found', { retriable: false });
         return;
       }
@@ -766,11 +812,14 @@ function registerCompensationRecoveryRoutes(deps: RouteDeps): void {
       // THE PERMISSION IS ASKED FOR, NOT RESTATED. `scopeForRecoveryAction` is
       // the single owner of the action->scope map; a literal here would be the
       // second copy that drifts.
-      await requireTenantScope(req, scopeForRecoveryAction(recoveryAction));
+      const actionScope = scopeForRecoveryAction(recoveryAction);
+      await requireTenantScope(req, actionScope);
 
       const runId = req.params.runId ?? '';
       const run = await storage.getRun(runId);
-      if (!run) {
+      // ADR 1121 / 1133 — acting on a client's run needs this action's scope in that
+      // client. Another tenant's run is refused by the shared decision below.
+      if (!run || (run.tenantId === tenantOf(req) && !(await (await runClientReader(req, run.tenantId, actionScope))(run)))) {
         sendError(res, 404, 'not_found', 'run not found', { retriable: false });
         return;
       }

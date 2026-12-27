@@ -26,8 +26,9 @@ import { Tabs, TabPanel, useUrlTab } from '../../ui/Tabs.js';
 import { SeedsSection } from './SeedsSection.js';
 import { IntelWorkspace, type StrategistIntent } from './IntelWorkspace.js';
 import { BriefKnowledgeField } from './BriefKnowledgeField.js';
+import { CoreMessageCard } from './CoreMessageCard.js';
 import { toast } from '../../ui/toast.js';
-import { PlusIcon, SparklesIcon, AlertIcon, ArrowLeftIcon, ArrowRightIcon, PencilIcon, CheckIcon } from '../../ui/icons/index.js';
+import { PlusIcon, AlertIcon, ArrowLeftIcon, ArrowRightIcon, PencilIcon, CheckIcon } from '../../ui/icons/index.js';
 import {
   updateBrief, duplicateBrief, validateBriefById, findCampaignForBrief, getPendingKernelRun, saveBriefDraft, discardBriefDraft, createPersona,
   BUYER_STAGES, BRIEF_STRATEGIST_AGENT,
@@ -139,7 +140,7 @@ export function BriefEditor({ brief, brands, brandsState, personas, personasRead
   // CMP-05 (ADR 1273) — the offer, one form value (OfferFields owns its fields).
   const [offerForm, setOfferForm] = useState<OfferForm>(() => offerToForm(src.offer));
   // R2 CB-R2-2 — the handoff chip: which campaign this brief finalized into.
-  const [linkedCampaign, setLinkedCampaign] = useState<{ id: string; name: string } | null>(null);
+  const [linkedCampaign, setLinkedCampaign] = useState<{ id: string; name: string; finalized: boolean } | null>(null);
   // ADR 1020 D8 — a generated kernel saved only on approval: while one waits, say
   // so and link to its run, instead of inviting a second generation.
   const [pendingKernelRunId, setPendingKernelRunId] = useState<string | null>(null);
@@ -514,7 +515,7 @@ export function BriefEditor({ brief, brands, brandsState, personas, personasRead
         <StatusChip status={brief.status} t={t} />
         {brief.version !== undefined ? <span className="chip chip--muted">{t('revisionLabel', { version: brief.version })}</span> : null}
         {/* R2 CB-R2-2 — the handoff made visible on the source object. */}
-        {linkedCampaign ? <Link className="chip chip--accent" to={`/campaign-studio/campaigns/${encodeURIComponent(linkedCampaign.id)}`}>{t('finalizedCampaignChip', { name: linkedCampaign.name })}</Link> : null}
+        {linkedCampaign ? <Link className="chip chip--accent" to={`/campaign-studio/campaigns/${encodeURIComponent(linkedCampaign.id)}`}>{t(linkedCampaign.finalized ? 'finalizedCampaignChip' : 'linkedCampaignChip', { name: linkedCampaign.name })}</Link> : null}
         <Button variant="secondary" size="sm" disabled={busy} onClick={() => void (async () => {
           // R2 CB-SP-8 — Duplicate was disabled={busy} but never SET busy, so a
           // double-click minted two copies.
@@ -637,21 +638,15 @@ export function BriefEditor({ brief, brands, brandsState, personas, personasRead
       {pendingKernelRunId ? (
         <Notice variant="info">{t('kernelPendingApproval')} <Link to={`/runs/${encodeURIComponent(pendingKernelRunId)}`}>{t('kernelPendingReview')}</Link></Notice>
       ) : null}
-      {brief.kernel ? (
-        <section className="surface-card u-mb-4">
-          <div className="u-flex u-items-center u-gap-2 u-mb-2"><SparklesIcon size={16} /> <h3 className="u-m-0">{t('kernelTitle')}</h3>{brief.kernelStale ? <span className="chip chip--warning">{t('kernelStale')}</span> : null}</div>
-          {brief.kernelStale && !pendingKernelRunId ? <p className="u-fs-13 muted u-mt-0">{t('kernelStaleExplain')} <Button variant="link" onClick={() => void openStrategist('kernel')}>{strategistLabel}</Button></p> : null}
-          <p className="u-fw-600 u-mb-1">{brief.kernel.headline}</p>
-          <p className="muted u-mt-0">{brief.kernel.supportingStatement}</p>
-          {brief.kernel.proofPoints.length ? <ul>{brief.kernel.proofPoints.map((p, i) => <li key={i}>{p}</li>)}</ul> : null}
-          {/* R2 CB-SP-11 — secondaryCta and generatedAt were fetched and
-              discarded; generatedAt is the staleness story's missing half. */}
-          <p className="u-fs-13"><strong>{t('kernelCta')}:</strong> {brief.kernel.primaryCta}{brief.kernel.secondaryCta ? ` · ${t('kernelSecondaryCta')}: ${brief.kernel.secondaryCta}` : ''} · <strong>{t('kernelTone')}:</strong> {brief.kernel.tone}{brief.kernel.sourceDocIds.length ? ` · ${t('kernelSources', { count: brief.kernel.sourceDocIds.length })}` : ''}</p>
-          {brief.kernel.generatedAt ? <p className="u-fs-13 muted u-m-0">{t('kernelGeneratedAt', { when: formatDateTime(brief.kernel.generatedAt) })}</p> : null}
-        </section>
-      ) : pendingKernelRunId ? null : (
-        <Notice variant="info">{t('noKernelYet')} <Button variant="link" onClick={() => void openStrategist('kernel')}>{strategistLabel}</Button></Notice>
-      )}
+      {/* CMP-06 (ADR 1274) — the core message: shown, and written by hand as well as generated. */}
+      {brief.kernel || !pendingKernelRunId ? (
+        <CoreMessageCard
+          brief={brief}
+          stale={brief.kernelStale && !pendingKernelRunId ? <p className="u-fs-13 muted u-mt-0">{t('kernelStaleExplain')} <Button variant="link" onClick={() => void openStrategist('kernel')}>{strategistLabel}</Button></p> : null}
+          staleAction={<Button variant="link" onClick={() => void openStrategist('kernel')}>{strategistLabel}</Button>}
+          onSaved={async () => { await onChanged(); toast.success(t('kernelSavedToast')); }}
+        />
+      ) : null}
 
       <section className="surface-card u-mb-4" ref={sectionRefs.product} tabIndex={-1} onFocus={() => setActive('product')}>
         <h3 className="u-mt-0">{t('secProduct')}</h3>

@@ -53,6 +53,7 @@ import { OpenwopError } from '../types.js';
 import type { Storage } from '../storage/storage.js';
 import { onWorkflowForked } from '../host/workflowsRegistry.js';
 import { tryDurableStorage } from '../host/durable/durableStore.js';
+import { refuseLastingAccess } from '../host/recentAuth.js';
 import {
   RELAY_CHANNELS,
   type ChatEgressEnvelope,
@@ -60,6 +61,7 @@ import {
   type DmPolicy,
   type GroupPolicy,
   type MessagingBridge,
+  type MessagingConnectorRecord,
   type MessagingIdentityRecord,
   type MessagingPolicyRecord,
   type MessagingRoutingRuleRecord,
@@ -176,6 +178,7 @@ export function registerMessagingRoutes(app: Express, deps: Deps): void {
 
   app.post(`${BASE}/relay/activate`, async (req, res, next) => {
     try {
+      refuseLastingAccess(req, 'connect a device'); // ADR-1345: its token would outlive the connection
       const body = req.body ?? {};
       const relayId = requireString(body.relayId, 'relayId');
       const activationCode = requireString(body.activationCode, 'activationCode');
@@ -340,6 +343,7 @@ export function registerMessagingRoutes(app: Express, deps: Deps): void {
       const channel = assertChannel(req.params.channel);
       const enabled = (req.body ?? {}).enabled;
       if (typeof enabled !== 'boolean') throw new OpenwopError('invalid_request', 'enabled MUST be a boolean', 400);
+      if (enabled && (await relayChannelDisabled(tenantId, channel))) refuseLastingAccess(req, 'turn a channel back on'); // ADR-1345
       const off = new Set(await setRelayChannelEnabled(tenantId, channel, enabled));
       relayLog.info('relay_channel_switched', { tenantId, channel, enabled, by: req.userId ?? req.principal?.principalId ?? 'unknown' });
       res.json({ channels: RELAY_CHANNELS.map((c) => ({ channel: c, enabled: !off.has(c) })) });
@@ -467,7 +471,10 @@ export function registerMessagingRoutes(app: Express, deps: Deps): void {
         return;
       }
       try {
-        const existing = conversational ? null : await storage.getMessagingSession(sessionKey);
+        // The key is the platform's conversation, which two workspaces can share: the row is
+        // the first one's, and the other's messages leave it alone (the upsert checks too).
+        const session = conversational ? null : await storage.getMessagingSession(sessionKey);
+        const existing = session?.tenantId === device.tenantId ? session : null;
         if (!conversational) await storage.upsertMessagingSession({
           sessionKey,
           tenantId: device.tenantId,
@@ -541,7 +548,7 @@ export function registerMessagingRoutes(app: Express, deps: Deps): void {
           if (result && result.runId) {
             runId = result.runId;
             const s = await storage.getMessagingSession(sessionKey);
-            if (s) await storage.upsertMessagingSession({ ...s, lastRunId: runId });
+            if (s?.tenantId === device.tenantId) await storage.upsertMessagingSession({ ...s, lastRunId: runId });
           }
         }
         await storage.appendDeliveryLog({
@@ -688,16 +695,23 @@ export function registerMessagingRoutes(app: Express, deps: Deps): void {
       const connectorId = optionalString(body.connectorId) ?? `conn_${channel}_${tenantId}`;
       const now = new Date().toISOString();
       const existing = await storage.getMessagingConnector(connectorId);
+      const own = existing?.tenantId === tenantId || isWildcard(req);
+      // An id in the form of another workspace's default id gets one answer, whether or not it exists.
+      if (!own && RELAY_CHANNELS.some((c) => connectorId.startsWith(`conn_${c}_`) && connectorId !== `conn_${c}_${tenantId}`)) {
+        throw new OpenwopError('invalid_request', 'connectorId has a reserved form; choose another id', 400, { field: 'connectorId' });
+      }
+      if (existing && !own) throw notSaved('connector');
       const connector = {
         connectorId,
-        tenantId,
+        tenantId: existing?.tenantId ?? tenantId,
         channel,
         displayName: optionalString(body.displayName) ?? channel,
         enabled: typeof body.enabled === 'boolean' ? body.enabled : (existing?.enabled ?? false),
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
       };
-      await storage.upsertMessagingConnector(connector);
+      await refuseLiftedLimits(req, storage, connector); // ADR-1345: create or replace
+      if (!(await storage.upsertMessagingConnector(connector))) throw notSaved('connector');
       res.status(existing ? 200 : 201).json(connector);
     } catch (err) {
       next(err);
@@ -717,7 +731,8 @@ export function registerMessagingRoutes(app: Express, deps: Deps): void {
       await requireRelayAdmin(req); // ADR 1043 H1 — workspace-wide relay config
       const c = await getConnectorOr404(req, storage);
       const updated = { ...c, enabled: true, updatedAt: new Date().toISOString() };
-      await storage.upsertMessagingConnector(updated);
+      await refuseLiftedLimits(req, storage, updated); // ADR-1345: enable
+      if (!(await storage.upsertMessagingConnector(updated))) throw notSaved('connector');
       res.json(updated);
     } catch (err) {
       next(err);
@@ -729,7 +744,8 @@ export function registerMessagingRoutes(app: Express, deps: Deps): void {
       await requireRelayAdmin(req); // ADR 1043 H1 — workspace-wide relay config
       const c = await getConnectorOr404(req, storage);
       const updated = { ...c, enabled: false, updatedAt: new Date().toISOString() };
-      await storage.upsertMessagingConnector(updated);
+      await refuseLiftedLimits(req, storage, updated); // ADR-1345: disable
+      if (!(await storage.upsertMessagingConnector(updated))) throw notSaved('connector');
       res.json(updated);
     } catch (err) {
       next(err);
@@ -834,7 +850,8 @@ export function registerMessagingRoutes(app: Express, deps: Deps): void {
         requireMention: typeof body.requireMention === 'boolean' ? body.requireMention : base.requireMention,
         updatedAt: new Date().toISOString(),
       };
-      await storage.upsertMessagingPolicy(policy);
+      if (letsMoreIn(base, policy)) refuseLastingAccess(req, 'let more senders in'); // ADR-1345
+      if (!(await storage.upsertMessagingPolicy(policy))) throw notSaved('connector');
       // Operator-friendly tripwire: setting requireMention:true with no bot-id
       // env configured means EVERY inbound on this channel would be dropped
       // (no plugin yet populates envelope.mentions[]; the text fallback also
@@ -872,15 +889,20 @@ export function registerMessagingRoutes(app: Express, deps: Deps): void {
   app.post(`${BASE}/routing`, async (req, res, next) => {
     try {
       await requireRelayAdmin(req); // ADR 1043 H1 — workspace-wide relay config
+      // ADR-1345: a message that a rule claims skips the device owner's approvals (`device/inbound`).
+      refuseLastingAccess(req, 'add a routing rule');
       const tenantId = resolveTenant(req);
       const body = req.body ?? {};
       const wf = optionalString(body.workflowId);
       const ag = optionalString(body.agentId);
       if (!wf && !ag) throw new OpenwopError('invalid_request', 'one of workflowId or agentId is required', 400);
       if (wf && ag) throw new OpenwopError('invalid_request', 'workflowId and agentId are mutually exclusive', 400);
+      const ruleId = optionalString(body.ruleId);
+      // The wildcard operator may replace any workspace's rule; it stays that workspace's.
+      const prior = ruleId && isWildcard(req) ? (await storage.listMessagingRoutingRules(undefined)).find((r) => r.ruleId === ruleId) : undefined;
       const rule: MessagingRoutingRuleRecord = {
-        ruleId: optionalString(body.ruleId) ?? `route_${randomUUID()}`,
-        tenantId,
+        ruleId: ruleId ?? `route_${randomUUID()}`,
+        tenantId: prior?.tenantId ?? tenantId,
         ...(body.channel === undefined ? {} : { channel: assertChannel(body.channel) }),
         pattern: requireString(body.pattern, 'pattern'),
         ...(wf ? { workflowId: wf } : {}),
@@ -888,7 +910,7 @@ export function registerMessagingRoutes(app: Express, deps: Deps): void {
         priority: typeof body.priority === 'number' ? body.priority : 0,
         createdAt: new Date().toISOString(),
       };
-      await storage.upsertMessagingRoutingRule(rule);
+      if (!(await storage.upsertMessagingRoutingRule(rule))) throw notSaved('routing rule');
       res.status(201).json(rule);
     } catch (err) {
       next(err);
@@ -923,6 +945,8 @@ export function registerMessagingRoutes(app: Express, deps: Deps): void {
   app.post(`${BASE}/identities`, async (req, res, next) => {
     try {
       await requireRelayAdmin(req); // ADR 1043 H1 — workspace-wide relay config
+      // ADR-1345: each linked address gets the others' earlier messages as context.
+      refuseLastingAccess(req, 'link senders');
       const tenantId = resolveTenant(req);
       const body = req.body ?? {};
       const identityId = optionalString(body.identityId);
@@ -941,7 +965,7 @@ export function registerMessagingRoutes(app: Express, deps: Deps): void {
           peers: merged,
           updatedAt: now,
         };
-        await storage.upsertMessagingIdentity(updated);
+        if (!(await storage.upsertMessagingIdentity(updated))) throw notSaved('identity');
         res.json(updated);
         return;
       }
@@ -953,7 +977,7 @@ export function registerMessagingRoutes(app: Express, deps: Deps): void {
         createdAt: now,
         updatedAt: now,
       };
-      await storage.upsertMessagingIdentity(identity);
+      if (!(await storage.upsertMessagingIdentity(identity))) throw notSaved('identity');
       res.status(201).json(identity);
     } catch (err) {
       next(err);
@@ -979,7 +1003,7 @@ export function registerMessagingRoutes(app: Express, deps: Deps): void {
       if (channel && peerId) {
         const peers = identity.peers.filter((p) => !(p.channel === channel && p.peerId === peerId));
         const updated: MessagingIdentityRecord = { ...identity, peers, updatedAt: new Date().toISOString() };
-        await storage.upsertMessagingIdentity(updated);
+        if (!(await storage.upsertMessagingIdentity(updated))) throw notSaved('identity');
         res.json(updated);
         return;
       }
@@ -1075,6 +1099,7 @@ export function registerMessagingRoutes(app: Express, deps: Deps): void {
   app.post(`${BASE}/pairing/approve`, async (req, res, next) => {
     try {
       await requireRelayAdmin(req); // ADR 1043 H1 — workspace-wide relay config
+      refuseLastingAccess(req, 'approve a sender'); // ADR-1345: a code
       const body = req.body ?? {};
       const connectorId = requireString(body.connectorId, 'connectorId');
       const code = requireString(body.code, 'code');
@@ -1120,6 +1145,7 @@ export function registerMessagingRoutes(app: Express, deps: Deps): void {
   app.post(`${BASE}/allowlist`, async (req, res, next) => {
     try {
       await requireRelayAdmin(req); // ADR 1043 H1 — workspace-wide relay config
+      refuseLastingAccess(req, 'approve a sender'); // ADR-1345: by address
       const body = req.body ?? {};
       const connectorId = requireString(body.connectorId, 'connectorId');
       const channel = assertChannel(body.channel);
@@ -1218,6 +1244,9 @@ export async function enqueueOutbound(
 function isWildcard(req: Request): boolean {
   return (req.principal?.tenants ?? []).includes('*');
 }
+
+/** The id belongs to another workspace: the same answer as an id that does not exist. */
+const notSaved = (what: string): OpenwopError => new OpenwopError('not_found', `${what} not found`, 404);
 
 function resolveTenant(req: Request): string {
   if (isWildcard(req)) {
@@ -1560,6 +1589,31 @@ function defaultPolicy(connectorId: string, tenantId: string): MessagingPolicyRe
     requireMention: true,
     updatedAt: new Date().toISOString(),
   };
+}
+
+/** ADR-1345 — narrowest to widest. `pairing` is wider than `allowlist`: a stranger may ask. */
+const DM_WIDTH: readonly DmPolicy[] = ['disabled', 'allowlist', 'pairing', 'open'];
+const GROUP_WIDTH: readonly GroupPolicy[] = ['disabled', 'allowlist', 'open'];
+function letsMoreIn(from: MessagingPolicyRecord, to: MessagingPolicyRecord): boolean {
+  return DM_WIDTH.indexOf(to.dmPolicy) > DM_WIDTH.indexOf(from.dmPolicy)
+    || GROUP_WIDTH.indexOf(to.groupPolicy) > GROUP_WIDTH.indexOf(from.groupPolicy)
+    || (from.requireMention && !to.requireMention);
+}
+
+/**
+ * ADR-1345 — a channel is limited by the policy of its FIRST enabled connector
+ * (`evaluatePolicyGate`), and by nothing without one. So a connector change that
+ * leaves a channel without that policy lets everyone in, and is refused too.
+ */
+async function refuseLiftedLimits(req: Request, storage: Storage, after: MessagingConnectorRecord): Promise<void> {
+  if (!req.workspaceSsoConnectionId) return;
+  const now = await storage.listMessagingConnectors(after.tenantId);
+  const then = now.map((c) => (c.connectorId === after.connectorId ? after : c));
+  for (const channel of new Set(now.map((c) => c.channel))) {
+    const first = (list: readonly MessagingConnectorRecord[]): string | undefined => list.find((c) => c.channel === channel && c.enabled)?.connectorId;
+    const limiter = first(now);
+    if (limiter && first(then) !== limiter && (await storage.getMessagingPolicy(limiter))) refuseLastingAccess(req, 'let more senders in');
+  }
 }
 
 function assertDmPolicy(raw: unknown): DmPolicy {

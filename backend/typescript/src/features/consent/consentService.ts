@@ -146,8 +146,10 @@ export type MarketingChannelCategory = `marketing.${MarketingChannel}`;
  *  granted", so no umbrella, policy default or toggle-off escape can permit it.
  *  `normCategories` / `partialCategories` derive from this list, so a category
  *  added here is stored and accepted without touching either. */
-export type OptionalStrictCategory = 'analytics.replay';
-export const OPTIONAL_STRICT_CATEGORIES: readonly OptionalStrictCategory[] = ['analytics.replay'];
+// ADR 1289 D1 — `advertising`: a published page's ad tag (Google first). Strict like
+// replay, and NOT a `marketing.*` channel, so a yes never implies marketing email.
+export type OptionalStrictCategory = 'analytics.replay' | 'advertising';
+export const OPTIONAL_STRICT_CATEGORIES: readonly OptionalStrictCategory[] = ['analytics.replay', 'advertising'];
 
 export type ConsentCategory = 'necessary' | 'analytics' | 'marketing' | MarketingChannelCategory | OptionalStrictCategory;
 export const CONSENT_CATEGORIES: readonly ConsentCategory[] = [
@@ -184,6 +186,8 @@ export interface ConsentCategories {
   'marketing.whatsapp'?: boolean;
   /** ADR 0951 D1 — session recording. Strict: only a recorded `true` permits. */
   'analytics.replay'?: boolean;
+  /** ADR 1289 D1 — ad tags on a published page. Strict: only a recorded `true` permits. */
+  advertising?: boolean;
 }
 
 /** GDPR Art. 6 lawful bases (ADR 0268 / CDP-F) — additive; recorded for audit, not
@@ -367,7 +371,7 @@ export interface ConsentPolicy { tenantId: string; regulatedRegions: string[]; d
 
 const records = new DurableCollection<ConsentRecord>('consent:record', (r) => `${r.tenantId}:${r.subjectKey}`);
 declareCollection('consent:record', { // ADR 1169 P2
-  owner: 'consent', description: 'The consent state of one subject: categories, region, source, lawful basis, purposes, strict-grant generations and a bounded change history', tenantKey: 'id-prefix', pii: ['subjectKey'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept as proof of consent until it changes or the subject is erased' },
+  owner: 'consent', description: 'The consent state of one subject: categories, region, source, lawful basis, purposes, strict-grant generations and a bounded change history', tenantKey: 'id-prefix', pii: ['subjectKey'], erasure: 'eraser', eraser: 'consentSubjectEraser', retention: { kind: 'permanent', reason: 'kept as proof of consent until it changes or the subject is erased' },
 });
 const policies = new DurableCollection<ConsentPolicy>('consent:policy', (p) => p.tenantId);
 declareCollection('consent:policy', { // ADR 1169 P2

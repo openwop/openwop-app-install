@@ -197,6 +197,138 @@ phase.
   > beta-cohort member ids and the last editor's id, which `eraseFeatureToggleSubject`
   > strips; it now declares both. Deriving `EXPECTED_SUBJECT_ERASERS` from the catalog
   > waits until the ceiling reaches 0.
+
+  > **UPDATED 2026-12-23 (P4b, batch two: CRM and campaign ops):** all 27 of CRM's unnamed `eraser`
+  > declarations now name their eraser, each read in the eraser's source.
+  > `eraseCrmSubject` (the person's own data) writes `crm:contact`,
+  > `cdp:contact-ident`, `crm:merge-event`, `crm:booking`, `crm:sign-request`,
+  > `crm:signature-record`, `crm:suppression`, `crm:gmailsync`, `crm:contactkeyclaim`
+  > and `crm:sender-health-seen`, and through `closeLeadBinding` (which replaces the
+  > contact's lead rows with closed fences) `crm:lead-grade` and `crm:lead-profile-of`.
+  > `eraseCrmTaskAssignees` (a workspace member named in
+  > the org's records) writes `crm:task`, `crm:company-merge-event`, `crm:stagehistory`,
+  > `crm:segment`, `crm:sender-state`, `crm:sms-sender`, the lead model, profile,
+  > routing, SLA and round-robin stores, and the booking link and its slug.
+  > `crm:lead-profile` is written by both (the contact's fence, and the member's
+  > `boundBy`/`owner` redaction); it names `eraseCrmTaskAssignees` because its declared
+  > PII fields are the member's. A store reached by two erasers can name only one, so
+  > the field records the eraser for its declared PII, not every writer.
+
+  > **UPDATED 2026-12-25 (P4b, batch three):** 24 more declarations name their eraser,
+  > each read in the eraser's source. `eraseChannelIngressSubject` writes all seven
+  > `channel-ingress:*` stores (settings, sender, pending, thread, conversation marker,
+  > sender-thread index, owed reply). `eraseWhatsAppSubject` writes `whatsapp:conversation`,
+  > `whatsapp:dispatch`, `whatsapp:dispatch-sid` and `whatsapp:delivery-failure`.
+  > `eraseKbSubject` writes `kb:collection` and `kb:document`, and through
+  > `deleteDocument` `kb:veccache` and `kb:docrev`. `eraseAssistantSubject` writes
+  > `assistant:commitment`, `assistant:decision`, `assistant:meeting` and
+  > `assistant:stakeholder`. `eraseCommerce` writes `commerce:order`, `commerce:cart`
+  > and `commerce:saved-pm` directly, and `commerce:refund` and
+  > `commerce:stock-movement` through its actor scrubbers. Ceiling 249 → 225.
+  >
+  > Campaign ops, same PR: all 16. `eraseCampaignOpsSubject` writes `client`, `asset`,
+  > `approval-link`, `client-decision`, `agent-binding`, `report-def`, `report`,
+  > `report-link`, `client-note-proposal`, `client-context-sources`, `request`,
+  > `changeset` and `job` (its twelve helpers), and `client-approver`:
+  > `eraseApproverCreators` first runs `adoptLegacyApprovers`, which moves each
+  > pre-ADR 0958 P1 row into a collaborator record and deletes it. `intake` and
+  > `intake-bytes` are written by `eraseExternalCollaboratorSubject`, through the
+  > collaborator erase hook (`eraseIntakesOfCollaborator` → `deleteUnacceptedIntake` →
+  > `dropHeldBytes`). Naming `client-approver` turned up one ordering gap: the
+  > collaborator eraser runs first (registration order), so a record that the
+  > adoption mints mid-DSAR keeps the person's email. That is fixed in its own PR.
+  > Ceiling 292 → 249.
+  >
+  > **UPDATED 2026-12-26 (P4b, batch four):** 44 more, each read in the eraser's source.
+  > - Campaign intelligence: `eraseCampaignIntelSubject` rewrites the actor field of
+  >   `spend-cap`, `realloc-plan`, `utm-alias`, `utm-policy` and `attribution-settings`
+  >   to the tombstone (CAS, one helper each).
+  > - Campaign playbooks: `eraseCampaignPlaybooksSubject` redacts `draft`, `version`,
+  >   `agency-layer`, `install` and `rollout`.
+  > - Priority matrix: `eraseSubjectPriorityMatrix` deletes the subject's votes and
+  >   tombstones `list`, `score`, `schedule`, `session`, `peer`, `priority:intake`,
+  >   `priority:evidence` and `priority:score-change`. Every child row is scoped through
+  >   the tenant's list ids, because the children carry no `tenantId`.
+  > - Job search: one eraser per store (`eraseSubjectFollowUps`, `…Drafts`,
+  >   `…CampaignQueue`, `…Steering`, `…Attestations`, `…Answers`, `…Parked`,
+  >   `…CampaignDays`).
+  > - Campaign brief: `eraseCampaignBriefSubject` tombstones all six stores.
+  > - Email: `emailEraser` deletes `sendlog`, `engagement`, `engagement-by-contact`,
+  >   `engagement-token` and `soft-bounce-count`. `eraseEmailSettingsSubject`
+  >   tombstones `settings`.
+  > - Team ledger: `eraseTeamLedgerSubject` (`ledgers`, `deltas`, `seen`),
+  >   `eraseSuggestionSubject` (`suggestions`) and `eraseSuggesterQueueSubject`
+  >   (`suggester-queue`).
+  >
+  > Ceiling 225 → 181.
+  >
+  > **UPDATED 2026-12-26 (P4b, batch five):** 27 more, each read in the eraser's source.
+  > `eraseBrandSubject` reaches `brand:brand` and `brand:audit` (`eraseBrandStoreSubject`),
+  > `brand:font` and `brand:workspace-identity`. `eraseCreativeBriefsSubject` tombstones
+  > `creative-briefs:brief`, `:version`, `:render` and `:grounding-settings`.
+  > `eraseSubjectStrategy` writes `strategy:record` and, through its helpers, `:cadence`,
+  > `:checkin` and `:revision`. `erasePodcastsSubject` writes `podcasts:show` and, through
+  > `erasePodcastTextMentions`, the episode, episode-profile and speaker-profile stores.
+  > `eraseCmsSubject` writes `cms:localegrant`, `cms:sharedsection` and `cms:pageversion`
+  > directly; `cms:pageexperiment` is not shown and stays unnamed. `eraseMediaSubject`,
+  > `eraseProductionSubject`, `eraseDiscoverySubject` and `eraseSubjectPromptEntries` each
+  > write both of their feature's stores. With batch four (#7776, merged first) the
+  > unnamed ceiling is 225 − 44 − 27 = 154.
+  >
+  > **UPDATED 2026-12-26 (P4b, batch six):** 33 more, each read in the eraser's source.
+  > - Analytics: `eraseSubjectAnalytics` (`analytics:event`), `identityLinkEraser`
+  >   (`:identity-link`), `eraseSubjectReplays` (`:replay`, `:replay-subject`),
+  >   `eraseReplayMemberSubject` (`:replay-playback-grant`) and
+  >   `eraseReplayToggleWriteSubject` (`:replay-toggle-writes`).
+  >   `analytics:replay-org-eligibility` is reached by no eraser and stays unnamed.
+  > - CDP: `eraseCdpCollectedEvents` reaches `cdp:collected-event`, `:visitor-event`
+  >   and `:visitor-event-of` (through `deleteCollectedEvent` and
+  >   `finishProjectionCleanup`); `eraseSegmentSnapshotSubject` reaches
+  >   `cdp:segment-snapshot`.
+  > - `eraseClaudeCodeSubjectKey`: all four `claude-code:*` stores.
+  > - `eraseSubjectConnections`: all four `connections:*` stores (the pairing through
+  >   `purgeConnectionChildren` → `unpair`).
+  > - `eraseSubjectTerritories`: the four `crm:territory*` stores.
+  > - Consent: `eraseClientChannelGrants`, `consentSubjectEraser` and `eraseTopicOptOuts`.
+  > - Documents: `eraseDocumentSubject`, all three.
+  > - Forms: `eraseFormDefinitionsSubject` (`forms:def`) and `eraseFormsSubject`
+  >   (`forms:submission`).
+  > - Sharing: `eraseSharingSubject` (`sharing:link`) and
+  >   `eraseSharingRecipientSubject` (`:verified`, `:verify-code`, through
+  >   `clearVerification`).
+  >
+  >
+  > **Batch seven, same PR:** 30 more. `eraseBuilderPairSubject` (three `builder-pair:*`
+  > stores, through `eraseRows`), `eraseSalesCommissionsSubject` (plan, statement and
+  > deal claim, through `eraseSubjectCommissions` → `eraseClaimSubjects`),
+  > `eraseCampaignVariantSetSubject`, `eraseDashboard` (briefing, layout, note),
+  > `eraseClientThreadSubject`, `eraseMemoryProposals`, `eraseSubjectProjects`,
+  > `eraseAmbientWorkGraphSubject` (pause, suggestions), `eraseJourneyEnrollmentSubject`
+  > and `eraseJourneySendPolicySubject`, `eraseCommerceConnectSubject` (two),
+  > `eraseComputerUseSubject` (two), `eraseCreativeVideoSubject` (two),
+  > `eraseDeveloperKeysForSubject` (`devkey:record`, `devkey:policy`), `profileEraser` and
+  > `eraseWorkspaceShare`, `eraseSettingsSubject` (two) and `eraseCampaignConversions`
+  > (connector settings and conversions). Left unnamed because no registered eraser
+  > writes them: `campaign-orchestration:campaign` and `:campaignversion`.
+  > (`devkey:policy` was first listed here, wrongly: `eraseDeveloperKeysForSubject`
+  > tombstones its `updatedBy`. Found in review, named in the same PR.)
+  >
+  > Batch five (#7779) merged first, so the ceiling is 154 − 64 = 90.
+  >
+  > **UPDATED 2026-12-26 (P4b, batch eight):** 36 single-store features. Each pairing
+  > was traced from the registered eraser to a write on the store: a direct
+  > `put`/`delete`/CAS, `reattributeSubjectActors`, `tombstoneSubjectFields`, or a helper
+  > (`deleteSubjectComments`, `erasePromotionSubject`, `eraseSocialPostSubjects`,
+  > `erasePageExperimentSubject`, `casChat`, `mutateSource`, `mutate`).
+  > `cms:pageexperiment` is now named: `eraseCmsSubject` reaches its legacy mirror
+  > through `erasePageExperimentSubject`.
+  >
+  > **Left unnamed:** no write could be traced from the feature's eraser. Each needs a
+  > reading, not a guess: `manual-tests:run`, `kb:enrichcache`, `goals`,
+  > `marketplace:review`, `orgs:invite`, `users:user`, `notebook-source-summary`, and the
+  > 34 `src/host/` stores.
+  >
+  > Ceiling 90 → 54.
 - Act on `retention` (WS9) or `pii` for subject export (WS8). Both will read the
   declaration.
 
@@ -242,7 +374,7 @@ to their facts (2); re-declaration rules (3); malformed declarations refused (4)
 | P3 | Admin catalog page: `GET /host/openwop-app/data-catalog` (superadmin) and Settings → Deployment → Data catalog | Wave 2 — the PR after batch 1 |
 | P4 | Catalog-driven checks replace the hand-kept eraser and teardown lists | Wave 2 |
 | P4a | The teardown classification table is checked against the catalog, row by row (`teardown-reachability-coverage.test.ts`, "ADR 1182 P4 (MAN-9)") | implemented 2026-12-19 |
-| P4b | The eraser manifest: each `erasure: 'eraser'` declaration names its eraser id, and `EXPECTED_SUBJECT_ERASERS` is derived from the catalog | step one implemented 2026-12-20 (37 named, ceiling 292); derivation open |
+| P4b | The eraser manifest: each `erasure: 'eraser'` declaration names its eraser id, and `EXPECTED_SUBJECT_ERASERS` is derived from the catalog | step one implemented 2026-12-20 (37 named, ceiling 292); batch two (CRM, campaign ops) 2026-12-23 (80 named, ceiling 249); batch three (channel ingress, WhatsApp, KB, assistant, commerce) 2026-12-25 (104 named, ceiling 225); batch four (campaign intel and playbooks, priority matrix, job search, campaign brief, email, team ledger) 2026-12-26 (148 named, ceiling 181); batch five (brand, creative briefs, strategy, podcasts, CMS, media, production, discovery, prompts) 2026-12-26 (175 named, ceiling 154); batches six and seven (analytics, CDP, Claude Code, connections, territories, consent, documents, forms, sharing; builder pair, commissions, dashboard, projects, journeys, computer use, creative video, profiles, settings and others) 2026-12-26 (238 named, ceiling 91); batch eight (36 single-store features) 2026-12-26 (ceiling 54); derivation open |
 | P5 | Row `schema` on the declaration, checked on write (warn by default, enforce under the test runner), reads log; Data Health `collection-schemas`; schemaless ratchet 607; `workflow:ownership` and `workflow:revision` declared (D6, plan DOC-7) | `feat/data-w3-collection-schemas-warn` — implemented |
 
 > **CORRECTED 2026-12-03 (stale-text audit):** rows P2+ and P3: both are done. The ceiling

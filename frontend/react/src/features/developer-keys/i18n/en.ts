@@ -94,4 +94,5 @@ export const messages = {
   cliDeny: 'Deny',
   cliApproved: '“{{label}}” is signed in. Its key is in the list above.',
   cliDenied: 'Sign-in for “{{label}}” was denied.',
+  workspaceOnlyNotice: "You signed in through this workspace's own sign-on, so you cannot create an API key or connect a device. Ask an owner or admin who signs in directly.",
 };

@@ -51,7 +51,8 @@ export function angleMatrix(angles: ReadonlyArray<AdAngle>, hooks: ReadonlyArray
       const bank = tied.filter((h) => h.angleId === angle.id && formatKey(h.format) === k);
       const tested = bank.filter((h) => h.status === 'tested').length;
       const retired = bank.filter((h) => h.status === 'retired').length;
-      const gap = written === 0 && bank.length === retired;
+      const rejected = bank.filter((h) => h.status === 'rejected').length;
+      const gap = written === 0 && bank.length === retired + rejected; // neither can be used
       if (gap) gaps += 1;
       return { written, tested, retired, gap };
     }),

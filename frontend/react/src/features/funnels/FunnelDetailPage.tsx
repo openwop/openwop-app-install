@@ -20,12 +20,13 @@
  * — rule 12 is about destructive actions, and it is here, beside the name that
  * says which funnel is about to go.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type JSX, type SetStateAction } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Button } from '../../ui/Button.js';
 import { PageHeader } from '../../ui/PageHeader.js';
 import { Notice } from '../../ui/Notice.js';
+import { Tabs, TabPanel, useUrlTab } from '../../ui/Tabs.js';
 import { StateCard } from '../../ui/StateCard.js';
 import { Skeleton } from '../../ui/Skeleton.js';
 import { useOrgSelection } from '../../ui/useOrgSelection.js';
@@ -34,7 +35,7 @@ import { DataTable, type DataColumn } from '../../ui/DataTable.js';
 import { confirm } from '../../ui/confirm.js';
 import { toast } from '../../ui/toast.js';
 import { copyToClipboard } from '../../ui/copyToClipboard.js';
-import { CopyIcon, ArrowDownIcon, ArrowUpIcon, TrashIcon } from '../../ui/icons/index.js';
+import { CopyIcon, ArrowDownIcon, ArrowUpIcon, TrashIcon, CheckIcon } from '../../ui/icons/index.js';
 import { useFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
 import { useFormat } from '../../i18n/useFormat.js';
 import { listPages, type Page } from '../cms/cmsClient.js';
@@ -52,12 +53,21 @@ import {
 import { funnelsErrorText, isForbidden, isNotFound, isStaleEdit } from './funnelsErrors.js';
 import { useFunnelsOrgAccess } from './useFunnelsOrgAccess.js';
 import { FunnelTestRunPanel } from './FunnelTestRunPanel.js';
+import { FunnelSplitPanel } from './FunnelSplitPanel.js';
 import { linesUpWithNewSplit } from './stepSplitGroups.js';
+import { useHistoryState } from '../../ui/useHistoryState.js';
 
-interface EditStep { stepId?: string; kind: FunnelStepKind; pageId: string; name?: string; routing?: StepRule[]; webinar?: { marketingEventId: string } | null; application?: { formId: string } | null }
+// ADR 1281 (FUN-01) — the flow view is its own chunk: the list editor stays light.
+const FunnelFlowCanvas = lazy(() => import('./FunnelFlowCanvas.js').then((m) => ({ default: m.FunnelFlowCanvas })));
+/** A step id minted here, so a new step can be linked before its first save. */
+const newStepId = (): string => globalThis.crypto.randomUUID();
+
+interface EditStep { stepId?: string; kind: FunnelStepKind; pageId: string; name?: string; position?: { x: number; y: number } | null; routing?: StepRule[]; webinar?: { marketingEventId: string } | null; application?: { formId: string } | null }
 
 const statusChip = (status: Funnel['status']): string =>
   status === 'published' ? 'chip chip--success' : status === 'archived' ? 'chip chip--muted' : 'chip chip--warning';
+
+const DETAIL_TABS = ['flow', 'results'] as const;
 
 export function FunnelDetailPage(): JSX.Element {
   const { t } = useTranslation('funnels');
@@ -111,7 +121,27 @@ export function FunnelDetailPage(): JSX.Element {
   const [bindingsFailed, setBindingsFailed] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [editSteps, setEditSteps] = useState<EditStep[]>([]);
+  // ADR 1281 — the steps under edit carry an undo history shared by both views.
+  // A structural change is one entry; typing replaces in place (one entry per word
+  // would bury the structure); a reload resets the history.
+  const stepsHistory = useHistoryState<EditStep[]>([]);
+  const editSteps = stepsHistory.state;
+  const stepsRef = useRef(editSteps);
+  stepsRef.current = editSteps;
+  const { set: pushSteps, replace: replaceSteps, reset: resetSteps } = stepsHistory;
+  const setEditSteps = useCallback((u: SetStateAction<EditStep[]>) => {
+    const next = typeof u === 'function' ? u(stepsRef.current) : u;
+    stepsRef.current = next;
+    pushSteps(next);
+  }, [pushSteps]);
+  const typeSteps = useCallback((u: (prev: EditStep[]) => EditStep[]) => {
+    const next = u(stepsRef.current);
+    stepsRef.current = next;
+    replaceSteps(next);
+  }, [replaceSteps]);
+  const [stepsView, setStepsView] = useState<'list' | 'flow'>('list');
+  // The board splits the editor in two: building the flow, and reading how it does.
+  const [tab, setTab] = useUrlTab('tab', DETAIL_TABS, 'flow');
   const [stats, setStats] = useState<FunnelStats | null>(null);
   const [expStepId, setExpStepId] = useState('');
   const [expChallenger, setExpChallenger] = useState('');
@@ -160,7 +190,7 @@ export function FunnelDetailPage(): JSX.Element {
     try {
       const f = await getFunnel(orgId, funnelId);
       setFunnel(f);
-      setEditSteps(f.steps.map((s) => ({ stepId: s.stepId, kind: s.kind, pageId: s.pageId, ...(s.name ? { name: s.name } : {}), ...(s.routing ? { routing: s.routing } : {}), ...(s.webinar ? { webinar: s.webinar } : {}), ...(s.application ? { application: s.application } : {}) })));
+      resetSteps(f.steps.map((s) => ({ stepId: s.stepId, kind: s.kind, pageId: s.pageId, ...(s.name ? { name: s.name } : {}), ...(s.position ? { position: s.position } : {}), ...(s.routing ? { routing: s.routing } : {}), ...(s.webinar ? { webinar: s.webinar } : {}), ...(s.application ? { application: s.application } : {}) })));
       setCtaLabel(f.completionCta?.label ?? '');
       setPrimaryHost(f.primaryHostname ?? '');
       setCtaUrl(f.completionCta?.url ?? '');
@@ -171,7 +201,7 @@ export function FunnelDetailPage(): JSX.Element {
       if (isNotFound(e)) setNotFound(true);
       else { setError(funnelsErrorText(e, t, 'loadFailed', 'read')); setLoadForbidden(isForbidden(e)); setLoadFailed(true); }
     }
-  }, [orgId, funnelId, t]);
+  }, [orgId, funnelId, t, resetSteps]);
 
   const saveCta = useCallback(async () => {
     if (!funnel) return;
@@ -358,8 +388,8 @@ export function FunnelDetailPage(): JSX.Element {
 
   // FNL-UX-2 — the visual routing-rule editor mutates editSteps[i].routing;
   // rules ship with Save steps (the same PATCH the API path uses).
-  const setRule = useCallback((stepIx: number, ruleIx: number, next: StepRule | null | ((prev: StepRule) => StepRule)) => {
-    setEditSteps((prev) => prev.map((step, i) => {
+  const setRule = useCallback((stepIx: number, ruleIx: number, next: StepRule | null | ((prev: StepRule) => StepRule), typing = false) => {
+    (typing ? typeSteps : setEditSteps)((prev) => prev.map((step, i) => {
       if (i !== stepIx) return step;
       const rules = (step.routing ?? []).slice();
       if (next === null) rules.splice(ruleIx, 1);
@@ -368,7 +398,7 @@ export function FunnelDetailPage(): JSX.Element {
       else rules[ruleIx] = next;
       return rules.length ? { ...step, routing: rules } : (() => { const { routing: _drop, ...rest } = step; return rest; })();
     }));
-  }, []);
+  }, [setEditSteps, typeSteps]);
 
   // FN-B-2 — the currency doctrine: a single-code sum keeps its symbol; a
   // MIXED sum renders unlabelled (the number is not a quantity of any one
@@ -401,6 +431,20 @@ export function FunnelDetailPage(): JSX.Element {
       return { ...s, dropOff };
     });
   }, [stats]);
+  // The board's "Biggest loss": the step change that loses the most people,
+  // from the same distinct-visitor counts as the drop-off column.
+  const biggestLoss = useMemo(() => {
+    let best: { lost: number; pct: number; from: string; to: string } | null = null;
+    statRows.forEach((s, i) => {
+      const prev = i > 0 ? statRows[i - 1] : undefined;
+      if (!prev || s.dropOff === null) return;
+      const lost = prev.views - s.views;
+      if (lost > 0 && (!best || lost > best.lost)) {
+        best = { lost, pct: s.dropOff, from: prev.name ?? t(`kind_${prev.kind}`), to: s.name ?? t(`kind_${s.kind}`) };
+      }
+    });
+    return best as { lost: number; pct: number; from: string; to: string } | null;
+  }, [statRows, t]);
   const statColumns = useMemo<DataColumn<(typeof statRows)[number]>[]>(() => [
     { key: 'step', header: t('colStep'), render: (s) => s.name ?? t(`kind_${s.kind}`) },
     { key: 'views', header: t('colViews'), render: (s) => fmt.number(s.views), sortValue: (s) => s.views },
@@ -531,7 +575,26 @@ export function FunnelDetailPage(): JSX.Element {
         </Notice>
       ) : null}
 
+      <Tabs idBase="funnel-detail" label={t('detailTabsLabel')} value={tab} onChange={setTab} items={DETAIL_TABS.map((k) => ({ id: k, label: t(`detailTab_${k}`) }))} />
+      <TabPanel idBase="funnel-detail" tabId={tab}>
       <div className="surface-card u-p-4 u-grid u-gap-4">
+      {tab === 'flow' ? (<>
+      {/* The board's "Path check": the server's routing check of the funnel as
+          saved, shown when it passes too. Nothing when the server sent no check
+          (an older backend) or the funnel is archived. */}
+      {funnel.status !== 'archived' && Array.isArray(funnel.structureProblems) ? (
+        <section className="surface-inset u-p-3 u-grid u-gap-1" aria-labelledby="funnel-path-check">
+          <h3 id="funnel-path-check" className="u-m-0">{t('pathCheckHeading')}</h3>
+          {structureProblems.length > 0 ? (
+            <p className="u-m-0">{t('pathCheckProblems', { count: structureProblems.length })}</p>
+          ) : (
+            <ul className="u-m-0 u-p-0 u-grid u-gap-1" role="list">
+              <li className="u-flex u-gap-1 u-items-center"><CheckIcon size={16} aria-hidden="true" /> {t('pathCheckReachable')}</li>
+              <li className="u-flex u-gap-1 u-items-center"><CheckIcon size={16} aria-hidden="true" /> {t('pathCheckNoLoops')}</li>
+            </ul>
+          )}
+        </section>
+      ) : null}
       {funnel.status === 'published' ? (
         <div className="u-grid u-gap-1">
           <p className="u-m-0 u-flex u-gap-1 u-items-center u-wrap">
@@ -548,9 +611,39 @@ export function FunnelDetailPage(): JSX.Element {
 
       <section className="u-grid u-gap-2">
         <h3 className="u-m-0">{t('stepsHeading')}</h3>
+        {/* ADR 1281 (FUN-01) — two views of the same steps and the same undo history. */}
+        <span className="action-bar" role="group" aria-label={t('stepsViewLabel')}>
+          <Button variant={stepsView === 'list' ? 'secondary' : 'quiet'} size="sm" aria-pressed={stepsView === 'list'} onClick={() => setStepsView('list')}>{t('stepsViewList')}</Button>
+          <Button variant={stepsView === 'flow' ? 'secondary' : 'quiet'} size="sm" aria-pressed={stepsView === 'flow'} onClick={() => setStepsView('flow')}>{t('stepsViewFlow')}</Button>
+        </span>
+        {stepsView === 'flow' ? (
+          <Suspense fallback={<Skeleton />}>
+            <FunnelFlowCanvas
+              steps={editSteps}
+              pageTitle={pageTitle}
+              readOnly={locked}
+              onChange={setEditSteps}
+              onReplace={(next) => typeSteps(() => next)}
+              onUndo={stepsHistory.undo}
+              onRedo={stepsHistory.redo}
+              canUndo={stepsHistory.canUndo}
+              canRedo={stepsHistory.canRedo}
+              newStepId={newStepId}
+              onOpenStep={(stepId) => {
+                setStepsView('list');
+                // After the list renders: bring that step's card into view and focus it.
+                requestAnimationFrame(() => {
+                  const card = document.getElementById(`funnel-step-${stepId}`);
+                  card?.scrollIntoView?.({ block: 'center' });
+                  card?.querySelector<HTMLElement>('select, input')?.focus();
+                });
+              }}
+            />
+          </Suspense>
+        ) : <>
         {editSteps.length === 0 ? <p className="u-m-0">{t('noStepsBody')}</p> : null}
         {editSteps.map((s, ix) => (
-          <div key={s.stepId ?? `new-${ix}`} className="surface-form u-items-end">
+          <div key={s.stepId ?? `new-${ix}`} id={s.stepId ? `funnel-step-${s.stepId}` : undefined} className="surface-form u-items-end">
             <label className="u-grid u-gap-1 is-narrow">
               <span className="u-label-sm">{t('fieldKind')}</span>
               <select value={s.kind} onChange={(e) => { const kind = e.target.value as FunnelStepKind; setEditSteps((prev) => prev.map((p, i) => {
@@ -585,7 +678,7 @@ export function FunnelDetailPage(): JSX.Element {
                 disabled={locked}
                 onChange={(e) => {
                   const v = e.target.value;
-                  setEditSteps((prev) => prev.map((p, i) => i === ix ? (v.trim() ? { ...p, name: v } : (({ name: _drop, ...rest }) => rest)(p)) : p));
+                  typeSteps((prev) => prev.map((p, i) => i === ix ? (v.trim() ? { ...p, name: v } : (({ name: _drop, ...rest }) => rest)(p)) : p));
                 }}
               />
             </label>
@@ -643,8 +736,8 @@ export function FunnelDetailPage(): JSX.Element {
                   </select>
                   {rule.when?.utm ? (
                     <>
-                      <input value={rule.when.utm.key} onChange={(e) => setRule(ix, rIx, (prev) => ({ goto: prev.goto, when: { utm: { key: e.target.value, value: prev.when?.utm?.value ?? '' } } }))} placeholder={t('ruleUtmKey')} aria-label={t('ruleUtmKey')} disabled={locked} />
-                      <input value={rule.when.utm.value} onChange={(e) => setRule(ix, rIx, (prev) => ({ goto: prev.goto, when: { utm: { key: prev.when?.utm?.key ?? '', value: e.target.value } } }))} placeholder={t('ruleUtmValue')} aria-label={t('ruleUtmValue')} disabled={locked} />
+                      <input value={rule.when.utm.key} onChange={(e) => setRule(ix, rIx, (prev) => ({ goto: prev.goto, when: { utm: { key: e.target.value, value: prev.when?.utm?.value ?? '' } } }), true)} placeholder={t('ruleUtmKey')} aria-label={t('ruleUtmKey')} disabled={locked} />
+                      <input value={rule.when.utm.value} onChange={(e) => setRule(ix, rIx, (prev) => ({ goto: prev.goto, when: { utm: { key: prev.when?.utm?.key ?? '', value: e.target.value } } }), true)} placeholder={t('ruleUtmValue')} aria-label={t('ruleUtmValue')} disabled={locked} />
                     </>
                   ) : null}
                   <span>→</span>
@@ -667,8 +760,9 @@ export function FunnelDetailPage(): JSX.Element {
             </span>
           </div>
         ))}
+        </>}
         <span className="action-bar">
-          <Button variant="quiet" onClick={() => setEditSteps((prev) => [...prev, { kind: 'landing', pageId: '' }])} disabled={locked}>{t('addStep')}</Button>
+          <Button variant="quiet" onClick={() => setEditSteps((prev) => [...prev, { stepId: newStepId(), kind: 'landing', pageId: '' }])} disabled={locked}>{t('addStep')}</Button>
           <Button variant="primary" onClick={() => void saveSteps()} disabled={busy || locked || editSteps.some((s) => !s.pageId)}>{t('saveSteps')}</Button>
         </span>
       </section>
@@ -706,8 +800,8 @@ export function FunnelDetailPage(): JSX.Element {
         <p className="u-label-sm muted u-m-0">{t('resumeLinksLede')}</p>
       </section>
 
-      {/* ADR 0948 P6a — the primary domain. Honest: funnel links keep the platform
-          URL until funnels can be served on a custom domain (P6b). */}
+      {/* ADR 0948 P6a — the primary domain. Since P6b (D13) the funnel's links use
+          it; the lede says which steps stay on the platform address. */}
       {domainsFailed && funnel.primaryHostname ? (
         <p className="u-label-sm muted u-m-0">{t('primaryDomainHeading')}: {funnel.primaryHostname} · {tc('loadFailed')}</p>
       ) : null}
@@ -728,6 +822,7 @@ export function FunnelDetailPage(): JSX.Element {
       ) : null}
 
       <FunnelTestRunPanel orgId={orgId} funnel={funnel} />
+      </>) : (<>
 
       <section className="u-grid u-gap-2">
         <header className="u-flex u-items-center u-gap-2">
@@ -748,6 +843,12 @@ export function FunnelDetailPage(): JSX.Element {
           </div>
         ) : stats === null ? <p className="u-m-0">{t('noStatsBody')}</p> : (
           <>
+            {biggestLoss ? (
+              <section className="surface-inset u-p-3 u-grid u-gap-1" aria-labelledby="funnel-biggest-loss">
+                <h4 id="funnel-biggest-loss" className="u-m-0">{t('biggestLossHeading')}</h4>
+                <p className="u-m-0">{t('biggestLossBody', { count: biggestLoss.lost, n: fmt.number(biggestLoss.lost), pct: biggestLoss.pct, from: biggestLoss.from, to: biggestLoss.to })}</p>
+              </section>
+            ) : null}
             <DataTable caption={t('captionStats')} columns={statColumns} rows={statRows} rowKey={(s) => s.stepId} />
             {revenueMixed ? <p className="u-label-sm muted u-m-0">{t('revenueMixedNote')}</p> : null}
             {/* ADR 1023 D5 — completions no tracked visitor viewed (an unconsented
@@ -764,6 +865,7 @@ export function FunnelDetailPage(): JSX.Element {
               {stats.rebuiltAt ? t('statsFreshness', { at: fmt.dateTime(stats.rebuiltAt) }) : t('statsNeverRebuilt')}{' '}
               {t('statsWindowNote', { n: fmt.number(stats.eventWindow) })}
             </p>
+            {orgId && funnelId ? <FunnelSplitPanel orgId={orgId} funnelId={funnelId} period={statsPeriod} reloadKey={stats.rebuiltAt} /> : null}
             {stats.days.length > 0 ? (
               <details>
                 <summary>{t('dailyTrend', { days: stats.days.length })}</summary>
@@ -863,7 +965,9 @@ export function FunnelDetailPage(): JSX.Element {
           </table>
         ) : null}
       </section>
+      </>)}
       </div>
+      </TabPanel>
     </section>
     )}
     </OrgSelectionState>

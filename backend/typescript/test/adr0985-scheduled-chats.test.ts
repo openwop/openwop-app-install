@@ -36,6 +36,7 @@ import type { HostAdapterSuite } from '../src/host/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import { deleteJob, eraseSubjectSchedules, getJob, JobErasedError, registerJob, setJobEnabled, updateJob } from '../src/host/schedulingService.js';
 import { fireJob, processDueSchedules } from '../src/host/scheduleDaemon.js';
+import { createMember, deleteMember } from '../src/host/accessControlService.js';
 import { ensureConversationMeta } from '../src/host/conversationStore.js';
 import {
   createScheduledChat, eraseScheduledChatsSubject, listScheduledChatsWithStatus, setScheduledChatEnabled, SCHEDULED_AGENT_CHATS_TOGGLE,
@@ -198,6 +199,21 @@ describe('D1 — the person behind the job (architect H2)', () => {
     const conv = await conversation(o.tenant, outsider);
     const chat = await createScheduledChat(o.tenant, { orgId: o.tenant }, outsider, { agentId: 'iris', prompt: 'p', conversationId: conv, cronExpr: '0 9 * * *' });
     expect(await fire(`schedchat-${chat.chatId}`)).toEqual({ skipped: 'target-refused' });
+  });
+
+  it('a creator who leaves is skipped, not paused: their chat runs again when they come back', async () => {
+    const ws = `ws:s985-${Date.now()}-${n++}`;
+    const creator = `user:s985-back-${n++}`;
+    await createMember({ orgId: ws, tenantId: ws, displayName: 'O', subject: `user:s985-own-${n++}`, roles: ['owner'] });
+    const join = () => createMember({ orgId: ws, tenantId: ws, displayName: 'C', subject: creator, roles: ['editor'] });
+    const m = await join();
+    const chat = await createScheduledChat(ws, { orgId: ws }, creator, { agentId: 'iris', prompt: 'p', conversationId: await conversation(ws, creator), cronExpr: '0 9 * * *' });
+    const jobId = `schedchat-${chat.chatId}`;
+    expect(await deleteMember(m.memberId)).toBe(true);
+    expect((await getJob(jobId))?.enabled).toBe(true);
+    expect(await fire(jobId)).toEqual({ skipped: 'target-refused' });
+    await join();
+    expect(await fire(jobId)).toHaveProperty('runId');
   });
 });
 

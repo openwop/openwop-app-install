@@ -110,6 +110,40 @@ sabotage-proved in `test/adr0740-run-execution-claim.test.ts`:
 | a RESUME that finds the run `held` WAITS (≤ 30 s), is never dropped | two gates resolved back to back are two legitimate `executeRun` calls; the second is a successor, not a duplicate, and dropping it strands a resolved interrupt |
 | fails OPEN (no primitive / `missing` / throws) | 24 test files hand `executeRun` a partial `Storage` or a never-inserted run; and a storage blip must not become a fleet-wide stall on an at-least-once engine. Logged at error — a host without its fence must not look like one that has it. |
 
+> **CORRECTED 2026-12-23: an answer waits until the run is parked, and no resume
+> runs without the claim any more.** The row above says a resume waits up to 30 s
+> and is never dropped. A gate's resume now waits as long as the execution lasts,
+> and any other resume is refused after 30 s. This also closes the open question
+> below about two hosts that resume one run.
+>
+> `dispatchGateResume` now waits until the execution has parked the run, however
+> long that takes, and then reads it. `claimRunExecution` takes that read as
+> `seen`: it needs the same status and the same scheduler snapshot, and sets the
+> row to `running` in the same statement. One of two resumes wins, the other reads
+> again. When the executing host is gone (its lease ran out), the resume stands
+> back: the answer is stored and the dispatch sweeper owns the run. A run that is
+> `running` or `pending` without an owner counts as executing too. That wait ends
+> when the run parks or ends, or when the sweeper takes the run and the gate asks
+> again. It never lasts longer than one dispatch lease. A resume inside `executeRun`
+> that finds the run held for 30 s is refused; only a branch fork still reaches that wait.
+>
+> A gate can have asked twice after a restart. Only the newest question counts, by
+> `createdAt` and then by interrupt id, the order the store picks it by. The answer to
+> an older copy is recorded and starts nothing, also when it says the opposite.
+>
+> `POST /runs/{runId}:resume` claims the paused run it read in the same way, before it
+> writes anything. If the run changed in between, it answers 409 and starts nothing.
+>
+> A store that does not answer is asked again, up to five times in a row, and a claim
+> it wrote without confirming is recognised by its owner and lease.
+>
+> **Limits.** Today the sweeper starts a run whose host is gone again from the top,
+> so it asks again. A parked row without a readable snapshot still uses the old
+> path, unless another question of that run is open: then the answer is stored and
+> nothing starts. A run that parks writes a snapshot. An older copy of a question is not
+> closed or marked when the run goes on; it stays open until the run ends. A store without the claim, or a claim that
+> fails for a run that is not a gate's resume, still fails open.
+
 Consequence worth knowing: a run killed in the (microsecond) window between the
 claim and `run.started` is now `pending` + LEASED, so it recovers on the leased
 class (≤ 750 s) rather than the unleased one (≤ 65 s). The class is defined by
@@ -198,7 +232,7 @@ exactly: **the same accepted work DELIVERED twice executes once.**
 
 ## Open questions
 
-- [ ] Cross-instance DOUBLE RESUME (two instances both resuming one suspended
+- [x] **Closed 2026-12-23** (see the correction in P1). Cross-instance DOUBLE RESUME (two instances both resuming one suspended
       run) still passes the claim — both see `waiting-*`. Pre-existing; resume is
       serialised only in-process (`runResumeChains`). Closing it means the claim
       also moving status, which is P2's territory.

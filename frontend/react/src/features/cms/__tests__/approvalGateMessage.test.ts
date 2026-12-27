@@ -37,8 +37,12 @@ describe('cmsErrorInfo — the approval-gate refusal', () => {
     expect(cmsErrorInfo(new CmsApiError('stale', 'conflict', 409, { reason: 'version_conflict' }))).toBeNull();
   });
 
+  it('a save of search settings that changed meanwhile says so', () => {
+    expect(cmsErrorInfo(new CmsApiError('stale', 'conflict', 409, { reason: 'stale_write' }))).toEqual({ key: 'errSeoChanged' });
+  });
+
   it('every locale has the keys, with the same placeholders', () => {
-    const keys = { errGateLive: ['pages'], errGateReview: ['pages'], errGateLiveAndReview: ['live', 'reviewing'], errGatePageLive: [], errGateApproval: [] } as const;
+    const keys = { errGateLive: ['pages'], errGateReview: ['pages'], errGateLiveAndReview: ['live', 'reviewing'], errGatePageLive: [], errGateApproval: [], errSeoChanged: [] } as const;
     for (const [locale, table] of Object.entries({ en, es, fr, 'pt-BR': ptBR }) as Array<[string, Record<string, string>]>) {
       for (const [key, vars] of Object.entries(keys)) {
         const text = table[key];

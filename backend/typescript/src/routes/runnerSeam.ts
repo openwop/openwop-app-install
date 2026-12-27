@@ -25,9 +25,14 @@
  * The seam trusts the body-supplied `subject` (it is a controllable test seam, so
  * the scenario can drive subject A vs B); the PRODUCT dispatch path derives the
  * subject from the owning RFC 0048 principal on `run.metadata`.
+ *
+ * Mounted only with `OPENWOP_TEST_SEAM_ENABLED=true`, and each route carries the
+ * non-anonymous guard itself: `testSeam.ts` guards the `sample` spelling only
+ * (the `mcpInvokeSeam.ts` pattern).
  */
 
 import type { Express, Request, Response } from 'express';
+import { requireNonAnonymousPrincipal } from '../middleware/auth.js';
 import { sendError } from '../middleware/errorEnvelope.js';
 import {
   registerRunner,
@@ -42,6 +47,7 @@ function isNonEmptyString(v: unknown): v is string {
 
 /** Wire the §19 register + dispatch seams onto both canonical prefixes. */
 export function registerRunnerSeamRoutes(app: Express): void {
+  if (process.env.OPENWOP_TEST_SEAM_ENABLED !== 'true') return;
   const registerSeam = (req: Request, res: Response): void => {
     const body = (req.body ?? {}) as Partial<RunnerRegistration>;
     if (!isNonEmptyString(body.runnerId) || !isNonEmptyString(body.subject)) {
@@ -104,8 +110,9 @@ export function registerRunnerSeamRoutes(app: Express): void {
     }
   };
 
-  app.post('/host/openwop-app/runner/register', registerSeam);
-  app.post('/host/sample/runner/register', registerSeam);
-  app.post('/host/openwop-app/runner/dispatch', dispatchSeam);
-  app.post('/host/sample/runner/dispatch', dispatchSeam);
+  const guard = requireNonAnonymousPrincipal('the openwop-app runner seam');
+  app.post('/host/openwop-app/runner/register', guard, registerSeam);
+  app.post('/host/sample/runner/register', guard, registerSeam);
+  app.post('/host/openwop-app/runner/dispatch', guard, dispatchSeam);
+  app.post('/host/sample/runner/dispatch', guard, dispatchSeam);
 }

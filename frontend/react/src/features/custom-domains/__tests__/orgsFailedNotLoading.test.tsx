@@ -34,7 +34,12 @@ vi.mock('../domainsClient.js', async (orig) => ({
   ...(await orig<typeof import('../domainsClient.js')>()),
   listOrgs, listDomainPage,
   // ADR 1030 P2 — the site-brand card is not this test's subject.
-  getSiteBrand: async (): ReturnType<typeof import('../domainsClient.js').getSiteBrand> => ({ brandId: null, choices: [] }),
+  getSiteLook: async (): ReturnType<typeof import('../domainsClient.js').getSiteLook> => ({ version: 0, live: { brandId: null, style: {} }, draft: null, canUndo: false, brands: [] }),
+}));
+// ADR 1362 — the look panel lists the site's pages to preview; not this test's subject.
+vi.mock('../../cms/cmsClient.js', async (orig) => ({
+  ...(await orig<typeof import('../../cms/cmsClient.js')>()),
+  listPages: async () => [],
 }));
 vi.mock('../../../featureToggles/FeatureAccessContext.js', async (orig) => ({
   ...(await orig<typeof import('../../../featureToggles/FeatureAccessContext.js')>()),

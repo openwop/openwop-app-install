@@ -25,6 +25,7 @@ import { resolveBackendId, MEMORY_BACKEND, type SurfaceKey } from './surfaceBack
 import { isBackendShared, readInstanceTopology } from './instanceTopology.js';
 import { S3_BACKEND_ID } from './blob/s3Blob.js';
 import { GCS_BACKEND_ID } from './blob/gcsBlob.js';
+import { AZURE_BACKEND_ID } from './blob/azureBlob.js';
 import { DURABLE_BACKEND_ID } from './durable/durableKv.js';
 import { getNodeRegistry } from '../executor/nodeRegistry.js';
 import { CONFORMANCE_STORAGE_PROBE_TYPE_ID, PROBED_STORAGE_FAMILIES } from '../bootstrap/conformanceStorageProbe.js';
@@ -130,7 +131,8 @@ const listed = (table: Readonly<Record<string, string>>, backendId: string): str
  * facet is false.
  */
 function blobPresignSupported(backendId: string): boolean {
-  if (backendId === S3_BACKEND_ID || backendId === GCS_BACKEND_ID) return true; // both sign a real URL against the bucket
+  // Each signs a real URL against the bucket or container (azure: a service SAS).
+  if (backendId === S3_BACKEND_ID || backendId === GCS_BACKEND_ID || backendId === AZURE_BACKEND_ID) return true;
   if (backendId === MEMORY_BACKEND) return process.env.OPENWOP_TEST_SEAM_ENABLED === 'true';
   return false;
 }

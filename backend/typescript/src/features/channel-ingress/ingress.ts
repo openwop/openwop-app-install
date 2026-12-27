@@ -311,7 +311,7 @@ async function ingest(
 
   async function runChannelTurn(): Promise<'done' | 'held_elsewhere' | 'no_run' | 'failed'> {
     try {
-      const runId = await ensureConversationRun(deps, thread, a.settings);
+      const runId = await ensureConversationRun(deps, thread, a.settings, a.ownerPersonalTenant);
       if (!runId) return 'no_run';
       const interrupt = (await deps.storage.listOpenInterrupts(runId)).find((i) => i.kind === 'conversation');
       if (!interrupt) return 'no_run';
@@ -376,7 +376,7 @@ async function ensureThread(
 }
 
 /** The thread's live conversation run, or a new one opened as the owner. */
-async function ensureConversationRun(deps: IngressDeps, captured: ChannelThread, settings: ChannelSettings | null): Promise<string | null> {
+async function ensureConversationRun(deps: IngressDeps, captured: ChannelThread, settings: ChannelSettings | null, ownerPersonalTenant?: string): Promise<string | null> {
   // Re-read: a turn queued behind another sees the run that turn opened.
   const thread = (await getThread(captured.threadKey)) ?? captured;
   if (thread.runId) {
@@ -413,6 +413,9 @@ async function ensureConversationRun(deps: IngressDeps, captured: ChannelThread,
       trustBoundary: 'untrusted',
     },
     actingUserId: thread.ownerUserId,
+    // The owner's own chat in their personal workspace, as a run they start in the app is
+    // stamped (ADR 0627 D3). Never an outsider's (`narrow`) conversation.
+    ...(thread.scope === 'self' && ownerPersonalTenant === thread.tenantId ? { personalTenant: thread.tenantId } : {}),
   });
   // `launchResolved` is a reserved key (stripped by buildRunRecord); stamped after, as routes/runs.ts does.
   run.metadata = { ...(run.metadata ?? {}), launchResolved: wf.launchResolved };

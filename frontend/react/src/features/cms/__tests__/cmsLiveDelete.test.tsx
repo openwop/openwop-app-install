@@ -5,7 +5,7 @@
  * before, and explain the remedy after an editor's 403. A generic "no permission"
  * toast leaves the editor with no next step.
  *
- * The caller is an EDITOR (no `host:members:manage`) and the 403 is the real
+ * The caller is an EDITOR (no `host:content:publish`, ADR 0942 D13) and the 403 is the real
  * `CmsApiError` envelope shape. Sabotage-witnessed (/grade-tests w17): the plain
  * confirm body for a live page reds case 1; treating every page as live reds
  * case 2; dropping the live-403 remedy copy reds case 1.
@@ -20,7 +20,7 @@ vi.mock('../PublicPreviewFrame.js', () => ({
   PublicPreviewFrame: ({ children }: { children: ReactNode }) => <div>{children}</div>,
 }));
 vi.mock('../../../featureToggles/FeatureAccessContext.js', () => ({
-  useFeatureAccess: () => makeFeatureAccess({ enabled: true, loading: false }),
+  useFeatureAccess: (id: string) => makeFeatureAccess({ enabled: id !== 'comments' }),
 }));
 const ui = vi.hoisted(() => ({
   confirm: vi.fn(async (_opts: { title: string; body?: string }) => true),
@@ -42,11 +42,12 @@ vi.mock('../cmsClient.js', async (orig) => {
   listPages: vi.fn(async () => [
     { pageId: 'p1', title: 'Live Page', slug: 'live', status: ui.status, sections: [], version: 1, updatedAt: '2026-01-01T00:00:00Z' },
   ]),
+  getDesignPolicy: async () => ({ designersOnly: false, lockStructure: false, mayDesign: true, mayManage: true }),
   getLanguageSettings: vi.fn(async () => ({ baseLocale: 'en', supportedLocales: [], autoTranslateOnPublish: false })),
   putLanguageSettings: vi.fn(), getPageReview: vi.fn(async () => null), getPage: vi.fn(),
   createPage: vi.fn(),
   // What the server answers an editor deleting a live page (admin tier).
-  deletePage: vi.fn(async () => { throw new real.CmsApiError('Missing required scope: host:members:manage', 'forbidden_scope', 403, { requiredScope: 'host:members:manage' }); }), savePage: vi.fn(), transition: vi.fn(), translateSection: vi.fn(),
+  deletePage: vi.fn(async () => { throw new real.CmsApiError('Missing required scope: host:content:publish', 'forbidden_scope', 403, { requiredScope: 'host:content:publish' }); }), savePage: vi.fn(), transition: vi.fn(), translateSection: vi.fn(),
   listVersions: vi.fn(async () => []), restoreVersion: vi.fn(),
   schedulePublish: vi.fn(), cancelSchedule: vi.fn(),
   listSharedSections: vi.fn(async () => []), createSharedSection: vi.fn(), updateSharedSection: vi.fn(),

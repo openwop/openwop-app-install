@@ -19,6 +19,10 @@ export type NotificationType =
   // managers) and a review was decided (to the people who submitted it).
   | 'approval.content-review-requested'
   | 'approval.content-review-decided'
+  // ADR 1366 — a timed site release was stopped; the site is unchanged.
+  | 'cms.release-failed'
+  // ADR 0330 addition A1 (FRM-11) — a form a person is told about got a response.
+  | 'form.submitted'
   // ADR 0074 — a transient review-status cache hint (NOT an inbox row).
   // Delivered over the same SSE stream via the emitter's non-persisted
   // `signal()` path; the notification store routes it to the review-status
@@ -93,6 +97,8 @@ export const KNOWN_TYPES: readonly NotificationType[] = [
   'chat.channel_post',
   'approval.content-review-requested',
   'approval.content-review-decided',
+  'cms.release-failed',
+  'form.submitted',
 ] as const;
 
 /** i18n key for each well-known type's human label, surfaced in the prefs UI.
@@ -113,6 +119,8 @@ export const TYPE_LABEL_KEYS: Record<string, string> = {
   'comment.resolved':         'notifications:typeCommentResolved',
   'approval.content-review-requested': 'notifications:typeReviewRequested',
   'approval.content-review-decided':   'notifications:typeReviewDecided',
+  'cms.release-failed':                'notifications:typeReleaseFailed',
+  'form.submitted':           'notifications:typeFormSubmitted',
 };
 
 /** Per-type preference row. Each known type carries its own switch

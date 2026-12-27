@@ -28,6 +28,17 @@
  * claim on that route.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+// ADR 1154 D9 (correction 2026-12-22): the campaign page is always guided, so it
+// reads where the campaign stands (and the brief's personas) on every open.
+vi.mock('../progressClient.js', async (orig) => ({
+  ...(await orig<Record<string, unknown>>()),
+  getCampaignProgress: async (campaignId: string) => ({
+    campaignId, status: 'draft', current: 'plan', next: 'set-goal',
+    steps: ['brief', 'plan', 'create', 'review', 'launch', 'measure'].map((step) => ({ step, state: 'not-started' })),
+    detail: { preflight: { status: 'unknown' }, plans: { status: 'unavailable' }, reviewWindows: { status: 'ok', value: { count: 0 } }, runs: { status: 'ok', value: { count: 0 } } },
+  }),
+  listCampaignLabelOptions: async () => ({ personas: [], stages: [], tones: [] }),
+}));
 vi.mock('../CampaignLedgerSection.js', () => ({ CampaignLedgerSection: () => null })); // own tests: campaignLedgerSection.test.tsx
 vi.mock('../autonomy/AutonomyPolicyPanel.js', () => ({ default: () => null })); // own tests: autonomyPolicyPanel.test.tsx
 vi.mock('../autonomy/VetoWindowsSection.js', () => ({ default: () => null })); // own tests: vetoWindowsSection.test.tsx
@@ -52,6 +63,12 @@ vi.mock('../campaignStudioClient.js', async (orig) => {
   return {
     ...actual,
     getCampaignOwner: vi.fn(async () => ({ owner: null, canAssign: false })),
+    // ADR 1154 D9 (correction 2026-12-22): the always-guided overview reads the campaign workspace ("Decided so far").
+    getCampaignWorkspace: vi.fn(async (id: string) => ({
+      // A neutral row: no budget, goal or channels, so nothing here repeats a fact the case asserts.
+      campaign: { id, tenantId: 't1', orgId: 'org-a', briefId: 'b1', name: 'Workspace row', status: 'draft', channels: [], personaIds: [], createdBy: 'u1', createdAt: '2026-10-01T08:00:00.000Z', updatedAt: '2026-10-01T08:00:00.000Z' },
+      brief: null, productionPlan: null,
+    })),
     listCampaigns: (...a: Parameters<typeof CS.listCampaigns>) => listCampaigns(...a),
     listDispatches: (...a: Parameters<typeof CS.listDispatches>) => listDispatches(...a),
     listAdChanges: vi.fn(async () => ({ changes: [], truncated: false, campaignsNotRead: 0 })), // own cases: dispatchLedger.test.tsx
@@ -80,6 +97,7 @@ vi.mock('../resultsClient.js', async (orig) => ({ ...(await orig<Record<string, 
 
 import { CampaignStudioPage } from '../CampaignStudioPage.js';
 import { CampaignDetailPage } from '../CampaignDetailPage.js';
+import { CampaignStudioError } from '../campaignStudioClient.js';
 
 /** The list and the detail as the app routes them (ADR 0941 D5): a row opens the detail route. */
 function renderCampaigns(): void {
@@ -88,6 +106,7 @@ function renderCampaigns(): void {
       <Routes>
         <Route path="/campaigns" element={<CampaignStudioPage />} />
         <Route path="/campaign-studio/campaigns/:campaignId" element={<CampaignDetailPage />} />
+        <Route path="/campaign-studio/campaigns/:campaignId/:step" element={<CampaignDetailPage />} />
       </Routes>
     </MemoryRouter>,
   );
@@ -120,10 +139,24 @@ async function openPage(): Promise<void> {
   await act(async () => {});
 }
 
-async function openDetail(): Promise<void> {
+/** ADR 1154 D9 (correction 2026-12-22): the campaign page is always guided, so
+ *  the dispatch ledger and the ad change history are on the Launch step. A row
+ *  opens the campaign's overview; the rail opens Launch from there. */
+async function toLaunchStep(): Promise<void> {
+  const rail = await screen.findByRole('navigation', { name: 'Campaign steps' });
+  fireEvent.click(within(rail).getByRole('link', { name: /Launch/ }));
+}
+
+/** A row opens the campaign's overview (its facts, the header's status menu);
+ *  `'launch'` then opens the Launch step, where the dispatch ledger is. */
+async function openDetail(step?: 'launch'): Promise<void> {
   await openPage();
   fireEvent.click(await screen.findByRole('button', { name: /spring push/i }));
-  await screen.findByText(/Launch state/i);
+  await screen.findByRole('heading', { name: 'Spring push', level: 1 });
+  if (step === 'launch') {
+    await toLaunchStep();
+    await screen.findByText(/Launch state/i);
+  }
 }
 
 beforeEach(() => {
@@ -140,14 +173,14 @@ afterEach(cleanup);
 describe('CO-SP-1 — a failed ledger read is a failure, not an empty ledger', () => {
   it('renders the failure copy and never the empty copy', async () => {
     listDispatches.mockRejectedValue(new Error('boom'));
-    await openDetail();
+    await openDetail('launch');
     expect(await screen.findByText(/Couldn't load the dispatch ledger/)).toBeTruthy();
     expect(screen.queryByText(/No live ad dispatches yet/)).toBeNull();
   });
 
   it('polarity: a SUCCESSFUL empty read still renders the designed empty copy', async () => {
     listDispatches.mockResolvedValue([]);
-    await openDetail();
+    await openDetail('launch');
     expect(await screen.findByText(/No live ad dispatches yet/)).toBeTruthy();
     expect(screen.queryByText(/Couldn't load the dispatch ledger/)).toBeNull();
   });
@@ -158,7 +191,7 @@ describe('CO-SP-1 — a failed ledger read is a failure, not an empty ledger', (
       platform: 'meta', platformCampaignId: 'mc-9', platformAdSetId: 'as-9', platformAdId: 'ad-9',
       createdAt: '2026-07-02T09:30:00.000Z',
     } satisfies AdDispatch]);
-    await openDetail();
+    await openDetail('launch');
     expect(await screen.findByText(/what this app last asked the platform for/)).toBeTruthy();
     expect(screen.getByText('Created paused')).toBeTruthy();
     expect(screen.getByText('mc-9')).toBeTruthy();
@@ -208,6 +241,35 @@ describe('CO-SP-3 — a finalize failure renders INSIDE the dialog', () => {
     expect(await within(dialog).findByText('finalize exploded')).toBeTruthy();
     // …and the dialog is still the open one (it did not close behind the error).
     expect(screen.getByRole('dialog')).toBe(dialog);
+  });
+});
+
+describe('ADR-1346 — a full plan says so, with the way to the plan', () => {
+  const full = (): CampaignStudioError => {
+    const details = { reason: 'plan_limit_reached', limitKey: 'activeCampaigns', limit: 2, count: 2 };
+    return new CampaignStudioError('SERVER ENGLISH', details);
+  };
+  const LIMIT = 'Active campaign limit reached: this workspace uses 2 of the 2 in your plan. Complete or archive a campaign, or change your plan.';
+
+  it('in the finalize dialog', async () => {
+    finalizeBrief.mockRejectedValue(full());
+    await openPage();
+    fireEvent.click(await screen.findByRole('button', { name: /finalize a brief/i }));
+    const dialog = await screen.findByRole('dialog');
+    await act(async () => {});
+    fireEvent.click(within(dialog).getByRole('button', { name: /^Finalize$/ }));
+    expect(await within(dialog).findByText(LIMIT)).toBeTruthy();
+    expect(within(dialog).getByRole('link', { name: 'See your plan' }).getAttribute('href')).toBe('/billing');
+    expect(within(dialog).queryByText('SERVER ENGLISH')).toBeNull();
+  });
+
+  it('when an ended campaign is brought back', async () => {
+    listCampaigns.mockResolvedValue([{ ...CAMPAIGN, status: 'completed' }]);
+    updateCampaign.mockRejectedValue(full());
+    await openDetail();
+    fireEvent.change(screen.getByLabelText('Status'), { target: { value: 'active' } });
+    expect(await screen.findByText(LIMIT)).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'See your plan' }).getAttribute('href')).toBe('/billing');
   });
 });
 

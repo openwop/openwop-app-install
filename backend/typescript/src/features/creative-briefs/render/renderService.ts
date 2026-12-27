@@ -23,7 +23,7 @@ import { OpenwopError } from '../../../types.js';
 import { cleanString, optionalCleanContent, optionalCleanString } from '../../../host/boundedStrings.js';
 import { createLogger } from '../../../observability/logger.js';
 import { resolveMediaAsset } from '../../../host/inMemorySurfaces.js';
-import { assertOrgCapacity, clearUsageForRef, createAsset, deleteAsset, findAssetByContentHash, getAsset, mergeAssetMetadataOnDedup, stampGroundingIfAbsent, syncUsageRefs, type MediaAsset } from '../../media/mediaService.js';
+import { assertOrgCapacity, clearUsageForRef, createAsset, deleteAsset, findAssetByContentHash, mergeAssetMetadataOnDedup, ownerOfDerived, readAssetAs, stampGroundingIfAbsent, syncUsageRefs, unreadableMessage, type MediaAsset } from '../../media/mediaService.js';
 import * as mediaStorage from '../../media/mediaStorage.js';
 import { listBrands, getBrand } from '../../brand/brandService.js';
 import { getBrandFont, BRAND_FONT_ROLES } from '../../brand/brandFonts.js';
@@ -109,7 +109,7 @@ export interface CreativeRender {
 
 const renders = new DurableCollection<CreativeRender>('creative-briefs:render', (r) => `${r.tenantId}:${r.orgId}:${r.briefId}:${r.renderId}`);
 declareCollection('creative-briefs:render', { // ADR 1169 P2
-  owner: 'creative-briefs', description: 'The provenance of one composed creative or generated reel for a brief: template, copy, layer assets, the brand tokens as applied, the composite hash and the stored media asset', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'capped per brief; deleted with the render, the brief or its composed media asset' }, references: [{ field: 'briefId', target: 'creative-briefs:brief', onDelete: 'cascade' }, { field: 'mediaAssetId', target: 'media:asset', onDelete: 'cascade' }],
+  owner: 'creative-briefs', description: 'The provenance of one composed creative or generated reel for a brief: template, copy, layer assets, the brand tokens as applied, the composite hash and the stored media asset', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseCreativeBriefsSubject', retention: { kind: 'permanent', reason: 'capped per brief; deleted with the render, the brief or its composed media asset' }, references: [{ field: 'briefId', target: 'creative-briefs:brief', onDelete: 'cascade' }, { field: 'mediaAssetId', target: 'media:asset', onDelete: 'cascade' }],
 });
 
 const nowIso = (): string => new Date().toISOString();
@@ -230,12 +230,12 @@ async function resolveBrandLogo(tenantId: string, src: string | undefined, warni
   return undefined;
 }
 
-/** Resolve one library asset to embeddable bytes — tenant+org IDOR-checked via
- *  the media service row, then bytes by its own serve token. */
-async function resolveLayerAsset(tenantId: string, orgId: string, layerId: AdLayerId, mediaAssetId: string, warnings: RenderWarning[]): Promise<{ image: ResolvedLayerImage; mediaAssetId: string; asset: MediaAsset } | undefined> {
-  const asset = await getAsset(tenantId, orgId, mediaAssetId);
+/** Resolve one library asset to embeddable bytes — tenant, org and project checked
+ *  for `subject` via the media service row, then bytes by its own serve token. */
+async function resolveLayerAsset(tenantId: string, orgId: string, subject: string | undefined, layerId: AdLayerId, mediaAssetId: string, warnings: RenderWarning[]): Promise<{ image: ResolvedLayerImage; mediaAssetId: string; asset: MediaAsset } | undefined> {
+  const asset = await readAssetAs(tenantId, orgId, mediaAssetId, subject);
   if (!asset) {
-    warnings.push({ code: 'layer-asset-missing', layerId, message: `Asset ${mediaAssetId} not found in this org — '${layerId}' layer left empty.` });
+    warnings.push({ code: 'layer-asset-missing', layerId, message: unreadableMessage(`Asset ${mediaAssetId} not found in this org — '${layerId}' layer left empty.`, subject) });
     return undefined;
   }
   if (!EMBEDDABLE_MIME.has(asset.contentType)) {
@@ -254,6 +254,12 @@ async function resolveLayerAsset(tenantId: string, orgId: string, layerId: AdLay
 
 export interface RenderBriefArgs {
   briefId: string;
+  /** ADR 1211 D5.1 — who reads the layer images: the request's caller or the run's
+   *  acting user, never the `actor` attribution string. Absent reads no private
+   *  project's file; that layer is left empty, like a missing one. */
+  subject?: string | undefined;
+  /** `subject` started the run but did not act: read as them, no write check on them. */
+  causedOnly?: boolean | undefined;
   templateId: string;
   /** Index into `brief.directions` — its label becomes the headline. */
   directionIndex?: number;
@@ -434,15 +440,18 @@ export async function renderForBrief(tenantId: string, orgId: string, actor: str
   /** ADR 0945 D4 — the layer rows, for the composite's provenance stamp. */
   const layerRows: { background?: MediaAsset; product?: MediaAsset } = {};
   if (backgroundId) {
-    const r = await resolveLayerAsset(tenantId, orgId, 'background', backgroundId, warnings);
+    const r = await resolveLayerAsset(tenantId, orgId, args.subject, 'background', backgroundId, warnings);
     if (r) { images.background = r.image; layerAssets.background = { mediaAssetId: r.mediaAssetId, sha256: r.image.sha256 }; layerRows.background = r.asset; }
   } else {
     warnings.push({ code: 'missing-layer-image', layerId: 'background', message: 'No background asset (empty mood board and no explicit layer) — rendered on the paper color.' });
   }
   if (productId && productId !== backgroundId) {
-    const r = await resolveLayerAsset(tenantId, orgId, 'product', productId, warnings);
+    const r = await resolveLayerAsset(tenantId, orgId, args.subject, 'product', productId, warnings);
     if (r) { images.product = r.image; layerAssets.product = { mediaAssetId: r.mediaAssetId, sha256: r.image.sha256 }; layerRows.product = r.asset; }
   }
+  // ADR 1211 D5.1 — the picture keeps the project of the images in it. Decided before drawing.
+  const usedRows = [layerRows.background, layerRows.product].filter((a): a is MediaAsset => a !== undefined);
+  const ownerSubject = await ownerOfDerived(tenantId, orgId, usedRows, args.causedOnly ? undefined : args.subject);
 
   const { tokens, snapshot, logo, customFonts, locks } = await resolveBrandTokens(tenantId, orgId, brief, optionalCleanString(args.brandId, 200), warnings);
   if (logo) images.logo = logo;
@@ -506,7 +515,7 @@ export async function renderForBrief(tenantId: string, orgId: string, actor: str
   const productLayer = layerRows.product;
   const productIdOfLayer = productLayer ? (args.verifiedProductId ?? productLayer.marketing?.productId) : undefined;
   // AI-ness propagates through composition: a composite with an AI layer is AI output.
-  const anyAiLayer = [layerRows.background, layerRows.product].some((a) => a?.lineage?.generatedBy === 'ai');
+  const anyAiLayer = usedRows.some((a) => a.lineage?.generatedBy === 'ai');
   const grounding = {
     // The product layer's pixels are copied and only scaled (ADR 0945 D2).
     mode: productLayer ? 'composite' : 'none',
@@ -518,7 +527,7 @@ export async function renderForBrief(tenantId: string, orgId: string, actor: str
     composedFrom: { renderId, templateId: template.templateId, briefId: brief.briefId },
   };
   let mediaAssetId: string;
-  const existing = await findAssetByContentHash(tenantId, orgId, contentHash);
+  const existing = await findAssetByContentHash(tenantId, orgId, contentHash, undefined, ownerSubject);
   const createdHere = !existing;
   if (existing) {
     const stamped = await stampGroundingIfAbsent(existing, grounding, { ai: anyAiLayer });
@@ -526,9 +535,10 @@ export async function renderForBrief(tenantId: string, orgId: string, actor: str
     mediaAssetId = merged.assetId;
   } else {
     await assertOrgCapacity(tenantId, orgId, bytes.length);
-    const stored = await mediaStorage.put(tenantId, { contentBase64: b64, contentType, owner: { orgId } }); // ADR 1211 D4 — the library row's org
+    const stored = await mediaStorage.put(tenantId, { contentBase64: b64, contentType, owner: { orgId, ...(ownerSubject ? { ownerSubject } : {}) } }); // ADR 1211 D4 — the library row's org
     const asset = await createAsset({
       tenantId, orgId,
+      ...(ownerSubject ? { ownerSubject } : {}),
       name: cleanString(`${brief.title} — ${template.templateId}${animate ? ' (animated)' : ''}`, 200),
       contentType,
       sizeBytes: stored.sizeBytes,
@@ -588,11 +598,7 @@ export async function renderForBrief(tenantId: string, orgId: string, actor: str
   // under their OWN ref kind (the mood-board sync owns `creative-brief`; a
   // shared kind would clobber). Best-effort like the mood-board stamping.
   try {
-    const tokens: string[] = [];
-    for (const la of Object.values(layerAssets)) {
-      const a = la ? await getAsset(tenantId, orgId, la.mediaAssetId) : null;
-      if (a) tokens.push(a.serveToken);
-    }
+    const tokens = usedRows.map((a) => a.serveToken);
     if (tokens.length > 0) {
       await syncUsageRefs(tenantId, orgId, { kind: 'creative-render', id: record.renderId, label: `${brief.title} — ${template.templateId}` }, tokens);
     }

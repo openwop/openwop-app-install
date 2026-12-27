@@ -39,7 +39,7 @@ import type { StartRunDeps } from './runStarter.js';
 import { runUnderWorkerContract } from '../storage/eventEraAdapter.js';
 import { startWorkflowRun } from './runStarter.js';
 import { createHash } from 'node:crypto';
-import { listJobsForDaemon, claimDueSlot, recordJobRun, recordJobSkipped, currentTick, scheduleSubject, isStalled, reviveStalledJob, jobActorIsInactive, resumeJobFromPlanPause, type ScheduledJob, type ScheduleSkipReason } from './schedulingService.js';
+import { listJobsForDaemon, claimDueSlot, recordJobRun, recordJobSkipped, currentTick, scheduleSubject, isStalled, reviveStalledJob, jobActorIsInactive, jobPersonalTenant, resumeJobFromPlanPause, type ScheduledJob, type ScheduleSkipReason } from './schedulingService.js';
 import { WorkflowFeatureRefusedError } from './workflowFeatureGate.js';
 import { scheduledJobFireRefusal } from './scheduledJobFireGates.js';
 import { autonomousDispatchVerdict, jobAgentRef } from './autonomousDispatchPolicy.js';
@@ -201,6 +201,7 @@ export async function fireJob(
       return skip(job.jobId, 'budget', now);
     }
   }
+  const personalTenant = await jobPersonalTenant(job);
   let runId: string | null;
   try {
     runId = await startWorkflowRun(deps, {
@@ -218,7 +219,7 @@ export async function fireJob(
       // D3); the run-conversation write gate reads it as the poster. Host-written:
       // the scheduler route strips the key from client metadata.
       ...(typeof job.metadata?.orgScopeSubject === 'string' ? { orgScopeSubject: job.metadata.orgScopeSubject } : {}),
-      ...(typeof job.metadata?.personalTenant === 'string' ? { personalTenant: job.metadata.personalTenant } : {}),
+      ...(personalTenant !== undefined ? { personalTenant } : {}),
       // `ScheduledJob.metadata` is free-form attribution carried onto the run.
       // The assistant loops (ADR 0023 §12 T2) rely on it to carry
       // `actingUserId`, which the Connections resolver keys per-user credentials

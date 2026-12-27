@@ -44,6 +44,10 @@ import { StateCard } from '../../ui/StateCard.js';
 import { Button } from '../../ui/Button.js';
 import { PlusIcon } from '../../ui/icons/index.js';
 import { TabStrip, tabButtonId, tabPanelId } from './TabStrip.js';
+import { useCompactDeckControls } from './compactTabSwitcher.js';
+import { CompactChatBar } from '../CompactChatBar.js';
+import { useCompactWindow } from '../lib/useCompactWindow.js';
+import { chatLayoutForWidth, chatPanesOverlayNow, useChatPanesOverlay } from '../lib/chatPaneLayout.js';
 import { getDeckTabKind, listDeckTabKinds } from './tabKindRegistry.js';
 import { useFeatureVisible } from '../../featureToggles/FeatureAccessContext.js';
 import { listChatSessionMessagesPage, type ChatSessionHeader } from '../../client/chatSessionsClient.js';
@@ -62,7 +66,6 @@ import type { ChatMessage } from '../types.js';
 const ChannelCreateDialog = lazy(() => import('../conversations/ChannelCreateDialog.js').then((m) => ({ default: m.ChannelCreateDialog })));
 const ChannelBrowseDialog = lazy(() => import('../conversations/ChannelBrowseDialog.js').then((m) => ({ default: m.ChannelBrowseDialog })));
 
-const MOBILE_BREAKPOINT_PX = 720;
 const EMPTY_RUNS: readonly ChatMessage[] = [];
 const EMPTY_IDS: readonly string[] = [];
 
@@ -326,25 +329,30 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
   // The deck now mounts the PERSISTENT Conversations list too (reusing ConversationsRail,
   // Zone-1 lineup omitted — each tab owns its own). It opens on Conversations by default
   // (except mobile, where the rail overlays the chat) so the channel/chat list is visible
-  // like Slack, instead of hidden behind a launcher button.
+  // like Slack, instead of hidden behind a launcher button. Under 1200 the rail
+  // overlays the thread (ADR 1267 CHAT-7 amendment), so it starts closed there.
   const [activeRailTab, setActiveRailTab] = useState<LeftRailTab | null>(
-    () => (typeof window !== 'undefined' && window.innerWidth < MOBILE_BREAKPOINT_PX ? null : 'conversations'),
+    () => (typeof window !== 'undefined' && (chatLayoutForWidth(window.innerWidth) === 'full-screen' || chatPanesOverlayNow()) ? null : 'conversations'),
   );
   const lastRailTabRef = useRef<LeftRailTab>('conversations');
   const selectRailTab = useCallback((tab: LeftRailTab | null) => {
     setActiveRailTab(tab);
     if (tab !== null) lastRailTabRef.current = tab;
   }, []);
-  // Mobile (< 720) → the rail overlays the deck full-width (mirrors ChatSidebar).
-  const [isMobile, setIsMobile] = useState(() => typeof window !== 'undefined' && window.innerWidth < MOBILE_BREAKPOINT_PX);
+  // Under 840 (ADR 1267 CHAT-7) → the rail overlays the deck full-width (mirrors ChatSidebar).
+  const [isMobile, setIsMobile] = useState(() => typeof window !== 'undefined' && chatLayoutForWidth(window.innerWidth) === 'full-screen');
   useEffect(() => {
     const onResize = (): void => setIsMobile((prev) => {
-      const next = window.innerWidth < MOBILE_BREAKPOINT_PX;
+      const next = chatLayoutForWidth(window.innerWidth) === 'full-screen';
       return prev === next ? prev : next;
     });
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
+  // 840–1199 (ADR 1267 CHAT-7 amendment) → the rail and the Workbench overlay the
+  // thread instead of docking, so the thread keeps its width. Under 840 they cover it.
+  const panesOverlayExpanded = useChatPanesOverlay();
+  const overlayPanes = isMobile || panesOverlayExpanded;
 
   // Workflow runs lifted from each TabSession (P2). Runs of the ACTIVE tab drive the
   // Runs panel; cancel handlers are held in a ref (not render state) keyed by session.
@@ -374,7 +382,7 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
   const workbenchActions = useMemo(() => ({ openSources: () => selectWorkbenchTab('sources'), openArtifact: openWorkbenchArtifact }), [selectWorkbenchTab, openWorkbenchArtifact]);
   const openWorkbenchRun = workbench.openRun;
   const closeRail = useCallback(() => setActiveRailTab(null), []);
-  useMobilePaneArbitration(isMobile, activeRailTab !== null, workbench.tab !== null, closeRail, workbench.close);
+  useMobilePaneArbitration(overlayPanes, activeRailTab !== null, workbench.tab !== null, closeRail, workbench.close);
   const seenRunIdsRef = useRef<Set<string>>(new Set());
   const prevActiveRef = useRef<string | null>(activeSessionId);
   useEffect(() => {
@@ -940,6 +948,34 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
     [tabs, badges],
   );
 
+  // ADR 1284 P2 — on a phone (M3 compact window) the strip is hidden and its controls
+  // move into the compact header: the rail toggle leads, the title opens the tab
+  // switcher, the Workbench toggle joins ⋮. Wider windows keep the strip.
+  const compact = useCompactWindow();
+  const headerFor = useCallback(
+    (sid: string) => sessions.sessions.find((s) => s.sessionId === sid),
+    [sessions.sessions],
+  );
+  const compactDeck = useCompactDeckControls({
+    enabled: compact,
+    tabs, activeSessionId, titleFor, headerFor, renderStatus,
+    onFocus: focusTab, onClose: handleClose, onRename: handleRename, onReorder: reorderTab, onSetPinned: setPinned,
+    onNewTab: () => { newTab(); }, newTabKinds, onNewTabOfKind: newTabOfKind,
+    onPopOut: popOutTab, canPopOut: (sid) => sessions.sessions.some((s) => s.sessionId === sid),
+    onToggleRail: () => selectRailTab(activeRailTab === null ? lastRailTabRef.current : null),
+    railOpen: activeRailTab !== null, railBadgeCount: reviewCount,
+    workbench: activeRuns.length > 0 || workbench.artifact ? {
+      open: workbench.tab !== null,
+      badgeCount: activeRuns.length,
+      toggle: () => (workbench.tab ? workbench.close() : workbench.select(workbench.artifact ? 'artifact' : 'run')),
+    } : undefined,
+  });
+  // A tab with no TabSession of its own (a registered kind, or a draft waiting on the
+  // workspace read) still needs the switcher on a phone: the deck draws the bar.
+  const activeTab = tabs.find((tb) => tb.sessionId === activeSessionId);
+  const activeHasNoSessionBar = !!activeTab && (!!activeTab.kind
+    || (localIntentTabs.has(activeTab.sessionId) && !!workspaceId && !proofReady));
+
   // Hide empty (messageCount:0) conversations from the rail unless they are open
   // as a tab — an abandoned "New chat" never earns a slot (parity with
   // ChatSidebar's visibleConversations; the deck previously passed the list
@@ -961,6 +997,7 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
         activeTab={activeRailTab}
         onSelectTab={selectRailTab}
         isMobile={isMobile}
+        overlay={overlayPanes}
         conversationsProps={{
           conversations: visibleConversations,
           isLoading: sessions.isLoading,
@@ -977,7 +1014,8 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
             return b.running || runningConversations.has(sid) ? 'running' : null;
           },
           onRefresh: sessions.refresh,
-          onSelect: openConversation,
+          // An overlaid rail steps aside once a conversation is picked.
+          onSelect: (sid: string) => { openConversation(sid); if (overlayPanes) selectRailTab(null); },
           onRename: sessions.rename,
           // Deleting a conversation must also retire its OPEN tab — the dead-tab
           // prune above is one-shot at boot (restored ids only) and never covers a
@@ -989,7 +1027,7 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
             freshSessionIdsRef.current.delete(id);
             closeTab(id); // no-op when the conversation isn't open as a tab
           },
-          onNewChat: () => { newTab(); selectRailTab(isMobile ? null : activeRailTab); },
+          onNewChat: () => { newTab(); selectRailTab(overlayPanes ? null : activeRailTab); },
           onOpenWorkspace: () => {
             void (async () => {
               const conv = await sessions.openWorkspace();
@@ -1006,8 +1044,8 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
                   key={k.kind}
                   openTabIds={kindTabIds[k.kind] ?? EMPTY_IDS}
                   activeTabId={activeSessionId}
-                  focusTab={(id) => { focusTab(id); if (isMobile) selectRailTab(null); }}
-                  openNewTab={(opts) => { openKindTab(k.kind, opts); if (isMobile) selectRailTab(null); }}
+                  focusTab={(id) => { focusTab(id); if (overlayPanes) selectRailTab(null); }}
+                  openNewTab={(opts) => { openKindTab(k.kind, opts); if (overlayPanes) selectRailTab(null); }}
                 />
               );
             }),
@@ -1021,7 +1059,7 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
       <div className="u-flex-1 u-flex u-flex-col u-minw-0">
       {/* The APG tablist strip (P4). Tab order = insertion/manual-reorder order, never
           recency-sorted. */}
-      {tabs.length > 0 ? (
+      {tabs.length > 0 && !compact ? (
         <TabStrip
           tabs={tabs}
           activeSessionId={activeSessionId}
@@ -1067,8 +1105,22 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
         </Suspense>
       ) : null}
 
+      {compactDeck.controls && activeHasNoSessionBar && activeSessionId ? (
+        <CompactChatBar
+          title={titleFor(activeSessionId)}
+          menuItems={compactDeck.controls.menuItems}
+          leading={compactDeck.controls.leading}
+          switcher={{
+            label: t('compactTabSwitcher', { title: titleFor(activeSessionId), count: compactDeck.controls.tabCount }),
+            items: compactDeck.controls.switcherItems,
+          }}
+        />
+      ) : null}
+      {compactDeck.dialog}
+
       {/* Keep-alive stack — every tab stays mounted; inactive ones hidden (display:none).
-          Each is a `role="tabpanel"` wired back to its tab (Decision 5). */}
+          Each is a `role="tabpanel"` wired back to its tab (Decision 5). On a phone there
+          is no tablist (ADR 1284 P2), so the panels are plain regions. */}
       <div className="u-flex u-flex-col u-flex-1 u-minh-0">
         {tabs.length === 0 ? (
           <StateCard
@@ -1098,8 +1150,7 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
               <div
                 key={tab.sessionId}
                 id={tabPanelId(tab.sessionId)}
-                role="tabpanel"
-                aria-labelledby={tabButtonId(tab.sessionId)}
+                {...(compact ? {} : { role: 'tabpanel', 'aria-labelledby': tabButtonId(tab.sessionId) })}
                 className="u-flex u-flex-col u-flex-1 u-minh-0"
                 style={{ display: isActive ? undefined : 'none' }}
               >
@@ -1168,6 +1219,8 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
                     refreshConversations={sessions.refresh}
                     onRequestClose={() => handleClose(tab.sessionId)}
                     onOpenArtifact={workbench.openArtifact}
+                    onNewChat={newTab}
+                    {...(compactDeck.controls ? { compactDeck: compactDeck.controls } : {})}
                   />
                   </div>
                   </>
@@ -1183,6 +1236,7 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
         onSelectTab={workbench.select}
         onClose={workbench.close}
         isMobile={isMobile}
+        overlay={overlayPanes}
         sources={activeSources}
         runProps={{
           workflowRunMessages: activeRuns,

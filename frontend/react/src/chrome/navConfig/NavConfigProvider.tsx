@@ -6,6 +6,8 @@
  *   - `useNavConfig()`  — the raw bundle + loading + save/reload mutators (the editor).
  *   - `useResolvedNav()`— the effective { workspace, admin } rails, the declared
  *     FEATURES nav overlaid with the bundle and gated by the live feature access.
+ *   - `useOpenableNav()`— the same rails and gates WITHOUT any menu layer: what the
+ *     caller can open, whatever the menu hides.
  *
  * Initial bundle is empty, so the first paint before the fetch resolves renders
  * today's declared menu without a flash. The host route permits anonymous reads
@@ -18,9 +20,9 @@
  */
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { FEATURES } from '../features.js';
-import { useFeatureVisible } from '../../featureToggles/FeatureAccessContext.js';
+import { useFeatureLocked, useFeatureVisible } from '../../featureToggles/FeatureAccessContext.js';
 import { onAuthChange } from '../../client/config.js';
-import { resolveNav, type ResolvedNav } from './resolveNav.js';
+import { resolveNav, type ResolveNavInput, type ResolvedNav } from './resolveNav.js';
 import { ADOPTER_MENU_LAYER } from './adopterMenu.js';
 import { EMPTY_MENU_CONFIG_BUNDLE, type MenuConfig, type MenuConfigBundle } from './types.js';
 import { isAdminCaller, useEffectiveAccessState } from '../../client/useEffectiveAccess.js';
@@ -124,24 +126,40 @@ export function useNavConfig(): NavConfigValue {
   return useContext(Ctx);
 }
 
+/** The feature, plan-lock and authority gates of the live caller, shared by both hooks
+ *  below. `Required`: `locked` is optional to `resolveNav`, and leaving it out makes a
+ *  locked console hide the entries it replaces, with no type error. */
+function useNavGates(): Required<Pick<ResolveNavInput, 'features' | 'access' | 'locked' | 'authority'>> {
+  const isVisible = useFeatureVisible();
+  const isLocked = useFeatureLocked();
+  const { access } = useEffectiveAccessState();
+  return {
+    features: FEATURES,
+    access: isVisible,
+    locked: isLocked,
+    authority: {
+      admin: isAdminCaller(access),
+      superadmin: access.superadmin === true,
+      scopes: access.scopes,
+    },
+  };
+}
+
 /** The effective, feature-gated workspace + admin rails. */
 export function useResolvedNav(): ResolvedNav & { degraded: boolean } {
   const { bundle, failed } = useContext(Ctx);
-  const isVisible = useFeatureVisible();
-  const { access } = useEffectiveAccessState();
+  const gates = useNavGates();
   return {
-    ...resolveNav({
-      features: FEATURES,
-      adopter: ADOPTER_MENU_LAYER,
-      tenant: bundle.tenant,
-      user: bundle.user,
-      access: isVisible,
-      authority: {
-        admin: isAdminCaller(access),
-        superadmin: access.superadmin === true,
-        scopes: access.scopes,
-      },
-    }),
+    ...resolveNav({ ...gates, adopter: ADOPTER_MENU_LAYER, tenant: bundle.tenant, user: bundle.user }),
     degraded: failed,
   };
+}
+
+/**
+ * The rails with the same gates and no menu layer. Hiding an entry in Menu
+ * settings tidies the menu and does not close the page, so a surface that lists
+ * what the caller can OPEN (the workspace settings index) reads this one.
+ */
+export function useOpenableNav(): ResolvedNav {
+  return resolveNav(useNavGates());
 }

@@ -11,6 +11,11 @@
  *
  * Sabotage witness (src/features/funnels/funnelsService.ts `cloneFunnel`): keeping the
  * original's step ids reds the first case ("every step has a new id").
+ *
+ * Campaign Studio FUN-05 (ADR 1277) — the template gallery, which needs no AI: seven
+ * templates; creating from one makes its step pages as drafts in the chosen language
+ * and a draft funnel bound to them; an opt-in template needs one of this org's forms;
+ * a refused create leaves no pages behind; a Viewer cannot create.
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -19,6 +24,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
+import { FUNNEL_TEMPLATE_IDS, TEMPLATE_STEPS } from '../src/features/funnels/templates.js';
+import { TEMPLATE_COPY, TEMPLATE_LOCALES } from '../src/features/funnels/templateCopy.js';
 
 let BASE: string; let server: http.Server; let n = 0;
 beforeAll(async () => {
@@ -28,7 +35,7 @@ beforeAll(async () => {
   delete process.env.OPENWOP_AUTH_DISABLE_COOKIES;
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
-  for (const id of ['users', 'funnels']) { const d = getToggleDefault(id); if (d) await saveConfig({ ...d, status: 'on' }, 'test'); }
+  for (const id of ['users', 'funnels', 'forms']) { const d = getToggleDefault(id); if (d) await saveConfig({ ...d, status: 'on' }, 'test'); }
 });
 afterAll(async () => { await new Promise<void>((res) => server.close(() => res())); });
 
@@ -154,5 +161,151 @@ describe('cloning a funnel', () => {
     for (const r of [viaOwnOrg, viaTheirOrg]) expect(r.text).not.toContain('Book a call');
     expect((await user.get<ListBody>(funnelsAt(orgId))).body.funnels.map((f) => f.slug)).toEqual(['spring']);
     expect((await other.user.get<ListBody>(funnelsAt(other.orgId))).body.funnels.map((f) => f.slug)).toEqual(['spring']);
+  });
+});
+
+interface Gallery { templates: Array<{ templateId: string; steps: Array<{ kind: string; name: string }>; needs: Record<string, boolean> }> }
+interface PageRow { pageId: string; title: string; status: string; sections: Array<{ type: string; data: Record<string, unknown> }> }
+const tplAt = (orgId: string): string => `/host/openwop-app/funnels/orgs/${encodeURIComponent(orgId)}/templates`;
+const pagesOf = async (user: ReturnType<typeof client>, orgId: string): Promise<string[]> =>
+  ((await user.get<{ pages: PageRow[] }>(`/host/openwop-app/cms/orgs/${encodeURIComponent(orgId)}/pages`)).body.pages ?? []).map((p) => p.pageId).sort();
+const pageOf = async (user: ReturnType<typeof client>, orgId: string, pageId: string): Promise<PageRow> =>
+  (await user.get<PageRow>(`/host/openwop-app/cms/orgs/${encodeURIComponent(orgId)}/pages/${pageId}`)).body;
+async function formIn(user: ReturnType<typeof client>, orgId: string): Promise<string> {
+  const f = await user.post<{ formId?: string; form?: { formId: string } }>(`/host/openwop-app/forms/orgs/${encodeURIComponent(orgId)}/forms`,
+    { title: 'Signup', fields: [{ key: 'email', label: 'Email', type: 'email', required: true }] });
+  expect(f.status, f.text).toBe(201);
+  return (f.body.form?.formId ?? f.body.formId)!;
+}
+
+describe('FUN-05 — the funnel template gallery (ADR 1277)', () => {
+  it('every language has starter copy for every step of every template, with a headline', () => {
+    for (const locale of TEMPLATE_LOCALES) {
+      for (const id of FUNNEL_TEMPLATE_IDS) {
+        const copy = TEMPLATE_COPY[locale][id];
+        expect(copy.length, `${locale} ${id}`).toBe(TEMPLATE_STEPS[id].length);
+        for (const c of copy) { expect(c.name.trim(), `${locale} ${id}`).not.toBe(''); expect(c.headline.trim(), `${locale} ${id}`).not.toBe(''); }
+        // An opt-in step without a form heading would show a bare form.
+        TEMPLATE_STEPS[id].forEach((kind, i) => { if (kind === 'optin') expect(copy[i]!.formHeading, `${locale} ${id} ${i}`).toBeTruthy(); });
+      }
+    }
+  });
+
+  it('lists the seven templates with their steps and what each needs, named in the reader\'s language', async () => {
+    const { user, orgId } = await owner();
+    const en = await user.get<Gallery>(tplAt(orgId));
+    expect(en.status).toBe(200);
+    expect(en.body.templates.map((t) => t.templateId)).toEqual(['lead-magnet', 'webinar', 'launch', 'consultation', 'tripwire', 'b2b-demo', 'account-campaign']);
+    const by = Object.fromEntries(en.body.templates.map((t) => [t.templateId, t]));
+    expect(by.webinar!.steps).toEqual([{ kind: 'webinar', name: 'Registration' }, { kind: 'thankyou', name: 'Confirmation' }]);
+    expect(by.tripwire!.steps.map((s) => s.kind)).toEqual(['sales', 'checkout', 'upsell', 'downsell', 'thankyou']);
+    expect(by['lead-magnet']!.needs).toEqual({ form: true, webinar: false, applicationForm: false, products: false });
+    expect(by.launch!.needs).toEqual({ form: true, webinar: false, applicationForm: false, products: true });
+    expect(by['b2b-demo']!.needs).toEqual({ form: false, webinar: false, applicationForm: true, products: false });
+    const fr = await user.get<Gallery>(`${tplAt(orgId)}?locale=fr`);
+    expect(fr.body.templates.find((t) => t.templateId === 'webinar')!.steps.map((s) => s.name)).toEqual(['Inscription', 'Confirmation']);
+    // An unknown language reads as English, never as an error or an empty gallery.
+    expect((await user.get<Gallery>(`${tplAt(orgId)}?locale=xx`)).body).toEqual(en.body);
+    expect((await client().get(tplAt(orgId))).status).toBe(401);
+  });
+
+  it('creates the step pages as drafts in the chosen language and a draft funnel bound to them in order', async () => {
+    const { user, userId, orgId } = await owner();
+    const before = await pagesOf(user, orgId);
+    const made = await user.post<FunnelBody>(funnelsAt(orgId, '/from-template'), { templateId: 'consultation', name: 'Free audit', locale: 'es' });
+    expect(made.status, made.text).toBe(201);
+    const f = made.body.funnel;
+    expect(f).toMatchObject({ name: 'Free audit', status: 'draft', createdBy: userId });
+    expect(f.steps.map((s) => [s.kind, s.name])).toEqual([['landing', 'Página de inicio'], ['application', 'Solicitud'], ['thankyou', 'Gracias']]);
+    expect(new Set(f.steps.map((s) => s.pageId)).size).toBe(3);
+    expect((await pagesOf(user, orgId)).filter((id) => !before.includes(id)).sort()).toEqual(f.steps.map((s) => s.pageId).sort());
+    const landing = await pageOf(user, orgId, f.steps[0]!.pageId);
+    expect(landing.title).toBe('Free audit — Página de inicio');
+    expect(landing.status).toBe('draft');
+    expect(landing.sections[0]).toMatchObject({ type: 'hero', data: { heading: '[El resultado] con una consulta gratuita de [duración]' } });
+    expect(landing.sections[1]).toMatchObject({ type: 'richText', data: { heading: 'En la llamada vamos a' } });
+    expect(String(landing.sections[1]!.data.text)).toContain('- [Encontrar el mayor obstáculo]');
+    expect(await read(user, orgId, f.funnelId)).toEqual(f);
+  });
+
+  it('an opt-in template needs one of this org\'s forms, and its opt-in page captures with it', async () => {
+    const { user, orgId } = await owner();
+    const other = await owner();
+    const theirForm = await formIn(other.user, other.orgId);
+    const before = await pagesOf(user, orgId);
+    const none = await user.post<{ details?: { code?: string } }>(funnelsAt(orgId, '/from-template'), { templateId: 'lead-magnet', name: 'Guide' });
+    expect(none.status).toBe(400);
+    expect(none.body.details?.code).toBe('form_required');
+    const foreign = await user.post<{ details?: { code?: string } }>(funnelsAt(orgId, '/from-template'), { templateId: 'lead-magnet', name: 'Guide', formId: theirForm });
+    expect(foreign.status).toBe(400);
+    expect(foreign.body.details?.code).toBe('form_not_found');
+    expect(await pagesOf(user, orgId), 'a refused create makes no pages').toEqual(before);
+
+    const formId = await formIn(user, orgId);
+    const made = await user.post<FunnelBody>(funnelsAt(orgId, '/from-template'), { templateId: 'lead-magnet', name: 'Guide', formId });
+    expect(made.status, made.text).toBe(201);
+    const optin = await pageOf(user, orgId, made.body.funnel.steps[0]!.pageId);
+    expect(optin.sections.at(-1)).toMatchObject({ type: 'form', data: { formId, heading: 'Where should we send it?' } });
+    // The thank-you page has no form.
+    expect((await pageOf(user, orgId, made.body.funnel.steps[1]!.pageId)).sections.map((x) => x.type)).toEqual(['hero', 'richText']);
+  });
+
+  it('when the funnel itself is refused, the pages already made are deleted again', async () => {
+    const { user, orgId } = await owner();
+    const before = await pagesOf(user, orgId);
+    const bad = await user.post(funnelsAt(orgId, '/from-template'), { templateId: 'b2b-demo', name: 'Demo', applicationFormId: 'no-such-form' });
+    expect(bad.status).toBe(400);
+    expect(bad.text).toContain('Form not found in this organization.');
+    expect(await pagesOf(user, orgId)).toEqual(before);
+    expect((await user.get<ListBody>(funnelsAt(orgId))).body.funnels.map((f) => f.name)).toEqual(['Spring launch']);
+  });
+
+  it('refuses an unknown template or a missing name, and a signed-out caller', async () => {
+    const { user, orgId } = await owner();
+    const before = await pagesOf(user, orgId);
+    expect((await user.post(funnelsAt(orgId, '/from-template'), { templateId: 'mystery', name: 'X' })).status).toBe(400);
+    expect((await user.post(funnelsAt(orgId, '/from-template'), { templateId: 'webinar', name: '   ' })).status).toBe(400);
+    expect((await client().post(funnelsAt(orgId, '/from-template'), { templateId: 'webinar', name: 'X' })).status).toBe(401);
+    expect(await pagesOf(user, orgId)).toEqual(before);
+  });
+});
+
+// ADR 1281 (FUN-01) — where the flow editor drew each step.
+describe('step positions (the flow editor layout)', () => {
+  type Pos = { position?: { x: number; y: number } };
+  const steps = (f: FunnelRow): Array<Step & Pos> => f.steps as Array<Step & Pos>;
+
+  it('are stored rounded, kept when a writer leaves them out, cleared by null, and copied by a clone', async () => {
+    const { user, orgId, funnelId, pages } = await owner();
+    const at = funnelsAt(orgId, `/${funnelId}`);
+    const base = (await read(user, orgId, funnelId)).steps.map(({ stepId, kind, pageId, name, routing }) => ({ stepId, kind, pageId, ...(name ? { name } : {}), ...(routing ? { routing } : {}) }));
+    const placed = await user.patch<FunnelBody>(at, { steps: base.map((s, i) => ({ ...s, position: { x: 100.4 * i, y: -40.6 } })) });
+    expect(placed.status, JSON.stringify(placed.body)).toBe(200);
+    expect(steps(placed.body.funnel).map((s) => s.position)).toEqual([{ x: 0, y: -41 }, { x: 100, y: -41 }, { x: 201, y: -41 }]);
+    // An editor that does not know positions (the agent's tools, an older tab) keeps the layout.
+    const renamed = await user.patch<FunnelBody>(at, { steps: base.map((s, i) => (i === 0 ? { ...s, name: 'Hello' } : s)) });
+    expect(steps(renamed.body.funnel).map((s) => s.position)).toEqual([{ x: 0, y: -41 }, { x: 100, y: -41 }, { x: 201, y: -41 }]);
+    // A changed kind keeps its place too; null clears one; a new step has none.
+    const next = await user.patch<FunnelBody>(at, { steps: [{ ...base[0]!, kind: 'optin' }, { ...base[1]!, position: null }, base[2]!, { stepId: 'st-new', kind: 'landing', pageId: pages[0] }] });
+    expect(next.status, JSON.stringify(next.body)).toBe(200);
+    expect(steps(next.body.funnel).map((s) => s.position ?? null)).toEqual([{ x: 0, y: -41 }, null, { x: 201, y: -41 }, null]);
+    const copy = (await user.post<FunnelBody>(funnelsAt(orgId, `/${funnelId}/clone`))).body.funnel;
+    expect(steps(copy).map((s) => s.position ?? null)).toEqual([{ x: 0, y: -41 }, null, { x: 201, y: -41 }, null]);
+  });
+
+  it('refuse a position that is not two numbers in range, and a step id over 100 characters; nothing is written', async () => {
+    const { user, orgId, funnelId, pages } = await owner();
+    const at = funnelsAt(orgId, `/${funnelId}`);
+    const before = await read(user, orgId, funnelId);
+    for (const position of [{ x: 1 }, { x: 1, y: '2' }, { x: 100_001, y: 0 }, { x: 0, y: Number.MAX_VALUE }, [1, 2], { x: 1, y: 2, z: 3 }, 'top-left']) {
+      const r = await user.patch(at, { steps: [{ kind: 'landing', pageId: pages[0], position }] });
+      expect(r.status, JSON.stringify(position)).toBe(400);
+    }
+    expect((await user.patch(at, { steps: [{ stepId: 'x'.repeat(101), kind: 'landing', pageId: pages[0] }] })).status).toBe(400);
+    expect(await read(user, orgId, funnelId)).toEqual(before);
+    // The limits themselves are accepted.
+    const edge = await user.patch<FunnelBody>(at, { steps: [{ stepId: 'x'.repeat(100), kind: 'landing', pageId: pages[0], position: { x: -100_000, y: 100_000 } }] });
+    expect(edge.status).toBe(200);
+    expect(steps(edge.body.funnel)[0]).toMatchObject({ stepId: 'x'.repeat(100), position: { x: -100_000, y: 100_000 } });
   });
 });

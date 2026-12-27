@@ -31,7 +31,10 @@ import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { createAgentToolProvider, builtinAgentToolIds } from '../src/host/agentToolProvider.js';
-import { EMAIL_SAVE_DRAFT_TOOL_ID, EMAIL_SUBMIT_FOR_REVIEW_TOOL_ID } from '../src/features/email/agentTools.js';
+import { EMAIL_SAVE_DRAFT_TOOL_ID, EMAIL_SUBMIT_FOR_REVIEW_TOOL_ID, EMAIL_SCHEDULE_TOOL_ID } from '../src/features/email/agentTools.js';
+import { approvalDescriberFor } from '../src/host/agentToolProvider.js';
+import { DEFAULT_ON_AGENT_TOOL_IDS } from '../src/host/agentToolAllowlistService.js';
+import { buildLaneFirewall, safeModeBaseline } from '../src/host/laneFirewall.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { createOrg, listOrgs } from '../src/host/accessControlService.js';
@@ -101,6 +104,27 @@ describe('ADR 0905 D5 — packs', () => {
     expect(builtinAgentToolIds()).toContain(EMAIL_SUBMIT_FOR_REVIEW_TOOL_ID);
     const prompt = read(join('packs/vendor.openwop-app.email.agents', agents.agents[0]!.systemPromptRef));
     expect(prompt).toContain('You cannot approve or send a campaign.');
+  });
+
+  // ADR 1257 (user decision 2026-12-20) — the copywriter may SCHEDULE an approved campaign,
+  // held for the person's approval card on every call. Sabotage: dropping `safeModeApproval`
+  // from the tool reds this case (and the safe-mode census).
+  it('the copywriter can schedule, only behind an approval card, and only through its own allowlist', async () => {
+    const allow = agents.agents[0]!.toolAllowlist;
+    expect(allow).toContain(EMAIL_SCHEDULE_TOOL_ID);
+    expect(builtinAgentToolIds()).toContain(EMAIL_SCHEDULE_TOOL_ID);
+    expect(DEFAULT_ON_AGENT_TOOL_IDS, 'never the ADR 0315 default-on baseline').not.toContain(EMAIL_SCHEDULE_TOOL_ID);
+    expect(safeModeBaseline().tools.has(EMAIL_SCHEDULE_TOOL_ID)).toBe(true);
+    const input = { campaignId: 'cmp-1', at: '2027-01-05T14:00:00Z' };
+    const held = (await buildLaneFirewall({ tenantId: TENANT, lane: 'chat' })).hook.evaluate([], EMAIL_SCHEDULE_TOOL_ID, input, 'call-1');
+    expect(held).toMatchObject({ decision: 'require-approval', origin: 'baseline' });
+    const lines = await approvalDescriberFor(EMAIL_SCHEDULE_TOOL_ID)!(input, { tenantId: TENANT, conversationId: 'c-1' });
+    expect(lines[0]).toBe('Schedule email campaign cmp-1 to send at 2027-01-05T14:00:00Z (one moment for everyone).');
+    const local = await approvalDescriberFor(EMAIL_SCHEDULE_TOOL_ID)!({ campaignId: 'cmp-1', kind: 'recipient-local', localDate: '2027-01-05', localTime: '09:00' }, { tenantId: TENANT, conversationId: 'c-1' });
+    expect(local[0]).toContain("on 2027-01-05 at 09:00 in each recipient's own time zone");
+    const prompt = read(join('packs/vendor.openwop-app.email.agents', agents.agents[0]!.systemPromptRef));
+    expect(prompt).toContain('**Scheduling is not sending.**');
+    expect(prompt).toContain('The user confirms every schedule on an approval card');
   });
 });
 

@@ -333,6 +333,7 @@ export const messages = {
   bounceNone: "No webhook is connected. Bounces and complaints are not reaching this client, so nobody is suppressed for them and sending health shows none.",
   bounceLoading: "Loading…",
   bounceLoadFailed: "Could not read the webhook set-up.",
+  bounceAdminOnly: "Only a workspace admin can see or change this webhook. Ask an admin to set it up.",
   bounceOn: "On",
   bounceOff: "Off",
   bounceCopy: "Copy address",

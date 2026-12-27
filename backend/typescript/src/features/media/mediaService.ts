@@ -15,13 +15,19 @@ import { fireMediaAssetDeleted } from '../../host/mediaAssetLifecycle.js';
 import { OpenwopError } from '../../types.js';
 import { resolveHeadlessAi } from '../../host/headlessAi.js';
 import { resolveMediaAsset, setMediaAssetOwner, type MediaOwnerSubject } from '../../host/inMemorySurfaces.js';
+/** Re-exported so callers can name the owner type from the media feature (13 open PRs import it from here). */
+export type { MediaOwnerSubject };
 import { resolveSubjectOrg } from '../../host/subjectOrgScope.js';
-import { subjectWriteAllowed, type SubjectCaller } from '../../host/subjectAccess.js';
-import { assetProjectReader } from '../../host/assetAccess.js';
+import { PREAUTHORIZED_CALLER, subjectWriteAllowed, type SubjectCaller } from '../../host/subjectAccess.js';
+import { privateProjectIds } from '../../host/runProjectAccess.js';
+import { assetProjectReader, HOST_BRAND_TENANT } from '../../host/assetAccess.js';
 import { cleanString, cleanTagList, optionalCleanString } from '../../host/boundedStrings.js';
 import * as mediaStorage from './mediaStorage.js';
+import type { MediaImageFacts } from '../../host/mediaImageFacts.js';
+import { bumpSiteContent } from '../../host/siteState.js';
 import { IMAGE_HEADER_PREFIX_BYTES, imageDimensions, type ImageDimensions } from '../../host/imageDimensions.js';
 import { createLogger } from '../../observability/logger.js';
+import { measureVideo, type VideoFacts } from './videoFacts.js';
 import {
   __clearSystemIndexType, afterSystemWrite, beforeSystemWrite, ensureSystemIndexBuilt,
   indexedFamilyCount, indexedTenantTotals, indexedTotals, listIndexPage, registerStoreIndex,
@@ -151,6 +157,9 @@ export interface MediaMarketing {
   palette?: string[];
 }
 
+/** ADR 1370 D2 — one smaller copy. Its bytes are read through the asset's own token. */
+export interface MediaAssetSize { width: number; height: number; contentType: string; bytes: number }
+
 export interface MediaAsset {
   assetId: string;
   tenantId: string;
@@ -178,6 +187,10 @@ export interface MediaAsset {
    *  parser could not read, and rows created before the field (no backfill). */
   width?: number;
   height?: number;
+  /** ADR 1370 D2 — the smaller copies this image has, narrowest first. */
+  sizes?: MediaAssetSize[];
+  /** ADR-1313 D1 — a video's length, displayed size and tracks, read from the file. Server-only. */
+  videoFacts?: VideoFacts;
   /** ADR 0352 P5 — platform crop GEOMETRIES (normalized 0–1 boxes derived from
    *  the autotag subject box; the FE crops via CSS/canvas — no raster
    *  derivation, no native image dependency). */
@@ -228,11 +241,11 @@ const isLibraryAsset = (parsed: unknown): MediaAsset | null => {
 };
 const collections = new DurableCollection<MediaCollection>('media:collection', (c) => c.collectionId, undefined, (c) => c.tenantId);
 declareCollection('media:collection', { // ADR 1169 P2
-  owner: 'media', description: 'A named folder of an org\'s media library, with the member who created it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the org deletes it; its assets are rehomed to uncategorized' },
+  owner: 'media', description: 'A named folder of an org\'s media library, with the member who created it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseMediaSubject', retention: { kind: 'permanent', reason: 'kept until the org deletes it; its assets are rehomed to uncategorized' },
 });
 const assets = new DurableCollection<MediaAsset>('media:asset', (a) => a.assetId, isLibraryAsset, (a) => a.tenantId);
 declareCollection('media:asset', { // ADR 1169 P2
-  owner: 'media', description: 'One media library asset: name, type, size, storage ref, serve token, collection, tags, alt text, lineage (with the generation prompt) and the uploader. The namespace also holds legacy token-keyed byte rows, read and drained by the byte store', tenantKey: 'indexed', pii: ['uploadedBy', 'lineage.prompt'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'library assets are kept until the owner deletes them' }, references: [{ field: 'collectionId', target: 'media:collection', onDelete: 'unlink' }, { field: 'ownerSubject.id', target: 'projects:project', onDelete: 'keep' }], // ADR 1211 D8
+  owner: 'media', description: 'One media library asset: name, type, size, storage ref, serve token, collection, tags, alt text, lineage (with the generation prompt) and the uploader. The namespace also holds legacy token-keyed byte rows, read and drained by the byte store', tenantKey: 'indexed', pii: ['uploadedBy', 'lineage.prompt'], erasure: 'eraser', eraser: 'eraseMediaSubject', retention: { kind: 'permanent', reason: 'library assets are kept until the owner deletes them' }, references: [{ field: 'collectionId', target: 'media:collection', onDelete: 'unlink' }, { field: 'ownerSubject.id', target: 'projects:project', onDelete: 'keep' }], // ADR 1211 D8
 });
 
 /** ADR 0945 D1 — the serve-token → asset index, so a product's
@@ -269,6 +282,8 @@ const tokenKey = (tenantId: string, token: string): string => `${tenantId}::${cr
 // healed by an exact recount at each cap boundary and by the hourly drift check
 // (the entities upkeep sweep, ADR 1155 P3a); a tenant too large to build inline reads the old tenant slice
 // until the background build lands.
+/** Everything an asset keeps in storage: the file and its smaller copies. */
+function storedBytesOf(a: MediaAsset): number { return a.sizeBytes + (a.sizes ?? []).reduce((n, s) => n + s.bytes, 0); }
 export const MEDIA_ASSET_TYPE = 'media.asset';
 export const MEDIA_COLLECTION_TYPE = 'media.collection';
 const NO_COLLECTION_SEG = '~';
@@ -280,7 +295,7 @@ registerStoreIndex<MediaAsset>(MEDIA_ASSET_TYPE, {
   tenantOf: (a) => a.tenantId,
   orgOf: (a) => a.orgId,
   countedFamily: 'at',
-  weightOf: (a) => a.sizeBytes,
+  weightOf: storedBytesOf,
   markers: (a) => [
     { family: 'at', segments: [newestFirst(a.createdAt)], p: {} },
     { family: 'col', segments: [a.collectionId ?? NO_COLLECTION_SEG, newestFirst(a.createdAt)], p: {} },
@@ -444,8 +459,8 @@ export async function assertOrgCapacity(tenantId: string, orgId: string, addByte
     const tenantAssets = await listAssetsForTenant(tenantId); // DEBT-2 — bounded tenant read, not a cross-tenant scan
     const orgAssets = tenantAssets.filter((a) => a.orgId === orgId);
     orgCount = orgAssets.length;
-    orgBytes = orgAssets.reduce((sum, a) => sum + a.sizeBytes, 0);
-    tenantBytes = async () => tenantAssets.reduce((sum, a) => sum + a.sizeBytes, 0);
+    orgBytes = orgAssets.reduce((sum, a) => sum + storedBytesOf(a), 0);
+    tenantBytes = async () => tenantAssets.reduce((sum, a) => sum + storedBytesOf(a), 0);
   }
   if (orgCount >= maxAssets) {
     throw new OpenwopError('validation_error', `This org has the maximum ${maxAssets} assets.`, 409, { max: maxAssets });
@@ -868,6 +883,7 @@ export async function createAsset(input: {
   }
   const ts = nowIso();
   const dims = await dimensionsOf(input.tenantId, input.contentType, input.storageRef, input.bytes);
+  const videoFacts = await measureVideo(input);
   const grounding = cleanGrounding(input.grounding);
   const cleaned = cleanLineage(input.lineage);
   // Grounding is provenance, not an AI claim: a deterministic composite of real
@@ -895,6 +911,7 @@ export async function createAsset(input: {
     ...(marketing ? { marketing } : {}),
     ...(input.contentHash ? { contentHash: input.contentHash } : {}),
     ...(dims ? { width: dims.width, height: dims.height } : {}),
+    ...(videoFacts ? { videoFacts } : {}),
     ...(input.ownerSubject ? { ownerSubject: { kind: 'project' as const, id: input.ownerSubject.id } } : {}),
     createdAt: ts,
     updatedAt: ts,
@@ -1176,6 +1193,88 @@ export function assetReadFilter(tenantId: string, subject: string | undefined): 
   return (a) => (a.ownerSubject ? reads(a.ownerSubject.id) : Promise.resolve(true));
 }
 
+/**
+ * ADR 1211 D5.1 — one asset by id, for a READER. The ONE lookup a feature uses when
+ * the id came from a person, a brief, a campaign or a run: `null` when the asset is not
+ * in this org OR `subject` may not read its project, so the two look the same.
+ * `subject` is the request's caller or the run's acting user; `undefined` (a public
+ * page, a run with no person) reads everything except a private project's files.
+ * `getAsset` is the org check alone: it is for the media service and for bookkeeping
+ * that shows nobody the row (`adr1211-p0-writer-owners.test.ts` pins who may call it).
+ */
+export async function readAssetAs(tenantId: string, orgId: string, assetId: string, subject: string | undefined): Promise<MediaAsset | null> {
+  const a = await getAsset(tenantId, orgId, assetId);
+  return a && (await assetReadFilter(tenantId, subject)(a)) ? a : null;
+}
+
+/** What to say when `readAssetAs` answered `null`. A run with no person is told so. That
+ *  is decided from the missing person alone, so it never says a private file exists. */
+export function unreadableMessage(message: string, subject: string | undefined): string {
+  return subject === undefined ? `${message} This run has no person, so it cannot open images from private projects.` : message;
+}
+
+/**
+ * ADR 1211 D5.1 — `readAssetAs` for a feature that holds a file's serve token, not its id:
+ * the bytes row, or `null` when it is missing, another tenant's, another organization's, or
+ * in a project `subject` may not read. A file the workspace itself owns reads in every
+ * organization, as the serve route has it, and so does the app's own published logo. A row
+ * written before ADR 1211 names no owner, so the library's own record of the token decides,
+ * and the answer carries that owner: what is made from the file must keep its project.
+ */
+export async function readTokenAs(tenantId: string, orgId: string, token: string, subject: string | undefined): Promise<Awaited<ReturnType<typeof resolveMediaAsset>>> {
+  const e = await resolveMediaAsset(token);
+  if (e?.tenantId === HOST_BRAND_TENANT) return e;
+  if (!e || e.tenantId !== tenantId) return null;
+  const owner = e.orgId ? { orgId: e.orgId, ...(e.ownerSubject ? { ownerSubject: e.ownerSubject } : {}) } : await ownerOfServeTokenIndexed(tenantId, token);
+  if (!owner) return e; // no owner is recorded anywhere: the tenant decided
+  if (owner.orgId !== tenantId && owner.orgId !== orgId) return null;
+  return (await assetReadFilter(tenantId, subject)(owner)) ? { ...e, ...owner } : null;
+}
+
+/**
+ * ADR 1211 D5.1 — refuse a NEW pick of a file `subject` may not open. Showing a file on a
+ * page, a product or an episode hands it to that thing's readers (a published one, to
+ * everyone), so the person choosing it must be able to read it. `kept` is what the record
+ * already holds: that choice was made before, and saving something else must not undo it.
+ * A token that names no stored file is left to the caller's own rules.
+ */
+export async function assertReadablePicks(tenantId: string, orgId: string, picks: Iterable<string>, kept: Iterable<string>, subject: string | undefined): Promise<void> {
+  const before = new Set(kept);
+  for (const token of new Set(picks)) {
+    if (before.has(token) || (await readTokenAs(tenantId, orgId, token, subject)) || !(await resolveMediaAsset(token))) continue;
+    throw new OpenwopError('not_found', 'Media asset not found.', 404, {});
+  }
+}
+
+/**
+ * ADR 1211 D5.1 — the project a file MADE FROM `sources` belongs to, so a copy, an edit
+ * or a composite never widens who can open what it was made from. `sources` were read
+ * through `readAssetAs` for the same `subject`.
+ *  - no source has a project: none;
+ *  - one project: that project, with the write check a new file in it always takes (a run
+ *    with nobody behind it skips it, as in `createAssetFromServeUrl`, and so does one a
+ *    person only approved: pass `undefined` for both; `runFileMaker` tells which);
+ *  - several projects: the one private one, or none when all are open
+ *    (the file then stays open, even if one of them becomes private later). Two private
+ *    projects are refused, because no single owner keeps both promises.
+ * A deleted project owns nothing new.
+ */
+export async function ownerOfDerived(tenantId: string, orgId: string, sources: ReadonlyArray<Pick<MediaAsset, 'ownerSubject'>>, subject: string | undefined): Promise<MediaOwnerSubject | undefined> {
+  const live = new Map<string, MediaOwnerSubject>();
+  for (const { ownerSubject: o } of sources) {
+    if (o && !live.has(o.id) && (await resolveSubjectOrg(tenantId, o)) !== null) live.set(o.id, o);
+  }
+  let owners = [...live.values()];
+  if (owners.length > 1) {
+    const privates = await privateProjectIds(tenantId);
+    owners = owners.filter((o) => privates === null || privates.has(o.id)); // unknown counts as private
+    if (owners.length > 1) {
+      throw new OpenwopError('validation_error', 'These images belong to different private projects, so they cannot be combined. Use images from one project.', 422, { reason: 'mixed_private_projects' });
+    }
+  }
+  return resolveAssetOwnerSubject(tenantId, orgId, owners[0], subject === undefined ? PREAUTHORIZED_CALLER : { subject });
+}
+
 /** Keep the rows `keep` admits, in order. */
 export async function filterReadableAssets<T extends Pick<MediaAsset, 'ownerSubject'>>(rows: T[], keep: (a: T) => Promise<boolean>): Promise<T[]> {
   const verdicts = await Promise.all(rows.map((a) => keep(a)));
@@ -1294,9 +1393,12 @@ export interface AssetPage {
   assets: MediaAsset[];
   /** Absent when the slice is exhausted. Opaque. */
   nextCursor?: string;
-  /** The slice's size (the org, or the collection), on a read without `q`/`tag`. */
+  /** The slice's size (the org, or the collection), on a read without `q`/`tag`. Left out
+   *  by `listReadablePage` for a reader the slice hides something from. */
   total?: number;
 }
+
+export type AssetPageQuery = AssetFilter & { limit?: number; cursor?: string | undefined };
 
 /** A filtered page reads at most this many rows per requested row before it returns
  *  what it has (with a cursor), so a rare `q` never walks a 10,000-asset org at once. */
@@ -1309,13 +1411,20 @@ const SCAN_BUDGET_FACTOR = 8;
  * repeats or skips a row that stayed (a new upload sorts before every cursor). `q`/`tag`
  * are decided on the full row within a scan budget; a page may then come back short,
  * or empty, with a cursor to continue.
+ *
+ * `reads` (ADR 1211 D5.1) is the reader's filter. A row it refuses is passed over before
+ * anything is decided from it: it is not matched, not counted against the budget, and never
+ * named by the cursor. So `q`, `tag` and the page breaks answer the same whatever a hidden
+ * file is called. A page that ended full always has a cursor, and the one after the last
+ * visible file is empty, hidden rows or not. A walk over hidden rows ends with the slice (`OPENWOP_MEDIA_ORG_MAX_ASSETS`).
  */
-export async function listAssetsPage(tenantId: string, orgId: string, query: AssetFilter & { limit?: number; cursor?: string | undefined } = {}): Promise<AssetPage> {
+export async function listAssetsPage(tenantId: string, orgId: string, query: AssetPageQuery = {}, reads?: (a: MediaAsset) => Promise<boolean>): Promise<AssetPage> {
   const limit = pageLimit(query.limit);
   const keep = assetFilter(query);
   const filtered = !!(query.q?.trim() || query.tag?.trim());
   if (!(await ensureMediaIndex(tenantId))) {
-    const all = (await assetsForOrg(tenantId, orgId)).filter(keep).sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.assetId.localeCompare(b.assetId));
+    const rows = await assetsForOrg(tenantId, orgId);
+    const all = (reads ? await filterReadableAssets(rows, reads) : rows).filter(keep).sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.assetId.localeCompare(b.assetId));
     return offsetPage(all, query.cursor, limit, (page, nextCursor) => ({ assets: page, ...(nextCursor ? { nextCursor } : {}), ...(!filtered ? { total: all.length } : {}) }));
   }
   const [family, segments] = sliceOf(query);
@@ -1325,18 +1434,21 @@ export async function listAssetsPage(tenantId: string, orgId: string, query: Ass
   let seen = 0;
   let next: string | undefined;
   for (;;) {
-    const want = filtered ? Math.min(MAX_PAGE, Math.max(limit - out.length, 50)) : limit - out.length;
+    // With a reader the rows to pass over are unknown, so read ahead rather than one by one.
+    const want = filtered || reads ? Math.min(MAX_PAGE, Math.max(limit - out.length, 50)) : limit - out.length;
     const page = await listIndexPage(tenantId, MEDIA_ASSET_TYPE, family, orgId, { segments, ...(cursor ? { cursor } : {}), limit: want });
     const byId = new Map((await getAssetsById(tenantId, orgId, page.rows.map((r) => r.id))).map((a) => [a.assetId, a]));
     let stopped = false;
     for (const [i, row] of page.rows.entries()) {
+      const a = byId.get(row.id); // a stale marker (row gone) is skipped, like a corrupt row
+      if (reads && !(a && (await reads(a)))) continue; // hidden, or gone and so unknown
       seen += 1;
       cursor = row.cursor;
-      const a = byId.get(row.id); // a stale marker (row gone) is skipped, like a corrupt row
       if (a && keep(a)) out.push(a);
       if (out.length >= limit || seen >= budget) {
         // The slice's very last row ends it: no cursor, so a caller never pages into nothing.
-        next = i === page.rows.length - 1 && !page.cursor ? undefined : cursor;
+        // With a reader it keeps one: a missing cursor would say no hidden row follows.
+        next = !reads && i === page.rows.length - 1 && !page.cursor ? undefined : cursor;
         stopped = true;
         break;
       }
@@ -1352,6 +1464,26 @@ export async function listAssetsPage(tenantId: string, orgId: string, query: Ass
       : await indexedFamilyCount(tenantId, MEDIA_ASSET_TYPE, 'col', orgId, segments);
   }
   return { assets: out, ...(next ? { nextCursor: CURSOR_KEYSET + next } : {}), ...(total !== undefined ? { total } : {}) };
+}
+
+/**
+ * ADR 1211 D5.1 — a page as `subject` may see it: the one paged read a route or tool uses.
+ * The filter runs while the page is filled, never on a page already cut: that would leave
+ * holes and cursors that count and name the hidden files. `total` counts every row of the
+ * slice, so someone who cannot open one of the organization's private projects gets none.
+ */
+export async function listReadablePage(tenantId: string, orgId: string, query: AssetPageQuery, subject: string | undefined): Promise<AssetPage> {
+  const { total, ...page } = await listAssetsPage(tenantId, orgId, query, assetReadFilter(tenantId, subject));
+  if (total === undefined || !(await opensEveryProject(tenantId, orgId, subject))) return page;
+  return { ...page, total };
+}
+
+async function opensEveryProject(tenantId: string, orgId: string, subject: string | undefined): Promise<boolean> {
+  const privates = await privateProjectIds(tenantId);
+  if (privates === null) return false; // unknown: every project may be private
+  const reads = assetProjectReader(tenantId, subject);
+  const open = await Promise.all([...privates].map(async (id) => (await resolveSubjectOrg(tenantId, { kind: 'project', id })) !== orgId || reads(id)));
+  return open.every(Boolean);
 }
 
 export async function getAsset(tenantId: string, orgId: string, assetId: string): Promise<MediaAsset | null> {
@@ -1510,6 +1642,50 @@ export async function deleteAsset(tenantId: string, orgId: string, assetId: stri
   // the keyed lifecycle seam, fired AFTER everything owned is gone.
   await fireMediaAssetDeleted({ tenantId, orgId, assetId });
   return true;
+}
+
+/** ADR 1370 D2 — the widths a page may ask for. */
+export const IMAGE_COPY_WIDTHS = [480, 960, 1600] as const;
+
+/** The copies of `a` worth keeping: one per width, narrower than the image, the same
+ *  shape within 1% (or one pixel), and fewer bytes. Anything else is left out. */
+export function usableCopies(a: Pick<MediaAsset, 'width' | 'height' | 'sizeBytes'>, offered: ReadonlyArray<{ contentBase64: string; contentType: string }>): Array<MediaAssetSize & { contentBase64: string }> {
+  const { width: W, height: H } = a;
+  if (!W || !H) return [];
+  const kept = new Map<number, MediaAssetSize & { contentBase64: string }>();
+  for (const { contentBase64, contentType } of offered) {
+    if (!['image/webp', 'image/jpeg', 'image/png'].includes(contentType)) continue;
+    const buf = Buffer.from(contentBase64, 'base64');
+    const dims = imageDimensions(buf);
+    if (!dims || !(IMAGE_COPY_WIDTHS as readonly number[]).includes(dims.width) || dims.width >= W || buf.length >= a.sizeBytes) continue;
+    const want = (dims.width * H) / W;
+    if (Math.abs(dims.height - want) > Math.max(1, want * 0.01)) continue;
+    kept.set(dims.width, { ...dims, contentType, bytes: buf.length, contentBase64 });
+  }
+  return [...kept.values()].sort((x, y) => x.width - y.width);
+}
+
+/** ADR 1370 D2 — keep the usable copies in place of any the asset had. Null: no such asset. */
+export async function setAssetSizes(tenantId: string, orgId: string, assetId: string, offered: ReadonlyArray<{ contentBase64: string; contentType: string }>): Promise<MediaAsset | null> {
+  const a = await getAsset(tenantId, orgId, assetId);
+  if (!a) return null;
+  const copies = usableCopies(a, offered);
+  if (copies.length === 0) return a;
+  return withOrgCapacity(tenantId, orgId, copies.reduce((n, c) => n + c.bytes, 0), async () => {
+    if (!(await mediaStorage.setCopies(tenantId, a.storageRef, copies))) return null;
+    const sizes = copies.map(({ width, height, contentType, bytes }) => ({ width, height, contentType, bytes }));
+    const out = await mutateAsset(tenantId, orgId, assetId, (cur) => ({ ...cur, sizes, updatedAt: nowIso() }));
+    await bumpSiteContent(tenantId, orgId, 'image-sizes'); // a page that shows it is drawn again
+    return out?.asset ?? null;
+  });
+}
+
+/** ADR 1370 D2 — what a public page needs of the image served by `token` (index only). */
+export async function imageFactsOfServeToken(tenantId: string, token: string): Promise<MediaImageFacts | null> {
+  const idx = await tokenIndex.get(tokenKey(tenantId, token));
+  const a = idx && idx.tenantId === tenantId ? await assets.get(idx.assetId) : null;
+  if (!a || a.tenantId !== tenantId || a.serveToken !== token || !a.width || !a.height) return null;
+  return { width: a.width, height: a.height, copies: (a.sizes ?? []).map((s) => s.width) };
 }
 
 /** Usage tracking (Phase 2): a consumer marks an asset used. */
@@ -1863,10 +2039,11 @@ export interface AltTextProposal {
 
 /** ADR 1100 D7 — `actingSubject` is the person this proposal is FOR (the route's
  *  caller, the chat turn's user, the run's actor), so a managed draw meters to
- *  their bucket (ADR 0721). Absent ⇒ system work (a schedule). */
-export async function generateAltText(tenantId: string, orgId: string, assetId: string, opts: { actingSubject?: string } = {}): Promise<AltTextProposal> {
-  const a = await getAsset(tenantId, orgId, assetId);
-  if (!a) throw new OpenwopError('not_found', 'Asset not found.', 404, { assetId });
+ *  their bucket (ADR 0721). Absent ⇒ system work (a schedule). `subject` is who opens
+ *  the image (`readAssetAs`), which can be a person who started the run without acting in it. */
+export async function generateAltText(tenantId: string, orgId: string, assetId: string, opts: { subject: string | undefined; actingSubject?: string }): Promise<AltTextProposal> {
+  const a = await readAssetAs(tenantId, orgId, assetId, opts.subject); // ADR 1211 D5.1
+  if (!a) throw new OpenwopError('not_found', unreadableMessage('Asset not found.', opts.subject), 404, { assetId });
   if (!a.contentType.startsWith('image/')) {
     throw new OpenwopError('validation_error', 'Only image assets can have alt text generated.', 422, { contentType: a.contentType });
   }

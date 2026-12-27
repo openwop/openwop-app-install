@@ -119,6 +119,29 @@ postures.
   'legacy')`. A peer-supplied id held by another tenant answers `-32001 task not
   found`, the same answer as a missing id (`a2a-integration.md` §E). A push
   config is carried forward only from a record the caller may read.
+  > **Addition (2026-12-23).** A supplied id names a task the caller can read or
+  > answers `-32001` (`a2a-integration.md` §D.2, v2 `interop.md` "A2A
+  > multi-turn"); only a send without an id opens a task. The derived id belongs
+  > to its tenant. A record is projected from its run only when both carry the
+  > same tenant, the comparison `CancelTask` already made. Without durable tasks
+  > no record is kept, and that lane is unchanged. Cases and sabotages: the last
+  > block of `test/a2a-tenant-binding.test.ts`.
+  >
+  > **Addition (2026-12-23), the id in the message.** `message/send` also reads
+  > `message.taskId`, where A2A 0.3 puts it (`a2a-integration.md` §4). Until now
+  > only `params.id` was read, so a reply sent the standard way opened or reused
+  > the tenant's derived task instead of the one it named. `params.id` still
+  > works. Two different ids answer `-32602` before anything is read. An empty
+  > `message.taskId` names nothing, as on the 1.0 interface.
+  >
+  > **Addition (2026-12-23), a task with a run behind it.** The 0.3 lane answers a
+  > message with an agent turn of its own. Sent into a task opened over 1.0 or by
+  > `tasks/start`, that turn's outcome was written over the run's record, its
+  > subscriber was told `completed`, and the stored push credential was dropped.
+  > Such a task now answers `-32004`, as every reply does on the 1.0 interface.
+  > The 0.3 lane has always stamped the tenant and `'0.3'` together, so a record
+  > with a tenant and without `'0.3'` is one it did not open. Delivering the reply
+  > into the waiting run (ADR 0552 P3) stays open.
 - The durable-task seams take the D1 caller, stamp `tenantId` and `principalId`
   on `tasks/start`, and read and write through `getA2aTaskFor(…, 'strict')`. A
   foreign task is `404`, the same as a missing one.
@@ -264,7 +287,8 @@ each server and the checks to run after enable.
   in-repo caller did.
 - 0.3 durable task ids change shape (`a2a:<agentId>:<digest>`). A 0.3 peer
   holding an old `a2a:<agentId>` id still reads it under the legacy arm when
-  the row is unbound or its own.
+  the row is unbound or its own. *(Corrected 2026-12-23: an unbound row is read
+  by the wildcard operator only. See ADR 0552, P2 correction.)*
 - Workflows using `core.openwop.a2a` `emit-status`, `emit-artifact` or
   `push-send` now fail with `host_capability_missing` instead of reporting a
   success that did nothing. `agent-card-publish` reports `published: false`.

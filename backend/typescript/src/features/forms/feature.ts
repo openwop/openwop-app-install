@@ -15,6 +15,8 @@ import { buildFormsSurface } from './surface.js';
 import { registerFormsAgentTools } from './agentTools.js';
 import { registerFormsErasure } from './erasure.js';
 import { registerPublicFormPort } from '../../host/publicFormPort.js';
+import { getForm } from './formsService.js';
+import { registerFormFieldReader } from '../../host/formFieldReader.js';
 import { siteFormPort } from './siteForm.js';
 import { registerSinkRetrySweep } from './sinkRetry.js';
 import { registerSubmissionAlertSink } from './submissionAlert.js';
@@ -35,6 +37,12 @@ export const formsFeature: BackendFeature = {
     // ADR 0295 correction 2026-12-15 — the form on a workspace's custom domain:
     // publishing renders the page, this port renders and takes the form.
     registerPublicFormPort(siteFormPort);
+    // ADR 1322 D1 — form analysis may count a form's on-screen, non-sensitive
+    // fields; only their keys and labels leave forms, never an answer.
+    registerFormFieldReader(async (tenantId, orgId, formId) => {
+      const form = await getForm(tenantId, orgId, formId);
+      return form ? form.fields.filter((f) => f.type !== 'hidden' && f.type !== 'pageBreak' && !f.sensitivity).map((f) => ({ key: f.key, label: f.label })) : null;
+    });
     registerSinkRetrySweep();
     // FRM-11 — the opt-in "tell me when a response arrives" alert.
     registerSubmissionAlertSink();
@@ -52,7 +60,7 @@ export const formsFeature: BackendFeature = {
     salt: 'forms',
   },
   requiredPacks: [
-    'feature.forms.nodes', // ADR 0584 §Correction: get-submission emits `flagged` + `route` (FORM-QUAR-1 / WF-FORM-5)
+    'feature.forms.nodes', // ADR 0584 §Correction: get-submission emits `flagged` + `route` (FORM-QUAR-1 / WF-FORM-5); 1.3.0 adds response-notice (ADR 0330 A3)
     'vendor.openwop-app.forms.agents', // ADR 0330 CRM-optional persona; CFP-1 real read tools
   ],
   // ADR 0330 — no `dependsOn`: forms is a standalone capture primitive. The

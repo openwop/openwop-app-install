@@ -17,11 +17,12 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { defaultWorkflowChainPackRoots } from '../src/host/workflowChainPackLoader.js';
+import { restoreEnv } from './helpers/restoreEnv.js';
 
 const EXAMPLES = 'examples/workflow-chain-packs';
 const saved = { ...process.env };
 afterEach(() => {
-  process.env = { ...saved };
+  restoreEnv(saved);
 });
 
 const hasExamplesRoot = (): boolean =>

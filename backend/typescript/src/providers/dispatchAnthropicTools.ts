@@ -25,6 +25,7 @@ import {
   extractAnthropicCacheTokens,
   type AnthropicToolDef,
 } from './promptCaching.js';
+import { noteServedModel } from './servedModelReports.js';
 
 const MAX_TOOL_ROUNDS = 5;
 
@@ -301,10 +302,12 @@ export async function dispatchAnthropicToolsRound(req: ToolsRoundRequest): Promi
     throw new Error(`anthropic_${res.status}: ${body.slice(0, 300)}`);
   }
   const data = (await res.json()) as {
+    model?: string;
     content?: AnthropicContentBlock[];
     stop_reason?: string;
     usage?: { input_tokens?: number; output_tokens?: number };
   };
+  noteServedModel('anthropic', req.model, data.model);
   const blocks = data.content ?? [];
   const text = blocks
     .filter((b): b is Extract<AnthropicContentBlock, { type: 'text' }> => b.type === 'text')

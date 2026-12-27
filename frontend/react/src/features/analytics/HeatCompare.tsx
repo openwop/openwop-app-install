@@ -12,10 +12,13 @@ import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { InlineState } from '../../ui/InlineState.js';
 import { formatNumber } from '../../i18n/format.js';
-import { getHeatmap, type HeatDevice, type HeatmapView } from './analyticsClient.js';
+import { getHeatmap, HEAT_SOURCES, type HeatDevice, type HeatmapView, type HeatSource } from './analyticsClient.js';
 
 export type HeatWindow = 7 | 30 | 90;
-export interface HeatSelection { device: HeatDevice; days: HeatWindow; arm?: string }
+/** `version` (ADR 1279) — one page layout. Both sides keep it, so a comparison is of
+ *  the same layout and differs only in the one thing chosen. `source` (BEH-01) — where
+ *  the visits came from. */
+export interface HeatSelection { device: HeatDevice; days: HeatWindow; arm?: string; source?: HeatSource; version?: number }
 
 const DEVICES: readonly HeatDevice[] = ['all', 'desktop', 'tablet', 'mobile'];
 const WINDOWS: readonly HeatWindow[] = [7, 30, 90];
@@ -23,12 +26,14 @@ const WINDOWS: readonly HeatWindow[] = [7, 30, 90];
 /** What the selection can be compared with: each other device, each other period, and
  *  each other experiment version that has enough page views to be shown on its own.
  *  One thing differs per choice, so a difference can be read. */
-export function compareChoices(sel: HeatSelection, arms: readonly string[]): string[] {
+export function compareChoices(sel: HeatSelection, arms: readonly string[], sources: readonly HeatSource[] = []): string[] {
   return [
     ...DEVICES.filter((d) => d !== sel.device).map((d) => `device:${d}`),
     ...WINDOWS.filter((d) => d !== sel.days).map((d) => `days:${d}`),
     // With no version selected, "all versions" against one version is offered.
     ...arms.filter((a) => a !== sel.arm).map((a) => `arm:${a}`),
+    // BEH-01 — the same for where visits came from.
+    ...sources.filter((s) => s !== sel.source).map((s) => `source:${s}`),
   ];
 }
 
@@ -39,6 +44,7 @@ export function compareSelection(sel: HeatSelection, choice: string): HeatSelect
   if (kind === 'device') { const d = DEVICES.find((x) => x === value); return d && d !== sel.device ? { ...sel, device: d } : null; }
   if (kind === 'days') { const d = WINDOWS.find((x) => String(x) === value); return d && d !== sel.days ? { ...sel, days: d } : null; }
   if (kind === 'arm') return value && value !== sel.arm ? { ...sel, arm: value } : null;
+  if (kind === 'source') { const s = HEAT_SOURCES.find((x) => x === value); return s && s !== sel.source ? { ...sel, source: s } : null; }
   return null;
 }
 
@@ -98,13 +104,13 @@ export function HeatCompare({ orgId, page, mode, a, aLabel, other, bLabel, secti
 }): JSX.Element {
   const { t } = useTranslation('analytics');
   const [b, setB] = useState<HeatmapView | 'error' | null>(null);
-  const { device, days, arm } = other;
+  const { device, days, arm, source, version } = other;
   useEffect(() => {
     let live = true;
     setB(null);
-    getHeatmap(orgId, { page, device, days, ...(arm ? { arm } : {}) }).then((v) => { if (live) setB(v); }).catch(() => { if (live) setB('error'); });
+    getHeatmap(orgId, { page, device, days, ...(arm ? { arm } : {}), ...(source ? { source } : {}), ...(version !== undefined ? { version } : {}) }).then((v) => { if (live) setB(v); }).catch(() => { if (live) setB('error'); });
     return () => { live = false; };
-  }, [orgId, page, device, days, arm]);
+  }, [orgId, page, device, days, arm, source, version]);
 
   const pct = (n: number): string => formatNumber(n, { style: 'percent', maximumFractionDigits: 0 });
   const secs = (ms: number | null): string => (ms === null ? t('heatAttentionNoTime') : formatNumber(ms / 1000, { maximumFractionDigits: 1 }));

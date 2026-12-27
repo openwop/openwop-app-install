@@ -21,6 +21,10 @@
  * before this change stops resolving or stops being purged (5); inline mode
  * changes (6); a later purge of the OLD tenant deletes an object the
  * destination tenant's row still names (7, MEDIA-1).
+ *
+ * ADR 1219 P6 (D4), same file: red when the indexed row-expiry sweep leaves an
+ * expired asset's object behind, removes an unexpired, extended or held asset,
+ * or removes anything in `report` mode (8, 9).
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdtempSync } from 'node:fs';
@@ -29,6 +33,8 @@ import { join } from 'node:path';
 import { openStorage } from '../src/storage/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import { initHostExtPersistence, DurableCollection, purgeTenantHostExt } from '../src/host/hostExtPersistence.js';
+import { runRowExpirySweepOnce } from '../src/host/retentionClassSweep.js';
+import { setRetentionHold, clearRetentionHold } from '../src/host/retentionHold.js';
 import {
   storeMediaAsset,
   resolveMediaAsset,
@@ -171,5 +177,44 @@ describe('ADR 1219 D7 — existing installs', () => {
     expect(await objectAt(mediaBlobKey(from, r.token))).toBeNull();
     await storage.reassignTenant(from, to);
     expect(await resolveMediaAsset(r.token)).toMatchObject({ tenantId: to, contentBase64: PNG });
+  });
+});
+
+describe('ADR 1219 D4 / P6 — expired media leaves by the indexed row-expiry sweep', () => {
+  it('8. an expired asset goes with its object; an unexpired, an extended and a held one stay', async () => {
+    const { from: t, to: heldT } = pair();
+    const expired = await storeMediaAsset(t, { owner: { orgId: t }, contentBase64: PNG, contentType: 'image/png', ttlSeconds: 1 });
+    const fresh = await storeMediaAsset(t, { owner: { orgId: t }, contentBase64: PNG, contentType: 'image/png' });
+    const extended = await storeMediaAsset(t, { owner: { orgId: t }, contentBase64: PNG, contentType: 'image/png', ttlSeconds: 1 });
+    expect(await extendMediaAssetExpiry(t, extended.token, Date.now() + 3_600_000)).toBe(true);
+    const held = await storeMediaAsset(heldT, { owner: { orgId: heldT }, contentBase64: PNG, contentType: 'image/png', ttlSeconds: 1 });
+    await setRetentionHold(heldT, 'legal');
+    try {
+      const r = await runRowExpirySweepOnce({ storage, now: Date.now() + 10_000, env: {} });
+      const ns = r.namespaces.find((x) => x.ns === 'media:bytes');
+      // The held row has no tenant column, so it is selected; the handler keeps it.
+      expect(ns).toMatchObject({ selected: 2, removed: 1, kept: 1, failed: 0 });
+
+      expect(await rows().get(expired.token)).toBeNull();
+      expect(await objectAt(mediaBlobKey(t, expired.token))).toBeNull();
+      for (const [tenant, tok] of [[t, fresh.token], [t, extended.token], [heldT, held.token]] as const) {
+        expect(await rows().get(tok)).not.toBeNull();
+        expect(await objectAt(mediaBlobKey(tenant, tok))).toBe(PNG);
+      }
+    } finally {
+      await clearRetentionHold(heldT);
+    }
+  });
+
+  it('9. report mode (and the dry-run flag) counts and removes nothing', async () => {
+    const { from: t } = pair();
+    const a = await storeMediaAsset(t, { owner: { orgId: t }, contentBase64: PNG, contentType: 'image/png', ttlSeconds: 1 });
+    for (const env of [{ OPENWOP_ROW_EXPIRY_SWEEP: 'report' }, { OPENWOP_RETENTION_SWEEP_DRY_RUN: 'true' }]) {
+      const r = await runRowExpirySweepOnce({ storage, now: Date.now() + 10_000, env });
+      expect(r.mode).toBe('report');
+      expect(r.namespaces.find((x) => x.ns === 'media:bytes')).toMatchObject({ selected: 1, removed: 0 });
+    }
+    expect(await objectAt(mediaBlobKey(t, a.token))).toBe(PNG);
+    expect(await rows().get(a.token)).not.toBeNull();
   });
 });

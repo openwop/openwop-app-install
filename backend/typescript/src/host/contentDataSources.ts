@@ -22,10 +22,18 @@
  * Core-pure: imports nothing under `features/` (guard-tested).
  */
 
+import { sectionAnchorId } from './sectionAnchor.js';
+
 /** One resolved item — render-agnostic (publishing turns it into HTML/JSON-LD). */
 export interface ResolvedContentItem {
   title: string;
   body?: string;
+  /** ADR 1367 D2 — `body` is paragraphs in the page text format, not one plain line. */
+  bodyIsText?: true;
+  /** ADR 1367 D3 — a media token this surface makes public while it shows it. */
+  imageToken?: string;
+  /** ADR 1367 D3 — the chosen details, one per `columns.meta` entry; '' when a record has none. */
+  meta?: Array<{ label: string; value: string }>;
   /** An optional followable canonical URL. **Nothing populates or reads this
    *  today** — see ADR 0407 ("`entityDetail` slug-binding is DEFERRED with
    *  cause"): entities have no public page routes to bind a slug against, and
@@ -38,6 +46,10 @@ export interface ResolvedContentItem {
 
 export interface ResolvedContentSection {
   items: ResolvedContentItem[];
+  /** ADR 1367 D3 — the column heads of a list drawn as a table. */
+  columns?: { title: string; body?: string; meta: string[] };
+  /** ADR 1367 D3 — set on a list in pages. The words are in the reader's language. */
+  paging?: { page: number; more: boolean; words: { previous: string; next: string; end: string } };
 }
 
 /** Context the prerenderer passes: the page's tenant + negotiated locale. */
@@ -48,6 +60,8 @@ export interface ContentResolveContext {
   pageTenantId?: string;
   /** The page's negotiated locale, so referenced values resolve to it. */
   locale?: string;
+  /** ADR 1367 D3 — which page of a list the address asks for. Absent = the first. */
+  listPage?: number;
 }
 
 export type ContentSectionResolver = (
@@ -100,6 +114,19 @@ export class EssentialSectionUnresolved extends Error {
     this.reason = reason;
     if (cause !== undefined) this.cause = cause;
   }
+}
+
+/** ADR 1367 D3 — `?<section id>_page=2`: the page asked for of each list, by section id.
+ *  The first page, and anything that is not a whole number up to 200, is left out. */
+export const LIST_PAGE_MAX = 200;
+export function listPagesOf(url: string): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [key, value] of new URLSearchParams(url.split('?')[1] ?? '')) {
+    const id = key.endsWith('_page') ? sectionAnchorId(key.slice(0, -5)) : null;
+    const page = /^[1-9]\d{0,2}$/.test(value) ? Number(value) : 0;
+    if (id && page > 1 && page <= LIST_PAGE_MAX) out[id] = page;
+  }
+  return out;
 }
 
 const registry = new Map<string, ContentSectionResolver>();

@@ -24,6 +24,8 @@ import { OpenwopError } from '../../types.js';
 import { rejectPendingApprovalForPage } from '../../host/approvalService.js';
 import { clearScheduledPublish, clearScheduledUnpublish, listScheduledDuePages, listScheduledDueUnpublishPages, transitionPage } from './cmsService.js';
 import { isApprovalGateOn } from './contentApproval.js';
+import { processReleases } from './releaseService.js';
+import { dropExpiredProposals } from './proposalStore.js';
 
 const log = createLogger('feature.cms.publishSweep');
 
@@ -151,6 +153,7 @@ export function isCmsPublishSweepRunning(): boolean {
 export function startCmsPublishSweep(): CmsPublishSweepDaemon {
   if (started) return started;
   let running = false;
+  let expiredAt = 0;
   const tick = async (): Promise<void> => {
     if (running) return;
     running = true;
@@ -159,6 +162,8 @@ export function startCmsPublishSweep(): CmsPublishSweepDaemon {
       // before the unpublish lane could misread the pre-publish status.
       await processScheduledPublishes();
       await processScheduledUnpublishes();
+      await processReleases(); // ADR 1366 — whatever the toggle says: a launch that began is finished
+      if (Date.now() - expiredAt > 3_600_000) { expiredAt = Date.now(); await dropExpiredProposals(); } // ADR 1368 D3
     } catch (err) {
       log.warn('cms publish sweep tick error', { error: err instanceof Error ? err.message : String(err) });
     } finally {

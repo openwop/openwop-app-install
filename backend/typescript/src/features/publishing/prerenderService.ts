@@ -16,17 +16,23 @@
  *   - Honest-off: an unrenderable section (unknown future type) returns null
  *     and the caller serves the SPA shell — never a partial document.
  */
-import type { Section } from '../cms/cmsService.js';
+import type { Page, Section } from '../cms/cmsService.js';
 import { videoUploadDateTime } from '../../host/videoUploadDate.js';
 // ADR 0406 Phase 1 — settings are core-owned now; importing the core module
 // directly removes the publishing→cms feature edge this line used to carry.
 import { getOrg } from '../../host/accessControlService.js';
-import { publicPageBySlug, negotiatePublicLocale, listPublicBlog, publicPageUrl, customDomainPageUrl } from './publishingService.js';
+import { markedSection, type DrawnFields } from './fieldMarks.js';
+import { withImageSizes } from './pageImages.js';
+import { withLanguageLinks } from './siteLanguage.js';
+import { editedPageProjection, publicPageBySlug, negotiatePublicLocale, listPublicBlog, publicPageUrl, customDomainPageUrl, languagePrefix, publicLanguages, sitePathsIn } from './publishingService.js';
 import { escapeHtml, pageBodyHtml } from './sectionHtml.js';
+import { siteFrameFor, withSiteFrame } from './siteFrame.js';
 import type { PublicFormPlacement } from '../../host/publicFormPort.js';
 import { resolveContentSection, isEssentialSectionType, type ResolvedContentSection } from '../../host/contentDataSources.js';
 import { TtlLruCache } from './publicReadCache.js';
+import { readSiteContentSeq } from '../../host/siteState.js';
 import { configuredPublicBaseUrl, vendorPublicBase } from '../featureRoute.js';
+import type { VisitorConsentContext } from '../../host/consentSeam.js';
 import { systemSiteProfile } from '../../host/systemSiteProfile.js';
 
 // ─── bot detection (UA allowlist, env-extensible) ────────────────────────────
@@ -79,6 +85,14 @@ export function prerenderTtlSeconds(): number {
   return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 3600;
 }
 
+/** `Cache-Control` for a published page (ADR 1370). A browser or CDN cannot see the
+ *  site's change number, so it may keep a page for a minute, and may show that copy
+ *  while it asks for a new one for a further minute. */
+export function publicPageCacheControl(): string {
+  const maxAge = Math.min(60, prerenderTtlSeconds());
+  return `public, max-age=${maxAge}${maxAge > 0 ? ', stale-while-revalidate=60' : ''}`;
+}
+
 // ─── document assembly ───────────────────────────────────────────────────────
 
 export interface HeadInput {
@@ -104,6 +118,9 @@ export interface HeadInput {
   alternates?: Record<string, string>;
   /** JSON-LD blocks (Phase 3), already-serializable objects. */
   jsonLd?: object[];
+  /** ADR 1279 (BEH-09) — the page version these sections are, for the visitor
+   *  runtime's heat batches (`<meta name="owp-layout-version">`). */
+  layoutVersion?: number;
 }
 
 function metaTags(h: HeadInput): string {
@@ -139,6 +156,9 @@ function metaTags(h: HeadInput): string {
   );
   for (const [loc, url] of Object.entries(h.alternates ?? {})) {
     tags.push(`<link rel="alternate" hreflang="${escapeHtml(loc)}" href="${escapeHtml(url)}">`);
+  }
+  if (h.layoutVersion !== undefined && Number.isInteger(h.layoutVersion) && h.layoutVersion > 0) {
+    tags.push(`<meta name="owp-layout-version" content="${h.layoutVersion}">`);
   }
   for (const block of h.jsonLd ?? []) {
     // `<` escaped inside JSON so `</script>` can never break out of the block.
@@ -323,6 +343,26 @@ export interface PrerenderResult {
   /** The page carries a live form (a per-visit token, and a form that may be
    *  unpublished at any moment), so this document must not be stored or shared. */
   hasForm?: true;
+  /** The page shows records read from another store (possibly another workspace's), so
+   *  no change number covers it (ADR 1370): it is kept only briefly. */
+  hasRecords?: true;
+  /** ADR 1362 D6 — the page test and the arm this document shows. */
+  experiment?: { experimentId: string; variant: string };
+  /** ADR 1315 D3 — the page was renamed and asked for at its old address: the path it
+   *  has now. A customer site sends the visitor there instead of drawing it twice. */
+  movedTo?: string;
+}
+
+export interface PageTestVisitor { key: string; consent: VisitorConsentContext }
+
+/** ADR 0948 D13 — a page drawn as a step of something else (a funnel step on the
+ *  client's domain): the address that step is shared at, and the step's own
+ *  navigation, placed at the end of `<main>`. */
+export interface PrerenderStepDocument {
+  /** Replaces the page's DERIVED canonical (and `og:url`); one the author set stays theirs. */
+  canonicalUrl: string;
+  /** Trusted HTML the caller built and escaped, placed before `</main>`. */
+  afterMain?: string;
 }
 
 /** Renders one form reference of the page (`host/publicFormPort.ts`). Passed only
@@ -361,14 +401,54 @@ export async function prerenderPage(
    *  asset URLs keep `baseUrl`. Absent on the platform origin. */
   siteOrigin?: string | null,
   renderForm?: PageFormRenderer,
+  /** ADR 1362 D6 — the visitor's key and proven choice, for a page test. The caller
+   *  must send the answer `private, no-store`; it is never put in the shared cache. */
+  visitor?: PageTestVisitor,
+  /** ADR 1367 D3 — later pages of the page's lists, from the address (`listPagesOf`). */
+  listPages?: Record<string, number>,
+  /** ADR 0948 D13 — set when the page is drawn as a step of a funnel. Never cached. */
+  stepDocument?: PrerenderStepDocument,
 ): Promise<PrerenderResult | null> {
-  const found = await publicPageBySlug(orgId, slug, baseUrl, acceptLanguage ?? null, null);
+  return prerenderProjection(orgId, await publicPageBySlug(orgId, slug, baseUrl, acceptLanguage ?? null, visitor?.key ?? null, visitor?.consent), baseUrl, siteName, siteOrigin, renderForm, listPages, undefined, undefined, stepDocument);
+}
+
+/** ADR 1362 D3 — the document a visitor would get for a page as it is being edited.
+ *  The SAME drawing as `prerenderPage`; only where the words come from differs. Its
+ *  forms are headings only: a live form mints a visitor's token. */
+export async function prerenderEditedPage(
+  tenantId: string, orgId: string, pageId: string,
+  /** `drawn` (ADR 1364 D7): mark each field in the document, and list the marked ones here. */
+  edited: { title?: string; sections: unknown; locale?: string; drawn?: DrawnFields },
+  baseUrl: string, siteOrigin: string, siteName?: string,
+  /** The pages its menu is made of, when they are not the live ones (ADR 1366 D4). */
+  site?: Page[],
+): Promise<PrerenderResult | null> {
+  return prerenderProjection(orgId, await editedPageProjection(tenantId, orgId, pageId, edited, baseUrl), baseUrl, siteName, siteOrigin, undefined, undefined, site, edited.drawn);
+}
+
+/** Draw a public projection as a whole document. */
+async function prerenderProjection(
+  orgId: string,
+  found: Awaited<ReturnType<typeof publicPageBySlug>> & { unframed?: boolean },
+  baseUrl: string,
+  siteName?: string,
+  siteOrigin?: string | null,
+  renderForm?: PageFormRenderer,
+  listPages?: Record<string, number>,
+  site?: Page[],
+  drawn?: DrawnFields,
+  stepDocument?: PrerenderStepDocument,
+): Promise<PrerenderResult | null> {
   const { locale, served } = found;
   // A canonical the author set stays theirs; only the derived app URL is replaced.
   // A copy, never a write into the projection (which may be shared).
-  const page = siteOrigin && found.page.seo.canonicalUrl === publicPageUrl(baseUrl, orgId, found.page)
-    ? { ...found.page, seo: { ...found.page.seo, canonicalUrl: customDomainPageUrl(siteOrigin, found.page) } }
-    : found.page;
+  // ADR 1370 D5 — each language is one address, however the visitor arrived at it. A
+  // funnel step has the one address it is shared at (ADR 0948 D13).
+  const derived = found.page.seo.canonicalUrl === publicPageUrl(baseUrl, orgId, found.page);
+  const addressIn = siteOrigin && derived && !stepDocument
+    ? (l: string): string => customDomainPageUrl(siteOrigin, found.page, l === served[0] ? undefined : l) : null;
+  const address = derived && stepDocument ? stepDocument.canonicalUrl : addressIn?.(locale);
+  const page = address ? { ...found.page, seo: { ...found.page.seo, canonicalUrl: address } } : found.page;
 
   // og:site_name / JSON-LD Organization from the org record — never invented.
   // An operator-provided site name (env) overrides; absence omits the fields.
@@ -395,6 +475,7 @@ export async function prerenderPage(
   // — the same gate humans hit, so no cloaking). Bounded (≤ the section's limit,
   // rare per page); a resolver failure degrades to the section's chrome.
   const resolvedSections: Record<string, ResolvedContentSection> = {};
+  let hasRecords = false;
   for (const s of page.sections) {
     // ADR 0641 decision 8 — an ESSENTIAL section type is resolved here too, and
     // `resolveContentSection` THROWS for it rather than returning null. That
@@ -402,19 +483,27 @@ export async function prerenderPage(
     // the prerender for this page instead of emitting intact chrome around
     // nothing. Catching it here would rebuild the degradation the flag exists
     // to prevent, one layer down.
-    if (s.type !== 'entityList' && s.type !== 'entityDetail' && !isEssentialSectionType(s.type)) continue;
+    if (s.type !== 'entityList' && s.type !== 'entityDetail' && s.type !== 'productGrid' && !isEssentialSectionType(s.type)) continue;
+    hasRecords = true;
     const r = await resolveContentSection(s.type, s.data as Record<string, unknown>, {
       ...(tenantId ? { pageTenantId: tenantId } : {}),
       locale,
+      ...(listPages?.[s.sectionId] ? { listPage: listPages[s.sectionId] } : {}),
     });
-    if (r && r.items.length > 0) resolvedSections[s.sectionId] = r;
+    if (r) resolvedSections[s.sectionId] = r;
   }
 
   const bodyOpts = {
     assetBase: baseUrl,
+    ...(siteOrigin ? { customerSite: true } : {}),
     // ADR 1244 — a post's <h1> is its title (below); any other page with no
     // hero takes its first section heading as the <h1>.
     pageTitle: page.kind !== 'post',
+    ...(drawn ? { markFields: (s: Section, draw: (x: Section) => string | null) => {
+      const m = markedSection(s, draw);
+      if (m) drawn[s.sectionId] = m.fields;
+      return m?.html ?? draw(s);
+    } } : {}),
     ...(Object.keys(resolvedSections).length > 0 ? { resolvedSections } : {}),
   };
 
@@ -437,21 +526,37 @@ export async function prerenderPage(
   // ADR 0813 — a post's title is SPA post chrome (BlogPostPage's <h1>), not a
   // section, so a crawler would otherwise get a body with no <h1>. A post that
   // authors its own hero already has one.
-  const crawlerBody = page.kind === 'post' && !page.sections.some((s) => s.type === 'hero')
+  const titled = page.kind === 'post' && !page.sections.some((s) => s.type === 'hero')
     // ADR 0836 D7 — a replacer FUNCTION: a string replacement interprets `$'`,
     // `` $` `` and `$&` in the (author-controlled) title as splice patterns.
     ? body.replace('<main>\n', () => `<main>\n<header>\n<h1>${escapeHtml(page.title)}</h1>\n</header>\n`)
     : body;
+  const sized = await withImageSizes(titled, tenantId);
+  // ADR 0948 D13 — the step's navigation closes `<main>` (the last one: section
+  // HTML is escaped, so it holds no literal `</main>` of its own).
+  const end = sized.lastIndexOf('</main>');
+  const crawlerBody = stepDocument?.afterMain && end >= 0
+    ? `${sized.slice(0, end)}${stepDocument.afterMain}${sized.slice(end)}`
+    : sized;
 
-  // hreflang alternates (ADR 0064). The negotiation is Accept-Language-driven (no
-  // per-locale URLs), so alternates point at the same canonical with x-default —
-  // emitted only when the page serves more than the base locale.
+  // ADR 1362 D1 — a customer's own address has no app shell around the page, so the
+  // document carries the site's header, menu and footer itself. A funnel step carries
+  // its own links instead (ADR 0948 D13).
+  const drawnBody = siteOrigin && !found.unframed && !stepDocument
+    ? withSiteFrame(crawlerBody, await siteFrameFor(orgId, page.slug, resolvedSiteName ?? new URL(siteOrigin).hostname, locale, site), new URL(customDomainPageUrl(siteOrigin, page)).pathname, locale)
+    : crawlerBody;
+
+  const framedBody = siteOrigin && !stepDocument && locale !== served[0] ? withLanguageLinks(drawnBody, languagePrefix(locale), await sitePathsIn(orgId, locale, site)) : drawnBody;
+
+  // hreflang alternates (ADR 0064), only when the page serves more than the base
+  // locale. On the site's own address each language has one (ADR 1370 D5). On the
+  // platform origin, or under a canonical the author set, they share the canonical.
   // ADR 0861 D5 (CMSL2WF-5) — the locales THIS page serves (`served`, from
   // `localizePage` over the stored row), not every org locale: a withheld
   // translation was advertised to crawlers that the page then refused to serve.
   const all = served.filter(Boolean);
   const alternates: Record<string, string> | undefined = all.length > 1
-    ? Object.fromEntries([...all.map((l) => [l, page.seo.canonicalUrl] as const), ['x-default', page.seo.canonicalUrl] as const])
+    ? Object.fromEntries([...all.map((l) => [l, addressIn?.(l) ?? page.seo.canonicalUrl] as const), ['x-default', addressIn?.(all[0]!) ?? page.seo.canonicalUrl] as const])
     : undefined;
 
   const html = buildHtmlDocument(
@@ -460,6 +565,7 @@ export async function prerenderPage(
       locale,
       ...(resolvedSiteName !== undefined ? { siteName: resolvedSiteName } : {}),
       ...(alternates !== undefined ? { alternates } : {}),
+      ...(page.layoutVersion !== undefined ? { layoutVersion: page.layoutVersion } : {}),
       jsonLd: [
         ...jsonLdBlocks({
           seo: page.seo, page, locale, baseUrl: siteOrigin ?? baseUrl,
@@ -488,7 +594,7 @@ export async function prerenderPage(
         // would put a 404 in structured data a crawler trusts. An absent field
         // is a smaller, honest gap; a present-and-wrong one is the quiet lie
         // this codebase keeps choosing against.
-        ...Object.values(resolvedSections).map((r) => ({
+        ...Object.values(resolvedSections).filter((r) => r.items.length > 0).map((r) => ({
           '@context': 'https://schema.org',
           '@type': 'ItemList',
           itemListElement: r.items.map((it, i) => ({
@@ -500,22 +606,24 @@ export async function prerenderPage(
         })),
       ],
     },
-    crawlerBody,
+    framedBody,
   );
-  return { html, locale, noindex: page.seo.noindex, ...(hasForm ? { hasForm: true as const } : {}) };
+  return { html, locale, noindex: page.seo.noindex, ...(hasForm ? { hasForm: true as const } : {}), ...(hasRecords ? { hasRecords: true as const } : {}), ...(page.experiment ? { experiment: page.experiment } : {}), ...(page.redirectedFrom ? { movedTo: customDomainPageUrl('', page, siteOrigin && locale !== served[0] ? locale : undefined) } : {}) };
 }
 
 // ─── prerender HTML memo (SEO-2) ──────────────────────────────────────────────
 
-// Per `(orgId, slug, negotiated-locale)` TTL memo over the full projection +
-// render (TTL = the prerender TTL; TTL-only invalidation, matching ADR 0384's
-// cache posture — a just-published edit is visible within the TTL). The
+// Per `(orgId, slug, negotiated-locale, change number)` memo over the full
+// projection + render (TTL = the prerender TTL). The change number (ADR 1370,
+// `host/siteState.ts`) rises with every visible change, so a publish is served at
+// the next request, on every server; entries under the old number age out. The
 // `Vary: User-Agent` on the platform-origin door otherwise fragments the CDN
 // per-UA, so `max-age` is effectively uncached; this memo restores hit-rate at
 // the origin. Bounded LRU so a hostile client varying Accept-Language cannot
 // grow the map without bound. `baseUrl`/`siteName` are stable per deployment, so
 // they are NOT in the key (they're bound at render time). Nulls (SPA-shell
 // fallback) are not cached — rare and cheap.
+const RECORDS_TTL_MS = 60_000;
 const prerenderHtmlCache = new TtlLruCache<PrerenderResult>(() => prerenderTtlSeconds() * 1000, 500);
 
 /**
@@ -530,7 +638,11 @@ export async function prerenderPageCached(
   siteName?: string,
   siteOrigin?: string | null,
   renderForm?: PageFormRenderer,
+  listPages?: Record<string, number>,
 ): Promise<PrerenderResult | null> {
+  // ADR 1367 D3 — a later page of a list is drawn fresh and never stored: the address is
+  // the visitor's to write, so keeping these would let one of them push out every page.
+  if (listPages && Object.keys(listPages).length > 0) return prerenderPage(orgId, slug, baseUrl, acceptLanguage, siteName, siteOrigin, renderForm, undefined, listPages);
   const locale = await negotiatePublicLocale(orgId, acceptLanguage);
   if (locale === null) {
     // PUB2-B1 — the negotiation failed, so there is no honest key to file this
@@ -548,17 +660,21 @@ export async function prerenderPageCached(
   // nothing (the PUB2-B1 posture above). Keying on it instead would let forged
   // hosts evict the whole LRU.
   if (baseUrl !== configuredPublicBaseUrl()) return prerenderPage(orgId, slug, baseUrl, acceptLanguage, siteName, siteOrigin, renderForm);
+  // Read BEFORE the content: a change landing in between is stored under the old
+  // number, which nobody asks for again. Unreadable ⇒ render fresh, store nothing.
+  const seq = await readSiteContentSeq(orgId).catch(() => null);
+  if (seq === null) return prerenderPage(orgId, slug, baseUrl, acceptLanguage, siteName, siteOrigin, renderForm);
   // The site origin is part of the key: a page served on its custom domain names
   // that domain, so it must never be served from the platform-origin entry (or the
   // reverse). Safe to key on: it comes from a verified bound domain, never from a
   // request header, so a forged host cannot mint entries.
-  const key = `${orgId}\n${slug}\n${locale}\n${siteOrigin ?? ''}`;
+  const key = `${orgId}\n${slug}\n${locale}\n${siteOrigin ?? ''}\n${seq}`;
   const hit = prerenderHtmlCache.get(key);
   if (hit) return hit;
   const out = await prerenderPage(orgId, slug, baseUrl, acceptLanguage, siteName, siteOrigin, renderForm);
   // A page with a live form is never stored: its token is one visit's, and an
   // unpublished form must be gone on the next load, not an hour later.
-  if (out && !out.hasForm) prerenderHtmlCache.set(key, out);
+  if (out && !out.hasForm) prerenderHtmlCache.set(key, out, out.hasRecords ? RECORDS_TTL_MS : undefined);
   return out;
 }
 
@@ -620,8 +736,11 @@ export async function prerenderBlogIndex(
 ${items}
 </ul>
 </main>`;
-  const canonical = siteOrigin ? `${siteOrigin}/blog` : `${vendorPublicBase(baseUrl)}/public/${encodeURIComponent(orgId)}/blog`;
-  const locale = await negotiatePublicLocale(orgId, acceptLanguage);
+  const languages = await publicLanguages(orgId, acceptLanguage);
+  const locale = languages?.locale ?? null;
+  // ADR 1370 D5 — the index in another language has its own address, as its posts do.
+  const blogIn = (l: string): string => `${siteOrigin}${l === languages?.all[0] ? '' : languagePrefix(l)}/blog`;
+  const canonical = siteOrigin ? (locale ? blogIn(locale) : `${siteOrigin}/blog`) : `${vendorPublicBase(baseUrl)}/public/${encodeURIComponent(orgId)}/blog`;
   const head: HeadInput = {
     seo: {
       title: heading,
@@ -641,6 +760,12 @@ ${items}
     // `<html>`), because no claim is better than a wrong one.
     ...(locale !== null ? { locale } : {}),
     ...(resolvedSiteName ? { siteName: resolvedSiteName } : {}),
+    ...(siteOrigin && languages && languages.all.length > 1
+      ? { alternates: Object.fromEntries([...languages.all.map((l) => [l, blogIn(l)] as const), ['x-default', blogIn(languages.all[0]!)] as const]) } : {}),
   };
-  return buildHtmlDocument(head, body);
+  const drawnBody = siteOrigin
+    ? withSiteFrame(body, await siteFrameFor(orgId, '', resolvedSiteName ?? new URL(siteOrigin).hostname, locale ?? undefined), '/blog', locale ?? undefined)
+    : body;
+  const framedBody = siteOrigin && locale && locale !== languages?.all[0] ? withLanguageLinks(drawnBody, languagePrefix(locale), await sitePathsIn(orgId, locale)) : drawnBody;
+  return buildHtmlDocument(head, framedBody);
 }

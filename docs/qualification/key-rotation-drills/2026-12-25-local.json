@@ -1,0 +1,25 @@
+{
+  "drill": "local-key rotation (ADR 1218 D5, ADR 1183 procedure)",
+  "date": "2026-12-25",
+  "form": "scripted: backend/typescript/test/adr1183-local-key-versioning.test.ts cases 3c (SQLite file) and 3c-pg (real Postgres)",
+  "backends": [
+    { "kind": "sqlite", "backup": "file copy taken with the store closed", "result": "pass" },
+    { "kind": "postgres", "major": 15, "backup": "CREATE DATABASE ... TEMPLATE of the live database, taken with the store closed", "result": "pass" }
+  ],
+  "secretsSeeded": ["host-global ref", "tenant flat-path secret", "host OAuth client secret", "legacy v1 row"],
+  "steps": {
+    "1-seed-under-key-1": "pass",
+    "2-before-rotation-backup": "pass",
+    "3-rotate-to-key-2-and-rewrap": "pass: byok-local-key-rewrap-to-2 done, 0 rows left under another key",
+    "4-every-secret-resolves": "pass",
+    "5-retire-key-1-and-read-again": "pass",
+    "6-restore-backup-with-key-2-current-and-key-1-previous": "pass: every secret resolves",
+    "7-restore-backup-without-key-1": "pass: unknown_key_id (kid 1); every read resolves to null, never an empty string"
+  },
+  "sabotage": "the keyring ignoring previous keys for records that name a key id: both cases red (the re-wrap ends 'errored', not 'done')",
+  "procedureCorrections": "none: ADR 1183's procedure held, including step 5's claim that a backup from before the rotation needs the old key",
+  "notMeasured": [
+    "step times: the scripted form runs on a few rows, so its times say nothing about a real install",
+    "the built backend booting against the restored database and Data Health showing the job done: the case reads the runner's report and the row census directly, which are what that page reads"
+  ]
+}

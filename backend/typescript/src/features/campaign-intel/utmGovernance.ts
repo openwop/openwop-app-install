@@ -47,10 +47,10 @@ export interface UtmAlias {
 
 const policies = new DurableCollection<UtmPolicyRow>('campaign-intel:utm-policy', (r) => `${r.tenantId}::${r.orgId}`, undefined, (r) => r.tenantId);
 declareCollection('campaign-intel:utm-alias', { // ADR 1169 P2
-  owner: 'campaign-intel', description: 'A mapping from a raw utm_campaign value of an org to a campaign, with the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the alias' },
+  owner: 'campaign-intel', description: 'A mapping from a raw utm_campaign value of an org to a campaign, with the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseCampaignIntelSubject', retention: { kind: 'permanent', reason: 'kept until a user deletes the alias' },
 });
 declareCollection('campaign-intel:utm-policy', { // ADR 1169 P2
-  owner: 'campaign-intel', description: 'The UTM policy of an org with its version and last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per org, overwritten in place and never deleted' },
+  owner: 'campaign-intel', description: 'The UTM policy of an org with its version and last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', eraser: 'eraseCampaignIntelSubject', retention: { kind: 'permanent', reason: 'one row per org, overwritten in place and never deleted' },
 });
 const aliases = new DurableCollection<UtmAlias>('campaign-intel:utm-alias', (r) => `${r.tenantId}::${r.orgId}::${r.utmCampaign}`, undefined, (r) => r.tenantId);
 

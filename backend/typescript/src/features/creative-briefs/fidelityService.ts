@@ -26,7 +26,7 @@ import {
   type FidelityCheck, type FidelityOutcome, type FidelityVerdict, type JudgeImage,
 } from '../../host/creativeFidelity/index.js';
 import { resolveHeadlessAiDescribed } from '../../host/headlessAi.js';
-import { getAsset, setGroundingFidelity, type MediaAsset } from '../media/mediaService.js';
+import { getAsset, ownerOfDerived, readAssetAs, setGroundingFidelity, unreadableMessage, type MediaAsset, type MediaOwnerSubject } from '../media/mediaService.js';
 import { resolveProductMedia, type ProductSource } from '../commerce/productMedia.js';
 import { getRender, renderForBrief, type CreativeRender } from './render/renderService.js';
 import { imageLayerSlot } from './render/renderCreative.js';
@@ -59,8 +59,12 @@ async function bytesOf(tenantId: string, a: MediaAsset): Promise<{ base64: strin
 /** One of the product's sources, WITH its bytes, for the node to cut out.
  *  The bytes stay inside the node (they never reach a node output); no serve
  *  token is returned (MED2-R2). `sourceAssetId` must be one of the product's
- *  sources; else the hero shot, else the first. */
-export async function productShotSource(tenantId: string, orgId: string, productId: string, sourceAssetId?: string): Promise<{ assetId: string; sha256: string; role: ProductSource['role']; mimeType: string; contentBase64: string }> {
+ *  sources; else the hero shot, else the first. The photo is read as `subject` (ADR 1211
+ *  D5.1), and `ownerSubject` is the project that everything made from it must carry: it
+ *  is decided here, before the node pays for a cut-out. A `backgroundAssetId` the shot will
+ *  be placed on is read and checked with it, so a shot that would be refused for its background costs nothing. */
+export async function productShotSource(tenantId: string, orgId: string, productId: string, opts: { sourceAssetId?: string; backgroundAssetId?: string; subject?: string | undefined; causedOnly?: boolean | undefined } = {}): Promise<{ assetId: string; sha256: string; role: ProductSource['role']; mimeType: string; contentBase64: string; ownerSubject?: MediaOwnerSubject }> {
+  const { sourceAssetId, subject } = opts;
   const sources = await resolveProductMedia({ tenantId, orgId, productId });
   if (sources.length === 0) {
     throw new OpenwopError('product_depiction_ungrounded', 'This product has no images — attach product photos before generating creative that shows it.', 422, { productId });
@@ -69,36 +73,54 @@ export async function productShotSource(tenantId: string, orgId: string, product
     ? sources.find((s) => s.assetId === sourceAssetId)
     : sources.find((s) => s.role === 'hero') ?? sources[0];
   if (!pick) throw new OpenwopError('product_depiction_ungrounded', 'That image is not one of this product\'s photos.', 422, { productId, sourceAssetId });
-  const asset = await getAsset(tenantId, orgId, pick.assetId);
-  if (!asset) throw new OpenwopError('product_media_unresolved', 'A product image is no longer in the media library.', 422, { productId });
+  const asset = await readAssetAs(tenantId, orgId, pick.assetId, subject);
+  if (!asset) throw new OpenwopError('product_media_unresolved', unreadableMessage('A product image is not in the media library, or you cannot open it.', subject), 422, { productId });
   if (!isRasterisable(asset.contentType)) {
     throw new OpenwopError('validation_error', `Product image is ${asset.contentType}; composites need PNG, JPEG or GIF.`, 422, { productId, contentType: asset.contentType });
   }
+  const writer = opts.causedOnly ? undefined : subject;
+  const ownerSubject = await ownerOfDerived(tenantId, orgId, [asset], writer);
+  if (opts.backgroundAssetId) await ownerOfDerived(tenantId, orgId, [asset, await namedBackground(tenantId, orgId, opts.backgroundAssetId, subject)], writer);
   const { base64 } = await bytesOf(tenantId, asset);
-  return { assetId: pick.assetId, sha256: pick.sha256, role: pick.role, mimeType: asset.contentType, contentBase64: base64 };
+  return { assetId: pick.assetId, sha256: pick.sha256, role: pick.role, mimeType: asset.contentType, contentBase64: base64, ...(ownerSubject ? { ownerSubject } : {}) };
 }
 
 /** Verify a cut-out IS the product: a background-remove derivative whose
  *  recorded source bytes are one of the product's sources. Matched by HASH —
  *  the bytes are the identity; the same bytes can sit under two asset ids. */
-async function verifyCutout(tenantId: string, orgId: string, productId: string, cutoutAssetId: string): Promise<{ cutout: MediaAsset; source: ProductSource }> {
-  const cutout = await getAsset(tenantId, orgId, cutoutAssetId);
-  if (!cutout) throw new OpenwopError('not_found', 'Cut-out asset not found.', 404, { assetId: cutoutAssetId });
+async function verifyCutout(tenantId: string, orgId: string, productId: string, cutout: MediaAsset): Promise<ProductSource> {
   const g = cutout.lineage?.grounding;
   const sources = await resolveProductMedia({ tenantId, orgId, productId });
   const source = g && g.mode === 'edit' && g.op === 'background-remove'
     ? sources.find((s) => g.sources.some((gs) => gs.sha256 === s.sha256))
     : undefined;
   if (!source) {
-    throw new OpenwopError('product_depiction_ungrounded', 'The cut-out is not a background-removed copy of one of this product\'s photos.', 422, { productId, assetId: cutoutAssetId });
+    throw new OpenwopError('product_depiction_ungrounded', 'The cut-out is not a background-removed copy of one of this product\'s photos.', 422, { productId, assetId: cutout.assetId });
   }
-  return { cutout, source };
+  return source;
+}
+
+/** The cut-out a caller named, read as that caller (ADR 1211 D5.1). */
+async function namedCutout(tenantId: string, orgId: string, cutoutAssetId: string, subject: string | undefined): Promise<MediaAsset> {
+  const cutout = await readAssetAs(tenantId, orgId, cutoutAssetId, subject);
+  if (!cutout) throw new OpenwopError('not_found', unreadableMessage('Cut-out asset not found.', subject), 404, { assetId: cutoutAssetId });
+  return cutout;
+}
+
+/** The background a caller named, read as that caller (ADR 1211 D5.1). */
+async function namedBackground(tenantId: string, orgId: string, backgroundAssetId: string, subject: string | undefined): Promise<MediaAsset> {
+  const background = await readAssetAs(tenantId, orgId, backgroundAssetId, subject);
+  if (!background) throw new OpenwopError('not_found', unreadableMessage('Background asset not found.', subject), 404, { assetId: backgroundAssetId });
+  return background;
 }
 
 /** Compose a product shot (composite mode). */
 export async function composeProductShot(tenantId: string, orgId: string, actor: string, args: {
   productId: string; briefId: string; templateId: string; cutoutAssetId: string; backgroundAssetId: string;
   directionIndex?: number; copy?: Record<string, unknown>;
+  /** ADR 1211 D5.1 — the run's person: who reads the two images. */
+  subject?: string | undefined;
+  causedOnly?: boolean | undefined;
 }): Promise<CreativeRender> {
   const template = getTemplate(args.templateId);
   if (!template) throw new OpenwopError('validation_error', 'Unknown templateId.', 400, { field: 'templateId' });
@@ -110,11 +132,12 @@ export async function composeProductShot(tenantId: string, orgId: string, actor:
     // silently produce a product-less "product shot".
     throw new OpenwopError('validation_error', 'The background and the product cut-out are the same image.', 400, { field: 'backgroundAssetId' });
   }
-  await verifyCutout(tenantId, orgId, args.productId, args.cutoutAssetId);
-  const background = await getAsset(tenantId, orgId, args.backgroundAssetId);
-  if (!background) throw new OpenwopError('not_found', 'Background asset not found.', 404, { assetId: args.backgroundAssetId });
+  await verifyCutout(tenantId, orgId, args.productId, await namedCutout(tenantId, orgId, args.cutoutAssetId, args.subject));
+  await namedBackground(tenantId, orgId, args.backgroundAssetId, args.subject);
   return renderForBrief(tenantId, orgId, actor, {
     briefId: args.briefId,
+    subject: args.subject,
+    causedOnly: args.causedOnly,
     templateId: args.templateId,
     layers: { background: args.backgroundAssetId, product: args.cutoutAssetId },
     verifiedProductId: args.productId,
@@ -129,9 +152,9 @@ export async function composeProductShot(tenantId: string, orgId: string, actor:
  *  check, or an edit/animate result with no judge, is `needs_review`. A judge
  *  that stays invalid after its one repair throws `fidelity_judge_invalid`
  *  (no verdict is stored). */
-export async function checkFidelity(tenantId: string, orgId: string, assetId: string, opts: { runId?: string; maskAssetId?: string; signal?: AbortSignal } = {}): Promise<FidelityVerdict> {
-  const asset = await getAsset(tenantId, orgId, assetId);
-  if (!asset) throw new OpenwopError('not_found', 'Asset not found.', 404, { assetId });
+export async function checkFidelity(tenantId: string, orgId: string, assetId: string, opts: { runId?: string; maskAssetId?: string; signal?: AbortSignal; subject?: string | undefined } = {}): Promise<FidelityVerdict> {
+  const asset = await readAssetAs(tenantId, orgId, assetId, opts.subject);
+  if (!asset) throw new OpenwopError('not_found', unreadableMessage('Asset not found.', opts.subject), 404, { assetId });
   const g = asset.lineage?.grounding;
   if (!g) throw new OpenwopError('validation_error', 'This asset has no generation record, so there is nothing to check it against.', 422, { assetId });
   const { base64: candidateB64, sha256: assetSha256 } = await bytesOf(tenantId, asset);
@@ -139,7 +162,7 @@ export async function checkFidelity(tenantId: string, orgId: string, assetId: st
   const checks: FidelityCheck[] = [];
   let stage: StageResult;
   if (g.mode === 'composite') stage = await judgeComposite(tenantId, orgId, asset, g, candidateB64, checks);
-  else if (g.mode === 'edit') stage = await judgeEdit(tenantId, orgId, asset, g, candidateB64, opts.maskAssetId, checks);
+  else if (g.mode === 'edit') stage = await judgeEdit(tenantId, orgId, asset, g, candidateB64, opts.maskAssetId, opts.subject, checks);
   else {
     checks.push({ id: 'mode', status: 'not_applicable', detail: `Mode "${g.mode}" has no deterministic check in this ruleset.` });
     stage = 'needs_review';
@@ -223,7 +246,7 @@ async function runJudgeFor(tenantId: string, orgId: string, productId: string, a
  *  a protection mask built from the product's cut-out. Stage A compares the
  *  source and the result inside that mask — only when their geometry matches
  *  (a reframed or resized result is an aspect FAIL, not a guess). */
-async function judgeEdit(tenantId: string, orgId: string, asset: MediaAsset, g: Grounding, candidateB64: string, maskAssetId: string | undefined, checks: FidelityCheck[]): Promise<StageResult> {
+async function judgeEdit(tenantId: string, orgId: string, asset: MediaAsset, g: Grounding, candidateB64: string, maskAssetId: string | undefined, subject: string | undefined, checks: FidelityCheck[]): Promise<StageResult> {
   const src = g.sources[0];
   if (!src) {
     checks.push({ id: 'source_product', status: 'fail', detail: 'The edit records no source photo.' });
@@ -239,7 +262,7 @@ async function judgeEdit(tenantId: string, orgId: string, asset: MediaAsset, g: 
     checks.push({ id: 'dhash', status: 'not_applicable', detail: 'No protection mask was given, so the product region cannot be compared pixel by pixel.' });
     return 'needs_review';
   }
-  const cutout = await getAsset(tenantId, orgId, maskAssetId);
+  const cutout = await readAssetAs(tenantId, orgId, maskAssetId, subject);
   const cg = cutout?.lineage?.grounding;
   if (!cutout || !cg || cg.mode !== 'edit' || cg.op !== 'background-remove' || !cg.sources.some((s) => s.sha256 === src.sha256)) {
     checks.push({ id: 'byte_identity', status: 'fail', detail: 'The mask is not a background-removed copy of the photo that was edited.' });
@@ -276,10 +299,11 @@ const EDIT_ASPECT_TOLERANCE = 0.02;
 
 /** ADR 0945 D2 — the provider-encoded protection mask for an edit of this
  *  product photo, at the photo's natural size. The bytes stay in the node. */
-export async function protectionMask(tenantId: string, orgId: string, productId: string, cutoutAssetId: string, provider: string): Promise<{ maskBase64: string; width: number; height: number; sourceAssetId: string }> {
+export async function protectionMask(tenantId: string, orgId: string, productId: string, cutoutAssetId: string, provider: string, subject?: string): Promise<{ maskBase64: string; width: number; height: number; sourceAssetId: string }> {
   // ADR 0945 Q1 — edit mode needs this client's opt-in; the mask is edit mode's only door.
   await assertEditModeEnabled(tenantId, orgId);
-  const { cutout, source } = await verifyCutout(tenantId, orgId, productId, cutoutAssetId);
+  const cutout = await namedCutout(tenantId, orgId, cutoutAssetId, subject);
+  const source = await verifyCutout(tenantId, orgId, productId, cutout);
   const sourceAsset = await getAsset(tenantId, orgId, source.assetId);
   if (!sourceAsset) throw new OpenwopError('product_media_unresolved', 'The product photo is no longer in the media library.', 422, { productId });
   const sz = imageSize(Buffer.from((await bytesOf(tenantId, sourceAsset)).base64, 'base64'));
@@ -306,7 +330,7 @@ async function judgeComposite(tenantId: string, orgId: string, asset: MediaAsset
   checks.push({ id: 'byte_identity', status: identical ? 'pass' : 'fail', detail: identical ? 'The product layer is the cut-out\'s exact bytes.' : 'The product layer\'s bytes do not match the cut-out the render recorded.' });
   let productOk = false;
   if (cutout && g.productId) {
-    productOk = await verifyCutout(tenantId, orgId, g.productId, cutout.assetId).then(() => true, () => false);
+    productOk = await verifyCutout(tenantId, orgId, g.productId, cutout).then(() => true, () => false);
   }
   checks.push({ id: 'source_product', status: productOk ? 'pass' : 'fail', detail: productOk ? 'The cut-out is a background-removed copy of one of this product\'s photos.' : 'The product layer is not a background-removed copy of this product\'s photos.' });
   checks.push({ id: 'aspect', status: 'pass', detail: 'By construction: the renderer places the product with a contain fit, which preserves its proportions.' });

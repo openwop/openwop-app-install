@@ -714,10 +714,14 @@ describe('addendum 2 — no non-human resolver can approve a browser commit (one
       ?? await app.locals.storage.getInterruptByNode(bareRunId(r.runId), r.nodeId);
     expect(itr, 'the open approval').toBeTruthy();
     // Exactly what `connections/inboundWebhooks.ts` passes: the event under `message`.
-    const outcome = await resolveAndResume(app.locals.storage, app.locals.hostSuite, itr!.interruptId, { message: { text: 'approve', action: 'approve' }, source: 'slack' }, { capabilityToken: true })
+    const event = { message: { text: 'approve', action: 'approve' }, source: 'slack' };
+    const answer = (value: Record<string, unknown>) => resolveAndResume(app.locals.storage, app.locals.hostSuite, itr!.interruptId, value, { capabilityToken: true })
       .then(() => 'returned', (e: unknown) => `threw: ${e instanceof Error ? e.message : String(e)}`);
-    // Refused by the gate's approver ACL before anything resolves (ADR 0899 D1).
-    expect(outcome).toBe('threw: The `voter` is not an eligible approver for this gate.');
+    // A message decides nothing (ADR 0778 D11).
+    expect(await answer(event)).toMatch(/^threw: This approval needs a decision/);
+    // Nor does the lane when it names an action: the gate's approver ACL refuses it
+    // before anything resolves (ADR 0899 D1).
+    expect(await answer({ ...event, action: 'approve' })).toBe('threw: The `voter` is not an eligible approver for this gate.');
     await runStatus(r.call, r.runId).catch(() => '');
     await noCommit(r.tenantId);
   });

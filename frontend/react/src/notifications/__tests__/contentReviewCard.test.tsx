@@ -77,6 +77,13 @@ describe('CMSAU-1 — the reviewer can open the page they are deciding', () => {
     });
   }
 
+  it('a review of a whole site release opens the release (ADR 1366)', async () => {
+    listApprovals.mockResolvedValue([{ ...ROW, pageId: undefined, releaseId: 'rel-9', pageTitle: 'Spring launch' }]);
+    render(<MemoryRouter><NeedsYouInbox /></MemoryRouter>);
+    const link = await screen.findByRole('link', { name: 'Open the release “Spring launch”' });
+    expect(link.getAttribute('href')).toBe('/cms/releases/org-7/rel-9');
+  });
+
   it('renders the pinned version, so "approve what you saw" is legible', async () => {
     listApprovals.mockResolvedValue([ROW]);
     render(<MemoryRouter><ApprovalsInbox /></MemoryRouter>);

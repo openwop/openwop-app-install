@@ -179,8 +179,10 @@ const usesLapse = (text: string): boolean => /\b(ownerPublicRuntimeLapsed|checkO
 
 /** Every public runtime the gating audit named (G9). Removing one is a reviewed diff. */
 const LAPSE_LANES = [
+  'features/campaign-connectors/adTags.ts', // ADR 1289 D3 — ad tags and the pixel route's offer follow the connectors' owner lapse
   'features/campaign-connectors/catalogFeed.ts', // ADR 0952 INTWF-1 — the product feed + catalog push follow the store's own commerce predicate
   'features/campaign-connectors/routes.ts', // pixels + conversions relay
+  'features/campaign-connectors/leadConversion.ts', // ADR 1289 D8 — a form lead queues no conversion for a lapsed owner
   'features/chat-widget/publicGateway.ts',  // public widget gateway (§8.2)
   'features/commerce/routes.ts',            // storefront, product, checkout, one-click, quote accept
   'features/commerce/ucp/routes.ts',        // UCP merchant lane
@@ -190,6 +192,7 @@ const LAPSE_LANES = [
   'features/service-desk/intake.ts',        // ADR 0878 D9 — WhatsApp intake (the sender is a visitor)
   'features/service-desk/widgetRoutes.ts',  // service-desk widget
   'features/webinars/formsSubmissionSink.ts', // webinar registration sink
+  'host/pagesHost.ts',                      // ADR 1349 — a workspace's page address on the pages host: none for a lapsed owner
   'host/publicDocsLane.ts',                 // ADR 1057 — docs site, llms.txt, /docs doors, sitemap
   'middleware/customDomain.ts',             // custom-domain serving
 ].sort();

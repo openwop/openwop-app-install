@@ -7,6 +7,7 @@
 export const messages = {
   failureCheckUnavailable: 'Não foi possível verificar falhas recentes, então nenhum agente aqui está marcado com erro. Isto NÃO é um “tudo certo” — algum agente pode ter falhado.',
   // ADR 0138 voice mode (AgentVoicePanel)
+  voiceLoadFailed: "Não foi possível carregar as configurações de voz",
   voiceTitle: "Voz",
   voiceDesc: "A voz com que este agente fala no modo de voz. Salva no perfil do agente; usada pela resposta falada (texto para voz em streaming).",
   voiceProvider: "Provedor",
@@ -403,6 +404,7 @@ export const messages = {
   guardrailsHeading: 'Salvaguardas',
   guardrailsSubhead: 'Limites sobre o que {{persona}} pode fazer por conta própria.',
   guardrailsLede: 'Limites sobre o que {{persona}} pode fazer por conta própria. A autonomia é definida em Editar.',
+  guardrailsLoadFailed: 'Não foi possível carregar as salvaguardas',
   guardrailsNoneTitle: 'Nenhuma salvaguarda ainda',
   guardrailsNoneBody: '{{persona}} não tem salvaguardas. Adicione ações proibidas, aprovações, contatos de escalonamento, conexões necessárias e métricas de sucesso.',
   guardrailsAdd: 'Adicionar salvaguardas',
@@ -429,7 +431,7 @@ export const messages = {
   profileProviders: 'Provedores',
   profileSectionMetrics: 'Métricas de sucesso',
   profileMetrics: 'Métricas',
-  profileWithinPolicyHelp: 'Ações na lista de permissão permitidas sem aprovação. Qualquer coisa fora da lista recorre à revisão.',
+  profileWithinPolicyHelp: 'Ações permitidas sem aprovação. Tudo o que não estiver na lista precisa de aprovação. Deixe em branco para permitir todas as ações.',
   profileListHelp: 'Um por linha (ou separados por vírgula).',
 
   // Create agent page (raw form)

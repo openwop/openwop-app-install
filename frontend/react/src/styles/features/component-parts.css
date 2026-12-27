@@ -1,0 +1,72 @@
+/* ADR 1365 — the parts of a component. One sheet for both pages it can stand on: the app's
+   (index.css) and a customer's own domain (site-runtime/site.css). The attributes come from
+   `features/cms/componentDesign.ts`; a part at its defaults carries only its name. Three
+   attributes per rule, so a page's own rules for headings and links do not win. */
+[data-cp-list] { display: grid; gap: var(--space-4); margin-top: var(--space-5); }
+[data-cp-list] > * { min-inline-size: 0; }
+[data-cp-list] [data-cp] { margin: 0; box-sizing: border-box; min-inline-size: 0; }
+@media (min-width: 700px) {
+  [data-cp-list][data-cp-columns="2"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  [data-cp-list][data-cp-columns="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  [data-cp-list][data-cp-columns="4"] { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  /* Cards side by side end level. */
+  [data-cp-list] > article > [data-cp="box"]:only-child { block-size: 100%; }
+}
+
+/* Holding other parts. */
+[data-cp-list] [data-cp="stack"], [data-cp-list] [data-cp="box"] { display: flex; flex-direction: column; align-items: stretch; gap: var(--space-4); }
+[data-cp-list] [data-cp="grid"] { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: var(--space-4); }
+[data-cp-list] [data-cp="grid"][data-cp-columns="3"] { grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); }
+[data-cp-list] [data-cp="grid"][data-cp-columns="4"] { grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr)); }
+[data-cp-list] [data-cp][data-cp-space="none"] { gap: 0; }
+[data-cp-list] [data-cp][data-cp-space="s"] { gap: var(--space-2); }
+[data-cp-list] [data-cp][data-cp-space="l"] { gap: var(--space-6); }
+[data-cp-list] [data-cp="stack"][data-cp-direction="row"] { flex-direction: row; flex-wrap: wrap; }
+[data-cp-list] [data-cp="stack"][data-cp-direction="row"] > :is(div, img) { flex: 1 1 200px; }
+[data-cp-list] [data-cp="stack"][data-cp-align="center"] { align-items: center; }
+[data-cp-list] [data-cp="stack"][data-cp-align="end"] { align-items: flex-end; }
+
+[data-cp-list] [data-cp="box"] { padding: var(--space-5); color: var(--ink); }
+[data-cp-list] [data-cp="box"][data-cp-pad="none"] { padding: 0; }
+[data-cp-list] [data-cp="box"][data-cp-pad="s"] { padding: var(--space-3); }
+[data-cp-list] [data-cp="box"][data-cp-pad="l"] { padding: var(--space-6); }
+[data-cp-list] [data-cp="box"][data-cp-edge="line"] { border: 1px solid var(--rule); }
+[data-cp-list] [data-cp="box"][data-cp-edge="shadow"] { box-shadow: 0 8px 24px var(--ink-shadow); }
+[data-cp-list] [data-cp][data-cp-corner="soft"] { border-radius: var(--radius); }
+[data-cp-list] [data-cp][data-cp-corner="round"] { border-radius: calc(var(--radius) * 2.5); }
+[data-cp-list] [data-cp="box"][data-cp-tone="muted"] { background: var(--paper-2); }
+[data-cp-list] [data-cp="box"][data-cp-tone="accent"] { background: var(--clay-wash); }
+/* The dark box: its own ink, so every part inside reads on it in either theme. */
+[data-cp-list] [data-cp="box"][data-cp-tone="inverse"] {
+  --cp-ink: oklch(from var(--clay) 96% 0.01 h);
+  background: oklch(from var(--clay) 25% 0.06 h);
+  color: var(--cp-ink);
+}
+
+/* Words. */
+[data-cp-list] [data-cp="heading"] { font-family: var(--serif); font-size: var(--text-lg); font-weight: var(--weight-head); line-height: 1.25; color: var(--cp-ink, var(--ink)); }
+[data-cp-list] [data-cp="heading"][data-cp-size="s"] { font-family: var(--sans); font-size: var(--text-body); }
+[data-cp-list] [data-cp="heading"][data-cp-size="l"] { font-size: var(--text-display); }
+[data-cp-list] [data-cp="text"] { font-size: var(--text-body); line-height: var(--leading-prose); color: var(--cp-ink, var(--ink-2)); }
+[data-cp-list] [data-cp="text"] > :first-child { margin-block-start: 0; }
+[data-cp-list] [data-cp="text"] > :last-child { margin-block-end: 0; }
+[data-cp-list] [data-cp="text"][data-cp-size="s"] { font-size: var(--text-sm); }
+[data-cp-list] [data-cp="text"][data-cp-tone="quiet"] { color: var(--cp-ink, var(--ink-3)); }
+[data-cp-list] [data-cp]:is([data-cp="heading"], [data-cp="text"])[data-cp-align="center"] { text-align: center; }
+[data-cp-list] [data-cp]:is([data-cp="heading"], [data-cp="text"])[data-cp-align="end"] { text-align: end; }
+[data-cp-list] [data-cp="list"] { padding-inline-start: 1.25em; line-height: var(--leading-prose); color: var(--cp-ink, var(--ink-2)); }
+[data-cp-list] [data-cp="list"][data-cp-style] { list-style: none; padding-inline-start: 0; }
+[data-cp-list] [data-cp="list"][data-cp-style="checks"] > li { position: relative; padding-inline-start: 1.6em; }
+[data-cp-list] [data-cp="list"][data-cp-style="checks"] > li::before { content: "\2713" / ""; position: absolute; inset-inline-start: 0; color: var(--cp-ink, var(--clay-text)); font-weight: var(--weight-head); }
+
+/* Pictures and buttons. */
+[data-cp-list] [data-cp="image"] { display: block; inline-size: 100%; block-size: auto; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 0; }
+[data-cp-list] [data-cp="image"][data-cp-shape="square"] { aspect-ratio: 1; }
+[data-cp-list] [data-cp="image"][data-cp-shape="tall"] { aspect-ratio: 3 / 4; }
+[data-cp-list] [data-cp="image"][data-cp-shape="natural"] { aspect-ratio: auto; }
+[data-cp-list] [data-cp="image"][data-cp-empty] { min-block-size: 80px; background: var(--rule-2); }
+[data-cp-list] [data-cp="button"] { display: inline-flex; align-items: center; align-self: flex-start; min-block-size: 44px; padding: var(--space-2) var(--space-5); border: 1px solid var(--clay-strong); border-radius: var(--site-button-radius, var(--radius-pill)); background: var(--clay-strong); color: var(--color-on-scrim); font-weight: var(--weight-head); text-decoration: none; }
+[data-cp-list] [data-cp="stack"]:is([data-cp-align="center"], [data-cp-align="end"]) > [data-cp="button"] { align-self: auto; }
+[data-cp-list] [data-cp="button"][data-cp-style="outline"] { background: transparent; color: var(--cp-ink, var(--ink)); border-color: currentColor; }
+[data-cp-list] [data-cp="button"][data-cp-style="plain"] { padding-inline: 0; background: transparent; border-color: transparent; color: var(--cp-ink, var(--clay-text)); text-decoration: underline; }
+[data-cp-list] [data-cp="button"]:focus-visible { outline: 2px solid var(--cp-ink, var(--clay-text)); outline-offset: 2px; }

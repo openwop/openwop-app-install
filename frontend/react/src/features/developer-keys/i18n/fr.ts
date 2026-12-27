@@ -94,4 +94,5 @@ export const messages = {
   cliDeny: 'Refuser',
   cliApproved: '« {{label}} » est connecté. Sa clé figure dans la liste ci-dessus.',
   cliDenied: 'La connexion de « {{label}} » a été refusée.',
+  workspaceOnlyNotice: 'Vous vous êtes connecté via la connexion propre à cet espace de travail, vous ne pouvez donc pas créer de clé d’API ni connecter d’appareil. Demandez à un propriétaire ou à un administrateur qui se connecte directement.',
 };

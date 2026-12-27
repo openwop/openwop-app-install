@@ -217,7 +217,11 @@ function ciRun(f, keep, body, extra = {}) {
     const line = ciSource.split('\n').find(s => s.startsWith(`${name}()`));
     assert(line, `actual ${name} adapter is present`); return line;
   });
-  const script = ['set -euo pipefail', 'BG_LANES=""; TG_MISSES=()',
+  // ci.sh's own stage-timing no-ops (its STAGE_TIMES=off arm, ADR 1253 P0): the lane
+  // functions below call them, and timing is not what these cases test.
+  const stageStubs = ciSource.split('\n').find(l => /^\s*stage_row\(\) \{ :; \};.*stage_lane_enter\(\) \{ :; \}/.test(l));
+  assert(stageStubs, 'actual CI stage-timing no-ops are present');
+  const script = ['set -euo pipefail', 'BG_LANES=""; TG_TMP_DIRS=(); TG_MISSES=()', 'CI_T0=$(date +%s)', stageStubs,
     ciBlock('tree_fingerprint() {', '\n# The ONLY writer'),
     'CI_HEAD_AT_START="$(git -C "$ROOT" rev-parse HEAD)"',
     ...['bg_lane_start', 'bg_lane_join', 'bg_lanes_kill', 'tg_begin', 'tg_end', 'tg_ingest',
@@ -333,6 +337,26 @@ for (const keep of ['0', '1']) test(`failed actual selection keeps only its part
     assert.equal(existsSync(join(f.run, '..', runs[0], 'results.json')), false);
     assert.equal(existsSync(join(f.run, '..', runs[0], 'coverage.json')), false);
   }
+});
+
+// unique-kill: scripts/ci.sh — the EXIT path leaving Tracegate run dirs behind (up to 1.3 GB each).
+for (const how of ['red', 'TERM']) for (const keep of ['0', '1']) test(`a gate that ends ${how} before ingest finishes leaves its run dirs only when kept (mode ${keep})`, t => {
+  const f = fixture(t); commitFixture(f); f.results([[A, 'passed'], [B, 'failed']]);
+  const result = ciRun(f, keep, `
+gate_kill_tree() { kill "$1" 2>/dev/null || true; wait "$1" 2>/dev/null || true; }
+trap 'rc=$?; bg_lanes_kill; exit $rc' EXIT
+trap 'exit 143' TERM
+tg_ingest_backend() { exec sleep 30; }
+tg_begin backend
+cp "$TEST_RESULTS" "$TG_RUN/results.json"
+tg_end 1
+[ -d "$TG_RUN" ] && [ -d "$TG_RED_RUN" ] && echo both-present
+${how === 'red' ? 'exit 1' : 'kill -TERM $$; sleep 5'}
+`);
+  assert.equal(result.status, how === 'red' ? 1 : 143, result.stdout + result.stderr);
+  assert.match(result.stdout, /both-present/);
+  const left = readdirSync(join(f.run, '..')).filter(s => s.startsWith('owp-tracegate-'));
+  assert.equal(left.length, keep === '1' ? 2 : 0, left.join(' '));
 });
 
 test('interruption retains original partial reporter bytes without claiming completion', t => {

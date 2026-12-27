@@ -1,6 +1,6 @@
 # ADR 1046 — CMS site components and code injection
 
-Status: Accepted (David, 2026-11-03: "go, take it to the architect and write the ADR").
+Status: Accepted (David, 2026-11-03: "go, take it to the architect and write the ADR"). · **Addition 2026-12-22: accepted, phases open** (custom code review and phases)
 No phase built yet.
 
 ## Context
@@ -300,3 +300,101 @@ closed set. That is P6, the same path form-content packs took to RFC 0137.
    github.io is) is real work: wildcard certificates, a PSL submission and a
    second serving origin. It gets its own ADR if customers without a domain ask
    for scripts.
+
+---
+
+## Addition 2026-12-22 — custom code with permission, isolation and review (PAG-11)
+
+Requirement: PAG-11 (R2), custom code with permission, isolation and review. ADR 1046 already owns the
+decision (D7 to D10). It does not say how a snippet is reviewed, and its P4 is too large for one PR.
+Append the section below, and replace the P4 row of the Phases table with "split into P4a to P4d, see
+the addendum of 2026-12-22".
+
+---
+
+### Addendum (2026-12-22): required review, and P4 in four parts (PAG-11)
+
+Status of this addendum: Accepted (2026-12-22, user direction: build all planned work). No code for
+D7 to D10 exists yet: a search of `backend/typescript/src` and `packs` on 2026-12-22 for
+`code-injection` and `siteComponent` found nothing.
+
+P4 does not depend on P1 to P3. PAG-11 needs P4 only.
+
+#### D14 — A snippet goes live only after a review
+
+**Row.** One store, `custom-domains:site-code`, keyed `<tenantId>:<orgId>:<snippetId>`. No existing
+store can hold it: `site:brand` is one choice per org, and page rows may not hold markup (ADR 0009).
+
+```ts
+interface SiteSnippet {
+  snippetId; tenantId; orgId; name;
+  placement: 'head' | 'body-end' | 'embed';
+  category: 'necessary' | 'analytics' | 'marketing';
+  origins: { script: string[]; connect: string[]; img: string[]; frame: string[] };
+  draft:  { code: string; digest: string; updatedBy: string; updatedAt: string };
+  live?:  { code: string; digest: string; approvedBy: string; approvedAt: string };
+  history: { digest; code; approvedBy; approvedAt }[];   // newest 10
+  revision: number;                                       // compare-and-swap pin
+}
+```
+
+At most 20 snippets an org and 50 kB each. Readers of the site only ever get `live`.
+
+**Review.** The kind `site-code-publish` is registered with `registerFeatureApprovalKind`
+(`host/approvalKindRegistry.ts`), so it uses the one approvals inbox, its audit chain and its redactor
+rule. The request pins the draft's digest, placement, category and origins together. Approving
+re-reads the row and refuses if any of them changed. Rejecting changes nothing.
+
+- Review is always required. It does not depend on `cms-approval-gate`, and no setting skips it.
+- Editing and approving both need `host:members:manage`.
+- The submitter cannot approve while another person who can approve exists
+  (`host/approvalSelfCheck.ts` `selfApprovalBlockedCore`). A sole administrator can, after a second
+  confirmation, and the audit entry says it was self-approved.
+- An agent, a run, a workflow node and an API key cannot create, edit, submit or approve a snippet.
+- Turning a snippet **off** needs no review and takes effect at once. So does the toggle.
+- The reviewer sees the code as text, a comparison with what is live, the origins it may reach and
+  its consent category. It is never executed in the app.
+
+**Fresh sign-in.** D7 asks for re-authentication. The session already carries `authAt`
+(`middleware/cookieSession.ts`), so submit and approve require it to be under 15 minutes old and
+otherwise answer 403 `{ reason: 'reauth_required' }`.
+
+**A page with an `embed` snippet** names it by id. Deleting a snippet used on a page is refused with
+the page names.
+
+#### How D8 is built on what exists now
+
+ADR 1289 added `prerenderCspWith` and `host/siteScriptOrigins.ts`, a registry of origins a site's tag
+needs. D8 extends that registry with script hashes, image and frame origins, rather than adding a
+second policy builder. The header and the body come from one read of the live rows. If that read
+fails, the page is served with no snippets and the base policy.
+
+An origin must be an exact `https` origin: no wildcard, no `unsafe-inline`, no `unsafe-eval`. Inline
+event handlers in a snippet do not run, and saving one with them says so.
+
+Analytics and marketing snippets need the visitor runtime to activate them (D9). With the runtime
+off they stay inert, and the editor says so.
+
+#### Refusals, restated as tests
+
+Checkout and order documents; platform-settled storefront tenants; platform-sibling hosts; the shared
+sites domain (ADR 1315 D4); the embedded page document
+(ADR 1320 D6); the editor, the preview and every page on the platform origin.
+
+#### Phases
+
+| Phase | Scope and files | Accept when | Tests to extend, and the sabotage |
+|---|---|---|---|
+| P4a | Store, schema, data catalog, routes, `authAt` check, audit, erasure and export, toggle `custom-domains.code-injection` (off). Nothing is served | Only a freshly signed-in manager can write; an API key cannot | `custom-domains.test.ts`, `subject-erasure-feature-stores.test.ts`. Drop the fresh sign-in check: red |
+| P4b | Review kind, pinning, self-approval rule, off switch, history and roll back (rolling back is a new review) | An edit after submit cannot be approved; no path sets `live` without an approval | `custom-domains.test.ts`, `approval-quorum.test.ts`. Set `live` on save: red |
+| P4c | Serving on bound hosts, per-site policy, every refusal, replay off, consent activation in the site runtime | The page runs the approved bytes only; a changed byte is blocked by its hash; marketing code waits for consent | `adr1015-site-runtime.test.ts`, `custom-domain-fail-closed.test.ts`, `siteRuntime.test.tsx`. Emit the draft: red |
+| P4d | Settings screen, code comparison, review card, `embed` section picker, placeholder in the preview | Works by keyboard; the preview never runs the code | `CmsPage.test.tsx`. Inject into the preview: red |
+
+P4c needs a security review before the toggle is turned on for any client.
+
+**RFC verdict:** none, as ADR 1046 § Wire says.
+
+**Erasure.** `draft.updatedBy`, `live.approvedBy` and `history[].approvedBy` are rewritten to the
+erased marker; the code stays, because it is the site's.
+
+**Default for the plan gate in D7:** no plan gate. The toggle is the control until pricing is decided.

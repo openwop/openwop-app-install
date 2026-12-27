@@ -22,7 +22,7 @@ import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { DurableCollection } from '../src/host/hostExtPersistence.js';
 import { buildFeatureSurfaces } from '../src/host/featureSurfaces.js';
 import {
-  createPage, getPage, listPages, listVersions, publishBlockers, restoreVersion,
+  createPage, getPage, listPages, liveDraftIdFor, listVersions, publishBlockers, restoreVersion,
   setScheduledPublish, clearScheduledPublish, transitionPage, updatePage, createSharedSection, type Page,
 } from '../src/features/cms/cmsService.js';
 import { processScheduledPublishes } from '../src/features/cms/publishSweep.js';
@@ -117,6 +117,7 @@ const later = (): string => new Date(Date.now() + 60_000).toISOString();
 
 // ── D5 — the workflow surface asks what the route asks ──────────────────────
 
+const READS = ['checkPage', 'draftGuide', 'findPages', 'getDraftPage', 'getPage', 'getRelease', 'listComponents', 'listPages', 'listPagesCreatedBy'];
 describe('ADR 0836 D5 — surface writers need workspace:write (CMS2WF-2)', () => {
   it('a viewer-run cannot create, edit or submit through ctx.features.cms; an editor-run can', async () => {
     const t = await team();
@@ -130,6 +131,29 @@ describe('ADR 0836 D5 — surface writers need workspace:write (CMS2WF-2)', () =
     await expect(asViewer.cms!.submitPage!({ orgId: t.orgId, pageId: made.pageId })).rejects.toMatchObject({ code: 'forbidden_scope' });
     // Reads stay at read tier.
     await expect(asViewer.cms!.getDraftPage!({ orgId: t.orgId, pageId: made.pageId })).resolves.toMatchObject({ page: { pageId: made.pageId } });
+  });
+
+  // A method the policy does not name runs at read tier, which twice let a viewer's run write.
+  it('every method is refused to a viewer-run unless it is listed here as a read', async () => {
+    const t = await team();
+    const asViewer = buildFeatureSurfaces({ tenantId: t.tenantId, runId: 'r-v2', actingUserId: t.viewerId }).cms!;
+    const open: string[] = [];
+    for (const [name, call] of Object.entries(asViewer)) {
+      try { await call({ orgId: t.orgId, pageId: 'page:none' }); open.push(name); } catch (e) { if ((e as { code?: string }).code !== 'forbidden_scope') open.push(name); }
+    }
+    expect(open.sort()).toEqual(READS);
+  });
+
+  it('a viewer-run cannot open a draft of a live page through a bulk edit', async () => {
+    const t = await team();
+    const p = await createPage({ tenantId: t.tenantId, orgId: t.orgId, title: 'Live', sections: hero('As it was'), createdBy: t.ownerId });
+    expect((await t.owner.post(`/host/openwop-app/cms/orgs/${t.orgId}/pages/${p.pageId}/publish`)).status).toBe(200);
+    const live = (await getPage(t.tenantId, t.orgId, p.pageId))!;
+    const edit = { orgId: t.orgId, pageId: p.pageId, version: live.version, sections: [{ sectionId: live.sections[0]!.sectionId, data: { heading: 'Planted' } }] };
+    const run = (id: string, actingUserId: string) => buildFeatureSurfaces({ tenantId: t.tenantId, runId: id, actingUserId }).cms!;
+    await expect(run('r-v3', t.viewerId).applyPageEdit!(edit)).rejects.toMatchObject({ code: 'forbidden_scope' });
+    expect(await getPage(t.tenantId, t.orgId, liveDraftIdFor(p.pageId))).toBeNull();
+    await expect(run('r-e3', t.editorId).applyPageEdit!(edit)).resolves.toMatchObject({ applied: true });
   });
 });
 

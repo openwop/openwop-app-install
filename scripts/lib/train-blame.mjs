@@ -130,6 +130,72 @@ export function blame({ root, base, cars, packets, ledger, now = Date.now() }) {
   return blameTrain(files, withChanges);
 }
 
+// ── a red OUTSIDE the test lanes: blame by the failed stage ──────────────────
+// A red in a static stage (the test-admission check, a typecheck, the frontend
+// build, the gate's own self-tests) leaves no Tracegate packet, so `predict` said
+// "no red packet" for 18 of 46 predictions (MacBook-Pro-48, 2026-12-20..22). The
+// stage log (scripts/lib/stage-times.sh) says which stage failed. A stage with a
+// rule below names the cars that change what that stage checks; a failed stage
+// with NO rule keeps the answer `unknown`, never a guess. Like the file rule it
+// over-blames (any frontend change is a suspect of a frontend build red).
+const TEST_FILE = /(^|\/)(test|tests|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$|^scripts\/test-[^/]+$/;
+export const STAGE_RULES = [
+  { stage: /^test admission:/, what: 'adds a test file or changes the admission rules',
+    hit: (c) => (c.added ?? []).filter((p) => TEST_FILE.test(p)).concat(c.changed.filter((p) => /^(docs\/steward\/test-(file-cap|admission-grandfather)\.txt|scripts\/check-test-admission\.mjs)$/.test(p))) },
+  { stage: /^(frontend-static$|frontend: lint \+ build)/, what: 'changes the frontend or a whole-lane input',
+    hit: (c) => c.changed.filter((p) => p.startsWith('frontend/react/') || GLOBAL.frontend.test(p)) },
+  { stage: /^backend: (build|typecheck)/, what: 'changes the backend or a whole-lane input',
+    hit: (c) => c.changed.filter((p) => p.startsWith('backend/typescript/') || GLOBAL.backend.test(p)) },
+  { stage: /^(selftests$|gate tooling self-tests|deploy gates)/, what: 'changes the gate tooling (scripts/)',
+    hit: (c) => c.changed.filter((p) => p.startsWith('scripts/')) },
+];
+// Suites leave packets; a suite red with none is not a stage this rule can judge.
+const SUITE_STAGE = /vitest|^tracegate-|serial load-sensitive/;
+const IGNORED_STAGE = (name, rc) => !name || rc === 143 || /^heavy slot:/.test(name);
+
+/** The failed stages of the LATEST gate run on <head> at or after <since> that failed a stage (a
+ *  later run the heavy slot killed, or that failed nothing, does not hide it), from the stage log. */
+export function readFailedStages({ root, head, since = '', file }) {
+  let path = file ?? process.env.OPENWOP_STAGE_TIMES_FILE;
+  if (!path) {
+    try { path = join(git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim(), `stage-times-${hostname().split('.')[0]}.tsv`); } catch { return []; }
+  }
+  let text = ''; try { text = readFileSync(path, 'utf8'); } catch { return []; }
+  const h = String(head ?? '').slice(0, 12);
+  if (!h) return [];
+  const rows = text.split('\n').filter(Boolean).map((l) => l.split('\t')).map(([at, run, hd, mode, kind, name, , , rc]) => ({ at, run, head: hd, mode, kind, name, rc: Number(rc) }))
+    .filter((r) => r.head?.startsWith(h) && r.at >= since && (r.kind === 'step' || r.kind === 'lane-total'));
+  const failed = rows.filter((r) => r.rc !== 0 && Number.isFinite(r.rc) && !IGNORED_STAGE(r.name, r.rc));
+  if (!failed.length) return [];
+  const run = failed.reduce((a, r) => (r.at > a.at ? r : a)).run;
+  return [...new Set(failed.filter((r) => r.run === run).map((r) => r.name))];
+}
+
+/** Blame failed stages the way blameTrain blames failing files. cars: [{ pr, changed, added }]. */
+export function blameStages(stages, cars) {
+  const files = stages.map((name) => {
+    const file = `stage: ${name}`;
+    if (SUITE_STAGE.test(name)) return { file, verdict: 'unknown', suspects: [], reason: 'a suite red with no packet' };
+    const rule = STAGE_RULES.find((r) => r.stage.test(name));
+    if (!rule) return { file, verdict: 'unknown', suspects: [], reason: 'no stage rule for it' };
+    const unread = cars.filter((c) => !Array.isArray(c.changed)).map((c) => c.pr);
+    if (unread.length) return { file, verdict: 'unknown', suspects: [], reason: `the change of #${unread.join(', #')} could not be read` };
+    const suspects = cars.map((c) => ({ c, hit: rule.hit(c) })).filter((x) => x.hit.length).map((x) => ({ pr: x.c.pr, why: `${rule.what} (${x.hit.slice(0, 2).join(', ')}${x.hit.length > 2 ? ', …' : ''})` }));
+    return { file, verdict: suspects.length === 0 ? 'none' : suspects.length === 1 ? 'one' : 'several', suspects, reason: rule.what };
+  });
+  return blameTrain(files, cars);
+}
+
+/** No packet: blame from the stage log, else say so. */
+export function blameFromStages({ root, base, cars, head, since }) {
+  const stages = readFailedStages({ root, head, since });
+  if (!stages.length) return null;
+  const withChanges = cars.map((c) => { const d = carDiff(root, base, c.head); return { pr: String(c.pr), changed: d?.changed ?? null, added: d?.added ?? [] }; });
+  const r = blameStages(stages, withChanges);
+  const reason = r.reason.replace(/failing file\(s\) loaded/g, 'failed stage(s) check').replace(/failing file\(s\)/g, 'failed stage(s)').replace(/the failing files/g, 'the failed stages');
+  return { ...r, reason: `${reason} [no red packet; from the failed stage(s): ${stages.map((s) => s.slice(0, 40)).join('; ')}]` };
+}
+
 /**
  * Which cars touch what the failing files depend on: the test file itself, a
  * whole-lane input, or a file its footprint names. For a red MAIN (a train that

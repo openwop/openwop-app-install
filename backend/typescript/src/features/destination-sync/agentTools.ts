@@ -242,7 +242,7 @@ export async function runRunTool(deps: StartRunDeps, input: Record<string, unkno
  *  the run-starter deps (storage + host suite). */
 export function registerDestinationSyncAgentTools(deps: StartRunDeps): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: DESTINATION_SYNC_LIST_TOOL_ID,
@@ -256,7 +256,7 @@ export function registerDestinationSyncAgentTools(deps: StartRunDeps): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: DESTINATION_SYNC_DRY_RUN_TOOL_ID,
@@ -277,7 +277,7 @@ export function registerDestinationSyncAgentTools(deps: StartRunDeps): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     // ADR 0834 D4 — forwards model-supplied records to a peer host (off-host egress).
     safeModeApproval: true,

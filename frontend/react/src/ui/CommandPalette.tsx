@@ -30,6 +30,8 @@ interface Command {
   /** In-place action (ADR 0334 3b-3) — contributed by a mounted surface;
    *  invoked instead of navigating. */
   run?: () => void;
+  /** One of many: shown once something is typed. */
+  onSearch?: true;
   /** Toggle id this command belongs to — hidden unless enabled (ADR §3.4). */
   featureId?: string;
 }
@@ -130,7 +132,7 @@ export function CommandPalette({ openSignal }: { openSignal?: number } = {}): JS
   const routeCommands = useMemo(() => routeCommandsFor(pathname), [pathname]);
   const commands = useMemo<Command[]>(() => [
     ...routeCommands.map((c) => ({ id: c.id, label: c.label, hint: c.hint, group: c.group, icon: c.icon, to: c.to, ...(c.featureId ? { featureId: c.featureId } : {}) })),
-    ...contributed.map((c) => ({ id: c.id, label: c.label, hint: c.hint, group: c.group, icon: c.icon, run: c.run })),
+    ...contributed.map((c) => ({ id: c.id, label: c.label, hint: c.hint, group: c.group, icon: c.icon, run: c.run, ...(c.onSearch ? { onSearch: true as const } : {}) })),
     ...[...workspace, ...admin].flatMap((g) => g.items.map((it) => ({
       id: `nav-${it.to}`,
       label: navLabel(it, tn),
@@ -147,7 +149,7 @@ export function CommandPalette({ openSignal }: { openSignal?: number } = {}): JS
   const results = useMemo(() => {
     const q = query.trim().toLowerCase();
     const visible = commands.filter((c) => isVisible(c.featureId));
-    if (!q) return visible;
+    if (!q) return visible.filter((c) => !c.onSearch);
     const matched = visible.filter((c) => c.label.toLowerCase().includes(q) || c.hint.toLowerCase().includes(q) || c.group.toLowerCase().includes(q));
     // ADR 0773 G-01d — free-text rows (e.g. "Ask the Architect: …") come LAST,
     // so a typed command name still selects the command first.

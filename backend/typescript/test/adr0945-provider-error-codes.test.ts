@@ -19,6 +19,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { dispatchChat, providerErrorCodes, type ProviderHttpError } from '../src/providers/dispatch.js';
 import { summariseProviderError } from '../src/host/creativeFidelity/index.js';
+import { ManagedProviderError } from '../src/providers/managedProvider.js';
 
 const KEY = 'AIzaSyD3adb33fC0ffee0123456789abcdefGHIJ';
 // Code-shaped (all caps + digits) AND secret-shaped: only the scrub can drop it.
@@ -62,6 +63,11 @@ describe('provider error codes survive message truncation', () => {
     const summary = summariseProviderError(await googleFailure());
     expect(summary).toEqual({ status: 429, codes: ['RESOURCE_EXHAUSTED', 'RATE_LIMIT_EXCEEDED'] });
     expect(JSON.stringify(summary)).not.toContain(KEY);
+  });
+
+  it('a free-tier failure keeps its status, and its reason when it has one', () => {
+    expect(summariseProviderError(new ManagedProviderError('managed_unavailable', 'x', { status: 503 }))).toEqual({ status: 503, codes: ['managed_unavailable'] });
+    expect(summariseProviderError(new ManagedProviderError('managed_unavailable', 'x', { reason: 'timeout' }))).toEqual({ codes: ['timeout'] });
   });
 
   it('only code-shaped values are collected; an attached non-code is dropped by the summary', () => {

@@ -90,3 +90,39 @@ describe('cms section validation — cta band + richText head', () => {
     expect(d).toMatchObject({ eyebrow: 'The protocol', heading: 'Open wire', text: 'body' });
   });
 });
+
+// Campaign Studio PAG-04 (ADR 1287) — a section's settings per kind of screen.
+// Red when: `buildSectionData` stops keeping `responsive` (the save drops it, the
+// gap the requirement named); `cleanResponsive` keeps an unknown device or choice,
+// or an order outside 1–20; a locale overlay carries its own `responsive`.
+describe('cms section validation — per-device settings (PAG-04)', () => {
+  it('keeps a mobile-only change and leaves desktop and tablet without settings', () => {
+    const d = data({ type: 'cta', data: { heading: 'Go', label: 'Start', url: '/start', responsive: { mobile: { hidden: true, spacing: 'compact' } } } });
+    expect(d.responsive).toEqual({ mobile: { hidden: true, spacing: 'compact' } });
+  });
+  it('keeps every closed choice on every device', () => {
+    const all = { hidden: true, order: 3, spacing: 'roomy', align: 'center', size: 'smaller', oneColumn: true };
+    const d = data({ type: 'columns', data: { heading: 'H', responsive: { desktop: all, tablet: { ...all, spacing: 'none', align: 'end', size: 'larger' }, mobile: { ...all, order: 20, align: 'start' } } } });
+    expect(d.responsive).toEqual({ desktop: all, tablet: { ...all, spacing: 'none', align: 'end', size: 'larger' }, mobile: { ...all, order: 20, align: 'start' } });
+  });
+  it('drops unknown devices, unknown choices, bad orders and non-true flags', () => {
+    const d = data({ type: 'cta', data: { heading: 'Go', label: 'Start', url: '/start', responsive: {
+      watch: { hidden: true },
+      mobile: { hidden: 'yes', order: 21, spacing: 'huge', align: 'justify', size: 'tiny', oneColumn: 1, color: 'red' },
+      tablet: { order: 0 },
+      desktop: { order: 2.5, align: 'end' },
+    } } });
+    expect(d.responsive).toEqual({ desktop: { align: 'end' } });
+    expect(data({ type: 'cta', data: { heading: 'Go', label: 'Start', url: '/start', responsive: { mobile: { order: 21 } } } }).responsive).toBeUndefined();
+    expect(data({ type: 'cta', data: { heading: 'Go', label: 'Start', url: '/start', responsive: ['mobile'] } }).responsive).toBeUndefined();
+  });
+  it('is kept on the base layer only: an overlay never carries it', () => {
+    const s = validateSection({ type: 'cta', data: { heading: 'Go', label: 'Start', url: '/start', responsive: { mobile: { hidden: true } } }, localizations: { fr: { heading: 'Allez', responsive: { mobile: { spacing: 'none', hidden: true } } } } });
+    expect(s.data.responsive).toEqual({ mobile: { hidden: true } });
+    expect(s.localizations?.fr).toEqual({ heading: 'Allez' });
+  });
+  it('is never read out of a fields section, whose keys are the author\'s own', () => {
+    const s = validateSection({ type: 'fields', data: { responsive: 'mobile' } });
+    expect(s.data.responsive).toBe('mobile');
+  });
+});

@@ -19,6 +19,7 @@ import { compileTableDef, registerTypedTableFold, rowKey, type TableDef, type Ta
 import type { TablesPort } from '../storage/ports.js';
 import { hostExtStorage } from './hostExtPersistence.js';
 import { retentionDryRunScope } from './retentionPurger.js';
+import { declareTable, type CollectionDeclaration, type RetentionClass } from './dataCatalog.js';
 
 /** The adapter-written fields every read row carries. */
 export interface TableMeta { version: number; createdAt: string; updatedAt: string }
@@ -32,6 +33,14 @@ export type TypedRow = { tenantId: string; id: string };
 export type TypedInsertRow<Row extends TypedRow> = Omit<Row, 'id'> & { id?: string };
 
 export interface TypedTableSpec<Row extends TypedRow> extends TableSpec {
+  /** ADR 1203 "Data catalog" (grade-data T-6) — the catalog facts every store
+   *  declares, as `defineCollection` takes them: the columns that hold personal
+   *  data (`[]` when none), how a subject erasure reaches the rows, the eraser
+   *  id with `erasure: 'eraser'`, and the retention class. */
+  pii: readonly string[];
+  erasure: CollectionDeclaration['erasure'];
+  eraser?: string;
+  retention: RetentionClass;
   /** WF-SHARE-1 parity (D5): runs after a delete that removed a row. May throw;
    *  the delete has happened by then and the error reaches the caller. */
   onDeleted?: (tenantId: string, id: string) => Promise<void>;
@@ -73,6 +82,17 @@ export interface TypedTable<Row extends TypedRow> {
 
 interface Registered { def: TableDef; fingerprint: string }
 
+/**
+ * grade-data T-8 — a table's `onDeleted` cascade, keyed by table name, not
+ * held on one handle. It is a fact about the data ("these rows depend on that
+ * row"), so every handle's `delete` fires it. Before this, a second
+ * `defineTable` of the same table without the hook (identical declaration,
+ * which the registry accepts) gave a handle whose deletes skipped the cascade:
+ * the WF-SHARE-1 bug of `DurableCollection`, repeated. A define that passes a
+ * hook sets it; one that passes none leaves it as it was.
+ */
+const TABLE_ON_DELETED = new Map<string, (tenantId: string, id: string) => Promise<void>>();
+
 /** ADR 1203 D5 — every table `defineTable` declared in this process. Each
  *  lifecycle path that walks the collection registry must also walk this one
  *  (the D5 ratchet in `test/adr1203-typed-table-ratchets.test.ts`). */
@@ -103,11 +123,27 @@ export function defineTable<Row extends TypedRow>(spec: TypedTableSpec<Row>, opt
   if (prior && prior.fingerprint !== fingerprint) {
     throw new TypedTableError('table_def_invalid', `table '${def.name}' is already defined with a different declaration`);
   }
-  TYPED_TABLES.set(def.name, { def, fingerprint });
-  // The adapters' `reassignTenant` reads the table's fold policy (D5).
+  // ADR 1203 "Data catalog" (T-6) — the table's catalog facts. A PII field must
+  // be a declared column, and a second, different set of facts is refused.
+  if (!Array.isArray(spec.pii)) throw new TypedTableError('table_def_invalid', `table '${def.name}' declares no pii list (use [] when no column holds personal data)`);
+  for (const f of spec.pii) {
+    if (!Object.prototype.hasOwnProperty.call(spec.columns, f)) throw new TypedTableError('table_def_invalid', `table '${def.name}' declares PII field '${f}', which is not a declared column`);
+  }
+  try {
+    declareTable(def.name, {
+      owner: spec.owner, description: spec.description, tenantKey: 'field', pii: spec.pii, erasure: spec.erasure,
+      ...(spec.eraser !== undefined ? { eraser: spec.eraser } : {}), retention: spec.retention,
+      ...(def.references.length > 0 ? { references: def.references.map((r) => ({ field: r.field, target: r.target, onDelete: r.onDelete })) } : {}),
+    });
+  } catch (err) {
+    throw new TypedTableError('table_def_invalid', err instanceof Error ? err.message : String(err));
+  }
+  // The adapters' `reassignTenant` reads the table's fold policy (D5). It may refuse
+  // the declaration, so the table enters the registry only after it passes.
   registerTypedTableFold(def);
+  TYPED_TABLES.set(def.name, { def, fingerprint });
   const port = opts.storage ?? ((): TablesPort => hostExtStorage());
-  const onDeleted = spec.onDeleted;
+  if (spec.onDeleted) TABLE_ON_DELETED.set(def.name, spec.onDeleted);
 
   return {
     def,
@@ -129,6 +165,7 @@ export function defineTable<Row extends TypedRow>(spec: TypedTableSpec<Row>, opt
     async delete(tenantId, id, o) {
       assertTableId(assertTableTenant(tenantId), id);
       const deleted = await port().tableDelete(def, tenantId, id, o);
+      const onDeleted = TABLE_ON_DELETED.get(def.name);
       if (deleted && onDeleted) await onDeleted(tenantId, id);
       return deleted;
     },

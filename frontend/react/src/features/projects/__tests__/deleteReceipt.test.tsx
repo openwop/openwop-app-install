@@ -128,6 +128,18 @@ describe('PROJ-UX-5 — the receipt has a reader', () => {
   });
 });
 
+describe('ADR 1285 — a refused delete says why', () => {
+  it.each([
+    [{ reason: 'restricted_documents', count: 2 }, 'Failed to delete the project. Its sources include 2 documents you cannot open. An owner or admin can delete the project.'],
+    [{ reason: 'sync_source_exists' }, 'Failed to delete the project. Remove its synced folder first, in Knowledge Base.'],
+  ])('%o', async (details, text) => {
+    deleteProject.mockRejectedValue(Object.assign(new Error('nope'), { status: 409, body: { error: 'conflict', details } }));
+    await clickDelete();
+    expect(await screen.findByText(text)).toBeTruthy();
+    expect(toastSuccess).not.toHaveBeenCalled();
+  });
+});
+
 describe('ADR 0839 D2 — the confirm and the receipt name what other features lose', () => {
   it('names the non-zero dependents the server counted, and only those', async () => {
     getDeletePreview.mockResolvedValue({ canvases: 2, documents: 1, priorityLists: 0, teamLedger: 3 });

@@ -61,8 +61,51 @@ describe('public entityList — a failed read must not delete the section', () =
     expect(screen.getByText(/Couldn’t load this section/i)).toBeTruthy();
   });
 
+  // ADR 1367 D3 — drawn from the server's one answer. Red when an unsafe link is drawn, the
+  // page asked for is not passed on, or the empty choices are ignored.
+  it('draws the list its author chose, a page at a time', async () => {
+    window.history.replaceState(null, '', '/p/x?sec%3Alist_page=2');
+    try {
+      const data = { ...ENTITY_SECTION.data, layout: 'rows', paged: true, metaFields: ['day'], heading: 'Not asked for' };
+      fetchMock.mockResolvedValue(json({
+        items: [{ title: 'Ants', href: '/a', imageToken: 'tok', meta: [{ label: 'Day', value: '4 Mar' }] }, { title: 'Bees', href: 'javascript:alert(1)' }],
+        paging: { page: 2, more: true, words: { previous: 'Previous', next: 'Next', end: 'Nothing more' } },
+      }));
+      await renderSection({ ...ENTITY_SECTION, data });
+      const asked = new URL(String(fetchMock.mock.calls[0]?.[0]), 'https://x.test');
+      expect(asked.searchParams.get('page')).toBe('2');
+      expect(JSON.parse(asked.searchParams.get('section') ?? '{}')).toEqual({ typeName: 'article', titleField: 'title', limit: 10, layout: 'rows', metaFields: ['day'], paged: true });
+      expect(screen.getByRole('link', { name: 'Ants' }).getAttribute('href')).toBe('/a');
+      expect(screen.queryByRole('link', { name: 'Bees' })).toBeNull();
+      expect(screen.getByText('Day: 4 Mar')).toBeTruthy();
+      expect(screen.getByRole('link', { name: 'Next' }).getAttribute('href')).toBe('?sec%3Alist_page=3#list-sec:list');
+      expect(screen.getByRole('link', { name: 'Previous' }).getAttribute('href')).toBe('?#list-sec:list');
+    } finally { window.history.replaceState(null, '', '/'); }
+  });
+
+  it('an empty list says what its author wrote, or is not there', async () => {
+    fetchMock.mockImplementation(async () => json({ items: [] }));
+    const base = { ...ENTITY_SECTION.data, heading: 'Talks' };
+    await renderSection({ ...ENTITY_SECTION, data: { ...base, emptyText: 'Back soon.' } });
+    expect(screen.getByText('Back soon.')).toBeTruthy();
+    cleanup();
+    await renderSection({ ...ENTITY_SECTION, data: { ...base, hideEmpty: true } });
+    expect(screen.queryByText('Talks')).toBeNull();
+  });
+
+  it('a long text shows its first words in a list, and as paragraphs on the record (ADR 1367 D2)', async () => {
+    fetchMock.mockResolvedValue(json({ items: [{ title: 'A', body: 'First words.' }] }));
+    await renderSection({ ...ENTITY_SECTION, data: { ...ENTITY_SECTION.data, bodyField: 'body' } });
+    expect(screen.getByText('First words.')).toBeTruthy();
+    cleanup();
+    fetchMock.mockResolvedValue(json({ items: [{ title: 'A', body: 'First **words**.\n\n- One', bodyIsText: true }] }));
+    await renderSection({ sectionId: 'd', type: 'entityDetail', data: { tenantId: 't1', typeName: 'article', entityId: 'e1', titleField: 'title', bodyField: 'body' } });
+    expect(screen.getByText('words').tagName).toBe('STRONG');
+    expect(screen.getByText('One').tagName).toBe('LI');
+  });
+
   it('SABOTAGE — a genuine empty result still renders nothing', async () => {
-    fetchMock.mockResolvedValue(json({ entities: [] }));
+    fetchMock.mockResolvedValue(json({ items: [] }));
     await renderSection(ENTITY_SECTION);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(screen.queryByText(/Couldn’t load/i)).toBeNull();

@@ -107,7 +107,9 @@ export interface ConversationParticipant {
 /** ADR 0777 / ADR 1040 D4 — a REGISTERED focus kind (`host/conversationFocus.ts`
  *  `registerConversationFocusKind`; the host's own is `canvas`). A builder
  *  WORKFLOW's binding stays ADR 0773's pairing context, never a focus. */
-export interface ConversationFocus { kind: string; id: string }
+/** `part`: what was chosen inside the entity (ADR 1368 D2), for a kind that reads parts. A
+ *  pointer only: the tool that reads it looks the content up itself. */
+export interface ConversationFocus { kind: string; id: string; part?: string }
 
 export interface ConversationMeta {
   conversationId: string;
@@ -342,6 +344,13 @@ export async function setConversationCapabilityScope(
 
 /** All conversation metas for a tenant (the sidebar list joins these onto the
  *  chat-session headers). */
+/** ADR 1368 D1 — this person's own conversations about one entity, newest first. */
+export async function ownConversationsOn(tenantId: string, ownerUserId: string, focus: Pick<ConversationFocus, 'kind' | 'id'>): Promise<ConversationMeta[]> {
+  return (await metas.listByPrefix(`${tenantId}:`))
+    .filter((m) => m.ownerUserId === ownerUserId && m.focus?.kind === focus.kind && m.focus.id === focus.id)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
 export async function listConversationMetas(tenantId: string): Promise<ConversationMeta[]> {
   return metas.listByPrefix(`${tenantId}:`);
 }

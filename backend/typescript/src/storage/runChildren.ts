@@ -75,6 +75,9 @@ export const RUN_CHILD_FK_TIER: Readonly<Record<RunChildTable, 'cold' | 'hot' | 
  *  in the order the `run-children-tenant-column` conversion fills them. */
 export const RUN_CHILD_TENANT_TABLES = ['events', 'interrupts', 'invocation_log', 'invocation_claim'] as const satisfies readonly RunChildTable[];
 
+/** ADR 1222 D5 (P7c) — the most run ids one orphan-cleanup statement takes. */
+export const RUN_CHILD_CLEAN_MAX_IDS = 100;
+
 /** Is `table` one of the cascade children (a trusted constant for SQL text)? */
 export function isRunChildTable(table: string): table is RunChildTable {
   return (RUN_CHILD_TABLES as readonly string[]).includes(table);

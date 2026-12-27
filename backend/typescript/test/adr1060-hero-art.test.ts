@@ -24,7 +24,8 @@
  * lacks (4).
  */
 import { describe, expect, it } from 'vitest';
-import { sanitizeSectionOverlay, validateSection } from '../src/features/cms/cmsService.js';
+import { sanitizeSectionOverlay, SECTION_TYPES, validateSection } from '../src/features/cms/cmsService.js';
+import { CMS_SECTION_FIELDS, fieldAt, getField, setField, type SectionField, type SectionShape } from '../src/features/cms/cmsSectionFields.js';
 import { HERO_ART_SPECS, HERO_ART_VISUALS } from '../src/features/cms/heroArt.js';
 import { sectionHtml } from '../src/features/publishing/sectionHtml.js';
 import { sectionMarkdown } from '../src/features/publishing/sectionMarkdown.js';
@@ -347,5 +348,166 @@ describe('P7 tally', () => {
     const o = restoreItemStates(hero('tally', tally), { tally: { items: tally.items.map((c) => ({ ...c, fill: '36 %', state: 'partiel' })) } });
     const items = (o.tally as { items: Array<{ fill?: unknown; state?: unknown }> }).items;
     expect(items.map((c) => [c.fill, c.state])).toEqual([[undefined, 'done'], [0.36, 'partial'], [0.45, 'none']]);
+  });
+});
+
+/**
+ * ADR 1364 D2 — `cmsSectionFields.ts` says what every section type holds. Held to the
+ * validator both ways: each field it lists is stored as written up to its limit and
+ * refused, cut or dropped past it; and the validator reads no field it does not list
+ * (the data is a Proxy that writes down every key asked for).
+ *
+ * It found that `embed` and `downtimeCalc` refused the motion and per-screen settings
+ * every other type takes.
+ *
+ * Sabotage: remove a field from the list, or raise one limit by one.
+ */
+describe('ADR 1364 D2 — the field list is the validator', () => {
+  process.env.OPENWOP_CMS_EMBED_ORIGINS = 'https://cdn.example.test';
+  type Data = Record<string, unknown>;
+  const words = (n: number): string => 'word '.repeat(n).slice(0, n - 1) + 'x';
+  /** Full lists use one-letter words: 1,500 decisions at full length pass the page's size limit. */
+  let short = false;
+  /** A value the validator takes for a field; `i` is its place in the nearest list. */
+  const sample = (f: SectionField, key: string, i: number, cap = 2): unknown => {
+    switch (f.kind) {
+      case 'text': case 'rich': return short ? 'x' : words(f.max);
+      case 'image': return 'tok-1';
+      case 'link': return '/p/x';
+      case 'media': return f.site ? '/media/x.mp4' : key === 'youtubeUrl' ? 'https://youtu.be/abcdefghijk' : 'https://cdn.example.test/x.mp4';
+      case 'ref': return `k${key === 'id' || key === 'key' ? i + 1 : (i % 2) + 1}`;
+      case 'flag': return true;
+      case 'number': return key.startsWith('mix') ? (key === 'mixEcom' ? 40 : 30) : f.min || 1;
+      case 'count': return 1;
+      case 'fraction': return 0.5;
+      case 'enum': return f.values[0];
+      case 'date': return '2026-01-02';
+      case 'length': return '1:57';
+      case 'currency': return 'USD';
+      case 'devices': return { mobile: { hidden: true } };
+      case 'object': return fill(f.shape, i, true);
+      case 'list': return Array.from({ length: Math.min(cap, f.cap) }, (_, n) => fill(f.item, n, true));
+      case 'values': return Array.from({ length: Math.min(cap, f.cap) }, (_, n) => (f.of.kind === 'enum' ? f.of.values[n] : sample(f.of, key, n)));
+    }
+  };
+  // At most one of `future` and `partial` is kept, and neither is what other fields need.
+  const EITHER = ['future'];
+  const fill = (shape: SectionShape, i = 0, nested = false): Data => Object.fromEntries(Object.entries(shape as Record<string, SectionField>)
+    .filter(([k]) => !(nested && EITHER.includes(k))).map(([k, f]) => [k, sample(f, k, i)]));
+  const types = Object.keys(CMS_SECTION_FIELDS) as (keyof typeof CMS_SECTION_FIELDS)[];
+  const store = (type: string, data: unknown): Data => validateSection({ type, data }).data;
+
+  interface Leaf { path: string; f: SectionField; when: Data }
+  const leaves = (shape: SectionShape, at = '', when: Data = {}): Leaf[] => Object.entries(shape as Record<string, SectionField>).flatMap(([k, f]) => {
+    const path = at + k;
+    const w = { ...when, ...Object.fromEntries(Object.entries(f.when ?? {}).map(([field, v]) => [field, v[0]])) };
+    const own = { path, f, when: w };
+    if (f.kind === 'object') return [own, ...leaves(f.shape, `${path}/`, w)];
+    if (f.kind === 'list') return [own, ...leaves(f.item, `${path}/0/`, w)];
+    return [own];
+  });
+
+  it('describes every section type, and is the same file on both sides', () => {
+    expect(types.slice().sort()).toEqual([...SECTION_TYPES].sort());
+    expect(readFileSync(join(import.meta.dirname, '..', '..', '..', 'frontend', 'react', 'src', 'features', 'cms', 'cmsSectionFields.ts'), 'utf8'))
+      .toBe(readFileSync(join(import.meta.dirname, '..', 'src', 'features', 'cms', 'cmsSectionFields.ts'), 'utf8'));
+  });
+
+  it.each(types.filter((t) => t !== 'fields').map((t) => [t] as const))('%s: keeps each field at its limit and nothing past it', (type) => {
+    const wrong: string[] = [];
+    const tryAt = (path: string, value: unknown, when: Data): unknown => {
+      let data = { ...fill(CMS_SECTION_FIELDS[type]), ...when };
+      const parent = path.split('/').slice(0, -1).join('/');
+      if (path.endsWith('future')) data = setField(data, `${parent}/partial`, undefined)!;
+      const next = setField(data, path, value);
+      if (!next) throw new Error(`the sample has no ${path}`);
+      try { return getField(store(type, next), path); } catch (err) {
+        if (err instanceof OpenwopError && err.httpStatus === 400) return err;
+        throw err;
+      }
+    };
+    const kept = (path: string, value: unknown, when: Data): void => {
+      const got = tryAt(path, value, when);
+      if (JSON.stringify(got) !== JSON.stringify(value)) wrong.push(`${path}: ${JSON.stringify(value)?.slice(0, 60)} became ${got instanceof Error ? got.message : JSON.stringify(got)?.slice(0, 60)}`);
+    };
+    const past = (path: string, value: unknown, when: Data): void => {
+      if (JSON.stringify(tryAt(path, value, when)) === JSON.stringify(value)) wrong.push(`${path}: past its limit and kept (${JSON.stringify(value)?.slice(0, 60)})`);
+    };
+    for (const { path, f, when } of leaves(CMS_SECTION_FIELDS[type])) {
+      const key = path.split('/').at(-1)!;
+      if (f.kind === 'enum') { for (const v of f.values) kept(path, v, when); past(path, 'not-a-choice', when); continue; }
+      if (f.kind === 'list' || f.kind === 'values') {
+        short = true;
+        const over = Array.from({ length: f.cap + 1 }, (_, n) => (f.kind === 'list' ? fill(f.item, n, true) : f.of.kind === 'enum' ? f.of.values[n] : sample(f.of, key, n)));
+        const at = tryAt(path, over.slice(0, f.cap), when);
+        if (!Array.isArray(at) || at.length !== f.cap) wrong.push(`${path}: ${f.cap} items became ${Array.isArray(at) ? at.length : String(at)}`);
+        const cut = tryAt(path, over, when);
+        short = false;
+        if (Array.isArray(cut) && cut.length > f.cap) wrong.push(`${path}: ${cut.length} items kept`);
+        continue;
+      }
+      if (f.kind === 'object') continue;
+      kept(path, sample(f, key, 0), when);
+      if (f.kind === 'text' || f.kind === 'rich') past(path, words(f.max + 1), when);
+      if (f.kind === 'number' || f.kind === 'count') past(path, f.max + 1, when);
+      if (f.kind === 'number' && f.whole) past(path, f.min + 0.5, when);
+      if (f.kind === 'link' || f.kind === 'media') past(path, 'javascript:alert(1)', when);
+    }
+    expect(wrong).toEqual([]);
+  });
+
+  it.each(types.filter((t) => t !== 'fields').map((t) => [t] as const))('%s: marks the words that cannot be emptied', (type) => {
+    // Emptied, the whole save is refused, or the item it belongs to is dropped.
+    const whole = { ...fill(CMS_SECTION_FIELDS[type]) };
+    const lost = (path: string, when: Data): boolean => {
+      const data = setField({ ...whole, ...when }, path, undefined);
+      if (!data) return true;
+      const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
+      try {
+        const got = store(type, data);
+        if (!parent) return false;
+        const list = parent.includes('/') || /\/\d+$/.test(parent) ? parent.replace(/\/\d+$/, '') : parent;
+        const before = getField(store(type, { ...whole, ...when }), list);
+        const after = getField(got, list);
+        return Array.isArray(before) ? !Array.isArray(after) || after.length < before.length : after === undefined;
+      } catch { return true; }
+    };
+    const found = leaves(CMS_SECTION_FIELDS[type]).filter(({ f }) => f.kind === 'text' || f.kind === 'rich');
+    expect(found.filter(({ path, when }) => lost(path, when)).map(({ path }) => path))
+      // A picture's description is marked everywhere, also where the validator lets a picture go without.
+      .toEqual(found.filter(({ path, f, when }) => f.needed && (!path.endsWith('alt') || lost(path, when))).map(({ path }) => path));
+  });
+
+  it.each(types.filter((t) => t !== 'fields').map((t) => [t] as const))('%s: the validator reads no field the list leaves out', (type) => {
+    const asked = new Set<string>();
+    const watch = (v: unknown, path: string): unknown => (typeof v === 'object' && v !== null
+      ? new Proxy(v, { get: (t, k, r) => {
+        const got: unknown = Reflect.get(t, k, r);
+        if (typeof k !== 'string' || (Array.isArray(t) && !/^\d+$/.test(k)) || typeof got === 'function') return got;
+        const at = path ? `${path}/${k}` : k;
+        asked.add(at);
+        return watch(got, at);
+      } })
+      : v);
+    const choices = Object.entries(CMS_SECTION_FIELDS[type] as Record<string, SectionField>).filter(([k]) => k === 'layout' || k === 'visual');
+    for (const [k, f] of choices.length > 0 ? choices : [['', { kind: 'enum', values: [''] }] as [string, SectionField]]) {
+      for (const v of f.kind === 'enum' ? f.values : []) store(type, watch({ ...fill(CMS_SECTION_FIELDS[type]), ...(k ? { [k]: v } : {}) }, ''));
+    }
+    expect(asked.size).toBeGreaterThan(5);
+    expect([...asked].filter((p) => fieldAt(type, p) === undefined && !/^responsive\//.test(p))).toEqual([]);
+  });
+
+  it('an address reads and writes one field, and never grows a list or follows a missing one', () => {
+    const data = { heading: 'H', items: [{ q: 'a' }, { q: 'b' }] };
+    expect(getField(data, 'items/1/q')).toBe('b');
+    expect(setField(data, 'items/1/q', 'c')).toEqual({ heading: 'H', items: [{ q: 'a' }, { q: 'c' }] });
+    expect(data.items[1]!.q).toBe('b');
+    expect(setField(data, 'heading', undefined)).toEqual({ items: data.items });
+    expect(setField(data, 'eyebrow', 'E')).toEqual({ ...data, eyebrow: 'E' });
+    for (const path of ['items/2/q', 'items/2', 'card/title', 'heading/x', 'items/q', '', '__proto__/x', 'items/01/q']) expect(setField(data, path, 'x'), path).toBeNull();
+    expect(getField(data, 'constructor')).toBeUndefined();
+    expect(fieldAt('faq', 'items/3/q')).toMatchObject({ kind: 'text', max: 200 });
+    expect(fieldAt('faq', 'items/q')).toBeUndefined();
+    expect(fieldAt('nope', 'heading')).toBeUndefined();
   });
 });

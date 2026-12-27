@@ -61,7 +61,7 @@ const shares = new DurableCollection<WorkspaceShare>(
   (s) => s.workspaceId,
 );
 declareCollection('profiles:ws-share', { // ADR 1169 P2
-  owner: 'profiles', description: 'One person\'s opt-in to be listed in one workspace directory: the user, the member subject that proved membership and when', tenantKey: 'indexed', pii: ['userId', 'memberSubject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the person un-shares, or their profile is erased or purged' }, references: [{ field: 'userId', target: 'profiles:profile', onDelete: 'cascade' }],
+  owner: 'profiles', description: 'One person\'s opt-in to be listed in one workspace directory: the user, the member subject that proved membership and when', tenantKey: 'indexed', pii: ['userId', 'memberSubject'], erasure: 'eraser', eraser: 'eraseWorkspaceShare', retention: { kind: 'permanent', reason: 'kept until the person un-shares, or their profile is erased or purged' }, references: [{ field: 'userId', target: 'profiles:profile', onDelete: 'cascade' }],
 });
 
 /** The most people one workspace read returns; the route says when it truncated. */

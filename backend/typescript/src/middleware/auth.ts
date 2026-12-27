@@ -48,7 +48,9 @@
  * @see plans/openwop-app-deployment-plan.md (P0.2)
  */
 
+import { assertWorkspaceSsoSessionLive } from '../host/auth/workspaceSso.js';
 import { readWorkspaceSelection, WORKSPACE_SELECTION_HEADER } from '../host/workspaceSelectionToken.js';
+import { bearerActiveWorkspacePrefEnabled, clearActiveWorkspaceIfPointingAt, readDeliberateActiveWorkspace } from '../host/activeWorkspacePref.js';
 import { sendErrorBody } from './errorEnvelope.js';
 import { isFeaturePublicRoute, setHostPublicPrefixes } from './featurePublicRoutes.js';
 import type { Request as ExpressRequest, RequestHandler } from 'express';
@@ -56,7 +58,7 @@ import { isProtocolClient, isProtocolRequest, vendorPath } from './protocolVersi
 import { SIGNED_INGEST_ROOT } from '../host/signedIngestRoot.js';
 import { readKeyTenants } from './apiKeyTenants.js';
 import { envKeyPrincipalId, isConfiguredEnvKeyIssuer } from './envKeyPrincipal.js';
-import { createHash } from 'node:crypto';
+import { personalTenantForSubject, personalTenantOfClaims } from '../host/oidcSubjectHome.js';
 import type { Principal } from '../types.js';
 import { createLogger } from '../observability/logger.js';
 import { noteTenantActivity } from '../routes/admin.js';
@@ -98,6 +100,11 @@ declare module 'express-serve-static-core' {
      *  personal tenant (a single-principal scope by construction), while shared
      *  workspaces are strictly membership-derived. */
     personalTenant?: string;
+    /** ADR-1345 D3 — set when the session came through a WORKSPACE's own sign-on
+     *  (the connection's id). Such a caller acts in that one workspace only:
+     *  `personalTenant` is absent, and superadmin, creating a workspace and
+     *  switching are refused. */
+    workspaceSsoConnectionId?: string;
     /** ADR 0621 D2 (review SHOULD-2) — the session epoch THIS request's session
      *  was validated against by `assertSessionSubjectLive` (the cookie's stamp,
      *  asserted equal to the durable row's on the way in; on the unbound lane
@@ -283,6 +290,9 @@ export const PUBLIC_PATH_PREFIXES = [
   // has no session yet — the ACS is what MINTS it). The assertion's XML signature
   // is the credential, validated by `host/auth/samlSso`. 404s when SAML is unconfigured.
   '/host/openwop-app/auth/saml/sso',
+  // ADR-1345 D2 — the same three routes for a workspace's own provider. The
+  // connection id in the path only selects WHICH certificates must have signed.
+  '/host/openwop-app/auth/saml/c',
   // Break-glass operator login (ADR 0389 P3): the scrypt-verified token in the
   // body IS the credential (SAML-ACS precedent). Must bypass the global layer —
   // a hardened posture 401ing the locked-out operator is exactly the scenario
@@ -808,24 +818,7 @@ function getOidcVerifier(): OidcVerifier | null {
  *  are impossible. Truncates to 32 hex chars (128 bits) — plenty for
  *  unique-per-user across any realistic IdP+user count. */
 function tenantIdFromOidc(claims: OidcClaims): string {
-  const h = createHash('sha256').update(`${claims.iss}:${claims.sub}`).digest('hex').slice(0, 32);
-  return `user:${h}`;
-}
-
-/**
- * The personal tenant for a stable RBAC subject (ADR 0015). For an OIDC subject
- * (`oidc:<sub>`) this recomputes the same `user:<hash>` the bearer path derives,
- * using the configured issuer — so the cookie-only path and the implicit
- * personal-owner check agree with the bearer path WITHOUT a store lookup.
- * Returns undefined for a non-OIDC subject or when OIDC isn't configured.
- */
-function personalTenantForSubject(subject: string | undefined): string | undefined {
-  if (!subject || !subject.startsWith('oidc:')) return undefined;
-  const cfg = readOidcConfigFromEnv();
-  if (!cfg) return undefined;
-  const sub = subject.slice('oidc:'.length);
-  const h = createHash('sha256').update(`${cfg.issuer}:${sub}`).digest('hex').slice(0, 32);
-  return `user:${h}`;
+  return personalTenantOfClaims(claims.iss, claims.sub);
 }
 
 /**
@@ -982,6 +975,15 @@ export async function assertSessionSubjectLive(session: SessionPayload): Promise
     throw new OpenwopError('session_revoked', 'This session was signed out. Sign in again.', 401, {});
   }
   refuseRevokedFamily(session, state.revokedFamilies);
+  // ADR-1345 D3 — here, so every lane that validates a cookie (HTTP, the collab
+  // socket, a live voice call) ends the session with its connection.
+  if (session.workspaceSso !== undefined) {
+    try {
+      await assertWorkspaceSsoSessionLive({ workspaceSso: session.workspaceSso, tenantId: session.tenantId, userId: session.userId });
+    } catch (err: unknown) {
+      throw isSessionRefusal(err) ? err : mapAuthorityFault(err);
+    }
+  }
   return { epoch: session.epoch ?? 0 };
 }
 
@@ -1172,6 +1174,7 @@ function passAnonymous(req: Parameters<RequestHandler>[0], next: Parameters<Requ
   delete req.userId;
   delete req.tenantId;
   delete req.personalTenant;
+  delete req.workspaceSsoConnectionId;
   delete req.mfaVerified;
   delete req.sessionEpoch;
   delete req.cookieSession;
@@ -1485,19 +1488,48 @@ export function authMiddleware(): RequestHandler {
           // and is checked the same way below (bound to this identity, membership
           // re-validated). It never changes the cookie.
           const tokenRequested = readWorkspaceSelection(req.headers[WORKSPACE_SELECTION_HEADER], personalTenant);
-          const requested = tokenRequested ?? cookieRequested;
+          // ADR 1360 D1/D3/D9 — with NO selection token and NO same-identity
+          // cookie (a cookieless OIDC client), the workspace the subject chose
+          // through the switch route stands in for the cookie's selection. Only
+          // a deliberate `switch` row counts, never an auto-join one. It goes
+          // through the SAME membership block below as a token or cookie does —
+          // one membership decision, not a second (review R1). A request that
+          // carries a cookie never reads it, so an explicit personal cookie still
+          // wins (R10). Off with `OPENWOP_BEARER_ACTIVE_WORKSPACE_PREF=off`.
+          const pref = tokenRequested === undefined && !sameIdentityCookie && bearerActiveWorkspacePrefEnabled()
+            ? await readDeliberateActiveWorkspace([subject, liveRowUserId])
+            : null;
+          const prefRequested = pref && pref.workspaceId !== personalTenant ? pref.workspaceId : undefined;
+          const requested = tokenRequested ?? cookieRequested ?? prefRequested;
           let active = personalTenant;
           if (requested && requested !== personalTenant) {
-            // Membership keys on the CANONICAL subject — after an OIDC bind the
-            // member rows were re-keyed `oidc:<sub>` → `user:<userId>`.
-            if (await isWorkspaceMember(boundUserId ?? subject, requested)) {
-              active = requested;
-            } else if (!boundUserId && liveRowUserId && await isWorkspaceMember(liveRowUserId, requested)) {
-              active = requested;
-              canonicalUserId = liveRowUserId;
+            try {
+              // Membership keys on the CANONICAL subject — after an OIDC bind the
+              // member rows were re-keyed `oidc:<sub>` → `user:<userId>`.
+              if (await isWorkspaceMember(boundUserId ?? subject, requested)) {
+                active = requested;
+              } else if (!boundUserId && liveRowUserId && await isWorkspaceMember(liveRowUserId, requested)) {
+                active = requested;
+                canonicalUserId = liveRowUserId;
+              } else if (prefRequested !== undefined && pref) {
+                // ADR 1360 D2 — a DEFINITE non-member under every spelling the
+                // block tries: drop the stale preference so the next request
+                // does not pay for it, and land in the personal tenant. Never
+                // cleared on an error (the catch below), only here (review R4).
+                log.info('active_workspace_pref_dropped', { subject: pref.subject, workspaceId: prefRequested, lane: 'oidc-bearer', reasonCode: 'not_member' });
+                await clearActiveWorkspaceIfPointingAt(pref.subject, prefRequested);
+              }
+            } catch (err) {
+              // A token or cookie selection keeps today's behaviour. A
+              // preference fails CLOSED to the personal tenant (D2), and is kept.
+              if (prefRequested === undefined) throw err;
+              log.warn('active-workspace preference membership check failed; using personal tenant', { workspaceId: prefRequested, err: String(err) });
             }
           } else if (requested) {
             active = requested;
+          }
+          if (prefRequested !== undefined && pref && active === prefRequested && !pref.fromCache) {
+            log.info('active_workspace_from_pref', { subject: pref.subject, workspaceId: prefRequested, lane: 'oidc-bearer' });
           }
           // The stale-bearer guard above also means THIS request should count
           // as MFA-verified when the cookie mark stands (the session did
@@ -1830,7 +1862,8 @@ export function authMiddleware(): RequestHandler {
     // bearer) resolved the personal workspace instead, and the example-data guard
     // refused every shared-workspace write. Same rules as the bearer lane: bound to
     // this identity, membership re-checked, and the cookie is never changed by it.
-    const tokenRequested = session.tier === 'user'
+    // ADR-1345 D3: never for a workspace's own sign-on, which has no other workspace.
+    const tokenRequested = session.tier === 'user' && session.workspaceSso === undefined
       ? readWorkspaceSelection(req.headers[WORKSPACE_SELECTION_HEADER], personalTenant)
       : undefined;
     // ADR 1187 P2 — an UNBOUND user-tier cookie (no `userId`; minted before P1
@@ -1863,7 +1896,10 @@ export function authMiddleware(): RequestHandler {
       }
     }
     req.tenantId = activeTenant;
-    req.personalTenant = personalTenant;
+    // ADR-1345 D3 — a workspace's own sign-on has no personal workspace. Its
+    // membership was checked with the connection (`assertSessionSubjectLive`).
+    if (session.workspaceSso !== undefined) req.workspaceSsoConnectionId = session.workspaceSso.connectionId;
+    else req.personalTenant = personalTenant;
     // ADR 0389 P1: a user-tier cookie carries the second-factor mark stamped at
     // bind/promotion (the bearer claim is unavailable on cookie-only requests).
     if (session.tier === 'user' && session.mfa) req.mfaVerified = true;

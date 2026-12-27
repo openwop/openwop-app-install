@@ -22,10 +22,9 @@
  *   - every interpolated string is HTML-escaped — no raw HTML pass-through.
  *
  * Deliberate degradations (recorded, tested):
- *   - `productGrid` renders heading/eyebrow + a storefront link only. The SPA
- *     resolves product references live client-side (commerce public read);
- *     the server renderer does NOT import the commerce feature (feature→feature
- *     coupling) — crawlers get the section's own text + a followable link.
+ *   - `productGrid` renders its products read-only (no cart), resolved through the
+ *     core content-section registry: the server renderer does NOT import commerce
+ *     (feature→feature coupling).
  *   - `form` renders its heading/eyebrow label stub only, UNLESS the caller passes
  *     the form itself (`opts.formHtml`): the custom-domain page does, because
  *     no SPA runs there (ADR 0295 correction 2026-12-15).
@@ -35,11 +34,13 @@
  * never a broken document).
  */
 import { designSectionHtml, heroQueueHtml, richTextCardHtml } from '../cms/designSections.js';
+import { anyDeviceOrder, deviceAttrs } from '../cms/sectionDevices.js';
+import { componentItems, partAttrs, type ComponentPart } from '../cms/componentDesign.js';
 import { pricingPlans } from '../cms/pricingPlans.js';
 import { isFragmentHref, isInternalHref } from '../../host/internalHref.js';
 import { sectionAnchorId } from '../../host/sectionAnchor.js';
 import type { Section } from '../cms/cmsService.js';
-import type { ResolvedContentSection } from '../../host/contentDataSources.js';
+import type { ResolvedContentItem, ResolvedContentSection } from '../../host/contentDataSources.js';
 import { vendorPublicBase } from '../featureRoute.js';
 import { headingEmphasisHtml, stripHeadingEmphasis } from './headingEmphasis.js';
 import { heroArtHtml } from './heroArtText.js';
@@ -144,9 +145,14 @@ export interface SectionHtmlOptions {
    *  sectionId: escaped HTML from the forms feature (`host/publicFormPort.ts`).
    *  Absent ⇒ the heading stub, as before. */
   formHtml?: Record<string, string>;
+  /** The page is served on a customer's own domain, which has no app pages to link to. */
+  customerSite?: boolean;
   /** ADR 1244 — this section's heading is the page's <h1> (set per section by
    *  `pageBodyHtml` from `pageTitleSectionIndex`; never set it by hand). */
   pageTitle?: boolean;
+  /** ADR 1364 D7 — the editor's preview draws each section through this, which marks its
+   *  fields. A visitor's page never sets it. */
+  markFields?: (section: Section, draw: (s: Section) => string | null) => string | null;
 }
 
 /**
@@ -341,6 +347,14 @@ function filmFigureHtml(f: Record<string, unknown>, https: (v: unknown) => strin
   return `<figure>\n${img}${cap ? `<figcaption>\n${cap}\n</figcaption>\n` : ''}</figure>\n`;
 }
 
+/** A record's picture and details, the same in a list and on its own. */
+const itemPicture = (it: ResolvedContentItem, assetBase: string): string =>
+  (it.imageToken ? `<img src="${escapeHtml(assetUrl(assetBase, it.imageToken))}" alt="" loading="lazy">\n` : '');
+const itemFacts = (it: ResolvedContentItem): string => {
+  const facts = (it.meta ?? []).filter((m) => m.value);
+  return facts.length > 0 ? `<ul data-owp-meta="">${facts.map((m) => `<li>${escapeHtml(m.label)}: ${escapeHtml(m.value)}</li>`).join('')}</ul>\n` : '';
+};
+
 /**
  * One section → semantic HTML, or null for an unknown/future type (the page
  * then falls back to the SPA shell — never a partial document).
@@ -378,6 +392,10 @@ export function sectionHtml(section: Section, opts: SectionHtmlOptions): string 
       // the data of a visual the author switched away from (so switching back
       // loses nothing), and it must not reach the crawler.
       const visual = str(d.visual);
+      // ADR 1362 D4 — the hero's own picture, for the visuals that show it.
+      if (str(d.imageToken) && (visual === 'image' || visual === 'queue' || visual === 'form')) {
+        parts.push(`<img src="${escapeHtml(assetUrl(opts.assetBase, str(d.imageToken)))}" alt="${escapeHtml(str(d.alt))}">`);
+      }
       const plan = visual === 'plan' ? planFigureHtml(d.plan) : '';
       if (plan) parts.push(plan);
       // ADR 1080 D7 — the queue picture as a list.
@@ -469,12 +487,15 @@ export function sectionHtml(section: Section, opts: SectionHtmlOptions): string 
       }
       // ADR 1029 D5 — a timeline is an ordered sequence, like steps. ADR 1063 D3
       // — so are incidents (timestamped events), which lead with their time too.
-      // ADR 1243 D6 — a logo strip: each mark's alt text, linked when it has a link.
+      // ADR 1243 D6 — a logo strip: each mark's picture with its alt text, linked when it has a link.
       if (layout === 'logos') {
         const marks = cols.map((c) => {
           const cc = c as { alt?: unknown; href?: unknown };
           const alt = escapeHtml(str(cc.alt));
-          return `<li>${str(cc.href) ? anchorHtml(str(cc.alt), str(cc.href)) : alt}</li>`;
+          const token = str((c as { imageToken?: unknown }).imageToken);
+          const mark = token ? `<img src="${escapeHtml(assetUrl(opts.assetBase, token))}" alt="${alt}" loading="lazy">` : alt;
+          // The picture takes the place of the words in the guarded link.
+          return `<li>${str(cc.href) ? anchorHtml(str(cc.alt), str(cc.href)).replace(`>${alt}</a>`, () => `>${mark}</a>`) : mark}</li>`;
         }).join('');
         return `<section>\n${head()}${str(d.lede) ? `<p>${inlineMarkdownHtml(str(d.lede))}</p>\n` : ''}<ul>${marks}</ul>\n${colNote}</section>`;
       }
@@ -489,7 +510,12 @@ export function sectionHtml(section: Section, opts: SectionHtmlOptions): string 
             return `<li>${lead}${title ? `<h3>${escapeHtml(title)}</h3>` : ''}<p>${inlineMarkdownHtml(str(c.text))}</p></li>`;
           })
           .join('\n');
-        return `<section>\n${head()}<ol>\n${items}\n</ol>\n${colNote}</section>`;
+        // `steps` shows no intro in the app either; a timeline and incidents do.
+        const intro = layout !== 'steps' && str(d.lede) ? `<p>${inlineMarkdownHtml(str(d.lede))}</p>\n` : '';
+        const shot = layout === 'timeline' && str(d.imageToken)
+          ? `<img src="${escapeHtml(assetUrl(opts.assetBase, str(d.imageToken)))}" alt="${escapeHtml(str(d.alt))}" loading="lazy">\n`
+          : '';
+        return `<section>\n${head()}${intro}<ol>\n${items}\n</ol>\n${shot}${colNote}</section>`;
       }
       // cards (default layout) — also `showcase`, `rows`, the ADR 0920
       // `ruled`/`progress`/`list`/`tiles`/`panels` and the ADR 1029 `bento` and
@@ -540,7 +566,9 @@ export function sectionHtml(section: Section, opts: SectionHtmlOptions): string 
             const moreP = str(mo.text) ? `${str(mo.label) ? `<h4>${escapeHtml(str(mo.label))}</h4>` : ''}${paragraphsHtml(str(mo.text))}` : '';
             return `<li>${eyebrowP}${title ? `<h3>${headingEmphasisHtml(title)}</h3>` : ''}${imgTag}${text}${calloutP}${pillsUl}${moreP}</li>`;
           }
-          const inner = `${eyebrowP}${title ? `<h3>${escapeHtml(title)}${unitHtml}</h3>` : ''}${badgeP}${text}${statP}${rowsUl}${imgTag}${ctaP}`;
+          // ADR 1080 D9 — a gallery picture's short tag, over its caption.
+          const tagP = layout === 'gallery' && str((c as { tag?: unknown }).tag) ? `<p>${escapeHtml(str((c as { tag?: unknown }).tag))}</p>` : '';
+          const inner = `${eyebrowP}${tagP}${title ? `<h3>${escapeHtml(title)}${unitHtml}</h3>` : ''}${badgeP}${text}${statP}${rowsUl}${imgTag}${ctaP}`;
           if (href && isFragment(href)) return `<li><a href="${escapeHtml(href.trim())}">${inner}</a></li>`;
           if (href && (isInternal(href) || isSafeHref(href))) {
             return `<li><a href="${escapeHtml(href)}"${isSafeHref(href) ? ' rel="noopener noreferrer"' : ''}>${inner}</a></li>`;
@@ -573,14 +601,17 @@ export function sectionHtml(section: Section, opts: SectionHtmlOptions): string 
       return `<section>\n${head()}${statHtml}${lede ? `<p>${inlineMarkdownHtml(lede)}</p>\n` : ''}${headImg}${diagram}${toggles}<ul>\n${items}\n</ul>\n${colNote}</section>`;
     }
 
-    // Deliberate degradation: the SPA resolves product references live via the
-    // commerce public read; the server renderer must not import commerce
-    // (feature→feature coupling), so crawlers get the section text + a
-    // followable storefront link (read-only, no cart — ADR 0384 table).
+    // The products as the store lists them now, resolved through the core registry
+    // (commerce registers; publishing never imports it). The storefront is a page of the
+    // app: a customer site has none, so there the link would lead to a 404 and is left out.
     case 'productGrid': {
-      const storeOrgId = str(d.storeOrgId);
+      const items = opts.resolvedSections?.[section.sectionId]?.items ?? [];
+      const cards = items.length > 0
+        ? `<ul>\n${items.map((it) => `<li>\n<article>\n${it.imageToken ? `<img src="${escapeHtml(assetUrl(opts.assetBase, it.imageToken))}" alt="" loading="lazy">\n` : ''}<h3>${escapeHtml(it.title)}</h3>\n${it.body ? `<p>${escapeHtml(it.body)}</p>\n` : ''}${(it.meta ?? []).map((m) => `<p>${escapeHtml(m.value)}</p>\n`).join('')}</article>\n</li>`).join('\n')}\n</ul>\n`
+        : '';
+      const storeOrgId = opts.customerSite ? '' : str(d.storeOrgId);
       const link = storeOrgId ? `<p><a href="/store/${encodeURIComponent(storeOrgId)}">${escapeHtml(stripHeadingEmphasis(heading) || 'Store')}</a></p>\n` : '';
-      return `<section>\n${head()}${link}</section>`;
+      return `<section>\n${head()}${cards}${link}</section>`;
     }
 
     // The form itself when the caller resolved it (a bound custom domain), else a
@@ -597,16 +628,53 @@ export function sectionHtml(section: Section, opts: SectionHtmlOptions): string 
     // section degrades to its chrome — the honest fallback.
     case 'entityList': {
       const resolved = opts.resolvedSections?.[section.sectionId];
-      if (!resolved || resolved.items.length === 0) return `<section>\n${head()}</section>`;
-      const items = resolved.items
-        .map((it) => `<li>\n<article>\n<h3>${escapeHtml(it.title)}</h3>\n${it.body ? `<p>${escapeHtml(it.body)}</p>\n` : ''}</article>\n</li>`)
-        .join('\n');
-      return `<section>\n${head()}<ul>\n${items}\n</ul>\n</section>`;
+      const items = resolved?.items ?? [];
+      const paging = resolved?.paging;
+      if (items.length === 0 && (paging?.page ?? 1) === 1) {
+        // ADR 1367 D3 — an empty list says what the author chose, or is not there.
+        if (d.hideEmpty === true) return '';
+        return `<section>\n${head()}${resolved && str(d.emptyText) ? `<p>${escapeHtml(str(d.emptyText))}</p>\n` : ''}</section>`;
+      }
+      const title = (it: ResolvedContentItem): string => (it.href ? anchorHtml(it.title, it.href) : escapeHtml(it.title));
+      const img = (it: ResolvedContentItem): string => itemPicture(it, opts.assetBase);
+      const cols = resolved?.columns;
+      const body = cols
+        ? `<table>\n<thead><tr>${[cols.title, ...(cols.body ? [cols.body] : []), ...cols.meta].map((c) => `<th scope="col">${escapeHtml(c)}</th>`).join('')}</tr></thead>\n<tbody>\n${items
+          .map((it) => `<tr><th scope="row">${img(it)}${title(it)}</th>${cols.body ? `<td>${escapeHtml(it.body ?? '')}</td>` : ''}${(it.meta ?? []).map((m) => `<td>${escapeHtml(m.value)}</td>`).join('')}</tr>`)
+          .join('\n')}\n</tbody>\n</table>\n`
+        : `<ul>\n${items.map((it) => `<li>\n<article>\n${img(it)}<h3>${title(it)}</h3>\n${it.body ? `<p>${escapeHtml(it.body)}</p>\n` : ''}${itemFacts(it)}</article>\n</li>`).join('\n')}\n</ul>\n`;
+      // Real links, so the pages work with no script. Each is the same address with one parameter.
+      const anchor = paging ? sectionAnchorId(section.sectionId) : null;
+      const pageLink = (n: number, rel: string, word: string): string => `<a rel="${rel}" href="${n > 1 ? `?${encodeURIComponent(`${anchor}_page`)}=${n}` : '?'}#list-${escapeHtml(anchor ?? '')}">${escapeHtml(word)}</a>`;
+      const links = paging && anchor
+        ? [paging.page > 1 ? pageLink(paging.page - 1, 'prev', paging.words.previous) : '', paging.more ? pageLink(paging.page + 1, 'next', paging.words.next) : ''].filter(Boolean)
+        : [];
+      return `<section>\n${head()}${anchor ? `<div id="list-${escapeHtml(anchor)}">\n` : ''}${items.length > 0 ? body : `<p>${escapeHtml(paging?.words.end ?? '')}</p>\n`}${links.length > 0 ? `<p data-owp-pages="">${links.join(' ')}</p>\n` : ''}${anchor ? '</div>\n' : ''}</section>`;
+    }
+    // ADR 1365 — the organisation's own component. `cms/componentDesign.ts` says which parts
+    // an item shows; this writes them. The app's page writes the same parts as React.
+    case 'component': {
+      const attrs = (p: ComponentPart): string => Object.entries(partAttrs(p)).map(([k, v]) => ` ${k}="${escapeHtml(v)}"`).join('');
+      const draw = (p: ComponentPart): string => {
+        switch (p.part) {
+          case 'heading': return `<h3${attrs(p)}>${inlineMarkdownHtml(p.text ?? '')}</h3>`;
+          case 'text': return p.rich ? `<div${attrs(p)}>${paragraphsHtml(p.text ?? '')}</div>` : `<p${attrs(p)}>${inlineMarkdownHtml(p.text ?? '')}</p>`;
+          case 'list': return `<ul${attrs(p)}>${(p.lines ?? []).map((l) => `<li>${inlineMarkdownHtml(l)}</li>`).join('')}</ul>`;
+          case 'image': return `<img${attrs(p)} src="${escapeHtml(assetUrl(opts.assetBase, p.imageToken ?? ''))}" alt="${escapeHtml(p.alt ?? '')}" loading="lazy">`;
+          // A link that is not safe leaves its words, without the look of a button.
+          case 'button': { const a = anchorHtml(p.text ?? '', p.href ?? ''); return a.startsWith('<a ') ? `<a${attrs(p)}${a.slice(2)}` : a; }
+          case 'stack': case 'grid': case 'box': return `<div${attrs(p)}>\n${(p.children ?? []).map(draw).join('\n')}\n</div>`;
+        }
+      };
+      const items = componentItems(d);
+      if (items.length === 0) return heading ? `<section>\n${head()}</section>` : '';
+      const lede = str(d.lede);
+      return `<section>\n${head()}${lede ? `<p>${inlineMarkdownHtml(lede)}</p>\n` : ''}<div data-cp-list=""${typeof d.columns === 'number' && d.columns > 1 ? ` data-cp-columns="${d.columns}"` : ''}>\n${items.map((i) => `<article>\n${draw(i.part)}\n</article>`).join('\n')}\n</div>\n</section>`;
     }
     case 'entityDetail': {
       const item = opts.resolvedSections?.[section.sectionId]?.items[0];
       if (!item) return `<section>\n${head()}</section>`;
-      return `<section>\n${head()}<article>\n<h3>${escapeHtml(item.title)}</h3>\n${item.body ? `<p>${escapeHtml(item.body)}</p>\n` : ''}</article>\n</section>`;
+      return `<section>\n${head()}<article>\n${itemPicture(item, opts.assetBase)}<h3>${escapeHtml(item.title)}</h3>\n${item.body ? `${item.bodyIsText ? paragraphsHtml(item.body) : `<p>${escapeHtml(item.body)}</p>`}\n` : ''}${itemFacts(item)}</article>\n</section>`;
     }
 
     // Deliberate degradation (same class as productGrid/form): the tier grid is a
@@ -659,11 +727,12 @@ export function sectionHtml(section: Section, opts: SectionHtmlOptions): string 
           return { q: str(ii.q), a: str(ii.a) };
         }).filter((it) => it.q.length > 0 && it.a.length > 0)
         : [];
-      if (items.length === 0) return `<section>\n${head()}</section>`;
+      const lede = str(d.lede) ? `<p>${inlineMarkdownHtml(str(d.lede))}</p>\n` : '';
+      if (items.length === 0) return `<section>\n${head()}${lede}</section>`;
       const body = items.map((it) =>
         `<details><summary>${escapeHtml(it.q)}</summary><p>${escapeHtml(it.a)}</p></details>`,
       ).join('\n');
-      return `<section>\n${head()}${body}\n</section>`;
+      return `<section>\n${head()}${lede}${body}\n</section>`;
     }
 
     // R2-G10 — attributed social proof: real <figure>/<blockquote>/<figcaption>
@@ -745,15 +814,44 @@ export function sectionHtml(section: Section, opts: SectionHtmlOptions): string 
  * is unrenderable (the caller then serves the SPA shell — honest-off).
  */
 /** ADR 1030 D1 — the stable hooks the designed-pages stylesheet keys on, stamped
- *  on a section's root element: its type, and when set its layout, visual and
- *  motion. Closed enum values from the validator, escaped anyway. The markup is
+ *  on a section's root element: its type, and when set its layout, visual,
+ *  motion and tone. Closed enum values from the validator, escaped anyway. The markup is
  *  otherwise untouched, so the semantic renderer stays the one source of markup. */
-const HOOK_KEYS = [['layout', 'data-owp-layout'], ['visual', 'data-owp-visual'], ['motion', 'data-owp-motion']] as const;
+/**
+ * ADR 1362 D2 — every look-and-feel choice the CMS validator accepts, and what the
+ * customer's page does with it: a `hook` the stylesheet reads, or the reason it does
+ * nothing yet. `adr0384-section-html.test.ts` fails when the validator accepts a
+ * choice that is not listed here, which is how section tone was once lost. The
+ * `gap` rows are the work left; the list of them may only shrink.
+ */
+export const PRESENTATION_KEYS: Readonly<Record<string, { hook: string } | { gap: string }>> = {
+  layout: { hook: 'data-owp-layout' },
+  visual: { hook: 'data-owp-visual' },
+  motion: { hook: 'data-owp-motion' },
+  tone: { hook: 'data-owp-tone' },
+  head: { hook: 'data-owp-head' },
+  headSize: { hook: 'data-owp-head-size' },
+  align: { hook: 'data-owp-align' },
+  placement: { gap: 'where the hero visual sits; the page shows it below the copy' },
+  emphasis: { gap: 'the marked words of a hero heading are plain <em>' },
+  play: { gap: 'the activity card is drawn finished, never played' },
+  ctaIcon2: { gap: 'buttons carry no icon' },
+  side: { gap: 'the visual of a text section is always below it' },
+  frame: { gap: 'an image has no browser frame' },
+  galleryLayout: { gap: 'a gallery is an even grid' },
+  noteStyle: { gap: 'a note is a plain paragraph' },
+  numbers: { gap: 'steps use the plain list numbers' },
+  markers: { gap: 'a timeline has one marker style' },
+  shotSide: { gap: 'timeline pictures all sit on one side' },
+};
+const HOOK_KEYS = Object.entries(PRESENTATION_KEYS).flatMap(([key, v]) => ('hook' in v ? [[key, v.hook] as const] : []));
+/** On `fields` these names are an author's own data, not a look. */
+const AUTHOR_FIELD_KEYS: ReadonlySet<string> = new Set(['motion', 'tone', 'head', 'headSize', 'align']);
 function withSectionHooks(html: string, section: Section): string {
   const d = section.data as Record<string, unknown>;
   const attrs = [`data-owp-section="${escapeHtml(section.type)}"`];
   for (const [key, name] of HOOK_KEYS) {
-    if (key === 'motion' && section.type === 'fields') continue; // an author's own field there
+    if (section.type === 'fields' && AUTHOR_FIELD_KEYS.has(key)) continue;
     const v = str(d[key]);
     if (v && /^[a-z][a-z-]{0,23}$/.test(v)) attrs.push(`${name}="${escapeHtml(v)}"`);
   }
@@ -761,6 +859,9 @@ function withSectionHooks(html: string, section: Section): string {
   // clicks by. The SPA renderer stamps the same one (`cms/sectionAnchor.tsx`).
   const anchor = sectionAnchorId(section.sectionId);
   if (anchor) attrs.push(`data-owx-section="${escapeHtml(anchor)}"`);
+  // PAG-04 (ADR 1287) — the section's settings per kind of screen, the same attributes
+  // the SPA renderer stamps (closed values, escaped anyway). Never on `fields`.
+  if (section.type !== 'fields') for (const [k, v] of Object.entries(deviceAttrs(d.responsive))) attrs.push(`${k}="${escapeHtml(v)}"`);
   return html.replace(/^<(section|header|figure)(?=[\s>])/, (_m, tag: string) => `<${tag} ${attrs.join(' ')}`);
 }
 
@@ -776,9 +877,11 @@ export function pageBodyHtml(
   const titleAt = pageTitle ? pageTitleSectionIndex(sections) : -1;
   const parts: string[] = [];
   for (const [i, s] of sections.entries()) {
-    const html = sectionHtml(s, i === titleAt ? { ...base, pageTitle: true } : base);
+    const draw = (x: Section): string | null => sectionHtml(x, i === titleAt ? { ...base, pageTitle: true } : base);
+    const html = opts.markFields ? opts.markFields(s, draw) : draw(s);
     if (html === null) return null;
     parts.push(withSectionHooks(html, s));
   }
-  return `<main>\n${parts.join('\n')}\n</main>`;
+  // PAG-04 — sections placed per screen need a container that can reorder them.
+  return `<main${anyDeviceOrder(sections.filter((s) => s.type !== 'fields')) ? ' data-owp-ordered=""' : ''}>\n${parts.join('\n')}\n</main>`;
 }

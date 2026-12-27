@@ -42,6 +42,9 @@ import type { NotificationRecord } from '../src/types.js';
 import { RESOURCE_TYPES, __targetFeatureIds, deleteSubjectComments, getComment, type Comment } from '../src/features/comments/commentsService.js';
 import { registerCommentsAgentTools, COMMENTS_LIST_TOOL_ID, COMMENTS_POST_TOOL_ID } from '../src/features/comments/agentTools.js';
 import { builtinAgentTool } from '../src/host/agentToolProvider.js';
+import { createAsset } from '../src/features/media/mediaService.js';
+import { addProjectMember, createProject, setProjectVisibility } from '../src/features/projects/projectsService.js';
+import { invalidatePrivateProjects } from '../src/host/runProjectAccess.js';
 import type { ConversationMeta } from '../src/host/conversationStore.js';
 
 const ARCHIVED = 'This channel is archived, so its threads are read-only.';
@@ -210,6 +213,33 @@ describe('D8 — host events', () => {
     expect(p.status).toBe(201);
     await owner.patch(`${base}/${p.body.commentId}`, { status: 'resolved' });
     expect(events.filter((e) => e.tenantId === tenantId)).toEqual([]);
+  });
+});
+
+describe('ADR 1211 D5.1 — comments on a private project\'s file', () => {
+  it('only someone who can open the file reads, writes or is told; no host event; an org admin still deletes', async () => {
+    const { owner, ownerUserId, tenantId, orgId, editors: [inside, outside], base } = await workspace(2);
+    const { id: project } = await createProject(tenantId, orgId, { name: 'Private launch' }, ownerUserId);
+    await addProjectMember(tenantId, project, `user:${inside!.userId}`, 'observer');
+    await setProjectVisibility(tenantId, project, 'private');
+    invalidatePrivateProjects(tenantId);
+    const { assetId: resourceId } = await createAsset({ tenantId, orgId, name: 'Teaser.png', contentType: 'image/png', sizeBytes: 10, storageRef: 'mem://x', serveToken: 'tok', uploadedBy: inside!.userId, ownerSubject: { kind: 'project', id: project } });
+    const target = { resourceType: 'media_asset', resourceId };
+    events.length = 0;
+    const { out: made, got } = await capture(tenantId, () => inside!.c.post<Posted>(base, { ...target, body: 'Crop it.', mentions: [outside!.userId] }));
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    expect(made.body.unnotifiedMentions).toEqual([outside!.userId]);
+    expect(got.filter((g) => g.recipientUserId === outside!.userId)).toEqual([]);
+    expect(events.filter((e) => e.tenantId === tenantId)).toEqual([]);
+
+    const path = `${base}?resourceType=media_asset&resourceId=${resourceId}`;
+    expect((await inside!.c.get<{ comments: Comment[] }>(path)).body.comments.map((c) => c.body)).toEqual(['Crop it.']);
+    // One answer for a file they cannot open and one that does not exist.
+    const { status, body: { error, message } } = await outside!.c.get<ErrBody>(`${base}?resourceType=media_asset&resourceId=masset:none`);
+    expect(await outside!.c.get<ErrBody>(path)).toMatchObject({ status, body: { error, message } });
+    expect(status).toBe(404);
+    expect((await outside!.c.post<ErrBody>(base, { ...target, body: 'x' })).status).toBe(404);
+    expect((await owner.del(`${base}/${made.body.commentId}`)).status).toBe(204);
   });
 });
 

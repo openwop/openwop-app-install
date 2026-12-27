@@ -22,35 +22,41 @@
  * retryable set; retry called without the hostname; the force-remove threshold
  * moved either way; Delete enabled while releasing; the unready-edge warning
  * hidden; a raw issue code shown. Re-probed in wave 107 (`w107g2-dom-*`), plus the
- * site brand: the saved value not written back, `''` sent instead of `null`, the
- * choices dropped, the no-brand hint gone, a failed read shown as an empty brand
- * list, and the retry wired to nothing.
+ * site styles (ADR 1363): the shared-brand warning, the version sent with a save,
+ * choices kept after a refused publish, and a failed read shown as an empty choice.
  */
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { render, screen, cleanup, act, fireEvent, within } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 
-const { listOrgs, listDomainPage, retryDomain, forceRemoveDomain, getSiteBrand, setSiteBrand, useFeatureAccess } = vi.hoisted(() => ({
+const { listOrgs, listDomainPage, retryDomain, forceRemoveDomain, getSiteLook, saveSiteLookDraft, publishSiteLook, discardSiteLookDraft, listPages, useFeatureAccess, toast } = vi.hoisted(() => ({
   listOrgs: vi.fn<typeof import('../domainsClient.js').listOrgs>(),
   listDomainPage: vi.fn<typeof import('../domainsClient.js').listDomainPage>(),
   retryDomain: vi.fn<typeof import('../domainsClient.js').retryDomain>(),
   forceRemoveDomain: vi.fn<typeof import('../domainsClient.js').forceRemoveDomain>(),
-  getSiteBrand: vi.fn<typeof import('../domainsClient.js').getSiteBrand>(async () => ({ brandId: null, choices: [] })),
-  setSiteBrand: vi.fn<typeof import('../domainsClient.js').setSiteBrand>(async (_o, id) => id),
-  useFeatureAccess: vi.fn(() => makeFeatureAccess({ enabled: true, loading: false })),
+  getSiteLook: vi.fn<typeof import('../domainsClient.js').getSiteLook>(async () => ({ version: 0, live: { brandId: null, style: {} }, draft: null, canUndo: false, brands: [] })),
+  saveSiteLookDraft: vi.fn<typeof import('../domainsClient.js').saveSiteLookDraft>(),
+  publishSiteLook: vi.fn<typeof import('../domainsClient.js').publishSiteLook>(),
+  discardSiteLookDraft: vi.fn<typeof import('../domainsClient.js').discardSiteLookDraft>(),
+  listPages: vi.fn<typeof import('../../cms/cmsClient.js').listPages>(async () => []),
+  useFeatureAccess: vi.fn((_id: string) => makeFeatureAccess({ enabled: true, loading: false })),
+  toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() },
 }));
 import { makeFeatureAccess } from '../../../featureToggles/__testing__/makeFeatureAccess.js';
 vi.mock('../domainsClient.js', async (orig) => ({
   ...(await orig<typeof import('../domainsClient.js')>()),
-  listOrgs, listDomainPage, retryDomain, forceRemoveDomain, getSiteBrand, setSiteBrand,
+  listOrgs, listDomainPage, retryDomain, forceRemoveDomain, getSiteLook, saveSiteLookDraft, publishSiteLook, discardSiteLookDraft,
 }));
+vi.mock('../../cms/cmsClient.js', async (orig) => ({ ...(await orig<typeof import('../../cms/cmsClient.js')>()), listPages }));
 vi.mock('../../../featureToggles/FeatureAccessContext.js', async (orig) => ({
   ...(await orig<typeof import('../../../featureToggles/FeatureAccessContext.js')>()),
   useFeatureAccess,
 }));
+vi.mock('../../../ui/toast.js', () => ({ toast }));
 vi.mock('../../../ui/confirm.js', () => ({ confirm: vi.fn(async () => true) }));
 
 import { DomainsPage } from '../DomainsPage.js';
-import { dnsRecordsFor, type CustomDomain, type EdgeSummary } from '../domainsClient.js';
+import { dnsRecordsFor, SiteLookMovedError, type CustomDomain, type EdgeSummary } from '../domainsClient.js';
 
 const GCP: EdgeSummary = { provider: 'gcp-certificate-manager', ready: true, lbIp: '203.0.113.7', edgeHostname: 'edge.example.net' };
 const base = (hostname: string, extra: Partial<CustomDomain> = {}): CustomDomain => ({
@@ -98,7 +104,7 @@ describe('dnsRecordsFor', () => {
 const mount = async (domains: CustomDomain[], edge: EdgeSummary | null): Promise<void> => {
   listOrgs.mockResolvedValue([{ orgId: 'o1', name: 'Acme' }]);
   listDomainPage.mockResolvedValue({ domains, edge });
-  render(<DomainsPage />);
+  render(<MemoryRouter><DomainsPage /></MemoryRouter>);
   await act(async () => {});
   await act(async () => {});
 };
@@ -110,9 +116,8 @@ beforeEach(() => {
   // from one case into the next); useFeatureAccess / confirm keep their impls.
   for (const m of [listOrgs, listDomainPage, retryDomain, forceRemoveDomain]) m.mockReset();
   // vitest 4 `mockReset` restores the impl given to `vi.fn(impl)`, so a case's
-  // `getSiteBrand` choices never leak into the next one.
-  getSiteBrand.mockReset();
-  setSiteBrand.mockReset();
+  // look never leaks into the next one.
+  for (const m of [getSiteLook, saveSiteLookDraft, publishSiteLook, discardSiteLookDraft]) m.mockReset();
 });
 
 describe('DomainsPage — HTTPS axis', () => {
@@ -184,39 +189,121 @@ describe('DomainsPage — HTTPS axis', () => {
   });
 });
 
-describe('DomainsPage — the site brand (ADR 1030 P2)', () => {
-  it('offers the workspace brands with an app identity, and saves the choice', async () => {
-    getSiteBrand.mockResolvedValue({ brandId: null, choices: [{ id: 'brand:green', name: 'Green' }] });
+const LOOK: import('../domainsClient.js').SiteLookView = {
+  version: 3, live: { brandId: 'brand:green', style: {} }, draft: null, canUndo: true,
+  brands: [{ id: 'brand:green', name: 'Green', theme: { accentSeed: '#ffee88' }, otherSites: 1 }, { id: 'brand:plain', name: 'Voice only', theme: {}, otherSites: 0 }],
+};
+
+describe('DomainsPage — site styles (ADR 1363)', () => {
+  it('offers every brand, says who else a colour changes, and publishes what is on screen', async () => {
+    getSiteLook.mockResolvedValue(LOOK);
+    saveSiteLookDraft.mockResolvedValue(LOOK);
+    publishSiteLook.mockResolvedValue({ ...LOOK, version: 4, live: { brandId: 'brand:green', style: { button: 'pill' } } });
     await mount([], null);
-    const select = screen.getByLabelText<HTMLSelectElement>('Site brand');
-    expect([...select.options].map((o) => o.textContent)).toEqual(['The default look', 'Green']);
-    await act(async () => { fireEvent.change(select, { target: { value: 'brand:green' } }); });
-    expect(setSiteBrand).toHaveBeenCalledWith('o1', 'brand:green');
-    expect(select.value).toBe('brand:green');
-    await act(async () => { fireEvent.change(select, { target: { value: '' } }); });
-    expect(setSiteBrand).toHaveBeenLastCalledWith('o1', null);
+    const brand = screen.getByLabelText<HTMLSelectElement>('Brand');
+    expect([...brand.options].map((o) => o.textContent)).toEqual(['No brand', 'Green', 'Voice only']);
+    expect(screen.getByText(/which 1 other site also uses/)).toBeTruthy();
+    expect(screen.getByText(/slightly different shade of this colour/)).toBeTruthy();
+    // The brands' colours are offered, not this app's own.
+    expect(screen.getByRole('button', { name: 'Green' }).getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByRole('button', { name: 'Voice only' })).toBeNull();
+    // Fonts and buttons first; the finer choices wait, folded.
+    const more = screen.getByText('More choices').closest('details');
+    expect(more?.open).toBe(false);
+    expect(more?.querySelectorAll('select')).toHaveLength(8);
+    expect(more?.contains(screen.getByLabelText('Buttons'))).toBe(false);
+    const publish = screen.getByRole<HTMLButtonElement>('button', { name: 'Publish styles' });
+    expect(publish.disabled, 'nothing to publish yet').toBe(true);
+    fireEvent.change(screen.getByLabelText('Buttons'), { target: { value: 'pill' } });
+    await act(async () => { fireEvent.click(publish); });
+    expect(saveSiteLookDraft).toHaveBeenCalledWith('o1', { brandId: 'brand:green', theme: { accentSeed: '#ffee88' }, style: { button: 'pill' } }, 3);
+    expect(publishSiteLook).toHaveBeenCalledWith('o1', 3);
+    expect(toast.success.mock.calls).toEqual([['Published. Your site has the new look.']]);
+    expect(screen.queryByText(/Visitors see plain pages for now/)).toBeNull();
   });
 
-  it('says how to get a brand when the workspace has none with an identity', async () => {
-    getSiteBrand.mockResolvedValue({ brandId: null, choices: [] });
-    await mount([], null);
-    expect(screen.getByText(/No brand in this workspace has an app identity yet/)).toBeTruthy();
+  it('where designed pages are off, says so and never claims the site changed', async () => {
+    const access = (off: Parameters<typeof makeFeatureAccess>[0]): void => { useFeatureAccess.mockImplementation((id) => makeFeatureAccess(id === 'custom-domains.designed-pages' ? off : { enabled: true, loading: false })); };
+    access({ enabled: false, loading: false });
+    try {
+      getSiteLook.mockResolvedValue(LOOK);
+      saveSiteLookDraft.mockResolvedValue(LOOK);
+      publishSiteLook.mockResolvedValue({ ...LOOK, version: 4, live: { brandId: null, style: {} } });
+      await mount([], null);
+      expect(screen.getByText(/Visitors see plain pages for now.*“Designed pages on custom domains” is off/)).toBeTruthy();
+      fireEvent.change(screen.getByLabelText('Brand'), { target: { value: '' } });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Publish styles' })); });
+      expect(saveSiteLookDraft).toHaveBeenCalledWith('o1', { brandId: null, theme: {}, style: {} }, 3);
+      expect(toast.success.mock.calls).toEqual([['Saved. Visitors will see these styles once “Designed pages on custom domains” is on.']]);
+      cleanup();
+      access({ enabled: false, loading: false, resolutionFailed: true });
+      await mount([], null);
+      expect(screen.queryByText(/Visitors see plain pages for now/), 'a failed read is not an off').toBeNull();
+    } finally { useFeatureAccess.mockImplementation(() => makeFeatureAccess({ enabled: true, loading: false })); }
   });
-});
 
-describe('DomainsPage — a failed site-brand read', () => {
-  it('is announced with a way to try again, and the retry reads again', async () => {
-    getSiteBrand.mockRejectedValueOnce(new Error('down'));
+  it('offers the fonts by name, for headings and for text', async () => {
+    getSiteLook.mockResolvedValue(LOOK); saveSiteLookDraft.mockResolvedValue(LOOK); publishSiteLook.mockResolvedValue(LOOK);
     await mount([], null);
-    expect(screen.getByText('The site brand could not be read')).toBeTruthy();
-    // A failed read is not an answer: neither the picker nor the "no brand yet" hint.
-    expect(screen.queryByLabelText('Site brand')).toBeNull();
-    expect(screen.queryByText(/No brand in this workspace has an app identity yet/)).toBeNull();
-    getSiteBrand.mockResolvedValueOnce({ brandId: null, choices: [] });
+    const heading = screen.getByLabelText<HTMLSelectElement>('Heading font');
+    expect([...heading.options].map((o) => o.textContent)).toEqual(['Standard', 'Inter', 'Source Sans 3', 'Work Sans', 'Manrope', 'Source Serif 4', 'Lora', 'Playfair Display', 'Fraunces']);
+    fireEvent.change(heading, { target: { value: 'lora' } });
+    fireEvent.change(screen.getByLabelText('Text font'), { target: { value: 'inter' } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Publish styles' })); });
+    expect(saveSiteLookDraft.mock.lastCall?.[1].style).toMatchObject({ headingFont: 'lora', bodyFont: 'inter' });
+  });
+
+  it('where design is locked, no choice can be changed, the colour included', async () => {
+    getSiteLook.mockResolvedValue({ ...LOOK, mayDesign: false });
+    await mount([], null);
+    const controls = [...document.querySelectorAll<HTMLInputElement>('.site-look input, .site-look select, .site-look button')];
+    expect(controls.length).toBeGreaterThan(8);
+    expect(controls.filter((x) => !x.disabled).map((x) => x.outerHTML)).toEqual([]);
+  });
+
+  it('keeps the choices and says so when somebody else published meanwhile', async () => {
+    getSiteLook.mockResolvedValue(LOOK);
+    saveSiteLookDraft.mockRejectedValueOnce(new SiteLookMovedError('moved'));
+    discardSiteLookDraft.mockResolvedValue({ ...LOOK, version: 9 });
+    publishSiteLook.mockResolvedValue({ ...LOOK, version: 10 });
+    await mount([], null);
+    fireEvent.change(screen.getByLabelText('Page width'), { target: { value: 'wide' } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Publish styles' })); });
+    expect(screen.getByText(/Someone else published a different look/)).toBeTruthy();
+    expect(screen.getByLabelText<HTMLSelectElement>('Page width').value).toBe('wide');
+    saveSiteLookDraft.mockResolvedValue({ ...LOOK, version: 9 });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Publish styles' })); });
+    expect(saveSiteLookDraft).toHaveBeenLastCalledWith('o1', expect.objectContaining({ style: { width: 'wide' } }), 9);
+  });
+
+  it('a look in a release waits for it, and a refusal never throws the draft away (ADR 1366)', async () => {
+    const release = { releaseId: 'r1', name: 'Spring' };
+    getSiteLook.mockResolvedValueOnce(LOOK).mockResolvedValue({ ...LOOK, release });
+    // Another tab put it in a release; the real client reads the refusal.
+    const real = await vi.importActual<typeof import('../domainsClient.js')>('../domainsClient.js');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: 'conflict', message: 'x', details: { reason: 'in_release' } }), { status: 409 })));
+    saveSiteLookDraft.mockResolvedValue(LOOK);
+    publishSiteLook.mockImplementation(real.publishSiteLook);
+    await mount([], null);
+    fireEvent.change(screen.getByLabelText('Page width'), { target: { value: 'wide' } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Publish styles' })); });
+    vi.unstubAllGlobals();
+    expect(discardSiteLookDraft).not.toHaveBeenCalled();
+    expect(screen.getByText(/goes live with the release “Spring”/)).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Open the release' }).getAttribute('href')).toBe('/cms/releases/o1/r1');
+    expect(screen.getByLabelText<HTMLSelectElement>('Page width').value).toBe('wide');
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Publish styles' }).disabled).toBe(true);
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Save draft' }).disabled).toBe(false);
+  });
+
+  it('a failed read is announced with a way to try again, never shown as an empty choice', async () => {
+    getSiteLook.mockRejectedValueOnce(new Error('down'));
+    await mount([], null);
+    expect(screen.getByText('The site styles could not be read')).toBeTruthy();
+    expect(screen.queryByLabelText('Brand')).toBeNull();
+    getSiteLook.mockResolvedValueOnce(LOOK);
     const retries = screen.getAllByRole('button', { name: 'Try again' });
     await act(async () => { fireEvent.click(retries[retries.length - 1]!); });
-    expect(screen.getByLabelText('Site brand')).toBeTruthy();
-    expect(screen.queryByText('The site brand could not be read')).toBeNull();
-    expect(getSiteBrand).toHaveBeenCalledTimes(2);
+    expect(screen.getByLabelText('Brand')).toBeTruthy();
   });
 });

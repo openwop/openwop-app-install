@@ -20,6 +20,7 @@
  * and advertises the feed the index does.
  */
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { trackPageview } from './visitorSignal.js';
 import { useTranslation } from 'react-i18next';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { brand } from '../../brand/brand.js';
@@ -33,6 +34,7 @@ import { applySeo, applyFeedAlternate } from './siteSeo.js';
 import { fetchBlog, blogFeedUrl, type BlogPost } from './blogClient.js';
 import { PostMeta } from './BlogPage.js';
 import { copyToClipboard } from '../../ui/copyToClipboard.js';
+import { usePublicHeat } from './usePublicHeat.js';
 
 /** How many related posts the rail shows at most. */
 const RELATED_MAX = 3;
@@ -144,10 +146,15 @@ export function BlogPostPage({ orgId, slug }: { orgId: string; slug: string }): 
   const [postsFailed, setPostsFailed] = useState(false);
   const [done, setDone] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  // BEH-01 (ADR 1288) — a post's clicks, under its CMS slug: the same key a custom
+  // domain's `/blog/<slug>` and FrontPage's `/p/<slug>` use.
+  usePublicHeat(orgId, page ? slug : null, page?.experiment?.experimentId);
 
   useEffect(() => {
     let live = true;
     let undoSeo: (() => void) | null = null;
+    // ADR 1276 D4 (ANL-03) — one pageview per post opened, once the post exists.
+    let stopPageview: (() => void) | null = null;
     setDone(false);
     // The page carries the sections; the blog projection carries the discovery
     // facets (byline/date/category/tags/reading time) for the post chrome AND
@@ -167,9 +174,9 @@ export function BlogPostPage({ orgId, slug }: { orgId: string; slug: string }): 
       setPosts(list ?? []);
       setPostsFailed(list === null);
       setDone(true);
-      if (r.status === 'ok') undoSeo = applySeo(r.page);
+      if (r.status === 'ok') { undoSeo = applySeo(r.page); stopPageview = trackPageview(orgId, r.page.experiment); }
     });
-    return () => { live = false; if (undoSeo) undoSeo(); };
+    return () => { live = false; if (undoSeo) undoSeo(); if (stopPageview) stopPageview(); };
   }, [orgId, slug, navigate, attempt]);
 
   // Feed autodiscovery — a post URL is what readers land on and share (G8).

@@ -9,7 +9,7 @@
 import { createHash } from 'node:crypto';
 import { OpenwopError } from '../../../types.js';
 import { getContact } from '../contactsService.js';
-import { contentHashOf, evaluateLeadScore, V0_CONTENT, V0_MODEL_ID, type LeadScoreEvaluation, type LeadScoringModelContent } from './model.js';
+import { contentHashOf, evaluateLeadScore, signalLabel, V0_CONTENT, V0_MODEL_ID, type LeadScoreEvaluation, type LeadScoringModelContent } from './model.js';
 import { getModelVersion, resolveActiveModel } from './modelStore.js';
 import { getLeadGrade, getLeadProfile, recordLeadGrade, type LeadGrade } from './leadStore.js';
 import { isQualifierSignal, readSignals, type SignalId } from './signals.js';
@@ -99,6 +99,8 @@ export async function gradeLeadForRun(input: {
  *  model version, and whether they differ ("stale since …"). */
 export async function explainGrade(tenantId: string, orgId: string, contactId: string): Promise<{
   projection: LeadGrade | null; live: ComputedGrade; stale: boolean;
+  signals: Array<{ signalId: SignalId; label: string; weight: number; cap?: number }>;
+  criteria: Array<{ criterionId: string; label: string; answer: string | number | null; met: boolean | null }>;
 }> {
   const projection = await getLeadGrade(tenantId, orgId, contactId);
   const pinned = projection?.modelId !== undefined && projection.modelVersion !== undefined
@@ -106,5 +108,18 @@ export async function explainGrade(tenantId: string, orgId: string, contactId: s
   const live = await computeGrade(tenantId, orgId, contactId, pinned, projection?.assessmentRunId);
   const stale = !projection?.inputsDigest || projection.inputsDigest !== live.inputsDigest || projection.score !== live.score
     || (projection.modelHash !== undefined && projection.modelHash !== live.modelHash);
-  return { projection, live, stale };
+  // ADR 0954 D10 — what the grade card needs to say WHY: each signal in the model's
+  // words, and each criterion's answer. `met` is whether the answer earned points;
+  // null = the model asks it but no signal scores it, or it has no answer yet.
+  const { content } = await modelAt(tenantId, orgId, live.modelId, live.modelVersion);
+  const answers = live.assessmentRunId ? (await getAssessmentForRun(tenantId, orgId, contactId, live.assessmentRunId))?.answers ?? [] : [];
+  return {
+    projection, live, stale,
+    signals: content.signals.map((s) => ({ signalId: s.signalId, label: signalLabel(content, s.signalId), weight: s.weight, ...(s.cap !== undefined ? { cap: s.cap } : {}) })),
+    criteria: content.criteria.map((c) => {
+      const answer = answers.find((a) => a.criterionId === c.criterionId)?.value ?? null;
+      const part = live.parts[`qualifier.${c.criterionId}`];
+      return { criterionId: c.criterionId, label: c.label, answer, met: answer === null || !part ? null : part.weighted > 0 };
+    }),
+  };
 }

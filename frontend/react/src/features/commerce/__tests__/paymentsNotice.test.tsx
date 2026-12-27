@@ -27,6 +27,8 @@ const api = vi.hoisted(() => ({
   listOrgs: vi.fn(), listProductsPage: vi.fn(), listOrdersPage: vi.fn(),
   listQuotes: vi.fn(), listProductFields: vi.fn(), listPriceLists: vi.fn(),
   listCoupons: vi.fn(),
+  // The Store's sales figures (above the tabs) read the summary; this test is not about it.
+  commerceSummary: vi.fn(async () => { throw new Error('summary not under test'); }),
   // The claim's own seams are typed against the real client.
   getPaymentsReadiness: vi.fn<typeof CC.getPaymentsReadiness>(),
   startClientPayments: vi.fn<typeof CC.startClientPayments>(),

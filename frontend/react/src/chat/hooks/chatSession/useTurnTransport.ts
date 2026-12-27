@@ -9,7 +9,7 @@ import { boundedFailureWait, failureEvidence, mergeFailedPresentations, retryFai
  */
 
 import { useCallback, useEffect, useRef } from 'react';
-import { errorReasonOf } from '../../../client/classifyHttpError.js';
+import { errorModelsCalledOf, errorReasonOf } from '../../../client/classifyHttpError.js';
 import i18n from '../../../i18n/index.js';
 import { featureWorkflowName } from '../../../features/featureExtensions.js';
 import { formatNumber } from '../../../i18n/format.js';
@@ -23,9 +23,9 @@ import { applyAutoTitle } from '../../lib/applyAutoTitle.js';
 import { followAutoTitle } from '../../lib/followAutoTitle.js';
 import { useFeatureAccess } from '../../../featureToggles/FeatureAccessContext.js';
 import { backendNodeCount } from '../../lib/workflowMentions.js';
-import { openConversationSession, sendConversationTurn, fetchTurns, turnsToBubbles, seedRunState, streamDeltaFromEvent, exchangeSettleSignal, exchangeErrorPayload, toolActivityFromEvent, titledFromEvent, recallUsedFromEvent, contextDegradedFromEvent, contextBudgetedFromEvent, CONVERSATION_GATE_NODE_ID, type ConversationBubble, type ClarificationState } from '../../conversationTransport.js';
+import { openConversationSession, sendConversationTurn, fetchTurns, readRunEvents, turnsToBubbles, seedRunState, streamDeltaFromEvent, exchangeSettleSignal, exchangeErrorPayload, toolActivityFromEvent, titledFromEvent, recallUsedFromEvent, contextDegradedFromEvent, contextBudgetedFromEvent, modelServedFromEvent, type ServedModelReport, CONVERSATION_GATE_NODE_ID, type ConversationBubble, type ConversationLifetime, type ClarificationState } from '../../conversationTransport.js';
 import type { ConversationTurn } from '../../conversationClient.js';
-import { WopError } from '@openwop/openwop';
+import { WopError, type RunEventDoc } from '@openwop/openwop';
 import type { ChatMessage, ContentPart, SendOptions } from '../../types.js';
 import { messageText } from '../../types.js';
 import type { ChatSessionCore } from './core.js';
@@ -135,6 +135,8 @@ export function useTurnTransport(
   const degradedIdsRef = useRef<Map<string, string[]>>(new Map());
   // ADR 1003 D5 — same re-stamp bookkeeping as `degradedIdsRef`.
   const budgetedIdsRef = useRef<Map<string, number>>(new Map());
+  // The provider-reported model per assistant turn; same re-stamp bookkeeping.
+  const servedModelRef = useRef<Map<string, ServedModelReport>>(new Map());
   // ADR 1001 D7 — the chat question cards (by canonical message id) and the
   // asks already answered (by wire ask id), folded from the run log on every
   // fetch so the card is re-stamped on each rebuild and survives a reopen.
@@ -171,7 +173,7 @@ export function useTurnTransport(
     }
   };
 
-  const mergeConversationTurns = useCallback((incoming: readonly ConversationTurn[], orchestrated = false, recallUsed = false, degradedBlocks: string[] | null = null, contextOmittedTurns: number | null = null, owns: () => boolean = () => true): ChatMessage[] => {
+  const mergeConversationTurns = useCallback((incoming: readonly ConversationTurn[], orchestrated = false, recallUsed = false, degradedBlocks: string[] | null = null, contextOmittedTurns: number | null = null, servedModel: ServedModelReport | null = null, owns: () => boolean = () => true): ChatMessage[] => {
     if (!owns()) return [];
     // The ids new to THIS merge (the exchange delta), in the canonical scheme.
     const incomingIds = new Set(
@@ -251,6 +253,8 @@ export function useTurnTransport(
       if (dg) meta.degradedBlocks = dg;
       const omitted = role === 'assistant' ? budgetedIdsRef.current.get(base.id) : undefined;
       if (omitted) meta.contextOmittedTurns = omitted;
+      const servedBy = role === 'assistant' ? servedModelRef.current.get(base.id) : undefined;
+      if (servedBy) meta.servedModel = servedBy;
       // ADR 0665 D4 — carried on the WIRE TURN itself (not an id set like the two
       // above), so it needs no re-stamp bookkeeping and survives a reopen for free.
       if (role === 'assistant' && b.noContribution) meta.noContribution = true;
@@ -294,7 +298,7 @@ export function useTurnTransport(
         mine.orchestrated = true;
       }
     }
-    if (recallUsed || degradedBlocks || contextOmittedTurns) {
+    if (recallUsed || degradedBlocks || contextOmittedTurns || servedModel) {
       // The newest INCOMING assistant turn is the reply this exchange's
       // recall_used / context_degraded events describe (one exchange, one
       // assistant turn).
@@ -314,6 +318,11 @@ export function useTurnTransport(
           boundIdSet(budgetedIdsRef.current);
           budgetedIdsRef.current.set(mine.id, contextOmittedTurns);
           mine.meta = { ...(mine.meta ?? {}), contextOmittedTurns };
+        }
+        if (servedModel) {
+          boundIdSet(servedModelRef.current);
+          servedModelRef.current.set(mine.id, servedModel);
+          mine.meta = { ...(mine.meta ?? {}), servedModel };
         }
       }
     }
@@ -420,6 +429,27 @@ export function useTurnTransport(
     const disown = lifetime.own(dispose);
     try {
       if (!current()) return;
+      // ADR 0079 §Phase 3 — when the backend runs the exchange async, the POST
+      // acks BEFORE the reply is emitted (so it rides the SSE past the ~60s CDN
+      // ceiling). Resolve `settled` when the agent's authoritative turn — or a
+      // terminal error — lands on the stream; the post-ack branch awaits it.
+      let resolveSettle: ((s: 'agent' | 'error' | 'cancelled') => void) | null = null;
+      const settled = new Promise<'agent' | 'error' | 'cancelled'>((res) => { resolveSettle = (v) => { stopped = true; res(v); }; });
+      cancelWait = () => { resolveSettle?.('error'); };
+      // ADR 1238 D5 — Stop pressed during this turn (before the send, or before
+      // or after the ack). Set first, so Stop also works while an old chat is being read.
+      const stopRequested = { value: false };
+      stopConversationWait.current = {
+        operation: initiating.operation,
+        stop: () => { stopRequested.value = true; resolveSettle?.('cancelled'); },
+      };
+      const showStopped = (stoppedRunId?: string): void => ownedSetSession((s) => ({
+        ...s,
+        messages: s.messages.map((m) => m.id === thinkingId ? {
+          ...m, isStreaming: false,
+          meta: { ...(m.meta ?? {}), error: { code: 'cancelled', message: i18n.t('chat:stoppedByUser') }, ...(stoppedRunId ? { runId: stoppedRunId } : {}) },
+        } : m),
+      }));
       // Reuse this session's open conversation run across reloads (the suspended
       // run survives restarts) so the agent keeps server-side context. Only open
       // a NEW one when neither the in-memory ref nor the persisted id exists —
@@ -427,22 +457,25 @@ export function useTurnTransport(
       if (!conversationRef.current) {
         const persistedRunId = sessionRef.current.conversationRunId;
         if (persistedRunId) {
-          conversationRef.current = { runId: persistedRunId, nodeId: CONVERSATION_GATE_NODE_ID };
           // Reload recovery: seed the turn accumulator + cursor from the run's
           // events so the first exchange tails forward (and dedups) instead of
           // rescanning. Silent (no setSession) — the persisted local thread stays
           // visible until the exchange rebuilds it from the wire.
+          // A failed read fails the send, before anything is posted: with the cursor
+          // short of the log's end an older failure would answer the new message. The
+          // run is adopted only after the read, so trying again reads again.
           if (conversationCursorRef.current === 0 && conversationTurnsRef.current.size === 0) {
-            try {
-              const hydrated = await fetchTurns(persistedRunId, 0, lifetime);
-              if (!isCurrent(persistedRunId)) return;
-              absorbClarification(hydrated.clarification);
-              conversationCursorRef.current = hydrated.lastSeq;
-              for (const t of hydrated.turns) {
-                if (t && typeof t.messageId === 'string') conversationTurnsRef.current.set(t.messageId, t);
-              }
-            } catch { /* best-effort hydration — a fresh exchange still works */ }
+            const reading: ConversationLifetime = { isCurrent: () => current() && !stopRequested.value, own: (cleanup) => lifetime.own(cleanup) };
+            const hydrated = await Promise.race([fetchTurns(persistedRunId, 0, reading), settled.then(() => null)]);
+            if (!isCurrent()) return;
+            if (!hydrated) { showStopped(); return; }
+            absorbClarification(hydrated.clarification);
+            conversationCursorRef.current = hydrated.lastSeq;
+            for (const t of hydrated.turns) {
+              if (t && typeof t.messageId === 'string') conversationTurnsRef.current.set(t.messageId, t);
+            }
           }
+          conversationRef.current = { runId: persistedRunId, nodeId: CONVERSATION_GATE_NODE_ID };
         } else {
           const opened = await openConversationSession({ provider: config.provider, model: config.model, credentialRef: config.credentialRef, chatSessionId: sessionRef.current.id, ...(opts?.webSearch ? { webSearch: true } : {}), ...(opts?.activeAgentId ? { agentScope: opts.activeAgentId } : {}) }, lifetime);
           if (!isCurrent()) return;
@@ -471,6 +504,7 @@ export function useTurnTransport(
         }
       }
       if (!isCurrent()) return;
+      if (stopRequested.value) { showStopped(); return; } // stopped before anything was sent
       const { runId, nodeId } = conversationRef.current;
       if (!current()) return;
       attemptedRunId = runId;
@@ -483,22 +517,9 @@ export function useTurnTransport(
       // live tokens, never a wrong reply.
       inFlightAssistantIdRef.current = thinkingId;
       const startSeq = conversationCursorRef.current;
-      // ADR 0079 §Phase 3 — when the backend runs the exchange async, the POST
-      // acks BEFORE the reply is emitted (so it rides the SSE past the ~60s CDN
-      // ceiling). Resolve `settled` when the agent's authoritative turn — or a
-      // terminal error — lands on the stream; the post-ack branch awaits it.
-      let resolveSettle: ((s: 'agent' | 'error' | 'cancelled') => void) | null = null;
-      const settled = new Promise<'agent' | 'error' | 'cancelled'>((res) => { resolveSettle = (v) => { stopped = true; res(v); }; });
-      cancelWait = () => { resolveSettle?.('error'); };
-      // ADR 1238 D5 — Stop pressed during this turn (before or after the ack).
-      const stopRequested = { value: false };
-      stopConversationWait.current = {
-        operation: initiating.operation,
-        stop: () => { stopRequested.value = true; resolveSettle?.('cancelled'); },
-      };
       // Holder (not a bare `let`) so control-flow analysis re-widens it after the
       // `await` below — a bare let assigned only inside the closure narrows to `null`.
-      const asyncErr: { value: { code?: string; message?: string; reason?: string } | null } = { value: null };
+      const asyncErr: { value: ReturnType<typeof exchangeErrorPayload> | null } = { value: null };
       // ISS-021 — an error at or below the floor was already shown for an earlier exchange.
       const errorFloor = consumedErrorRef.current?.runId === runId ? consumedErrorRef.current.seq : -1;
       const takeError = (ev: { type?: string; sequence?: number; payload?: unknown }): boolean => {
@@ -516,6 +537,7 @@ export function useTurnTransport(
       const degraded = { value: null as string[] | null };
       // ADR 1003 D5 — the window's omitted-turn count for this exchange.
       const budgeted = { value: null as number | null };
+      const servedModel = { value: null as ServedModelReport | null };
       // The poll fallback for a stream that can no longer deliver the settle signal
       // (it errored, or it ended on its idle/absolute timer). Idempotent.
       const startPollFallback = (): void => {
@@ -548,6 +570,8 @@ export function useTurnTransport(
           if (degradedBlocks) { degraded.value = degradedBlocks; return; }
           const omittedTurns = contextBudgetedFromEvent(ev, startSeq);
           if (omittedTurns) { budgeted.value = omittedTurns; return; }
+          const servedReport = modelServedFromEvent(ev, startSeq);
+          if (servedReport) { servedModel.value = servedReport; return; }
           // ADR 0089 Phase 2 — render the agent's live tool progress into the
           // in-flight bubble's existing `agentEvents.toolCalls` cards.
           const activity = toolActivityFromEvent(ev, startSeq);
@@ -621,7 +645,7 @@ export function useTurnTransport(
         // the wire; reconcile immediately.
         animation.flush();
         conversationCursorRef.current = lastSeq;
-        persistTurns(mergeConversationTurns(turns, opts?.orchestrated === true, recallUsed.value, degraded.value, budgeted.value, () => isCurrent(runId)), () => isCurrent(runId));
+        persistTurns(mergeConversationTurns(turns, opts?.orchestrated === true, recallUsed.value, degraded.value, budgeted.value, servedModel.value, () => isCurrent(runId)), () => isCurrent(runId));
       } else {
         // Async ack — the reply lands later on the SSE. Wait for the settle
         // signal (or a generous timeout matching the backend dispatch budget)
@@ -638,26 +662,20 @@ export function useTurnTransport(
         animation.flush();
         if (outcome === 'timeout') {
           // ADR 1238 D4 — no terminal event reached this client in time. Read the
-          // run's events once before giving up: a typed failure the stream never
-          // delivered (the server deadline writes one) is the better answer.
-          try {
-            const page = await pollEvents(runId, startSeq);
-            for (const ev of page.events) {
-              if (exchangeSettleSignal(ev, startSeq) === 'error' && takeError(ev)) { outcome = 'error'; break; }
-            }
-          } catch { /* fall through to the timeout below */ }
+          // turn's events once, to the end, before giving up: a typed failure the stream never
+          // delivered (the server deadline writes one) is the better answer. When a later
+          // page fails, the pages already read are still looked through.
+          const events: RunEventDoc[] = [];
+          try { await readRunEvents(runId, startSeq, lifetime, events); } catch { /* look at what was read */ }
           if (!isCurrent(runId)) return;
+          for (const ev of events) {
+            if (exchangeSettleSignal(ev, startSeq) === 'error' && takeError(ev)) { outcome = 'error'; break; }
+          }
         }
         if (outcome === 'cancelled') {
           // ADR 1238 D5 — Stop ends this client's wait. The server turn is bounded
           // by its own deadline; nothing on the wire can abort it (see the ADR).
-          ownedSetSession((s) => ({
-            ...s,
-            messages: s.messages.map((m) => m.id === thinkingId ? {
-              ...m, isStreaming: false,
-              meta: { ...(m.meta ?? {}), error: { code: 'cancelled', message: i18n.t('chat:stoppedByUser') }, runId },
-            } : m),
-          }));
+          showStopped(runId);
           return;
         }
         if (outcome === 'error') {
@@ -665,7 +683,8 @@ export function useTurnTransport(
           // catch below renders the classified error bubble (preserving the code
           // and, ADR 1238, the reason the card keys on).
           const reason = asyncErr.value?.reason;
-          throw Object.assign(new Error(asyncErr.value?.message ?? i18n.t('chat:replyFailed')), { code: asyncErr.value?.code, ...(reason ? { details: { reason } } : {}) });
+          const called = asyncErr.value?.modelsCalled;
+          throw Object.assign(new Error(asyncErr.value?.message ?? i18n.t('chat:replyFailed')), { code: asyncErr.value?.code, ...(reason || called ? { details: { ...(reason ? { reason } : {}), ...(called ? { modelsCalled: called } : {}) } } : {}) });
         }
         const tail = await fetchTurns(runId, conversationCursorRef.current, lifetime);
         if (!isCurrent(runId)) return;
@@ -682,7 +701,7 @@ export function useTurnTransport(
           throw Object.assign(new Error(i18n.t('chat:replyTimedOut')), { code: 'reply_timed_out' });
         }
         conversationCursorRef.current = tail.lastSeq;
-        persistTurns(mergeConversationTurns(tail.turns, opts?.orchestrated === true, recallUsed.value, degraded.value, budgeted.value, () => isCurrent(runId)), () => isCurrent(runId));
+        persistTurns(mergeConversationTurns(tail.turns, opts?.orchestrated === true, recallUsed.value, degraded.value, budgeted.value, servedModel.value, () => isCurrent(runId)), () => isCurrent(runId));
       }
       // ADR 1019 D4 — the server names a chat AFTER its first exchange is durable, so
       // the title usually arrives after this exchange's stream has closed. Follow the
@@ -729,6 +748,7 @@ export function useTurnTransport(
       // an assistant error bubble (ErrorCard classifies the code, e.g. a BYOK
       // prompt), rather than leaving a dangling user turn with no reply.
       const reason = errorReasonOf(err);
+      const modelsCalled = errorModelsCalledOf(err);
       const errBubble: ChatMessage = {
         id: crypto.randomUUID(),
         role: 'assistant',
@@ -736,7 +756,7 @@ export function useTurnTransport(
         createdAt: new Date().toISOString(),
         // The envelope's machine-readable cause (e.g. the free tier's daily
         // allowance), so the card can say what happened instead of "went wrong".
-        meta: { kind: 'failed-attempt-unsaved', failedAttemptDraft: { pairId: optimistic.id, part: 'error', ...(attemptedRunId ? { runId: attemptedRunId } : {}), ...(failedEvent.value ? { turnIndex: failedEvent.value.reference.turnIndex, sequence: failedEvent.value.reference.sequence, ...(persist && !opts?.attachments?.length && typeof turnContent === 'string' ? { sessionId: initiating.sessionId, evidence: failedEvent.value } : {}) } : {}) }, error: { code: code ?? 'conversation_exchange_failed', message, ...(reason ? { reason } : {}) } },
+        meta: { kind: 'failed-attempt-unsaved', failedAttemptDraft: { pairId: optimistic.id, part: 'error', ...(attemptedRunId ? { runId: attemptedRunId } : {}), ...(failedEvent.value ? { turnIndex: failedEvent.value.reference.turnIndex, sequence: failedEvent.value.reference.sequence, ...(persist && !opts?.attachments?.length && typeof turnContent === 'string' ? { sessionId: initiating.sessionId, evidence: failedEvent.value } : {}) } : {}) }, error: { code: code ?? 'conversation_exchange_failed', message, ...(reason ? { reason } : {}), ...(modelsCalled ? { modelsCalled } : {}) } },
       };
       // Drop the optimistic "thinking" bubble (the reply never landed) and append
       // the error bubble, keeping the user's message.
@@ -759,7 +779,13 @@ export function useTurnTransport(
                 if (current.id !== initiating.sessionId || !isCurrent(attemptedRunId)) return current;
                 if (current.messages.some(m => (m.id === optimistic.id || m.id === outcome.message.id) && m.meta?.deletedAt)) return current;
                 const messages = current.messages.filter(m => m.id !== optimistic.id && m.id !== thinkingId && m.id !== errBubble.id && m.id !== outcome.message.id);
-                return { ...current, messages: [...messages, outcome.message] };
+                // The saved row's card is rebuilt from fixed copy. Keep naming what was
+                // called while the person is looking at the failure.
+                const savedError = outcome.message.meta?.error;
+                const shown = modelsCalled && savedError
+                  ? { ...outcome.message, meta: { ...outcome.message.meta, error: { ...savedError, modelsCalled } } }
+                  : outcome.message;
+                return { ...current, messages: [...messages, shown] };
               });
             }
           }

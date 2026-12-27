@@ -36,7 +36,7 @@ import { OpenwopError } from '../../types.js';
 import { createLogger } from '../../observability/logger.js';
 import type { BrokeredEgressDeps } from '../../host/brokeredEgress.js';
 import { reserveMediaBudget, releaseMediaBudget } from '../../aiProviders/mediaBudget.js';
-import { createAsset, assertOrgCapacity, findAssetByContentHash, getAsset, isVerifiedProductSource, promptHashOf, setGroundingFidelity, stampGroundingIfAbsent, stampLikenessConsentIfAbsent, PROVIDER_DEFAULT_MODEL, type MediaLikenessConsent } from '../media/mediaService.js';
+import { createAsset, assertOrgCapacity, findAssetByContentHash, assetReadFilter, getAsset, isVerifiedProductSource, ownerOfDerived, promptHashOf, readAssetAs, setGroundingFidelity, stampGroundingIfAbsent, stampLikenessConsentIfAbsent, PROVIDER_DEFAULT_MODEL, type MediaLikenessConsent, type MediaOwnerSubject, unreadableMessage } from '../media/mediaService.js';
 import { FIDELITY_RULESET_VERSION, getVerdict, imageSize, isRasterisable, recordVerdict, verdictIdFor } from '../../host/creativeFidelity/index.js';
 import { resolveMediaAsset } from '../../host/inMemorySurfaces.js';
 import { put as mediaPut } from '../media/mediaStorage.js';
@@ -45,7 +45,7 @@ import { makeT2VAdapter, t2vProvider, t2vDefaultModel } from './host/t2vProvider
 import { resolveRunwayRequest, type RunwayEndpoint } from './host/runwayModels.js';
 import { consentCovers, type LikenessConsentSnapshot } from './likenessConsent.js';
 import { onMediaAssetDeleted } from '../../host/mediaAssetLifecycle.js';
-import { requestHashFor, jobIdFor, claimJob, casJob, getJob, getJobByHash, putJob, clearJobsForAsset, type VideoJob, type VideoJobKind } from './entities/videoJob.js';
+import { requestHashFor, jobIdFor, claimJob, casJob, getJob, getJobByHash, listJobs, putJob, clearJobsForAsset, type VideoJob, type VideoJobKind } from './entities/videoJob.js';
 
 const log = createLogger('creative-video');
 const AVATAR_PROVIDER = 'heygen';
@@ -168,6 +168,8 @@ interface RunParams {
   lineage: { model: string; rightsNote: string };
   /** ADR 0945 D7 (i2v) — the verified still and the product it depicts. */
   source?: { assetId: string; sha256: string; productId?: string };
+  /** ADR 1211 D5.1 (i2v) — the project the still belongs to. */
+  ownerSubject?: MediaOwnerSubject;
   /** ADR 1051 D2 — the resolved frontier request (t2v/i2v). */
   requested?: { model: string; ratio: string; durationSec: number };
   /** ADR 1051 D5 — avatar only. */
@@ -208,6 +210,8 @@ export interface ImageToVideoInput {
   /** ADR 1051 D2 — a ratio the model takes (default: the still's orientation). */
   ratio?: string;
   createdBy: string;
+  /** ADR 1211 D5.1 — whose project files this may open: the run's reader, from the surface. */
+  reader: { subject?: string; causedOnly?: true };
   nowMs?: number;
 }
 
@@ -230,8 +234,9 @@ export async function imageToVideo(deps: BrokeredEgressDeps, input: ImageToVideo
   // ADR 1051 D2 — refuse a model/ratio/duration the provider would reject before
   // reading the source (orientation is applied below, once the still is known).
   resolveFrontier('i2v', { ...(input.model ? { model: input.model } : {}), ...(input.ratio ? { ratio: input.ratio } : {}), ...(input.durationSec !== undefined ? { durationSec: input.durationSec } : {}) });
-  const source = await getAsset(input.tenantId, input.orgId, input.sourceAssetId);
-  if (!source) throw new OpenwopError('not_found', 'Source image not found.', 404, { assetId: input.sourceAssetId });
+  const { subject, causedOnly } = input.reader;
+  const source = await readAssetAs(input.tenantId, input.orgId, input.sourceAssetId, subject);
+  if (!source) throw new OpenwopError('not_found', unreadableMessage('Source image not found.', subject), 404, { assetId: input.sourceAssetId });
   if (!isRasterisable(source.contentType)) throw new OpenwopError('validation_error', `The source must be a PNG, JPEG or GIF image (it is ${source.contentType}).`, 422, { field: 'sourceAssetId' });
   if (source.sizeBytes > I2V_MAX_SOURCE_BYTES) throw new OpenwopError('validation_error', `The source image is over ${Math.floor(I2V_MAX_SOURCE_BYTES / 1_000_000 * 10) / 10} MB — use a smaller one.`, 422, { field: 'sourceAssetId' });
   const entry = await resolveMediaAsset(source.serveToken);
@@ -260,6 +265,8 @@ export async function imageToVideo(deps: BrokeredEgressDeps, input: ImageToVideo
   if (!allowed) {
     throw new OpenwopError('product_depiction_ungrounded', 'Only a checked product shot, or one of the product\'s own photos, can be animated.', 422, { assetId: input.sourceAssetId });
   }
+  // ADR 1211 D5.1 — the video stays in the still's project. Decided before any spend.
+  const ownerSubject = await ownerOfDerived(input.tenantId, input.orgId, [source], causedOnly ? undefined : subject);
   // The provider takes a fixed set of output ratios; with none asked for, pick the
   // orientation that matches the still (its own pixel size is not a ratio value).
   const size = imageSize(Buffer.from(entry.contentBase64, 'base64'));
@@ -275,6 +282,7 @@ export async function imageToVideo(deps: BrokeredEgressDeps, input: ImageToVideo
     ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
     lineage: { model: req.model, rightsNote: 'AI-generated video (image-to-video)' },
     source: { assetId: source.assetId, sha256, ...(productId ? { productId } : {}) },
+    ...(ownerSubject ? { ownerSubject } : {}),
     requested: req,
   });
 }
@@ -338,12 +346,77 @@ function isReclaimable(job: VideoJob, nowMs: number): boolean {
   return false;
 }
 
-/** The shared replay-safe pipeline for both modes. */
+/** The project the still is in, as the finished video takes it. A row with none may be older
+ *  than the field, or the still may have joined a project since: the still says where it is. */
+async function ownerFromStill(job: VideoJob): Promise<MediaOwnerSubject | undefined> {
+  const still = job.ownerSubject || !job.sourceAssetId ? null : await getAsset(job.tenantId, job.orgId, job.sourceAssetId);
+  return ownerOfDerived(job.tenantId, job.orgId, [still ?? job], undefined);
+}
+
+/** ADR 1211 D5.1 — is this row's video in, or going to, the project the request is for? A
+ *  finished video is where its file is now: somebody may have moved it since. One still being
+ *  made goes where its still is, whatever the row says yet; for the same still that is this
+ *  very request. A deleted project counts as none. */
+async function sameProject(job: VideoJob, p: RunParams): Promise<boolean> {
+  const wanted = p.ownerSubject?.id;
+  const video = job.status === 'completed' && job.assetId ? await getAsset(job.tenantId, job.orgId, job.assetId) : null;
+  if (video) {
+    const now = await ownerOfDerived(job.tenantId, job.orgId, [video], undefined);
+    if (now) return now.id === wanted;
+    // Open to the whole organization: an answer for whoever asks from the very still it was
+    // made from (which they could open), or for the project it was made for. It stays open.
+    return !wanted || job.sourceAssetId === p.source?.assetId || job.ownerSubject?.id === wanted;
+  }
+  if (!job.ownerSubject && job.sourceAssetId === p.source?.assetId) return true;
+  const owner = job.status === 'failed' && !job.ownerSubject ? undefined : await ownerFromStill(job);
+  return owner?.id === wanted;
+}
+
+/** The still on its row from the first write, so a request finds a submit it already made. */
+function stillOf(p: RunParams): Pick<VideoJob, 'sourceAssetId' | 'sourceSha256' | 'productId'> {
+  return p.source ? { sourceAssetId: p.source.assetId, sourceSha256: p.source.sha256, ...(p.source.productId ? { productId: p.source.productId } : {}) } : {};
+}
+
+/** The oldest row this same request made from this same still, under whatever project the
+ *  still was in then, whose video is in (or going to) the project it is in now, or is open
+ *  to the whole organization. */
+async function rowOfThisStill(p: RunParams, requestKey: string): Promise<VideoJob | undefined> {
+  if (!p.source) return undefined;
+  const { assetId } = p.source;
+  const rows = (await listJobs(p.tenantId, p.orgId)).filter((j) => j.sourceAssetId === assetId && (j.requestKey ?? j.requestHash) === requestKey);
+  for (const row of rows.reverse()) if (await sameProject(row, p)) return row;
+  return undefined;
+}
+
+/**
+ * The shared pipeline for both modes: find the row this request may use, then run it.
+ * First the row it made itself: the still may have changed project since (or its project was
+ * deleted), which changes the hash but must not charge the person again. Then the row under
+ * the hash. That row can go to another project than its hash says, when its still moved. Its
+ * video is not an answer for somebody asking from another copy of the picture: they get the
+ * next hash, the same one each time, so at most one new job.
+ */
 async function runGeneration(adapterFor: AdapterFor, p: RunParams): Promise<GenerateOutput> {
-  const requestHash = requestHashFor({ provider: p.provider, orgId: p.orgId, kind: p.kind, ...(p.model ? { model: p.model } : {}), script: p.text, avatarId: p.submit.avatarId, ...(p.submit.voiceId ? { voiceId: p.submit.voiceId } : {}), ...(p.submit.durationSec ? { durationSec: p.submit.durationSec } : {}), ...(p.submit.ratio ? { ratio: p.submit.ratio } : {}), ...(p.source ? { sourceSha256: p.source.sha256 } : {}) });
+  const hashOf = (more: { ownerProjectId?: string; apart?: number }): string => requestHashFor({ provider: p.provider, orgId: p.orgId, kind: p.kind, ...(p.model ? { model: p.model } : {}), script: p.text, avatarId: p.submit.avatarId, ...(p.submit.voiceId ? { voiceId: p.submit.voiceId } : {}), ...(p.submit.durationSec ? { durationSec: p.submit.durationSec } : {}), ...(p.submit.ratio ? { ratio: p.submit.ratio } : {}), ...(p.source ? { sourceSha256: p.source.sha256 } : {}), ...more });
+  const requestKey = hashOf({});
+  const mine = await rowOfThisStill(p, requestKey);
+  if (mine) return runRequest(adapterFor, p, mine.requestHash, requestKey);
+  for (let apart = 0; ; apart += 1) {
+    const requestHash = hashOf({ ...(p.ownerSubject ? { ownerProjectId: p.ownerSubject.id } : {}), apart });
+    const found = await getJobByHash(p.tenantId, requestHash);
+    if (found && !(await sameProject(found, p))) continue;
+    const out = await runRequest(adapterFor, p, requestHash, requestKey);
+    if (out.status !== 'completed') return out;
+    const row = await getJobByHash(p.tenantId, requestHash); // the still may have moved since
+    if (!row || row.sourceAssetId === p.source?.assetId || (await sameProject(row, p))) return out;
+  }
+}
+
+/** One request against one row, replay-safe: submit once, else answer from the row. */
+async function runRequest(adapterFor: AdapterFor, p: RunParams, requestHash: string, requestKey: string): Promise<GenerateOutput> {
   const jobId = jobIdFor(p.tenantId, requestHash);
   const nowMs = p.nowMs ?? Date.now();
-  const claimArgs = { tenantId: p.tenantId, orgId: p.orgId, requestHash, kind: p.kind, provider: p.provider, ...(p.model ? { model: p.model } : {}), createdBy: p.createdBy };
+  const claimArgs = { tenantId: p.tenantId, orgId: p.orgId, requestHash, kind: p.kind, provider: p.provider, ...(p.model ? { model: p.model } : {}), createdBy: p.createdBy, ...(p.ownerSubject ? { ownerSubject: p.ownerSubject } : {}), ...(requestHash === requestKey ? {} : { requestKey }), ...stillOf(p) };
   const adapter = adapterFor();
 
   // ADR 1051 D7 — a request that would CLAIM (no row yet, or a re-claimable one)
@@ -362,7 +435,7 @@ async function runGeneration(adapterFor: AdapterFor, p: RunParams): Promise<Gene
     const job = claim.job;
     if (job.status === 'completed' && job.assetId) return { status: 'completed', jobId, assetId: job.assetId };
     if (isReclaimable(job, nowMs)) {
-      const won = await casJob(job, reclaimRow(job));
+      const won = await casJob(job, { ...reclaimRow(job), ...stillOf(p) });
       if (won) return doSubmit(adapterFor, p, won); // WE own the fresh claim now
       const fresh = await getJobByHash(p.tenantId, requestHash); // lost the CAS — re-evaluate
       if (!fresh) { claim = await claimJob(claimArgs); continue; }
@@ -523,8 +596,11 @@ async function storeCompletion(adapter: VideoAdapter, job: VideoJob, resultUrl: 
     log.warn('video capacity gate rejected', { jobId: job.jobId, error: err instanceof Error ? err.message : String(err) });
     return { status: 'failed', jobId: job.jobId, error: 'capacity_exceeded' };
   }
-  // Content-hash dedup — reuse an identical asset rather than mint a second copy.
-  const dup = await findAssetByContentHash(tenantId, orgId, contentHash).catch(() => null);
+  // ADR 1211 D5.1 — the still's project owns the video (checked at the request; a project
+  // deleted since owns nothing).
+  const ownerSubject = await ownerFromStill(claimedDl);
+  // Content-hash dedup — reuse an identical asset of the same owner rather than mint a second copy.
+  const dup = await findAssetByContentHash(tenantId, orgId, contentHash, undefined, ownerSubject).catch(() => null);
   // ADR 0945 D4 — the provenance stamp, from the job row (a text-to-video or
   // avatar render depicts no product source: mode `none`). Rows submitted
   // before the hash existed record none rather than a hash of the snippet.
@@ -549,36 +625,39 @@ async function storeCompletion(adapter: VideoAdapter, job: VideoJob, resultUrl: 
     if (consent) await stampLikenessConsentIfAbsent(dup, consent);
     if (animated && claimedDl.productId) await recordAnimateReview(tenantId, orgId, assetId, contentHash, claimedDl);
   } else {
-    const stored = await mediaPut(tenantId, { contentBase64: dl.value.base64, contentType: dl.value.contentType, owner: { orgId } }); // ADR 1211 D4 — the library row's org
+    const stored = await mediaPut(tenantId, { contentBase64: dl.value.base64, contentType: dl.value.contentType, owner: { orgId, ...(ownerSubject ? { ownerSubject } : {}) } }); // ADR 1211 D4 — the library row's owner
     const asset = await createAsset({
       tenantId, orgId,
       name: `video-${claimedDl.providerJobId ?? claimedDl.requestHash.slice(0, 12)}.mp4`,
       contentType: dl.value.contentType, sizeBytes: stored.sizeBytes, storageRef: stored.storageRef, serveToken: stored.serveToken,
-      uploadedBy: claimedDl.createdBy, contentHash,
+      uploadedBy: claimedDl.createdBy, contentHash, bytes,
       lineage: { generatedBy: 'ai', prompt: claimedDl.promptSnippet ?? '', model: claimedDl.lineageModel ?? claimedDl.provider, provider: claimedDl.provider, rightsNote: claimedDl.rightsNote ?? 'AI-generated video' },
       grounding,
-      ...(consent ? { likenessConsent: consent } : {}),
+      ...(consent ? { likenessConsent: consent } : {}), ...(ownerSubject ? { ownerSubject } : {}),
     });
     assetId = asset.assetId;
     if (animated && claimedDl.productId) await recordAnimateReview(tenantId, orgId, assetId, contentHash, claimedDl);
   }
-  await putJob({ ...claimedDl, status: 'completed', assetId });
+  await putJob({ ...claimedDl, ...(ownerSubject ? { ownerSubject } : {}), status: 'completed', assetId });
   return { status: 'completed', jobId: job.jobId, assetId };
 }
 
 /** Read a job's status AND drive a single poll if it's still in flight — the status
  *  node / GET-job resolve surface (grade-code CV-2): a job longer than the inline
  *  budget lands `processing`, and re-invoking generate is not the only way to finish
- *  it — this advances + completes it without holding the request (one poll). */
-export async function resolveVideoJob(deps: BrokeredEgressDeps, tenantId: string, orgId: string, jobId: string, adapter?: VideoAdapter): Promise<VideoJob | null> {
+ *  it — this advances + completes it without holding the request (one poll).
+ *  `subject` is the reader: a job of a private project they cannot open is not there. */
+export async function resolveVideoJob(deps: BrokeredEgressDeps, tenantId: string, orgId: string, jobId: string, subject: string | undefined, adapter?: VideoAdapter): Promise<VideoJob | null> {
+  const reads = assetReadFilter(tenantId, subject);
   const job = await getJob(tenantId, orgId, jobId);
-  if (!job) return null;
+  if (!job || !(await reads(job))) return null; // ADR 1211 D5.1
   if ((job.status === 'processing' || job.status === 'downloading') && job.providerJobId) {
     // i2v rides the t2v provider (ADR 0945 D7). ADR 1051 D10 — pinned to the
     // submit's connection and person, never the reader's own credential.
     const a = adapterFactory(deps, job.kind, adapter)(pinOf(job));
     await finalize(a, job, { maxMs: 0 }); // single poll — never hold the request
-    return getJob(tenantId, orgId, jobId);
+    const after = await getJob(tenantId, orgId, jobId);
+    return after && (await reads(after)) ? after : null; // finishing may have named its project
   }
   return job;
 }

@@ -31,6 +31,15 @@
  *     fetch mocks that file already sets up).
  * Sabotage: resolve any one door `PREAUTHORIZED_CALLER` again ⇒ its leg is red.
  *
+ * ADR 1285 (Campaign Studio KNO-13) — the same file holds the ROLE restriction and the
+ * BRAND scope, which ride the same gates (`readGate.ts`): a restricted document or
+ * collection is absent from every read (list, by-id, search, rag, the tenant-wide
+ * retrieve) for a member without the role and for a caller with no person (a run with
+ * no acting user, `PREAUTHORIZED_CALLER`), present for the role holder and for owners;
+ * by-id writes answer the same 404; a brand's retrieval ranks that brand's documents
+ * and untagged ones; the access and brand routes validate, need their scopes, and
+ * write the audit chain.
+ *
  * SABOTAGE-WITNESSED (/grade-tests wave 6): every door above, the eraser listing, the
  * dispatch call site + mechanism, the profile-PUT 400 arm and its keep-the-binding
  * merge, and the memory-writable reader were each broken once and went red.
@@ -50,7 +59,10 @@ import { getAgentProfile, upsertAgentProfile } from '../src/host/agentProfileSer
 import { createRosterEntry } from '../src/host/rosterService.js';
 import { buildAgentKnowledgeSurface } from '../src/features/agent-knowledge/surface.js';
 import { addProjectMember, createProject, setProjectVisibility, projectSubject } from '../src/features/projects/projectsService.js';
-import { createCollection, eraseSubjectKb, getCollection, getDocument, ingestDocument, listCollections } from '../src/features/kb/kbService.js';
+import { createCollection, documentPassage, eraseSubjectKb, getCollection, getDocument, ingestDocument, listCollections, listDocuments, ragQuery, searchDetailed, tenantRetrieve } from '../src/features/kb/kbService.js';
+import { createCustomRole } from '../src/host/accessControlService.js';
+import { createBrand } from '../src/features/brand/brandService.js';
+import { listChain } from '../src/host/auditChainService.js';
 import { bindCollection as bindToAgent, getAgentKnowledge, retrieveForAgent } from '../src/features/agent-knowledge/service.js';
 import { bindCollection as bindToProfile, getProfileKnowledge } from '../src/features/profile-memory/profileKnowledgeService.js';
 import { createLink } from '../src/features/sharing/sharingService.js';
@@ -78,7 +90,7 @@ function client() {
     for (const sc of setCookies) { const m = /(__session=[^;]+)/.exec(sc); if (m) cookie = m[1]!; }
     return { status: res.status, body: res.status === 204 ? undefined : ((await res.json().catch(() => undefined)) as ApiBody | undefined) };
   };
-  return { post: (p: string, b?: unknown) => call('POST', p, b), put: (p: string, b?: unknown) => call('PUT', p, b) };
+  return { post: (p: string, b?: unknown) => call('POST', p, b), put: (p: string, b?: unknown) => call('PUT', p, b), patch: (p: string, b?: unknown) => call('PATCH', p, b), del: (p: string) => call('DELETE', p), get: (p: string) => call('GET', p) };
 }
 type Client = ReturnType<typeof client>;
 
@@ -204,6 +216,15 @@ describe('BLOCKER 2 — the doors that turn a user-supplied collectionId into a 
     expect((await node({ actingUserId: intruder })).chunks, 'a non-member\'s run gets no chunk text').toEqual([]);
     expect((await node({})).chunks, 'an actorless run gets no subject-bound corpus').toEqual([]);
     expect((await node({ orgScopeSubject: member })).chunks, 'the causing member is an org floor, never a subject that grants').toEqual([]);
+  });
+
+  // KNO-06 (ADR 1286) — the passage a citation opens is read through the same gate as
+  // the document: an org reader who is not a project member gets nothing.
+  it('passages: the intruder cannot read a passage of a bound corpus; the member can', async () => {
+    const f = await boundFixture();
+    const doc = await ingestDocument(f.tenantId, f.orgId, f.member, f.collectionId, { title: 'Plan', text: 'The codename is bluebird.' }, {}, PREAUTHORIZED_CALLER);
+    expect(await documentPassage(f.tenantId, f.orgId, f.collectionId, doc.documentId, 0, { subject: f.intruder })).toBeNull();
+    expect((await documentPassage(f.tenantId, f.orgId, f.collectionId, doc.documentId, 0, { subject: f.member }))?.text).toBe('The codename is bluebird.');
   });
 
   it('profile-memory: the intruder cannot bind a bound corpus to their own profile (404); the member can, and reads it as themselves', async () => {
@@ -420,5 +441,217 @@ describe('ADR 0664 D6 — the agent-dispatch lane re-resolves the reader', () =>
     expect(call![1], 'ADR 0664 D6 — the reader is re-resolved on this lane').toContain('input.userId');
     const route = readFileSync(join(srcDir, 'routes', 'agents.ts'), 'utf8');
     expect(route, 'the dispatch route hands the lane its user').toMatch(/buildLiveDispatchLane\(\{[\s\S]{0,400}userId: req\.userId/);
+  });
+});
+
+// ── ADR 1285 (KNO-13) — restriction by role, and brand scope, at every exit ──
+interface Doc { documentId: string }
+async function restrictedFixture() {
+  const owner = client();
+  const tenantId = `org:kb-kno13-${Date.now()}-${n++}`;
+  const login = await owner.post('/host/openwop-app/test/login', { email: `owner-${n++}@acme.test`, tenantId });
+  expect(login.status).toBe(201);
+  const ownerId = login.body?.user?.userId as string;
+  const org = await owner.post('/host/openwop-app/orgs', { name: 'Acme' });
+  const orgId = org.body?.orgId as string;
+  const finance = await createCustomRole({ tenantId, orgId, name: 'Finance', scopes: ['workspace:read'] });
+  const join = async (roles: string[]) => {
+    const c = client();
+    const l = await c.post('/host/openwop-app/test/login', { email: `m-${n++}@acme.test`, tenantId });
+    const id = l.body?.user?.userId as string;
+    const add = await owner.post(`/host/openwop-app/test/orgs/${encodeURIComponent(orgId)}/members`, { displayName: 'M', subject: id, roles });
+    expect(add.status, JSON.stringify(add.body)).toBe(201);
+    return { c, id };
+  };
+  const fin = await join(['viewer', finance.roleId]);
+  const viewer = await join(['viewer']);
+  const editor = await join(['editor']);
+  const col = await createCollection(tenantId, orgId, ownerId, { name: 'Company facts' });
+  const pub = await ingestDocument(tenantId, orgId, ownerId, col.collectionId, { title: 'Price list', text: 'Bluebird pricing: the starter plan costs 49 dollars a month.' }, {}, { subject: ownerId }) as unknown as Doc;
+  const board = await ingestDocument(tenantId, orgId, ownerId, col.collectionId, { title: 'Board minutes', text: 'Bluebird revenue target is twelve million for the year.' }, {}, { subject: ownerId }) as unknown as Doc;
+  const base = `/host/openwop-app/kb/orgs/${encodeURIComponent(orgId)}/collections/${encodeURIComponent(col.collectionId)}`;
+  return { owner, ownerId, tenantId, orgId, finance, fin, viewer, editor, collectionId: col.collectionId, pub, board, base };
+}
+const titles = (rows: Array<{ title?: string }>) => rows.map((r) => r.title).sort();
+
+describe('ADR 1285 (KNO-13) — a restricted document', () => {
+  it('is in no read for a member without the role or a caller with no person; the role holder and the owner read it', async () => {
+    const f = await restrictedFixture();
+    // Only a holder of `host:members:manage` may restrict; the role must exist; owner/admin are implied.
+    expect((await f.viewer.c.put(`${f.base}/documents/${f.board.documentId}/access`, { restrictedTo: [f.finance.roleId] })).status).toBe(403);
+    expect((await f.editor.c.put(`${f.base}/documents/${f.board.documentId}/access`, { restrictedTo: [f.finance.roleId] })).status).toBe(403);
+    const bad = await f.owner.put(`${f.base}/documents/${f.board.documentId}/access`, { restrictedTo: ['role-nope'] });
+    expect([bad.status, bad.body?.details?.field, (bad.body?.details as { reason?: string } | undefined)?.reason]).toEqual([400, 'restrictedTo', 'unknown']);
+    expect(((await f.owner.put(`${f.base}/documents/${f.board.documentId}/access`, { restrictedTo: ['admin'] })).body?.details as { reason?: string } | undefined)?.reason).toBe('implied');
+    const ok = await f.owner.put(`${f.base}/documents/${f.board.documentId}/access`, { restrictedTo: [f.finance.roleId] });
+    expect([ok.status, (ok.body as { restrictedTo?: string[] } | undefined)?.restrictedTo]).toEqual([200, [f.finance.roleId]]);
+    const audit = (await listChain(f.tenantId)).filter((e) => e.kind === 'kb.access.changed');
+    expect(audit.map((e) => [e.payload.documentId, e.payload.actor, e.payload.before, e.payload.after])).toEqual([[f.board.documentId, f.ownerId, null, [f.finance.roleId]]]);
+
+    const { tenantId, orgId, collectionId } = f;
+    const as = (subject?: string) => (subject ? { subject } : {});
+    for (const [who, caller, sees] of [
+      ['viewer', as(f.viewer.id), false], ['editor', as(f.editor.id), false], ['no person', as(), false], ['pre-authorized', PREAUTHORIZED_CALLER, false],
+      ['finance', as(f.fin.id), true], ['owner', as(f.ownerId), true],
+    ] as const) {
+      const expectTitles = sees ? ['Board minutes', 'Price list'] : ['Price list'];
+      expect(titles(await listDocuments(tenantId, orgId, collectionId, caller)), who).toEqual(expectTitles);
+      expect(Boolean(await getDocument(tenantId, orgId, collectionId, f.board.documentId, caller)), who).toBe(sees);
+      const hits = await searchDetailed(tenantId, orgId, collectionId, 'bluebird revenue pricing', 8, 'hybrid', caller);
+      expect([[...new Set(hits.hits.map((h) => h.title))].sort(), hits.skippedRestricted], who).toEqual([expectTitles, sees ? undefined : 1]);
+      const rag = await ragQuery(tenantId, orgId, collectionId, 'bluebird revenue', 8, undefined, caller);
+      expect([rag.citations.map((c) => c.title).sort(), rag.skippedRestricted], who).toEqual([expectTitles, sees ? undefined : 1]);
+      // The tenant-wide lane (ctx.knowledge, agents, chat tools) searches as the
+      // maintenance caller and must still apply THIS caller's gate.
+      const tr = await tenantRetrieve(tenantId, { query: 'bluebird revenue pricing', collectionIds: [collectionId], resultLimit: 8 }, caller);
+      expect([...new Set((tr?.chunks ?? []).map((c) => c.documentTitle))].sort(), who).toEqual(expectTitles);
+    }
+    // By-id writes give the same not-found to a member who may not read it.
+    expect((await f.editor.c.patch(`${f.base}/documents/${f.board.documentId}`, { folder: 'x' })).status).toBe(404);
+    expect((await f.editor.c.del(`${f.base}/documents/${f.board.documentId}`)).status).toBe(404);
+    expect((await f.editor.c.put(`${f.base}/documents/${f.board.documentId}/brands`, { brands: null })).status).toBe(404);
+    expect(Boolean(await getDocument(tenantId, orgId, collectionId, f.board.documentId, as(f.ownerId)))).toBe(true);
+    // Clearing restores everyone.
+    expect((await f.owner.put(`${f.base}/documents/${f.board.documentId}/access`, { restrictedTo: null })).status).toBe(200);
+    expect(titles(await listDocuments(tenantId, orgId, collectionId, as(f.viewer.id)))).toEqual(['Board minutes', 'Price list']);
+  });
+
+  it('an editor who may not read it cannot correct it; a correction by the owner keeps it restricted', async () => {
+    const f = await restrictedFixture();
+    const doc = `${f.base}/documents/${f.board.documentId}`;
+    expect((await f.owner.put(`${doc}/access`, { restrictedTo: [f.finance.roleId] })).status).toBe(200);
+    const fix = { edits: [{ find: 'twelve million', replace: 'thirteen million' }], expectedRevision: 1 };
+    expect((await f.editor.c.post(`${doc}/corrections`, fix)).status).toBe(404);
+    // Not even which revision it has, or whether it holds a phrase: a 409 would say.
+    expect((await f.editor.c.post(`${doc}/corrections`, { ...fix, expectedRevision: 2 })).status).toBe(404);
+    expect((await f.editor.c.post(`${doc}/corrections`, { ...fix, edits: [{ find: 'no such phrase', replace: 'x' }] })).status).toBe(404);
+    expect((await f.editor.c.post(`${doc}/refresh`)).status).toBe(404);
+    const read = async (subject: string) => getDocument(f.tenantId, f.orgId, f.collectionId, f.board.documentId, { subject });
+    expect((await read(f.ownerId))?.text).toContain('twelve million');
+    expect((await f.owner.post(`${doc}/corrections`, fix)).status).toBe(200);
+    expect(await read(f.ownerId)).toMatchObject({ text: 'Bluebird revenue target is thirteen million for the year.', restrictedTo: [f.finance.roleId] });
+    expect([Boolean(await read(f.fin.id)), await read(f.viewer.id), await read(f.editor.id)]).toEqual([true, null, null]);
+  });
+
+  it('a restricted collection is invisible (listings, by-id, search, tenant retrieve) to a member without the role', async () => {
+    const f = await restrictedFixture();
+    expect((await f.owner.put(`${f.base}/access`, { restrictedTo: [f.finance.roleId] })).status).toBe(200);
+    const { tenantId, orgId, collectionId } = f;
+    expect(await getCollection(tenantId, orgId, collectionId, { subject: f.viewer.id })).toBeNull();
+    expect((await listCollections(tenantId, orgId, { subject: f.viewer.id })).map((c) => c.collectionId)).toEqual([]);
+    expect((await listCollections(tenantId, orgId, PREAUTHORIZED_CALLER)).map((c) => c.collectionId)).toEqual([]);
+    await expect(searchDetailed(tenantId, orgId, collectionId, 'bluebird', 8, 'hybrid', { subject: f.viewer.id })).rejects.toMatchObject({ httpStatus: 404 });
+    expect((await tenantRetrieve(tenantId, { query: 'bluebird', resultLimit: 8 }, { subject: f.viewer.id }))?.chunks).toEqual([]);
+    expect((await tenantRetrieve(tenantId, { query: 'bluebird', resultLimit: 8 }, {}))?.chunks).toEqual([]);
+    expect((await f.viewer.c.post(`${f.base}/search`, { query: 'bluebird' })).status).toBe(404);
+    expect((await getCollection(tenantId, orgId, collectionId, { subject: f.fin.id }))?.collectionId).toBe(collectionId);
+    expect(((await tenantRetrieve(tenantId, { query: 'bluebird', resultLimit: 8 }, { subject: f.fin.id }))?.chunks ?? []).length).toBeGreaterThan(0);
+  });
+});
+
+describe('ADR 1309 D2 — the whole-library search of one org', () => {
+  interface OrgHit { collectionId: string; collectionName: string; documentId: string; title: string; chunkIndex: number | null; text: string }
+  const hitsOf = (r: Res) => ((r.body as { results?: OrgHit[] } | undefined)?.results ?? []);
+  it('ranks every collection the caller may read and nothing else: no restricted document, no private project corpus, no other org', async () => {
+    const f = await restrictedFixture();
+    const { tenantId, orgId, ownerId } = f;
+    expect((await f.owner.put(`${f.base}/documents/${f.board.documentId}/access`, { restrictedTo: [f.finance.roleId] })).status).toBe(200);
+    const second = await createCollection(tenantId, orgId, ownerId, { name: 'Case studies' });
+    await ingestDocument(tenantId, orgId, ownerId, second.collectionId, { title: 'Bluebird case study', text: 'Bluebird cut onboarding time in half for a retail client.' }, {}, { subject: ownerId });
+    // A private project the viewer is not in, holding the same word.
+    const project = await createProject(tenantId, orgId, { name: 'Private project' });
+    await addProjectMember(tenantId, project.id, `user:${f.fin.id}`, 'contributor');
+    await setProjectVisibility(tenantId, project.id, 'private');
+    const bound = await createCollection(tenantId, orgId, ownerId, { name: 'Project corpus' }, { boundSubject: projectSubject(project.id) });
+    await ingestDocument(tenantId, orgId, ownerId, bound.collectionId, { title: 'Project bluebird plan', text: 'Bluebird project plan for the private launch.' }, {}, PREAUTHORIZED_CALLER);
+    // Another org in the same tenant, holding the same word.
+    const otherOrg = (await f.owner.post('/host/openwop-app/orgs', { name: 'Other' })).body?.orgId as string;
+    const otherCol = await createCollection(tenantId, otherOrg, ownerId, { name: 'Other facts' });
+    await ingestDocument(tenantId, otherOrg, ownerId, otherCol.collectionId, { title: 'Other org bluebird', text: 'Bluebird in the other org is a different product.' }, {}, { subject: ownerId });
+
+    const url = `/host/openwop-app/kb/orgs/${encodeURIComponent(orgId)}/search`;
+    const body = { query: 'bluebird revenue pricing onboarding plan', topK: 20 };
+    const seen = async (c: Client) => { const r = await c.post(url, body); expect(r.status, JSON.stringify(r.body)).toBe(200); return [...new Set(hitsOf(r).map((h) => h.title))].sort(); };
+    expect(await seen(f.viewer.c)).toEqual(['Bluebird case study', 'Price list']);
+    expect(await seen(f.editor.c)).toEqual(['Bluebird case study', 'Price list']);
+    expect(await seen(f.fin.c)).toEqual(['Bluebird case study', 'Board minutes', 'Price list', 'Project bluebird plan']);
+    // Each hit names its collection and its passage, so the page can open it there.
+    const one = hitsOf(await f.viewer.c.post(url, body)).find((h) => h.title === 'Bluebird case study');
+    expect([one?.collectionId, one?.collectionName, one?.documentId.length ? 'id' : 'none', one?.chunkIndex]).toEqual([second.collectionId, 'Case studies', 'id', 0]);
+    // A member of no org here, and a bad query.
+    const stranger = client();
+    await stranger.post('/host/openwop-app/test/login', { email: `s-${n++}@acme.test`, tenantId });
+    expect((await stranger.post(url, body)).status).toBe(403);
+    const empty = await f.viewer.c.post(url, { query: '  ' });
+    expect([empty.status, empty.body?.details?.field]).toEqual([400, 'query']);
+  });
+
+  it('an org with no collection the caller may read answers an empty list, never the demo corpus', async () => {
+    const f = await restrictedFixture();
+    expect((await f.owner.put(`${f.base}/access`, { restrictedTo: [f.finance.roleId] })).status).toBe(200);
+    const r = await f.viewer.c.post(`/host/openwop-app/kb/orgs/${encodeURIComponent(f.orgId)}/search`, { query: 'bluebird' });
+    expect([r.status, hitsOf(r)]).toEqual([200, []]);
+    const fresh = client();
+    const tenantId = `org:kb-empty-${Date.now()}-${n++}`;
+    const freshId = (await fresh.post('/host/openwop-app/test/login', { email: `e-${n++}@acme.test`, tenantId })).body?.user?.userId as string;
+    const org = (await fresh.post('/host/openwop-app/orgs', { name: 'Empty' })).body?.orgId as string;
+    const none = await fresh.post(`/host/openwop-app/kb/orgs/${encodeURIComponent(org)}/search`, { query: 'workflow' });
+    expect([none.status, hitsOf(none)]).toEqual([200, []]);
+    // The same person's OTHER org has knowledge they may read. An empty org must not answer
+    // from it: an empty id list means "every collection" to the tenant-wide retrieval, so
+    // the early answer and the org filter after it both stand between the two orgs.
+    const full = (await fresh.post('/host/openwop-app/orgs', { name: 'Full' })).body?.orgId as string;
+    const fullCol = await createCollection(tenantId, full, freshId, { name: 'Full facts' });
+    await ingestDocument(tenantId, full, freshId, fullCol.collectionId, { title: 'Workflow guide', text: 'Workflow approvals need two reviewers.' }, {}, { subject: freshId });
+    const fromFull = await fresh.post(`/host/openwop-app/kb/orgs/${encodeURIComponent(full)}/search`, { query: 'workflow approvals' });
+    expect(hitsOf(fromFull).map((h) => h.title)).toContain('Workflow guide');
+    const stillNone = await fresh.post(`/host/openwop-app/kb/orgs/${encodeURIComponent(org)}/search`, { query: 'workflow approvals' });
+    expect([stillNone.status, hitsOf(stillNone)]).toEqual([200, []]);
+  });
+});
+
+describe('ADR 1285 (KNO-13) — brands', () => {
+  it("a brand's retrieval ranks its own and untagged documents, never another brand's; no brand changes nothing", async () => {
+    const f = await restrictedFixture();
+    const { tenantId, orgId, collectionId } = f;
+    const a = await createBrand(tenantId, orgId, f.ownerId, { name: 'Alpha' });
+    const b = await createBrand(tenantId, orgId, f.ownerId, { name: 'Beta' });
+    const beta = await ingestDocument(tenantId, orgId, f.ownerId, collectionId, { title: 'Beta launch', text: 'Bluebird beta launch: the beta plan costs 59 dollars.' }, {}, { subject: f.ownerId }) as unknown as Doc;
+    expect((await f.viewer.c.put(`${f.base}/documents/${beta.documentId}/brands`, { brands: [b.id] })).status).toBe(403);
+    expect((await f.editor.c.put(`${f.base}/documents/${beta.documentId}/brands`, { brands: ['nope'] })).status).toBe(400);
+    expect((await f.editor.c.put(`${f.base}/documents/${beta.documentId}/brands`, { brands: [b.id] })).status).toBe(200);
+    expect((await f.editor.c.put(`${f.base}/documents/${f.pub.documentId}/brands`, { brands: [a.id] })).status).toBe(200);
+    expect((await listChain(tenantId)).filter((e) => e.kind === 'kb.brands.changed').map((e) => e.payload.after)).toEqual([[b.id], [a.id]]);
+    const owner = { subject: f.ownerId };
+    const forBrand = async (brandId?: string) => {
+      const r = await searchDetailed(tenantId, orgId, collectionId, 'bluebird plan costs revenue', 8, 'hybrid', owner, undefined, brandId ? { brandId } : undefined);
+      return [[...new Set(r.hits.map((h) => h.title))].sort(), r.skippedOtherBrand];
+    };
+    expect(await forBrand(a.id)).toEqual([['Board minutes', 'Price list'], 1]); // Alpha + untagged
+    expect(await forBrand(b.id)).toEqual([['Beta launch', 'Board minutes'], 1]); // Beta + untagged
+    expect(await forBrand()).toEqual([['Beta launch', 'Board minutes', 'Price list'], undefined]);
+    const rag = await ragQuery(tenantId, orgId, collectionId, 'bluebird plan', 8, { brandId: a.id }, owner);
+    expect([rag.citations.map((c) => c.title).sort(), rag.skippedOtherBrand]).toEqual([['Board minutes', 'Price list'], 1]);
+    // The collection's brand applies to its untagged documents.
+    expect((await f.editor.c.put(`${f.base}/brands`, { brands: [b.id] })).status).toBe(200);
+    expect(await forBrand(a.id)).toEqual([['Price list'], 2]);
+    // Brand narrows grounding only: every document is still readable.
+    expect(titles(await listDocuments(tenantId, orgId, collectionId, { subject: f.viewer.id }))).toEqual(['Beta launch', 'Board minutes', 'Price list']);
+    const tr = await tenantRetrieve(tenantId, { query: 'bluebird plan costs', collectionIds: [collectionId], resultLimit: 8, brandId: a.id }, owner);
+    expect([...new Set((tr?.chunks ?? []).map((c) => c.documentTitle))].sort()).toEqual(['Price list']);
+  });
+
+  it('the options read lists the roles a restriction may name and the org brands', async () => {
+    const f = await restrictedFixture();
+    const alpha = await createBrand(f.tenantId, f.orgId, f.ownerId, { name: 'Alpha' });
+    const o = await f.viewer.c.get(`/host/openwop-app/kb/orgs/${encodeURIComponent(f.orgId)}/access-options`);
+    expect(o.status).toBe(200);
+    expect(o.body).toEqual({
+      roles: [{ roleId: 'viewer', name: 'Viewer', builtIn: true }, { roleId: 'editor', name: 'Editor', builtIn: true }, { roleId: f.finance.roleId, name: 'Finance', builtIn: false }],
+      brands: [{ brandId: alpha.id, name: 'Alpha', archived: false }],
+    });
+    // Another org's member reads none of it.
+    const other = await restrictedFixture();
+    expect((await other.owner.get(`/host/openwop-app/kb/orgs/${encodeURIComponent(f.orgId)}/access-options`)).status).toBe(404);
   });
 });

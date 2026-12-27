@@ -12,6 +12,7 @@
  *   GET  /v1/host/openwop-app/me/workspaces            list the caller's workspaces
  *   POST /v1/host/openwop-app/workspaces               create a shared workspace (owner = caller)
  *   POST /v1/host/openwop-app/workspaces/:id/switch    re-bind the active workspace (member-gated)
+ *   POST /host/openwop-app/workspaces/:id/ensure-root  operator only: make the env key's OWN tenant a workspace root (ADR 1360 D10)
  *
  * GATING (deliberate): unlike the `orgs` invitation FEATURE (toggle-gated per
  * ADR 0001), these routes are ALWAYS-ON — they are core tenancy that builds
@@ -25,8 +26,9 @@
 
 import type { Express, Request } from 'express';
 import { OpenwopError } from '../types.js';
-import { callerSubject, tenantOf, personalTenantOf, isDurableCaller } from '../host/requestSubject.js';
+import { callerSubject, tenantOf, personalTenantOf, isDurableCaller, isPersonalTenantId } from '../host/requestSubject.js';
 import { clearSessionCookie, issueSubjectSession, issueUserSession } from '../middleware/auth.js';
+import { refuseWorkspaceSsoSession } from '../host/recentAuth.js';
 import { setActiveWorkspace } from '../host/activeWorkspacePref.js';
 import {
   createWorkspace,
@@ -34,7 +36,10 @@ import {
   listWorkspacesForSubject,
   isWorkspaceMember,
   getWorkspace,
+  rolesHeldInTenant,
+  ensureOperatorWorkspaceRoot,
 } from '../host/accessControlService.js';
+import { appendAudit } from '../host/auditChainService.js';
 import { ensurePersonalBoard } from '../host/kanbanService.js';
 import { resolveCallerUser } from '../features/users/usersGuards.js';
 import { getUser, sessionEpochOf } from '../features/users/usersService.js';
@@ -51,6 +56,12 @@ function requireSubject(req: Request): string {
     throw new OpenwopError('unauthenticated', 'Authentication is required.', 401, {});
   }
   return subject;
+}
+
+/** ADR-1345 D3 — a session from a workspace's own sign-on stays in that workspace:
+ *  its identity is that workspace's word, so it can neither own nor enter another. */
+function refuseWorkspaceOnlySession(req: Request): void {
+  refuseWorkspaceSsoSession(req, "You signed in through this workspace's own sign-on, so you can work only in this workspace.");
 }
 
 interface WorkspaceSummary {
@@ -76,7 +87,16 @@ export function registerWorkspaceTenancyRoutes(app: Express): void {
       // Personal workspace first. For a durable caller, ensure a record exists
       // (idempotent) so it can be named/listed; for an anon sandbox, synthesize
       // an ephemeral entry without persisting.
-      if (personal) {
+      if (personal && !isPersonalTenantId(personal)) {
+        // A sign-in whose home tenant is SHARED (SAML names one tenant for every
+        // user): list it with the roles this person really holds, or none. Nothing
+        // is written — provisioning here made every visitor its owner.
+        const ws = await getWorkspace(personal);
+        out.push({
+          workspaceId: personal, name: ws?.name ?? 'Shared workspace', slug: ws?.slug ?? 'shared',
+          roles: await rolesHeldInTenant(personal, subject), kind: 'shared', active: active === personal,
+        });
+      } else if (personal) {
         if (isDurableCaller(req)) {
           // ADR 0003 — provision the personal workspace + board under the caller's
           // ONE canonical durable user (the same identity `/me` resolves), NOT the
@@ -106,7 +126,7 @@ export function registerWorkspaceTenancyRoutes(app: Express): void {
 
       // Shared workspaces the caller is a member of.
       for (const ws of await listWorkspacesForSubject(subject)) {
-        if (ws.orgId === personal) continue; // already listed as personal
+        if (ws.orgId === personal) continue; // already listed above
         const chatAgent = declaredDefaultWorkspaceTargets().find((t) => t.tenantId === ws.orgId)?.chatAgent;
         out.push({
           workspaceId: ws.orgId, name: ws.name, slug: ws.slug,
@@ -122,7 +142,9 @@ export function registerWorkspaceTenancyRoutes(app: Express): void {
       const selectionToken = personal && active !== personal && isDurableCaller(req) && out.some((w) => w.active && w.kind === 'shared')
         ? mintWorkspaceSelection(personal, active)
         : undefined;
-      res.json({ workspaces: out, active, personal, ...(selectionToken ? { selectionToken } : {}) });
+      res.json({ workspaces: out, active, personal, ...(selectionToken ? { selectionToken } : {}),
+        // ADR-1345 — so a screen can say what this session may not make before someone fills in a form.
+        ...(req.workspaceSsoConnectionId ? { workspaceOnly: true } : {}) });
     } catch (err) {
       next(err);
     }
@@ -132,6 +154,7 @@ export function registerWorkspaceTenancyRoutes(app: Express): void {
   app.post('/host/openwop-app/workspaces', async (req, res, next) => {
     try {
       const subject = requireSubject(req);
+      refuseWorkspaceOnlySession(req);
       if (!isDurableCaller(req)) {
         throw new OpenwopError(
           'forbidden', 'Sign in to create a shared workspace (anonymous sessions are ephemeral).', 403, {},
@@ -152,10 +175,56 @@ export function registerWorkspaceTenancyRoutes(app: Express): void {
     }
   });
 
+  // ── ADR 1360 D10 — operator only: ensure the env key's OWN tenant has a
+  // workspace-root org, so members can be added to it and switched into.
+  // A fresh boot has no root for the env key's tenant (`default` on the
+  // certification companion), so the member route 404s on it and the switch
+  // route 404s too. Idempotent; never repairs (409 on a non-root row under the
+  // id); audit-logged on create. On create the env key's principal is the root's
+  // owner (as `POST /orgs` does for an env key), so it can add the first member.
+  // Refuses every caller that is not a tenant-scoped env key, and every tenant
+  // that is not that key's own.
+  app.post('/host/openwop-app/workspaces/:id/ensure-root', async (req, res, next) => {
+    const target = req.params.id;
+    try {
+      const p = req.principal;
+      if (p?.auth?.kind !== 'env-key') {
+        wsLog.warn('workspace_root_ensure_refused', { workspaceId: target, refusal: 'not_operator' });
+        throw new OpenwopError('forbidden', 'Only the operator key may ensure a workspace root.', 403, { reason: 'operator_only' });
+      }
+      const own = p.tenants.length === 1 && p.tenants[0] !== '*' ? p.tenants[0] : undefined;
+      if (!own || own !== target || req.tenantId !== own) {
+        wsLog.warn('workspace_root_ensure_refused', { workspaceId: target, refusal: 'not_own_tenant' });
+        throw new OpenwopError('forbidden', "The operator key may ensure only its own tenant's workspace root.", 403, { reason: 'not_own_tenant' });
+      }
+      // No personal / anon / system-site check here, deliberately: a configured
+      // key tenant can never contain `:` (`apiKeyTenants.ts` splits on the last
+      // colon), so `own` can never be `user:…`, `anon:…` or `host:site`. A guard
+      // against them could not fire.
+      const body = (req.body ?? {}) as { name?: unknown };
+      const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim().slice(0, 120) : target;
+      const r = await ensureOperatorWorkspaceRoot({ tenantId: target, name, createdBy: p.principalId });
+      if (r.action === 'conflict' || !r.org) {
+        wsLog.warn('workspace_root_ensure_refused', { workspaceId: target, refusal: 'non_root_org' });
+        throw new OpenwopError('conflict', 'An org with that id exists and is not a workspace root; it is not changed here.', 409, { workspaceId: target, reason: 'non_root_org' });
+      }
+      if (r.action === 'created') {
+        // The audit chain write never undoes the create, but it is logged loudly.
+        await appendAudit(target, 'security.workspace.root-ensured', { workspaceId: target, actor: p.principalId, lane: 'env-key' })
+          .catch((err: unknown) => wsLog.warn('workspace_root_ensure_audit_failed', { workspaceId: target, error: err instanceof Error ? err.message : String(err) }));
+        wsLog.info('workspace_root_ensured', { workspaceId: target, action: 'created' });
+      }
+      res.status(r.action === 'created' ? 201 : 200).json({ workspaceId: r.org.orgId, name: r.org.name, created: r.action === 'created' });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // ── Switch the active workspace (re-bind the session, member-gated) ──
   app.post('/host/openwop-app/workspaces/:id/switch', async (req, res, next) => {
     try {
       const subject = requireSubject(req);
+      refuseWorkspaceOnlySession(req);
       const personal = personalTenantOf(req);
       const target = req.params.id;
 
@@ -178,7 +247,7 @@ export function registerWorkspaceTenancyRoutes(app: Express): void {
       // cookie, so the active workspace was device-local and machine B silently
       // showed the personal tenant. Best-effort and awaited: a storage failure
       // must not fail the switch, which has already been authorized above.
-      await setActiveWorkspace(subject, target);
+      await setActiveWorkspace(subject, target, 'switch');
 
       const userId = req.userId;
       // ADR 0621 D2 (review SHOULD-2): the re-mint carries the epoch the

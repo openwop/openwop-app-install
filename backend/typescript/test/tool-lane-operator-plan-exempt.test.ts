@@ -251,6 +251,8 @@ describe('run.metadata → executor bundle → ctx.features (a real run, not a h
 
 describe('person-level stamp and the fork rule over HTTP', () => {
   const WS = 'ws:shared-person-level-0001';
+  /** The second case's own: the first sign-in founds a workspace, a later one is not a member. */
+  const WS_B = 'ws:shared-person-level-0002';
   function client() {
     let cookie = '';
     const call = async (method: string, path: string, body?: unknown): Promise<{ status: number; body: Record<string, unknown> }> => {
@@ -289,6 +291,31 @@ describe('person-level stamp and the fork rule over HTTP', () => {
       expect(forked.status, JSON.stringify(forked.body)).toBe(201);
       const fork = await storage.getRun(localOf(forked.body.runId as string, WS));
       expect((fork!.metadata as Record<string, unknown>).planExempt).toBeUndefined();
+    } finally {
+      if (before === undefined) delete process.env.OPENWOP_SUPERADMIN_TENANTS; else process.env.OPENWOP_SUPERADMIN_TENANTS = before;
+    }
+  });
+
+  it("operator B's fork of operator A's actorless run holds B's exemption and no longer names A", async () => {
+    const b = client();
+    expect((await b.post('/host/openwop-app/test/login', { email: 'person-level-op-b@acme.test' })).status).toBe(201);
+    const personalB = (await b.get('/host/openwop-app/me/workspaces')).body.personal as string;
+    expect(personalB).toMatch(/^user:/);
+    const before = process.env.OPENWOP_SUPERADMIN_TENANTS;
+    process.env.OPENWOP_SUPERADMIN_TENANTS = `${OPERATOR_PERSONAL},${personalB}`;
+    try {
+      expect((await b.post('/host/openwop-app/test/login', { email: 'person-level-op-b@acme.test', tenantId: WS_B, sharedWorkspace: true })).status).toBe(201);
+      // A's run has no actor, like an experiment promotion: it names A under the D7 key.
+      const srcId = (await startWorkflowRun({ storage, hostSuite }, {
+        tenantId: WS_B, workflowId: 'openwop-app.uppercase', inputs: {}, metadata: {}, planExempt: true, planExemptPersonalTenant: OPERATOR_PERSONAL,
+      }))!;
+      for (let i = 0; i < 200 && ['pending', 'running'].includes((await storage.getRun(srcId))!.status); i++) await new Promise((r) => setTimeout(r, 25));
+      expect((await storage.getRun(srcId))!.metadata).toMatchObject({ planExempt: true, planExemptPersonalTenant: OPERATOR_PERSONAL });
+      const forked = await b.post(`/runs/${encodeURIComponent(toWireRunId(srcId, WS_B))}:fork`, { fromSeq: 0, mode: 'replay' });
+      expect(forked.status, JSON.stringify(forked.body)).toBe(201);
+      const fork = await storage.getRun(localOf(forked.body.runId as string, WS_B));
+      expect(fork!.metadata).toMatchObject({ planExempt: true, personalTenant: personalB });
+      expect(fork!.metadata).not.toHaveProperty('planExemptPersonalTenant');
     } finally {
       if (before === undefined) delete process.env.OPENWOP_SUPERADMIN_TENANTS; else process.env.OPENWOP_SUPERADMIN_TENANTS = before;
     }

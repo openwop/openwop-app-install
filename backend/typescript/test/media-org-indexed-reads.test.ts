@@ -28,7 +28,7 @@ import {
   listCollectionsPage, __forgetMediaIndexReady, type MediaAsset,
 } from '../src/features/media/mediaService.js';
 import {
-  __forgetVerifiedIndexes, afterSystemWrite, beforeSystemWrite, indexedTenantTotals, indexedTotals, registerStoreIndex,
+  INLINE_BUILD_MAX, __clearSystemIndex, __forgetVerifiedIndexes, afterSystemWrite, beforeSystemWrite, indexedTenantTotals, indexedTotals, registerStoreIndex,
 } from '../src/host/contentKernel/systemIndex.js';
 
 let storage: Storage;
@@ -251,6 +251,54 @@ describe('#5928 — the paged list is keyset-paged and stable', () => {
     });
     expect(seen).toEqual([...hits].reverse().map((a) => a.assetId));
     expect(pages.some((c) => c === 0)).toBe(true); // a budget-bounded page may come back empty, with a cursor
+  });
+
+  it('a reader\'s filter runs while the page is filled, from the index and from the fallback (ADR 1211 D5.1)', async () => {
+    const T = tenant();
+    await seed(T, 'org-a', { name: 'visible.png' });
+    await listAssetsPage(T, 'org-a'); // builds the index while it is small; later writes keep it
+    // More hidden rows than one read takes, and enough that a request will not build the index.
+    for (let i = 0; i < INLINE_BUILD_MAX; i += 1) await seed(T, 'org-a', { name: i === 0 ? 'second.png' : `hidden-${i}.png` });
+    const reads = async (a: MediaAsset): Promise<boolean> => !a.name.startsWith('hidden');
+    const page = (query: Parameters<typeof listAssetsPage>[2]): ReturnType<typeof listAssetsPage> => listAssetsPage(T, 'org-a', query, reads);
+    const check = async (kind: string): Promise<void> => {
+      const first = await page({ limit: 1 });
+      expect(first.assets.map((a) => a.name)).toEqual(['second.png']);
+      expect(first.nextCursor?.startsWith(kind)).toBe(true); // which of the two reads answered
+      expect((await page({ limit: 1, cursor: first.nextCursor })).assets.map((a) => a.name)).toEqual(['visible.png']);
+      // The hidden rows are not in the scan budget either: a stop among them would name one in the cursor.
+      for (const q of ['hidden', 'nonsense']) expect(await page({ limit: 1, q })).toEqual({ assets: [] });
+    };
+    await check('k.');
+    expect((await listAssetsPage(T, 'org-a', { limit: 1 })).assets[0]!.name).toBe(`hidden-${INLINE_BUILD_MAX - 1}.png`);
+    await __clearSystemIndex(); // as after a deploy: rows exist, the index does not
+    __forgetMediaIndexReady();
+    __forgetVerifiedIndexes();
+    await check('f.');
+  }, 120_000);
+
+  it('hidden files older than the last visible one change nothing in a page or its cursor (ADR 1211 D5.1)', async () => {
+    const T = tenant();
+    const hidden = [await seed(T, 'org-a', { name: 'hidden-1.png' }), await seed(T, 'org-a', { name: 'hidden-2.png' })];
+    for (const name of ['visible-1.png', 'visible-2.png']) await seed(T, 'org-a', { name });
+    const reads = async (a: MediaAsset): Promise<boolean> => !a.name.startsWith('hidden');
+    const answers = async (): Promise<Array<{ names: string[]; next: string | undefined }>> => {
+      const out: Array<{ names: string[]; next: string | undefined }> = [];
+      for (const query of [{ limit: 2 }, { limit: 2, q: 'visible' }, { limit: 1 }]) {
+        let cursor: string | undefined;
+        do {
+          const p = await listAssetsPage(T, 'org-a', { ...query, ...(cursor ? { cursor } : {}) }, reads);
+          cursor = p.nextCursor;
+          out.push({ names: p.assets.map((a) => a.name), next: cursor });
+        } while (cursor && out.length < 20);
+      }
+      return out;
+    };
+    const withHidden = await answers();
+    expect(withHidden[0]).toEqual({ names: ['visible-2.png', 'visible-1.png'], next: expect.stringMatching(/^k\./) }); // the index answered
+    expect(withHidden[1]).toEqual({ names: [], next: undefined });
+    for (const h of hidden) expect(await deleteAsset(T, 'org-a', h.assetId)).toBeTruthy();
+    expect(await answers()).toEqual(withHidden);
   });
 
   it('the unpaged read is the whole filtered org list, from the org slice only', async () => {

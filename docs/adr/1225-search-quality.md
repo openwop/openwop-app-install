@@ -1,6 +1,6 @@
 # ADR 1225 — Search quality: an honest embedder label, hybrid as measured, a recall gate, declared adapter limits, and a pgvector fallback
 
-Status: Accepted (2026-12-09). P1, P2 implemented; the rest open
+Status: Accepted (2026-12-09). P1–P6 implemented (P6b 2026-12-23); P7 open · **Addition 2026-12-22: accepted, phases open** (model and index change gate)
 
 Date: 2026-12-03
 
@@ -209,7 +209,7 @@ For a `scan` vector adapter:
 - **Warn** at `OPENWOP_VECTOR_SCAN_WARN_ROWS` rows in one namespace (default 10,000, the same number
   as ADR 1184's HNSW trigger): `vector_scan_large` logged once per namespace per process, and the
   Data Health check goes to `attention`.
-- **Limit** at `OPENWOP_VECTOR_SCAN_MAX_ROWS` (default 50,000). `OPENWOP_VECTOR_SCAN_LIMIT=warn|enforce`.
+- **Limit** at `OPENWOP_VECTOR_SCAN_MAX_ROWS` (default 50,000; **measured and corrected to 25,000**, see the P3 note below). `OPENWOP_VECTOR_SCAN_LIMIT=warn|enforce`.
   Under `enforce`, an **upsert** that would grow a namespace past the limit fails with the typed
   error `vector_namespace_scan_limit`, which names pgvector as the fix. A **query is never refused**:
   data already stored must stay readable.
@@ -228,6 +228,28 @@ advert on a multi-instance host. That is the "unsupported" mark; Data Health now
 `durable` is shared and correct there, only slow, so it is supported within the limit. The `search`
 surface gets the profile and the Data Health line but no limit: only packs write to it, and no host
 feature does.
+
+> **MEASURED and IMPLEMENTED 2026-12-23 (P3, branch `feat/adr1225-p3-scan-profile`).**
+>
+> **The measurement.** One `durable` vector namespace of 256 dimensions; the median of five queries (the max in brackets); the process's resident memory after them. Run on a MacBook Pro, so read the shape, not the absolute numbers.
+>
+> | Storage | Rows | Query | Memory |
+> |---|---:|---:|---:|
+> | SQLite | 10,000 | 0.44 s (0.45) | 350 MB |
+> | SQLite | 50,000 | 2.58 s (2.81) | 766 MB |
+> | Postgres 15 | 10,000 | 0.67 s (0.77) | 347 MB |
+> | Postgres 15 | 50,000 | 3.05 s (5.25) | 714 MB |
+>
+> - **Cost:** a query costs about 50–60 ms and 10 MB of memory per 1,000 rows, because every row is parsed for every query.
+> - **The limit is corrected from 50,000 to 25,000.** At 50,000 one query takes 3–5 s and holds about 400 MB more memory, enough to exhaust a small container. 25,000 is about 1.3–1.5 s and 250 MB by the same scaling.
+> - **The warning stays at 10,000.** A query there already takes about 0.5 s, which is the HNSW trigger's reason too.
+>
+> **What shipped.**
+> - `registerSurfaceAdapter(…, profile?)` and `surfaceProfile()`, with the profiles in the table above.
+> - The ratchet case is in `adr0858-storage-family-backends.test.ts`.
+> - `host/durable/vectorScanLimit.ts` holds the warn log, the limit and the install default (`VECTOR_SCAN_LIMIT_DEFAULT_FROM = '0.27.0'`, applied at boot beside the run-retention default).
+> - Correction to the bound above: near the limit, the decision is made on an exact `kvCount`, and ids that already exist do not count as growth. Without that, a re-hydrate that re-upserts every chunk of a large namespace would be refused. A delete lowers the remembered size.
+> - The Data Health line is P5 (`largestScannedVectorNamespace()` is its input).
 
 ### D5 — VEC-10: boot tells "extension missing" from "database broken", and may fall back to keyword search when the operator says so
 
@@ -274,6 +296,25 @@ feature does.
 
 The page reuses the existing check row; the strings are added in en, es, fr and pt-BR.
 
+> **IMPLEMENTED 2026-12-23 (P4, branch `feat/adr1225-p4-vector-extension`).**
+> - **Detection:** `ensureVectorExtension` reads `pg_extension` and creates only an absent extension. A failed `CREATE` is `missing`, with the SQLSTATE kept. A failed read stays fatal under either policy.
+> - **`OPENWOP_VECTOR_PG_ON_MISSING_EXTENSION`:** `fail` (default) throws `VectorExtensionMissingError`, which names the extension, both fixes and the `keyword` option. An unknown value is refused at registration.
+> - **`keyword`:** the DDL is split. The vector table, its column checks, the indexes and the HNSW backoff table are skipped; the lexical tables are still created.
+>   - `upsert` and `query` throw `vector_backend_unavailable`. `delete` and both pgvector purgers return 0, because no vector table can exist. The growth gauge reads nothing.
+>   - `vectorDenseAvailable()` is false, and the KB reads it in `doHydrate` and before the inline upsert. Search answers lexical-only, labelled, and ingest stores the chunks without vectors.
+> - **Pinned, not changed:** subject memory (upsert and recall each catch, so recall degrades to recency) and the product index (the query catches to `[]`; the refresh catches and logs). Both already degrade on a throwing vector surface.
+> - **Tests:** `adr0867-storage-engine-boot-checks.test.ts` (boot order, the `fail` message, `keyword` boot and the typed calls, a present extension, a failed read, a bad policy value) and `kb-1225-embedder-kind.test.ts` (keyword fallback with a positive control).
+> - **Not here:** P5 (the Data Health checks and doctor output).
+
+> **IMPLEMENTED 2026-12-23 (P5, branch `feat/adr1225-p5-data-health`).**
+> - **Checks:** `vector-search` and `search-embedder` on the cheap pass (`features/data-health/service.ts`), every code in the table above plus one: `indexed` (ok), for an operator-registered backend whose declared profile is `indexed`. `ann` would have claimed an HNSW index it does not have.
+> - **Reads:** pgvector's state comes from a new `readPgVectorIndexState()` beside `readPgVectorStats()`: the dense flag and the count of VALID HNSW indexes on the table, from the existing `HNSW_VALID_INDEXES_SQL` catalog read (no scan). `ann` means at least one valid HNSW index exists; it does not yet check that the index serves the operator's embedder (the per-embedder check needs the embedder id, which only the adapter knows per collection). A full-scan backend reads `largestScannedVectorNamespace()` and the P3 warn and max sizes. `search-embedder` reads `parseHostEmbedderConfig`; an unsupported value reads `keyword` instead of breaking the report.
+> - **"A multi-instance host"** is Cloud Run (`K_SERVICE` set), the signal `clientIp.ts` and the runtime-posture feature already use.
+> - **Alerting:** the three attention codes fire one new signal, `data.vector.degraded` (ticket on small-team and production), with a runbook section. ADR 1242's exemptions are shrink-only, so no exemption was added.
+> - **Doctor:** prints the checks with no change (it renders every check in the report).
+> - **Page:** each code is localized from its code and params in en, es, fr and pt-BR.
+> - **Tests:** `adr1167-data-health.test.ts` V1–V3; `adr1242-alert-coverage.test.ts` counts (42 attention pairs, 31 signals); `dataHealthPage.test.tsx` for `extension-missing` and `scan-large`.
+
 ### D6 — VEC-4: ADR 1184 D7 stands
 
 The plan asked for an HNSW index per dimension with a partial index per embedder. ADR 1184 D7 built
@@ -305,6 +346,39 @@ dimension" is one index. An index per historical embedder would charge about 1.8
 | P5 | D5 Data Health: both checks, doctor output, 4 locales | Service test per code; page test for `extension-missing` and `scan-large`. Sabotage: report `ann` without reading the index set ⇒ red. | Revert; read-only. |
 | P6 | D3 live half: `kb-eval-postgres-live.test.ts`; the lane also lists the four pgvector files, which learn `OPENWOP_PG_TEST_DSN` | `npm run ci:pg-live` on the local Postgres 15 + pgvector fixture. Sabotage: drop the embedder filter from `nearestSql` ⇒ the eval floor and the identity file both red. **Blocked on a quiet machine** (no gate running); zero spend. | Remove the files from the lane list. |
 | P7 | A scale bench script (10k, 100k, 1M rows in one namespace, p50/p95, exact vs ANN), opt-in, never in the gate | Records numbers into this ADR. **Blocked on time and disk on a quiet machine, and on ADR 1184 open question 5** (the counts CTE grows with the namespace). Zero spend. | Not shipped code. |
+
+> **P6, as built (2026-12-23, branch `feat/adr1225-p6-kb-eval-live`):** the live half is a
+> second `describe` in `test/pgvector-postgres-live.test.ts`, which is `pgvector-live.test.ts`
+> renamed, not the new `kb-eval-postgres-live.test.ts` D3 named: the test-file cap had no free
+> slot. The rename puts the file under the lane's `*-postgres-live` glob; with
+> `OPENWOP_PG_TEST_DSN` set it uses the lane's scratch database instead of a container and
+> never skips. The eval block registers the real adapter (`OPENWOP_SURFACE_VECTOR=pgvector`,
+> width 256, the local embedder's), sets `OPENWOP_KB_LEXICAL_PERSIST_MIN_CHUNKS=0` so every
+> collection reads the persisted lexical index, runs the 200 queries, checks that the vectors
+> are in the table (a silent fallback to memory vectors would pass the floor and prove
+> nothing), and asserts the committed floor. Document storage stays `memory://`: the eval
+> measures retrieval, and the KV rows are not on the path it measures. `scripts/ci.sh`
+> (`ci:full`) follows the rename. **Not done:** the other three pgvector live files
+> (`pgvector-hnsw-live`, `pgvector-embedder-identity-live`, `pgvector-hnsw-pool`) still read
+> their own DSN and are not in the lane. Each rename needs its own `unique-kill` line, and
+> `hnsw-live` seeds 20,000 rows, which is too heavy to add without measuring it first.
+>
+> **Measured (2026-12-23, local Postgres 15 + pgvector 0.8.7, lane run):** hybrid recall@10
+> **0.920** against the 0.9 floor; dense 0.802; the default mode (hybrid) 0.920; multi-collection
+> 0.738. The file ran 8 of 8 in 22 s.
+>
+> **P6b, as built (2026-12-23, branch `feat/adr1225-p6b-pgvector-lane`):** closes the "Not done"
+> above for three of the files. `pgvector-hnsw-live`, `pgvector-embedder-identity-live` and
+> `kb-pg-lexical-live` are renamed `*-postgres-live.test.ts`, so the lane's glob picks them up,
+> each with its own `unique-kill` line; their old names leave the grandfather list (shrink-only).
+> Each now prefers the lane's `OPENWOP_PG_TEST_DSN` and keeps its own DSN variable as a fallback
+> only when the lane's is unset, with the old loopback-and-name guard still applied to that
+> fallback. Ratchet ids and sabotage patch names are unchanged; only the paths in the ledgers move.
+> Measured: the lane ran the three files green (6, 9 and 8 cases) on local Postgres 15 +
+> pgvector 0.8.7, so the 20,000-row HNSW seed fits the lane. **Correction to the "Not done" list
+> above:** `pgvector-hnsw-pool` is not a live file. It mocks `pg` and records the pool's options and
+> statements, so it runs in the ordinary suite and has no place in the lane. With this, every
+> pgvector file that talks to a real database is in the lane.
 
 Nothing here needs cloud spend. A provider-embedder eval run is deferred to an install with a key
 and a budget.
@@ -404,3 +478,84 @@ Assumptions made instead of asking:
 4. The tool description under the local embedder may need a wording change; P1 finds out. *(Answered 2026-12-09: it did. See the D1 note.)*
 5. Not verified: how the product index behaves when the vector surface throws; whether the KB's
    inline ingest tolerates a skipped vector write without other changes. P4 covers both.
+
+---
+
+## Addition 2026-12-22 — a pass mark before an embedding model or an index goes live (KNO-15)
+
+Status of this addition: Accepted (2026-12-22, user direction: build all planned work). Requirement: Campaign Studio KNO-15 (R2).
+
+---
+
+### D7 — No model or index change goes live unmeasured (KNO-15)
+
+#### What exists
+
+- D3 gave the checked-in corpus a floor: `floors.hybrid.recallAt10` = 0.90 in `backend/typescript/scripts/kb-eval/baseline.json`, enforced by `kb-0904-fair-fusion.test.ts` through `floorFailures`. It covers the built-in test embedder and any code change to ranking.
+- `kb-eval/run.ts` can measure a real provider when a person sets `KB_EVAL_PROVIDER`. Nothing requires it, and the floor is not applied to that run.
+- A workspace changes its own index with `startReindex` (`kbService.ts:3963`). `drainReindex` (`:4521`) builds the new vectors beside the old ones and then **always** cuts over. Whether search got worse is never asked.
+
+#### D7a — A collection's own test questions
+
+On the `kb:collection` row, beside `retrievalConfig`:
+
+```ts
+searchTests?: Array<{ id: string; question: string; documentIds: string[] }>;  // max 50; 1–5 documents each
+searchTestFloor?: number;       // recall@10, default 0.8, 0.5–1
+```
+
+No new store: the set belongs to one collection, is small, and goes with it. `PUT …/collections/:collectionId/search-tests` needs `workspace:write`, refuses managed collections, and refuses a document the writer cannot read. Questions are the workspace's own content and are fenced like any other if a model ever reads them; no model reads them here. A question whose documents are all gone is skipped and reported.
+
+A person adds a question from a search result ("This is the right answer for this question") or types one. `GET …/search-tests/run` scores the serving index now, using the metric functions of `kb-eval/harness.ts` (`docRanking`, `scoreQuery`) moved to `features/kb/retrievalMetrics.ts`; the harness imports them, so there is one definition of recall.
+
+#### D7b — The gate in the reindex cutover
+
+When the last chunk is embedded, before `drainReindex` claims `cutting-over`:
+
+1. Fewer than 5 usable questions: cut over as today and store `gate: { state: 'not_tested' }` on the job. The screen says "Switched without a test".
+2. Otherwise run every question against the serving index and against the staging namespace, in the collection's own retrieval mode. `searchDetailed` takes an internal, never routed, `namespace` argument for this.
+3. **Pass:** new recall@10 ≥ the floor, and no more than 0.05 below the serving index. Cut over; store both scores.
+4. **Fail:** job status `held`, `gate: { state: 'failed', before, after, worst: [questionId…] }`. The old index keeps serving. The owner may discard (the existing cancel path) or switch anyway with a reason; that calls `appendAudit(tenantId, 'kb.reindex.gate_overridden', …)` with ids and scores, not question text.
+5. **A test that errors is a failure**, never a pass. Query embeddings are charged to the existing embed budget; with no budget left the job is `paused`, as for a build batch.
+
+`held` is live for `assertNoLiveReindex`, so documents cannot change under a decision. It is bounded by the job's existing ceiling, after which it is cancelled and the staging vectors are removed. The screen says when. `sameReindexJob` and the compare-and-swap writes are unchanged.
+
+#### D7c — A change of the host's own model
+
+The built-in default embedder and the host-paid one are operator settings, so no workspace job runs. The rule: `kb-eval/run.ts --check-floor` applies `floorFailures` to a provider run and exits 1 below the floor; `floors` gains `provider.recallAt10` (0.90). Changing the default model constant in code without a committed report `kb-eval/reports/<embedderId>.json` that meets the floor turns `kb-0904-fair-fusion.test.ts` red. A provider run costs a small amount of real embedding spend and is started by a person; the gate itself makes no network call.
+
+#### Matrix changes
+
+Rows 3 to 7: none. Row 8: tests `workspace:write`, override `host:org:manage` (the reindex scope). Row 9: a reindex is not a run output; the scheduled drain stays a recorded, idempotent verb and re-reads the job row. Row 10: "Search tests" in the Search settings section, and the held state on the reindex panel. RFC: none.
+
+#### Phases
+
+| Phase | Scope | Accept when | Tests to extend, and sabotage |
+|---|---|---|---|
+| P8 | D7a: `retrievalMetrics.ts`, routes, panel, 4 locales | Score equals the harness for the same set | `kb-route.test.ts`, `kb-0904-fair-fusion.test.ts`. Sabotage: count chunks, not documents ⇒ red |
+| P9 | D7b: `drainReindex`, job projection, override route, `KbViews.tsx` | A worse staging index is held and the old one still answers; an error holds; the ceiling frees the collection | `kb-reindex.test.ts`, `kb-reindex-scheduled-drain.test.ts`. Sabotage: treat a thrown test as a pass ⇒ red; leave `held` out of the live set ⇒ red |
+| P10 | D7c: `run.ts`, `baseline.json`, the constant's pin | A new default model with no report is red | `kb-0904-fair-fusion.test.ts`. Sabotage: change the constant only ⇒ red |
+
+> **CORRECTION 2026-12-22 (P8 build), to D7a.** The run is a `POST` that needs
+> `workspace:write`, because it can spend: one query embedding per question (50 at most), and
+> one more call each with a paid reranker. If any search falls back to a simpler method, or
+> meets the daily cap, the result is "not scored" with the reason, never a number. Scoring
+> searches as the person who clicked, and every collection read leaves `searchTests` out,
+> because it holds people's questions and the ids of restricted documents. `searchTestFloor` is not
+> stored until P9 reads it. The knowledge base has no workspace export yet (`EXPORT_DEBT`), so
+> only a person's own export and erasure cover the questions.
+>
+> Two more rules from the P8 review (#7357). **A question stays hidden after its restricted document is
+> deleted:** the roles that could read the document are kept with the question, so everyone else still sees
+> only a count. If a document returns under the same id, the kept roles still apply until someone changes who
+> may read it; a sync or re-import does not count as that. The record belongs to the document id, so a question
+> added to a returned document before its access is set is hidden the same way, also from its author. **A run checks both
+> daily allowances first**, query embedding and the operator's reranker, and spends nothing when either
+> cannot cover every question. The `daily_cap` answer names which one (`limit: 'embedding' | 'reranker'`).
+
+P9 touches the same function as P3 and P4 of this ADR; do not run them at the same time.
+
+#### Open questions (defaults chosen)
+
+- Should testing be compulsory? **No.** A workspace with no questions is not blocked; it is told it switched untested.
+- Generate questions with AI? **Later, not here.** A model writing its own exam from the same documents flatters the new index.

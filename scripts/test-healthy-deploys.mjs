@@ -255,6 +255,59 @@ test('classifier: contract samples', () => {
     assert.equal(cls(sql), 'contract', sql);
   }
 });
+// Review of #7273 (2026-12-22): tightening statements the rules used to read as
+// expand, or not see at all. Each is a contract, and a declared expand holding one
+// is a mismatch.
+const TIGHTENING = [
+  'ALTER TABLE t ADD FOREIGN KEY (p_id) REFERENCES p (id);',
+  'ALTER TABLE t ADD FOREIGN KEY (p_id) REFERENCES p (id) ON DELETE CASCADE NOT VALID;',
+  'ALTER TABLE t ADD CHECK (a > 0);',
+  'ALTER TABLE t ADD UNIQUE (a);',
+  'ALTER TABLE t ADD EXCLUDE USING gist (r WITH &&);',
+  'ALTER TABLE t ENABLE ROW LEVEL SECURITY;',
+  'ALTER TABLE t FORCE ROW LEVEL SECURITY;',
+  "CREATE POLICY p ON t AS RESTRICTIVE USING (tenant_id = current_setting('app.tenant'));",
+  'CREATE POLICY p ON t AS PERMISSIVE FOR ALL TO PUBLIC USING (true);',
+  'ALTER POLICY p ON t USING (false);',
+  'ALTER TABLE t ADD COLUMN p_id TEXT REFERENCES p (id);',
+  'ALTER TABLE t ADD COLUMN p_id TEXT REFERENCES p (id) ON DELETE RESTRICT;',
+  'CREATE TABLE c (id TEXT PRIMARY KEY, p_id TEXT NOT NULL REFERENCES p (id));',
+  'CREATE TABLE c (id TEXT PRIMARY KEY, p_id TEXT, FOREIGN KEY (p_id) REFERENCES p (id));',
+];
+test('classifier: tightening statements are contract, and a declared expand holding one is a mismatch', () => {
+  for (const sql of TIGHTENING) {
+    const k = cls(sql);
+    assert.ok(k === 'contract' || k === 'mixed', `${sql} -> ${k}`);
+    assert.equal(cls(sql, '    // migration-kind: expand\n'), 'mismatch', `declared expand: ${sql}`);
+  }
+  for (const sql of TIGHTENING.slice(0, 12)) assert.equal(cls(sql), 'contract', sql);
+  // the comment-stripping still holds for the new rules
+  assert.equal(cls('ALTER TABLE t ADD COLUMN c TEXT; -- ALTER TABLE t ENABLE ROW LEVEL SECURITY', '    // CREATE POLICY later; ADD CHECK (c <> \'\')\n'), 'expand');
+});
+test('classifier: an inline REFERENCES is expand only when the parent is new, or ON DELETE is CASCADE or SET NULL on a nullable column', () => {
+  assert.equal(cls('ALTER TABLE t ADD COLUMN p_id TEXT REFERENCES p (id) ON DELETE CASCADE;'), 'expand');
+  assert.equal(cls('ALTER TABLE t ADD COLUMN p_id TEXT REFERENCES p (id) ON DELETE SET NULL;'), 'expand');
+  assert.equal(cls('CREATE TABLE p (id TEXT PRIMARY KEY); CREATE TABLE c (id TEXT PRIMARY KEY, p_id TEXT NOT NULL REFERENCES p (id));'), 'expand', 'a parent created in the same migration is known to no old binary');
+  assert.equal(cls('ALTER TABLE t ADD COLUMN p_id TEXT REFERENCES p (id);'), 'contract', 'NO ACTION: an old DELETE on p can be refused');
+  const ev = guard.staticEvidence(pg('ALTER TABLE t ADD COLUMN p_id TEXT REFERENCES p (id) ON DELETE CASCADE;'));
+  assert.match(ev.warnings.join('\n'), /ON UPDATE NO ACTION/);
+  assert.equal(cls('ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (p_id) REFERENCES p (id) ON DELETE CASCADE;'), 'contract', 'a named FK on an existing column stays contract whatever its ON DELETE');
+  // Review of #7281 (2026-12-22): three holes in the parent exemption.
+  assert.equal(cls('CREATE TABLE "public"."c" (id text, p_id text references "public"."p"(id));'), 'mixed', 'a quoted schema is PUBLIC.C, not PUBLIC: it does not exempt PUBLIC.P');
+  assert.equal(cls('CREATE TABLE "public"."p" (id text primary key); CREATE TABLE "public"."c" (id text, p_id text references "public"."p"(id));'), 'expand', 'the same quoted parent created here is exempt');
+  assert.equal(cls('create table c (id text primary key, p_id text not null references p(id) on delete set null);'), 'mixed', 'SET NULL on a NOT NULL column still refuses the parent delete');
+  assert.equal(cls("alter table t add column p_id text not null default 'x' references p(id) on delete set null;"), 'contract', 'SET NULL on a NOT NULL added column');
+  assert.equal(cls("alter table t add column p_id text default 'a,(b' not null check (x in (1,2)) references p(id) on delete set null;"), 'contract', 'NOT NULL found past a literal and a CHECK list');
+  assert.equal(cls('ALTER TABLE t ADD COLUMN p_id TEXT REFERENCES p (id) ON DELETE SET DEFAULT;'), 'contract', 'SET DEFAULT is not shown safe');
+  assert.equal(cls('create table c (id text, p_id text, foreign key (p_id) references p(id) on delete set null);'), 'mixed', 'a table-level SET NULL does not read nullability');
+  assert.equal(cls('create table if not exists p (id text primary key); create table c (id text, p_id text references p(id));'), 'mixed', 'IF NOT EXISTS may find an old parent');
+  // Re-review of #7281: PRIMARY KEY (and CHECK … IS NOT NULL) make a column NOT NULL too.
+  assert.equal(cls('create table c (p_id text primary key references p(id) on delete set null);'), 'mixed', 'an inline PRIMARY KEY is NOT NULL');
+  assert.equal(cls('create table c (id text, p_id text references p(id) on delete set null, primary key (id, p_id));'), 'mixed', 'a table-level PRIMARY KEY naming the column is NOT NULL');
+  assert.equal(cls('alter table t add column p_id text primary key references p(id) on delete set null;'), 'contract', 'an inline PRIMARY KEY on an added column is NOT NULL');
+  assert.equal(cls('create table c (id text, p_id text references p(id) on delete set null, check (p_id is not null));'), 'mixed', 'a table-level CHECK (col IS NOT NULL) is NOT NULL');
+  assert.equal(cls('create table c (id text, p_id text references p(id) on delete set null, primary key (id));'), 'expand', 'a table-level PRIMARY KEY on another column leaves it nullable');
+});
 test('classifier: mixed, unknown, comments, declarations, releases.json', () => {
   assert.equal(cls('ALTER TABLE t ADD COLUMN b TEXT; ALTER TABLE t DROP COLUMN a;'), 'mixed');
   assert.equal(cls('SELECT 1;'), 'unknown');
@@ -264,9 +317,32 @@ test('classifier: mixed, unknown, comments, declarations, releases.json', () => 
   assert.equal(cls('ALTER TABLE t ADD COLUMN c TEXT;', '    // migration-kind: contract expands=pg:58\n'), 'contract', 'a declaration may make an entry stricter');
   const rel = guard.classifyEntry({ family: 'postgres', version: 60, text: pg('CREATE TABLE x (a INT);'), manifest: { releases: [{ version: '9.9.9', rollingSafe: false, rollingUnsafeReason: 'r', schemaVersion: { postgres: 60 } }] } });
   assert.equal(rel.kind, 'contract', 'a rollingSafe:false release makes its migrations contract');
+  // 2026-12-22 (kicktodo-1b): a declared expand is not escalated when a declared
+  // contract in the SAME release accounts for the flag; with none, it still is.
+  const rs = { releases: [{ version: '9.9.9', rollingSafe: false, rollingUnsafeReason: 'r', schemaVersion: { postgres: 61 } }, { version: '9.9.8', schemaVersion: { postgres: 59 } }] };
+  const decl = (v, kind, sql) => `  ${v}: async (client) => {\n    // migration-kind: ${kind}\n    await client.query(\`${sql}\`);\n  },\n`;
+  const sib = new Map([[60, decl(60, 'expand', 'CREATE TABLE x (a INT);')], [61, decl(61, 'contract expands=pg:60', 'DROP TABLE old;')]]);
+  const k2 = (v, siblings) => guard.classifyEntry({ family: 'postgres', version: v, text: siblings.get(v), manifest: rs, siblings }).kind;
+  assert.equal(k2(60, sib), 'expand', 'the declared contract 61 accounts for the release flag');
+  assert.equal(k2(61, sib), 'contract');
+  const lone = new Map([[60, sib.get(60)], [61, decl(61, 'expand', 'CREATE TABLE y (a INT);')]]);
+  assert.equal(k2(60, lone), 'mismatch', 'no declared contract in the release: the conservative rule holds');
+  const outside = new Map([[59, decl(59, 'contract expands=pg:58', 'DROP TABLE z;')], [60, sib.get(60)]]);
+  assert.equal(k2(60, outside), 'mismatch', 'a contract in an OLDER release does not account for this one');
   const app = (body) => guard.classifyEntry({ family: 'app', version: 30, text: `  {\n${body}    version: 30,\n    name: 'rename-x',\n    async run() {},\n  },\n`, manifest: { releases: [] } }).kind;
   assert.equal(app(''), 'unknown', "an app migration's name is not SQL, and an undeclared one is unknown");
   assert.equal(app("    kind: 'expand',\n"), 'expand');
+  // Review of #7273: the same-release accounting for the APP family. A declared
+  // expand in a rollingSafe:false release is expand when a declared contract sibling
+  // in that release accounts for the flag, and a mismatch when none does.
+  const ars = { releases: [{ version: '9.9.9', rollingSafe: false, rollingUnsafeReason: 'r', appMigrationVersion: 31 }, { version: '9.9.8', appMigrationVersion: 29 }] };
+  const appDecl = (v, kind) => `  {\n    kind: '${kind}',\n    version: ${v},\n    name: 'm-${v}',\n    async run() {},\n  },\n`;
+  const k3 = (v, siblings) => guard.classifyEntry({ family: 'app', version: v, text: siblings.get(v), manifest: ars, siblings }).kind;
+  const appSib = new Map([[30, appDecl(30, 'expand')], [31, appDecl(31, 'contract')]]);
+  assert.equal(k3(30, appSib), 'expand', 'app: the declared contract 31 accounts for the release flag');
+  assert.equal(k3(31, appSib), 'contract');
+  const appLone = new Map([[30, appDecl(30, 'expand')], [31, appDecl(31, 'expand')]]);
+  assert.equal(k3(30, appLone), 'mismatch', 'app: no declared contract in the release, the conservative rule holds');
 });
 test('classifier on the real corpus: pg 52 ADD COLUMN is expand, pg 37 RENAME is contract, pg 7 is mixed', () => {
   const src = fs.readFileSync(path.join(root, 'backend/typescript/src/storage/postgres/schema.ts'), 'utf8');
@@ -275,6 +351,17 @@ test('classifier on the real corpus: pg 52 ADD COLUMN is expand, pg 37 RENAME is
   assert.equal(k(52), 'expand');
   assert.equal(k(37), 'contract');
   assert.equal(k(7), 'mixed');
+});
+test('classifier on the real corpus and releases.json: 0.26.0 pg 60 is expand and pg 61 contract, so 59 -> 61 plans grant 60', () => {
+  const src = fs.readFileSync(path.join(root, 'backend/typescript/src/storage/postgres/schema.ts'), 'utf8');
+  const e = guard.pgEntries(src);
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'releases.json'), 'utf8'));
+  const entries = [60, 61].map((v) => guard.classifyEntry({ family: 'postgres', version: v, text: e.get(v), manifest, siblings: e }));
+  assert.deepEqual(entries.map((x) => x.kind), ['expand', 'contract']);
+  const p = guard.plan(entries, { ledger: null, headLatest: 61 });
+  assert.deepEqual(p.refusals, []);
+  assert.equal(p.deferred?.id, 'postgres:61');
+  assert.equal(p.grant, 60);
 });
 
 // ── F6: the 7-day contract rule ──────────────────────────────────────────────
@@ -454,7 +541,9 @@ test('the ledger records the version the boot REACHES under the grant, not the n
   const deferred = canaryMod.schemaNow({ OPENWOP_DEPLOY_PG_GRANT: '60', OPENWOP_DEPLOY_PG_BASE: '59' });
   assert.equal(deferred.postgres, 60, 'ADR 1008: grant 60 stops before contract 61');
   assert.equal(deferred.pgContractGrant, '60');
-  assert.equal(canaryMod.schemaNow({ OPENWOP_DEPLOY_PG_GRANT: '60', OPENWOP_DEPLOY_PG_BASE: '61' }).postgres, 61, 'a database already past the contract stays past it');
+  // At least 61, not exactly: migrations after 61 also run until the next ungranted contract (62 did, and reddened this).
+  const past = canaryMod.schemaNow({ OPENWOP_DEPLOY_PG_GRANT: '60', OPENWOP_DEPLOY_PG_BASE: '61' }).postgres;
+  assert.ok(past >= 61 && past <= latest, `a database already past the contract stays past it (got ${past}, newest ${latest})`);
 });
 
 test('no backup means no migration: a failing hook, a FAILED Cloud SQL backup, and no backup configured all refuse', () => {
@@ -603,6 +692,24 @@ test('slow ordinary pages still breach, streams or not', async () => {
   const v = await judge(stats);
   assert.equal(v.healthy, false);
   assert.match(v.breaches.join(), /p95 600 ms/);
+});
+
+test('a new revision\'s first few slow pages do not roll it back; errors still do at once (2026-12-25)', async () => {
+  const { judgeCanary } = await import(path.join(root, 'scripts/lib/cloud-monitoring.mjs'));
+  const at = (canaryMin, over) => judgeCanary({ baseline: { requests: 200, r5xx: 0, p95Ms: 179, errorLogs: 0 }, baselineMin: 15, canaryMin,
+    canary: { requests: 28, p95Samples: 28, r5xx: 0, p95Ms: 511, errorLogs: 0, ...over } });
+  assert.equal(at(2).healthy, true, 'first minutes, few requests');
+  const early = at(4.9, { requests: 400, p95Samples: 400, p95Ms: 9000 });
+  assert.equal(early.healthy, true, 'too early, however many requests');
+  assert.match(early.notes.join(), /4\.9 min since the shift .*p95 not judged yet/);
+  const quiet = at(15, { requests: 99, p95Samples: 99 });
+  assert.equal(quiet.healthy, true, quiet.breaches.join());
+  assert.match(quiet.notes.join(), /WARN slow, not a breach: p95 511 ms on only 99 requests/);
+  assert.equal(at(5, { p95Ms: 2001 }).healthy, false, 'a severe p95 still breaches on few requests');
+  assert.equal(at(15, { requests: 19, p95Samples: 19, p95Ms: 9000 }).healthy, true, 'under 20 requests there is no p95, as before');
+  assert.equal(at(5, { requests: 100, p95Samples: 100 }).healthy, false, 'both bars met: a slow p95 breaches');
+  assert.match(at(2, { r5xx: 5 }).breaches.join(), /5xx rate/, 'the 5xx bar did not move');
+  assert.match(at(2, { errorLogs: 9 }).breaches.join(), /error logs/, 'the error-log bar did not move');
 });
 
 test('only the routes that hold a connection open are left out', async () => {

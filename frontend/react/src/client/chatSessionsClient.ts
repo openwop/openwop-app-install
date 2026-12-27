@@ -413,7 +413,7 @@ export async function getSessionFeedback(sessionId: string, check?: () => void):
 /** ADR 0777 — ask the server to bind an embedded conversation to the entity
  *  beside it. The server checks the caller may read it; a refusal (404) means
  *  NOT bound. Resolves true only when the server accepted. */
-export async function setConversationFocus(sessionId: string, focus: { kind: string; id: string }): Promise<boolean> {
+export async function setConversationFocus(sessionId: string, focus: { kind: string; id: string; part?: string }): Promise<boolean> {
   try {
     await http<unknown>(
       `/host/openwop-app/chat/sessions/${encodeURIComponent(sessionId)}/focus`,

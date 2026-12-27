@@ -343,8 +343,11 @@
   border-top-width: 2px;
   border-radius: 0;
 }
-/* Phone: one scrolling row instead of a wrapped stack. */
-@media (max-width: 759px) {
+/* Compact and medium windows (under 840px, the Material 3 window classes the
+ * shell uses, ADR 1350 D1): one scrolling row instead of a wrapped stack
+ * (PROJ-6; was a 759px query). From 600px the rail takes 80px, so the content
+ * is no wider than the old phone range. */
+@media (max-width: 839px) {
   :where(body:has(.app-shell, .app-gate)) .tabs:where(:not(.tabs--vertical)) {
     flex-wrap: nowrap;
     overflow-x: auto;
@@ -464,20 +467,21 @@
 }
 
 /* ── 7. Step rail ────────────────────────────────────────────────────────────
- * Each step is an outlined card with a round step number; the current step is
- * the primary container and its number the filled accent. */
-:where(body:has(.app-shell, .app-gate)) .step-rail__link {
-  padding: var(--space-3) var(--space-4);
-  border-color: var(--app-outline-variant);
-  border-radius: var(--app-card-radius);
+ * One tonal segment per step. Each state has its own fill or outline beside its
+ * words and glyph: not started = the quiet surface, in progress = an accent
+ * outline, needs you = the warning tint, done = the primary container, unknown =
+ * a dashed outline. The step being shown is the filled accent, whatever its state. */
+:where(body:has(.app-shell, .app-gate)) .step-rail__link { border-color: transparent; background: var(--app-surface-highest); }
+:where(body:has(.app-shell, .app-gate)) .step-rail__link[data-state="in-progress"] { border-color: var(--clay-text); background: var(--paper); color: var(--ink); }
+:where(body:has(.app-shell, .app-gate)) .step-rail__link[data-state="needs-you"] { background: color-mix(in oklab, var(--color-warning) 24%, var(--paper)); color: var(--ink); }
+:where(body:has(.app-shell, .app-gate)) .step-rail__link[data-state="done"] { background: var(--container); color: var(--on-container); }
+:where(body:has(.app-shell, .app-gate)) .step-rail__link[data-state="unknown"] { border: 1px dashed var(--app-field-outline); background: transparent; }
+:where(body:has(.app-shell, .app-gate)) .step-rail__link[data-state][aria-current="step"] {
+  border: 1px solid transparent;
+  border-radius: var(--app-shape-xl);
+  background: var(--clay-strong);
+  color: var(--color-on-scrim);
 }
-:where(body:has(.app-shell, .app-gate)) .step-rail__link:hover { background: transparent; }
-:where(body:has(.app-shell, .app-gate)) .step-rail__link[aria-current="step"] {
-  background: var(--container);
-  border-color: transparent;
-  color: var(--on-container);
-}
-:where(body:has(.app-shell, .app-gate)) .step-rail__name { gap: var(--space-2); font-weight: var(--app-weight-label); }
 :where(body:has(.app-shell, .app-gate)) .step-rail__index {
   display: inline-grid;
   place-items: center;
@@ -485,14 +489,24 @@
   inline-size: 1.5rem;
   block-size: 1.5rem;
   border-radius: var(--app-shape-full);
-  background: var(--app-surface-highest);
-  font-family: var(--sans);
-  font-size: var(--text-eyebrow);
-  font-weight: var(--weight-emphasis);
+  background: var(--app-state-hover);
+  font-weight: var(--weight-head);
   font-variant-numeric: tabular-nums;
-  color: var(--ink-2);
 }
-:where(body:has(.app-shell, .app-gate)) .step-rail__link[aria-current="step"] .step-rail__index {
-  background: var(--clay-strong);
-  color: var(--color-on-scrim);
+
+/* ── 8. Disabled controls (STATE-2) ─────────────────────────────────────────
+ * Material 3 fades disabled content to 38% (`--app-disabled-opacity`). The
+ * stock sheet fades buttons to 0.5 and a few controls to 0.4, 0.45, 0.55 or
+ * 0.6; in the app they all read the token. Each selector repeats the stock
+ * rule's own weight, and this sheet loads after it, so the token wins where
+ * the stock fade applied and a feature's more specific rule still wins over
+ * both. Fields are not here: they keep their quiet colours at full opacity
+ * (material3.css §1, FORM-7). A sign-in provider that is waiting (`cursor:
+ * wait`) is busy, not disabled, and keeps its fade. */
+:where(body:has(.app-shell, .app-gate)) button:disabled,
+:where(body:has(.app-shell, .app-gate)) button.is-disabled,
+:where(body:has(.app-shell, .app-gate)) :is(.btn-ghost, .ghost):is(.is-disabled, [aria-disabled="true"]),
+:where(body:has(.app-shell, .app-gate)) :is(.icon-button, .btn-accent, .btn-accent-solid, .chatinput-sigil-btn, .tabdeck-tab__popout, .notifprefs-day, .nb-level__btn):disabled,
+:where(body:has(.app-shell, .app-gate)) .notifprefs-urgent-row.is-disabled {
+  opacity: var(--app-disabled-opacity);
 }

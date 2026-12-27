@@ -256,4 +256,12 @@ export const messages = {
   consentReplayTurnOff: "Stop session recording",
   consentReplaySavedOn: "Session recording turned on.",
   consentReplaySavedOff: "Session recording turned off. Recordings of your visits are deleted.",
+  consentAdsLabel: "Also allow advertising cookies.",
+  consentAdsHint: "Lets this site's advertising partners, such as Google, measure which ads brought you here and show you ads that fit. Nothing goes to them unless you tick this.",
+  consentAdsStateOn: "Advertising cookies are on for you.",
+  consentAdsStateOff: "Advertising cookies are off for you.",
+  consentAdsTurnOn: "Allow advertising cookies",
+  consentAdsTurnOff: "Stop advertising cookies",
+  consentAdsSavedOn: "Advertising cookies turned on.",
+  consentAdsSavedOff: "Advertising cookies turned off.",
 } as const;

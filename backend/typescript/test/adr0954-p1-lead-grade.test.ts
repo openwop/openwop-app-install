@@ -142,8 +142,11 @@ describe('ADR 0954 P1 — leads per client', () => {
     const seen = await call<{ grade: { band: string; score: number } }>('opA', 'GET', `/${client}/leads/${contactId}/grade`);
     expect(seen.status).toBe(200);
     expect(seen.body.grade).toMatchObject({ band: 'F', score: 0 });
-    const explained = await call<{ stale: boolean }>('opA', 'GET', `/${client}/leads/${contactId}/grade?explain=1`);
+    const explained = await call<{ stale: boolean; signals: Array<{ signalId: string; label: string }>; criteria: unknown[] }>('opA', 'GET', `/${client}/leads/${contactId}/grade?explain=1`);
     expect(explained.body.stale).toBe(false);
+    // ADR 0954 D10 — the card names every signal in the model's words.
+    expect(explained.body.signals.map((s) => s.label)).toEqual(['Funnel step views', 'Funnel steps completed', 'Paid orders']);
+    expect(explained.body.criteria).toEqual([]);
 
     for (const [method, path] of [['GET', `/${client}/leads`], ['GET', `/${client}/leads/${contactId}/grade`], ['POST', `/${client}/leads/${contactId}/grade`], ['POST', `/${client}/leads`], ['GET', `/${client}/leads/models/active`]] as const) {
       const r = await call('opB', method, path, method === 'POST' && path.endsWith('/leads') ? { contactId } : undefined);

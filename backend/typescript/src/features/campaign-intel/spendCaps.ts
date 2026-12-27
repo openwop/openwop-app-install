@@ -104,7 +104,7 @@ declareCollection('campaign-intel:cap-state', { // ADR 1169 P2
   owner: 'campaign-intel', description: 'The state of one spend cap in one period: last spend read, coverage hash, status, paused targets and pause errors', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per cap and period, never aged out; deleted with its cap' }, references: [{ field: 'capId', target: 'campaign-intel:spend-cap', onDelete: 'cascade' }],
 });
 declareCollection('campaign-intel:spend-cap', { // ADR 1169 P2
-  owner: 'campaign-intel', description: 'A spend cap of an org: scope, limit, currency, period, breach action, staleness bound and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the cap or its campaign is deleted' }, references: [{ field: 'scope.campaignId', target: 'campaign-orchestration:campaign', onDelete: 'cascade' }],
+  owner: 'campaign-intel', description: 'A spend cap of an org: scope, limit, currency, period, breach action, staleness bound and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseCampaignIntelSubject', retention: { kind: 'permanent', reason: 'kept until a user deletes the cap or its campaign is deleted' }, references: [{ field: 'scope.campaignId', target: 'campaign-orchestration:campaign', onDelete: 'cascade' }],
 });
 const states = new DurableCollection<CapState>('campaign-intel:cap-state', (s) => `${s.tenantId}::${s.capId}::${s.periodKey}`);
 

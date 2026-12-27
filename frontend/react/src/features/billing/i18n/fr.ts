@@ -129,6 +129,7 @@ export const messages = {
   trialBillingOffBody: 'Ce site ne vend pas encore d’offres, il n’y a donc aucun essai à commencer. La page des tarifs présente ce qui est disponible.',
   trialForbiddenTitle: 'Vous ne pouvez pas commencer d’essai dans cet espace de travail',
   trialForbiddenBody: 'Seul un propriétaire ou un administrateur peut commencer un essai ou acheter une offre pour {{workspace}}. Demandez-le-lui, ou passez à votre espace de travail personnel.',
+  trialForbiddenNoSwitchBody: 'Seul un propriétaire ou un administrateur peut commencer un essai ou acheter une offre pour {{workspace}}. Demandez-le-lui.',
   trialThisWorkspace: 'cet espace de travail',
   trialUsePersonal: 'Utiliser mon espace de travail personnel',
   trialNotForSaleTitle: '{{name}} n’est pas en vente ici',

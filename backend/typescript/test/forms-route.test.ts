@@ -21,7 +21,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { addSuppression } from '../src/features/crm/suppressionService.js';
-import { getContact } from '../src/features/crm/contactsService.js';
+import { getContact, updateContact } from '../src/features/crm/contactsService.js';
 import { deleteSubject } from '../src/features/consent/consentService.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 
@@ -35,7 +35,7 @@ beforeAll(async () => {
   delete process.env.OPENWOP_AUTH_DISABLE_COOKIES;
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
-  for (const id of ['users', 'forms', 'crm' /* ADR 0892: CRM is opt-in */]) { const d = getToggleDefault(id); if (d) await saveConfig({ ...d, status: 'on' }, 'test'); }
+  for (const id of ['users', 'forms', 'cms', 'crm' /* ADR 0892: CRM is opt-in */]) { const d = getToggleDefault(id); if (d) await saveConfig({ ...d, status: 'on' }, 'test'); }
 });
 afterAll(async () => { await new Promise<void>((res) => server.close(() => res())); });
 
@@ -46,6 +46,7 @@ type Body = {
   forms?: Array<{ formId: string }>; fields?: unknown[]; honeypotField?: string;
   submissions?: Row[]; flaggedCount?: number; nextCursor?: string | null;
   message?: string; linkUrl?: string; submitMessage?: string; endings?: Array<{ when: unknown; message: string; linkUrl?: string }>; details?: { reason?: string; field?: string };
+  pageId?: string; displays?: Array<Record<string, unknown>>;
 };
 interface Res { status: number; body: Body }
 function client(initialCookie = '') {
@@ -185,6 +186,138 @@ describe('Forms: public render + submit', () => {
     const both = (await owner.get(`/host/openwop-app/forms/orgs/${orgId}/forms/${form.formId}/submissions`)).body.submissions!;
     expect(both.map((r) => r.contactId)).toEqual([contactId, contactId]); // attached, not a second contact
     expect((await getContact(contactId))?.leadSource).toBe('google / cpc');
+  });
+
+  // ADR 1323 D5 (FRM-05) — a form's map fills a NEW contact (phone and custom fields
+  // included); an EXISTING contact is never written by an anonymous post, and instead
+  // shows "This person sent new details", which a person accepts or dismisses.
+  it('ADR 1323 D5: the map fills a new contact; an existing one is untouched and gets suggestions to accept or dismiss', async () => {
+    const { owner, orgId } = await ownerWithOrg();
+    type Any = Record<string, unknown>;
+    const body = (r: Res): Any => r.body as unknown as Any;
+    const field = async (key: string, type: string, options?: string[]): Promise<string> => {
+      const r = await owner.post('/host/openwop-app/crm/fields', { key, label: key, type, ...(options ? { options } : {}) });
+      expect(r.status, JSON.stringify(r.body)).toBe(201);
+      return body(r).defId as string;
+    };
+    await field('plan', 'enum', ['basic', 'pro']);
+    await field('visits', 'number');
+    const budgetDef = await field('budget', 'string');
+    const fields = [
+      { key: 'name', label: 'Name', type: 'text', required: true },
+      { key: 'email', label: 'Email', type: 'email', required: true },
+      { key: 'mobile', label: 'Mobile', type: 'tel', required: false },
+      { key: 'plan', label: 'Plan', type: 'select', options: ['basic', 'pro'], required: false },
+      { key: 'visits', label: 'Visits', type: 'number', required: false },
+      { key: 'budget', label: 'Budget', type: 'text', required: false },
+      { key: 'agree', label: 'Agree', type: 'checkbox', required: false },
+      { key: 'src', label: 'Source', type: 'hidden', required: false, hidden: { value: 'spring' } },
+    ];
+    const contactMap = [
+      { field: 'name', to: 'name' }, { field: 'email', to: 'email' }, { field: 'mobile', to: 'phone' },
+      { field: 'plan', to: 'custom:plan' }, { field: 'visits', to: 'custom:visits' }, { field: 'budget', to: 'custom:budget' },
+    ];
+    const forms = `/host/openwop-app/forms/orgs/${orgId}/forms`;
+    // Refused at save: a field the contact field cannot take, a contact field that does
+    // not exist, a question that cannot be a phone.
+    for (const [bad, reason] of [
+      [{ field: 'agree', to: 'custom:budget' }, 'custom_kind'],
+      [{ field: 'budget', to: 'custom:nope' }, 'custom_unknown'],
+      [{ field: 'visits', to: 'phone' }, 'kind'],
+      [{ field: 'src', to: 'name' }, 'hidden_identity'], // anyone can change a link
+    ] as const) {
+      const r = await owner.post(forms, { ...CONTACT_FORM, fields, contactMap: [bad] });
+      expect(r.status, JSON.stringify(r.body)).toBe(400);
+      expect(r.body.details?.reason).toBe(reason);
+    }
+    const form = (await owner.post(forms, { ...CONTACT_FORM, fields, contactMap })).body;
+    expect(form.formId, JSON.stringify(form)).toBeTruthy();
+    await owner.patch(`${forms}/${form.formId}/status`, { status: 'published' });
+    const submit = (values: Any) => pub.post(`/host/openwop-app/public-forms/${form.formId}/submit`, { values });
+    const rows = async (): Promise<Array<Row & { contactMapDropped?: string[] }>> => (await owner.get(`${forms}/${form.formId}/submissions`)).body.submissions! as Array<Row & { contactMapDropped?: string[] }>;
+
+    // A NEW contact gets every mapped value.
+    const made = await submit({ name: 'Ada', email: 'ada-map@x.com', mobile: '+15551234567', plan: 'pro', visits: '3', budget: '5k' }); // a browser posts a number as text
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    const contactId = (await rows())[0]!.contactId!;
+    const created = (await getContact(contactId))!;
+    expect(created.phone).toBe('+15551234567');
+    expect(created.customFields).toEqual({ plan: 'pro', visits: 3, budget: '5k' });
+
+    // An EXISTING contact is byte-identical after an anonymous post with new details.
+    const before = JSON.stringify(await getContact(contactId));
+    expect((await submit({ name: 'Ada', email: 'ada-map@x.com', mobile: '+15559876543', plan: 'basic', visits: '3' })).status).toBe(201);
+    expect(JSON.stringify(await getContact(contactId))).toBe(before);
+
+    // ... and its page lists what is new: the phone and the plan, not what it already holds.
+    const sugUrl = `/host/openwop-app/crm/contacts/${contactId}/form-suggestions`;
+    type Sug = { submissionId: string; formTitle: string; contactVersion: string; values: Array<{ to: string; label: string; value: unknown; current?: unknown }> };
+    const sugs = async (): Promise<Sug[]> => { const r = await owner.get(sugUrl); expect(r.status, JSON.stringify(r.body)).toBe(200); return body(r).suggestions as Sug[]; };
+    const first = await sugs();
+    expect(first).toHaveLength(1);
+    expect(first[0]!.formTitle).toBe('Contact us');
+    expect(first[0]!.values.map((v) => [v.to, v.label, v.value, v.current])).toEqual([
+      ['phone', 'Mobile', '+15559876543', '+15551234567'],
+      ['custom:plan', 'Plan', 'basic', 'pro'],
+    ]);
+    // An anonymous caller cannot read or accept them.
+    expect((await pub.get(sugUrl)).status).not.toBe(200);
+    expect((await pub.post(sugUrl, { submissionId: first[0]!.submissionId, contactVersion: first[0]!.contactVersion })).status).not.toBe(200);
+    // ADR 1106 D4: with forms off (as in a build without it), neither route runs forms code.
+    await enableForms('off');
+    const offRead = await owner.get(sugUrl);
+    expect(offRead.status, JSON.stringify(offRead.body)).toBe(200);
+    expect(body(offRead).suggestions).toEqual([]);
+    expect((await owner.post(sugUrl, { submissionId: first[0]!.submissionId, contactVersion: first[0]!.contactVersion, values: ['phone'] })).status).toBe(404);
+    expect((await getContact(contactId))!.phone).toBe('+15551234567');
+    await enableForms('on');
+    // An accept must name the version it was shown.
+    const unversioned = await owner.post(sugUrl, { submissionId: first[0]!.submissionId, values: ['phone'] });
+    expect(unversioned.status).toBe(400);
+    expect(unversioned.body.details?.field).toBe('contactVersion');
+
+    // Accept one value: only it changes.
+    const accepted = await owner.post(sugUrl, { submissionId: first[0]!.submissionId, contactVersion: first[0]!.contactVersion, values: ['phone'] });
+    expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+    expect((await getContact(contactId))!.phone).toBe('+15559876543');
+    expect((await getContact(contactId))!.customFields.plan).toBe('pro');
+    const left = await sugs();
+    expect(left[0]!.values.map((v) => v.to)).toEqual(['custom:plan']);
+    // A value no longer new is refused as stale, never written, even at the current version.
+    const stale = await owner.post(sugUrl, { submissionId: first[0]!.submissionId, contactVersion: left[0]!.contactVersion, values: ['phone'] });
+    expect(stale.status).toBe(409);
+    expect(stale.body.details?.reason).toBe('suggestion_stale');
+    // The page that loaded `first` is behind the accept above: refused, nothing written.
+    const behind = await owner.post(sugUrl, { submissionId: first[0]!.submissionId, contactVersion: first[0]!.contactVersion, values: ['custom:plan'] });
+    expect(behind.status).toBe(409);
+    expect(behind.body.details?.reason).toBe('suggestion_stale');
+    expect((await getContact(contactId))!.customFields.plan).toBe('pro');
+    // A colleague sets the plan to a THIRD value after `left` was read. The old
+    // suggestion still differs from it, so only the version catches the edit: the
+    // click is refused and the colleague's value stays (review of #7567).
+    const shown = (await sugs())[0]!;
+    await updateContact(contactId, { customFields: { ...(await getContact(contactId))!.customFields, plan: 'team' } });
+    const overwrite = await owner.post(sugUrl, { submissionId: shown.submissionId, contactVersion: shown.contactVersion, values: ['custom:plan'] });
+    expect(overwrite.status, JSON.stringify(overwrite.body)).toBe(409);
+    expect(overwrite.body.details?.reason).toBe('suggestion_stale');
+    expect((await getContact(contactId))!.customFields.plan).toBe('team');
+
+    // Dismiss: the suggestion goes, the contact does not change.
+    const mid = JSON.stringify(await getContact(contactId));
+    expect((await owner.post(sugUrl, { submissionId: first[0]!.submissionId, dismiss: true })).status).toBe(200);
+    // Nothing is left: not this submission, and never the one that created the
+    // contact, whose old phone now differs from the accepted one.
+    const afterDismiss = await sugs();
+    expect(afterDismiss, JSON.stringify(afterDismiss)).toEqual([]);
+    expect(JSON.stringify(await getContact(contactId))).toBe(mid);
+
+    // A definition deleted after save drops that one value at delivery, and the
+    // submission (never the contact) says which.
+    expect((await owner.del(`/host/openwop-app/crm/fields/${budgetDef}`)).status).toBeLessThan(300);
+    expect((await submit({ name: 'Bo', email: 'bo-map@x.com', budget: '9k', visits: '1' })).status).toBe(201);
+    const bo = (await rows()).find((r) => r.values.email === 'bo-map@x.com')!;
+    expect(bo.contactMapDropped).toEqual(['budget']);
+    expect((await getContact(bo.contactId!))!.customFields).toEqual({ visits: 1 });
   });
 
   // FRMWF-2 / ADR 0648 D2 — an anonymous public submit must NOT resurrect a
@@ -508,6 +641,107 @@ describe('Forms: endings chosen by answer (FRM-03)', () => {
     const { PUB } = await quiz({ endings: undefined, submitMessage: undefined });
     const r = await answer(PUB, { size: '51+' });
     expect(Object.keys(r).sort()).toEqual(['ok', 'submissionId']);
+  });
+});
+
+// Campaign Studio FRM-10 (ADR-1324 P1) — forms that open over a page. Red when: an
+// out-of-range rule is clamped instead of refused; a page of another org is accepted;
+// a deleted page blocks a later save; a draft form, a switched-off display, another
+// org's form or another page's display is served; the page list reaches a visitor.
+describe('Forms: displays over a page (FRM-10)', () => {
+  const pop = (over: Record<string, unknown> = {}): Record<string, unknown> => ({ displayId: 'd1', enabled: true, as: 'popup', pages: { all: true }, trigger: { kind: 'delay', seconds: 15 }, ...over });
+  const formsOf = (orgId: string): string => `/host/openwop-app/forms/orgs/${orgId}/forms`;
+  const shownOn = async (orgId: string, page: string): Promise<unknown[]> => {
+    const r = await pub.get(`/host/openwop-app/public-forms/displays?${new URLSearchParams({ org: orgId, page }).toString()}`);
+    expect(r.status).toBe(200);
+    return (r.body.displays ?? []).map((d) => d.displayId);
+  };
+  async function livePage(owner: ReturnType<typeof client>, orgId: string, slug: string): Promise<string> {
+    const base = `/host/openwop-app/cms/orgs/${orgId}/pages`;
+    const made = await owner.post(base, { title: slug, slug, sections: [] });
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    for (const step of ['submit', 'approve']) {
+      const r = await owner.post(`${base}/${made.body.pageId}/${step}`, {});
+      expect(r.status, `${step}: ${JSON.stringify(r.body)}`).toBe(200);
+    }
+    return made.body.pageId!;
+  }
+
+  it('refuses an invalid display with a typed reason, and stores a valid one with its defaults', async () => {
+    const { owner, orgId } = await ownerWithOrg();
+    const stranger = await ownerWithOrg();
+    const foreignPage = await livePage(stranger.owner, stranger.orgId, 'theirs');
+    const make = (displays: unknown): Promise<Res> => owner.post(formsOf(orgId), { ...CONTACT_FORM, displays });
+    const refused: Array<[unknown, string]> = [
+      ['x', 'display_shape'],
+      [[pop({ trigger: { kind: 'delay', seconds: 4 } })], 'display_number'],
+      [[pop({ trigger: { kind: 'scroll', percent: 91 } })], 'display_number'],
+      [[pop({ trigger: { kind: 'button', label: ' ' } })], 'display_label'],
+      [[pop({ trigger: { kind: 'hover' } })], 'display_trigger'],
+      [[pop({ as: 'takeover' })], 'display_kind'],
+      [[pop({ audience: 'vip' })], 'display_audience'],
+      [[pop({ everyDays: 0 })], 'display_number'],
+      [[pop({ enabled: 'yes' })], 'display_shape'],
+      [[pop({ pages: {} })], 'display_pages'],
+      [[pop({ pages: { pageIds: [] } })], 'display_no_page'],
+      [[pop({ pages: { pageIds: [foreignPage] } })], 'display_page_unknown'],
+      [[pop(), pop()], 'display_id'],
+      [Array.from({ length: 6 }, (_, i) => pop({ displayId: `d${i}` })), 'too_many_displays'],
+    ];
+    for (const [displays, reason] of refused) {
+      const r = await make(displays);
+      expect([r.status, r.body.details?.reason], JSON.stringify(displays)).toEqual([400, reason]);
+    }
+    const made = await make([pop()]);
+    expect(made.body.displays).toEqual([{ ...pop(), audience: 'everyone', everyDays: 30 }]);
+    const F = `${formsOf(orgId)}/${made.body.formId}`;
+    expect((await owner.patch(F, { title: 'Renamed' })).body.displays, 'a save that does not name them keeps them').toHaveLength(1);
+    expect((await owner.patch(F, { displays: null })).body.displays).toBeUndefined();
+  });
+
+  it('a page deleted later is ignored and never blocks a save', async () => {
+    const { owner, orgId } = await ownerWithOrg();
+    const kept = await livePage(owner, orgId, 'kept');
+    const gone = await livePage(owner, orgId, 'gone');
+    const made = await owner.post(formsOf(orgId), { ...CONTACT_FORM, displays: [pop({ pages: { pageIds: [kept, gone] } })] });
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    expect((await owner.del(`/host/openwop-app/cms/orgs/${orgId}/pages/${gone}`)).status).toBeLessThan(300);
+    const again = await owner.patch(`${formsOf(orgId)}/${made.body.formId}`, { displays: made.body.displays });
+    expect([again.status, again.body.displays?.[0]?.pages]).toEqual([200, { pageIds: [kept] }]);
+    // Its last page goes too: the display is switched off, and later saves still work.
+    expect((await owner.del(`/host/openwop-app/cms/orgs/${orgId}/pages/${kept}`)).status).toBeLessThan(300);
+    const F = `${formsOf(orgId)}/${made.body.formId}`;
+    const off = await owner.patch(F, { displays: again.body.displays });
+    expect([off.status, off.body.displays?.[0]?.enabled, off.body.displays?.[0]?.pages]).toEqual([200, false, { pageIds: [] }]);
+    expect((await owner.patch(F, { displays: off.body.displays })).status).toBe(200);
+  });
+
+  it('serves a visitor only what may open on that page, and never which other pages', async () => {
+    const { owner, orgId } = await ownerWithOrg();
+    const other = await ownerWithOrg();
+    const home = await livePage(owner, orgId, 'home');
+    const make = async (displays: unknown, publish = true): Promise<string> => {
+      const made = await owner.post(formsOf(orgId), { ...CONTACT_FORM, displays });
+      expect(made.status, JSON.stringify(made.body)).toBe(201);
+      if (publish) expect((await owner.patch(`${formsOf(orgId)}/${made.body.formId}/status`, { status: 'published' })).status).toBe(200);
+      return made.body.formId!;
+    };
+    const live = await make([pop({ displayId: 'home-only', pages: { pageIds: [home] } }), pop({ displayId: 'off', enabled: false })]);
+    await make([pop({ displayId: 'everywhere', as: 'bar' })]);
+    await make([pop({ displayId: 'draft-form' })], false);
+    expect(await shownOn(orgId, 'home')).toEqual(expect.arrayContaining(['home-only', 'everywhere']));
+    expect(await shownOn(orgId, 'home')).toHaveLength(2);
+    expect(await shownOn(orgId, 'pricing')).toEqual(['everywhere']);
+    expect(await shownOn(other.orgId, 'home'), 'another org').toEqual([]);
+    expect(await shownOn('org:nobody', 'home'), 'an unknown org').toEqual([]);
+    const raw = await pub.get(`/host/openwop-app/public-forms/displays?${new URLSearchParams({ org: orgId, page: 'home' }).toString()}`);
+    expect(raw.body.displays?.find((d) => d.displayId === 'home-only')).toEqual({
+      formId: live, formTitle: 'Contact us', displayId: 'home-only', as: 'popup', trigger: { kind: 'delay', seconds: 15 }, audience: 'everyone', everyDays: 30,
+    });
+    expect(JSON.stringify((await pub.get(`/host/openwop-app/public-forms/${live}`)).body), 'the form itself does not list them').not.toContain('home-only');
+    expect((await pub.get('/host/openwop-app/public-forms/displays?page=home')).status).toBe(400);
+    await enableForms('off');
+    try { expect(await shownOn(orgId, 'home'), 'forms switched off').toEqual([]); } finally { await enableForms('on'); }
   });
 });
 

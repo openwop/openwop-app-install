@@ -289,6 +289,7 @@ ci_load_note() { # printed on FAILURE only — a green run needs no excuse
 # shellcheck source=lib/gate-ports.sh
 . "$ROOT/scripts/lib/gate-ports.sh"
 BG_LANES=""   # space-separated name:pid:log
+TG_TMP_DIRS=() # every Tracegate run dir this gate made; bg_lanes_kill removes what is left on ANY exit
 bg_lane_start() { # bg_lane_start <name> <fn>
   local name="$1" fn="$2" log
   if [ "${OPENWOP_CI_SERIAL_LANES:-0}" = 1 ]; then "$fn"; return; fi
@@ -331,6 +332,15 @@ bg_lanes_kill() {
     if [ "${OPENWOP_CI_KEEP_RUN_ARTIFACTS:-0}" != 1 ]; then rm -f "${pid#*:}"; fi
   done
   BG_LANES=""
+  # Only now, with the background ingest stopped: a red or interrupted gate never
+  # reaches tg_ingest's own rm, and each Tracegate run dir it left was up to 1.3 GB.
+  if [ "${OPENWOP_CI_KEEP_RUN_ARTIFACTS:-0}" != 1 ]; then
+    for e in ${TG_TMP_DIRS[@]+"${TG_TMP_DIRS[@]}"}; do
+      # gate_kill_tree does not wait: a dying child may still write once, so try twice.
+      rm -rf "$e" 2>/dev/null || { sleep 1; rm -rf "$e" || true; }
+    done
+  fi
+  TG_TMP_DIRS=()
 }
 trap 'rc=$?; statics_summary; stage_close "$rc"; stage_row run-total gate 0 "$(( $(date +%s) - CI_T0 ))" "$rc"; if command -v gate_verdict_record >/dev/null 2>&1; then gate_verdict_record "$rc" "$ROOT" || true; fi; bg_lanes_kill; bash "$ROOT/scripts/preflight-suite.sh" --release >/dev/null 2>&1; [ "$rc" -ne 0 ] && ci_load_note; exit $rc' EXIT
 trap 'exit 130' INT
@@ -465,7 +475,7 @@ sc node "$ROOT/scripts/check-adr-refs.mjs"
 # while protocolVersions[] carries one. What IS enforceable today is that the
 # migration surface does not GROW: every new /v1/ call site is one more thing to
 # move on cutover day, and the SPA already carries 630 of them.
-step "chain-pack event names: a protocol event or a registered vendor org (ADR 0683)"
+step "chain packs: manifests satisfy the v2 schema; event names are a protocol event or a registered vendor org (ADR 0683)"
 sc node "$ROOT/scripts/check-pack-event-names.mjs"
 
 step "v1 reliance: the migration surface does not grow (ADR 0642)"
@@ -1043,6 +1053,7 @@ tg_begin() { # tg_begin <lane> → TG_LANE TG_MODE TG_RUN TG_ARGS
   TG_MODE="$(node "$TG" mode --lane "$1" 2>/dev/null || echo off)"
   [ "$TG_MODE" = off ] && return 0
   TG_RUN="$(mktemp -d "${TMPDIR:-/tmp}/owp-tracegate-$1.XXXXXX")"
+  TG_TMP_DIRS+=("$TG_RUN")
   # ADR 0880: register the actual path before selection can fail or be interrupted.
   # A retained path may be partial; it is never a claim of terminal execution.
   [ "${OPENWOP_CI_KEEP_RUN_ARTIFACTS:-0}" != 1 ] || printf 'ci run artifact (tracegate-%s): %s\n' "$1" "$TG_RUN"
@@ -1079,6 +1090,7 @@ tg_end() { # tg_end [lane rc] — report now (cheap, prints in place); ingest in
   TG_RED_RUN=""
   if [ "${1:-0}" != 0 ]; then
     TG_RED_RUN="$(mktemp -d "${TMPDIR:-/tmp}/owp-tracegate-red-$TG_LANE.XXXXXX")"
+    TG_TMP_DIRS+=("$TG_RED_RUN")
     [ "${OPENWOP_CI_KEEP_RUN_ARTIFACTS:-0}" != 1 ] || printf 'ci run artifact (tracegate-red-%s): %s\n' "$TG_LANE" "$TG_RED_RUN"
     for f in predict.json results.json misses.txt; do [ -f "$TG_RUN/$f" ] && cp "$TG_RUN/$f" "$TG_RED_RUN/"; done
   fi
@@ -2109,7 +2121,7 @@ fi
 
 if [ "${OPENWOP_CI_LIVE:-0}" = "1" ]; then
   step "backend: live pgvector / pg-sql / opensearch (testcontainers)"
-  ( cd "$ROOT/backend/typescript" && OPENWOP_PGVECTOR_LIVE=1 npm run test -- test/pgvector-live.test.ts )
+  ( cd "$ROOT/backend/typescript" && OPENWOP_PGVECTOR_LIVE=1 npm run test -- test/pgvector-postgres-live.test.ts )
   ( cd "$ROOT/backend/typescript" && OPENWOP_PG_SQL_LIVE=1 npm run test -- test/pg-sql-live.test.ts )
   ( cd "$ROOT/backend/typescript" && OPENWOP_OPENSEARCH_LIVE=1 npm run test -- test/opensearch-live.test.ts )
   # H59 — the STORAGE adapter itself, against a real Postgres.

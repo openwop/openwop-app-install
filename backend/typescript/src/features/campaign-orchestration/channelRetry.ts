@@ -33,24 +33,43 @@ import { claimChannelRetry, claimChannelStart, releaseChannelRetry, releaseChann
 import { channelOutcomesUnknown, channelRunEnd } from './progress.js';
 import type { CampaignChannel, MarketingCampaign } from './types.js';
 import { getBrief } from '../campaign-brief/briefService.js';
-import { getPersona } from '../campaign-brief/personaService.js';
-
-/** One persona a channel draft can be written for. */
-export interface CampaignPersonaOption { id: string; name: string; role: string }
+import { channelLabelOptions, parseChannelLabels, type ChannelLabelOptions, type ChannelLabels } from '../campaign-brief/channelLabels.js';
+import { draftWithOnlyItem, reviewDraftItems } from '../campaign-brief/draftVerdicts.js';
+import { readChannelOutputs } from './channelChecks.js';
 
 /**
- * GEN-04 — the personas a draft of this campaign can be written for: the brief's
- * own, in the brief's order, and only those its client (org) owns. The same rule
- * as the brief context the generator reads (`campaign-brief/surface.ts`
- * `assembleContext`), so what is offered is what the generator will accept.
+ * ADR 1347 D4 (GEN-04) — what a draft of this campaign can be labelled with: the
+ * brief's personas (this client's, in the brief's order) with their pains, the buyer
+ * stages and the tones. The same options the brief context gives the generate node.
  */
-export async function campaignPersonas(tenantId: string, campaign: MarketingCampaign): Promise<CampaignPersonaOption[]> {
-  if (!campaign.briefId) return [];
+export async function campaignLabelOptions(tenantId: string, campaign: MarketingCampaign): Promise<ChannelLabelOptions> {
+  const empty: ChannelLabelOptions = { personas: [], stages: [], tones: [] };
+  if (!campaign.briefId) return empty;
   const brief = await getBrief(tenantId, campaign.briefId);
-  if (!brief || brief.orgId !== campaign.orgId) return [];
-  const rows = await Promise.all(brief.personaIds.map((id) => getPersona(tenantId, id)));
-  return rows.filter((p): p is NonNullable<typeof p> => p !== null && p.orgId === brief.orgId).map((p) => ({ id: p.id, name: p.name, role: p.role ?? '' }));
+  if (!brief || brief.orgId !== campaign.orgId) return empty;
+  return channelLabelOptions(tenantId, brief);
 }
+
+const LABEL_MESSAGES: Record<string, string> = {
+  persona_not_in_brief: 'That persona is not one of this campaign\'s brief.',
+  stage_unknown: 'That is not a buyer stage.',
+  pain_not_in_brief: 'That pain is not one of the brief\'s personas\' pain points.',
+  tone_unknown: 'That tone is not one of the brief\'s tones.',
+  invalid: 'That label is not valid.',
+};
+
+/** THE parser for the start and retry routes and the chat tool: labels from a request,
+ *  checked against this campaign's options, or a typed 422 that names the field. */
+export async function parseCampaignLabels(tenantId: string, campaign: MarketingCampaign, raw: { personaId?: unknown; buyerStage?: unknown; pain?: unknown; tone?: unknown }): Promise<ChannelLabels> {
+  const given = ['personaId', 'buyerStage', 'pain', 'tone'].some((k) => { const v = (raw as Record<string, unknown>)[k]; return v !== undefined && v !== null && v !== ''; });
+  if (!given) return {};
+  const parsed = parseChannelLabels(raw, await campaignLabelOptions(tenantId, campaign));
+  if (!parsed.ok) throw refuse(LABEL_MESSAGES[parsed.reason] ?? 'That label is not valid.', 422, parsed.reason, { field: parsed.field });
+  return parsed.labels;
+}
+
+/** The run inputs and metadata labels become. */
+const labelInputs = (labels: ChannelLabels): Record<string, string> => Object.fromEntries(Object.entries(labels).filter(([, v]) => typeof v === 'string' && v));
 
 const log = createLogger('campaign-orchestration.channel-retry');
 
@@ -76,27 +95,43 @@ export type ChannelRefineOp = (typeof CHANNEL_REFINE_OPS)[number];
 
 export interface ChannelRetryResult { runId: string; campaignId: string; channel: CampaignChannel; replaced: { runId: string; how: 'rejected' | 'stopped' } }
 
+/** ADR 1347 D10 — the item a "more like this" retry works from, by the path the review
+ *  panel lists it under. The item itself is read here, from the ended run. */
+export interface MoreLikeThis { itemPath: string }
+
 const refuse = (message: string, status: number, reason: string, extra: Record<string, unknown> = {}): OpenwopError =>
   new OpenwopError(status === 409 ? 'conflict' : 'validation_error', message, status, { reason, ...extra });
 
 export async function retryChannel(
   deps: { storage: Storage; hostSuite: HostAdapterSuite },
-  input: { tenantId: string; campaign: MarketingCampaign; channel: CampaignChannel; actingUserId: string; refineOp?: ChannelRefineOp; personaId?: string; launchSubject?: LaunchSubject; personalTenant?: string; planExempt?: true },
+  input: { tenantId: string; campaign: MarketingCampaign; channel: CampaignChannel; actingUserId: string; refineOp?: ChannelRefineOp; moreLikeThis?: MoreLikeThis; labels?: ChannelLabels | Readonly<Record<string, unknown>>; launchSubject?: LaunchSubject; personalTenant?: string; planExempt?: true },
 ): Promise<ChannelRetryResult> {
   const { tenantId, campaign, channel, actingUserId } = input;
   if (!campaign.channels.includes(channel)) throw refuse('This campaign does not use that channel.', 422, 'channel_not_in_campaign', { channel });
   if (campaign.status === 'archived' || campaign.status === 'completed') throw refuse('This campaign is closed, so its channels cannot be run again.', 422, 'campaign_closed', { status: campaign.status });
   if (!campaign.briefId) throw refuse('This campaign has no brief to generate the channel from.', 422, 'brief_missing');
-  // GEN-04 — a draft for ONE persona: it must be one the brief lists and this
-  // campaign's client owns, decided here before anything is claimed or started.
-  if (input.personaId !== undefined) {
-    const offered = await campaignPersonas(tenantId, campaign);
-    if (!offered.some((p) => p.id === input.personaId)) throw refuse('That persona is not one of this campaign\'s brief.', 422, 'persona_not_in_brief');
-  }
+  // GEN-04 / ADR 1347 D4 — labels (a persona, stage, pain or tone) must be the brief's
+  // own, decided here before anything is claimed or started. Callers that parsed them
+  // already pass them again: the check is cheap and this is the one place a run starts.
+  const labels = input.labels ? await parseCampaignLabels(tenantId, campaign, input.labels) : {};
+  if (input.refineOp && input.moreLikeThis) throw refuse('Ask for one change at a time: more like an item, or a refine operation.', 422, 'one_change_at_a_time');
   const prior = campaign.channelState?.[channel];
   const ended = await channelRunEnd(campaign, channel);
   if (!ended || !prior) {
     throw refuse('This channel has no ended run to retry. It is still running, was approved, or has not been run.', 409, 'not_retryable', { channel, ...(prior ? { state: prior.state } : {}) });
+  }
+  // ADR 1347 D10 — "more like this" works from ONE item of the ENDED run's draft, read
+  // here from what that run recorded, never from the request. An item a person
+  // rejected is not one to write more of.
+  let priorDraft: Record<string, unknown> | undefined;
+  if (input.moreLikeThis) {
+    const read = await readChannelOutputs(deps.storage, campaign, channel);
+    if (read.status !== 'ok' || read.runId !== ended.runId) throw refuse('The ended run has no draft to work from.', 422, 'no_draft');
+    const only = draftWithOnlyItem(channel, read.outputs.draft, input.moreLikeThis.itemPath);
+    if (!only) throw refuse('That item is not in the ended run\'s draft.', 422, 'item_not_found', { itemPath: input.moreLikeThis.itemPath });
+    const reviewed = await reviewDraftItems(tenantId, campaign.orgId, channel, read.outputs.draft);
+    if (reviewed.some((it) => it.path === input.moreLikeThis!.itemPath && it.leftOut)) throw refuse('That item was rejected, so there is nothing to write more of.', 422, 'item_rejected', { itemPath: input.moreLikeThis.itemPath });
+    priorDraft = only;
   }
   const workflowId = channelWorkflowId(channel);
   // The channel chains are gated on their own feature; refuse before the claim.
@@ -110,11 +145,17 @@ export async function retryChannel(
   const started = await dispatchChannelRun(deps, {
     tenantId, campaign, channel, runId, actingUserId,
     // The chain hands `refineOp` to its generate node; unset is a plain draft.
-    inputs: { ...(input.refineOp ? { refineOp: input.refineOp } : {}), ...(input.personaId ? { personaId: input.personaId } : {}) },
+    inputs: {
+      ...(input.refineOp ? { refineOp: input.refineOp } : {}),
+      ...(priorDraft ? { refineOp: 'more-like-this', priorDraft } : {}),
+      ...labelInputs(labels),
+    },
     metadata: {
       retryOfRun: ended.runId,
       ...(input.refineOp ? { retryRefineOp: input.refineOp } : {}),
-      ...(input.personaId ? { retryPersonaId: input.personaId } : {}),
+      ...(input.moreLikeThis ? { retryRefineOp: 'more-like-this', retryItemPath: input.moreLikeThis.itemPath } : {}),
+      ...(labels.personaId ? { retryPersonaId: labels.personaId } : {}),
+      ...(Object.keys(labels).length > 0 ? { channelLabels: labels } : {}),
     },
     ...(input.personalTenant ? { personalTenant: input.personalTenant } : {}),
     ...(input.planExempt === true ? { planExempt: true as const } : {}),
@@ -197,12 +238,13 @@ async function resumedIfStarted(
  */
 export async function startChannel(
   deps: { storage: Storage; hostSuite: HostAdapterSuite },
-  input: { tenantId: string; campaign: MarketingCampaign; channel: CampaignChannel; actingUserId: string; runId?: string; launchSubject?: LaunchSubject; personalTenant?: string; planExempt?: true },
+  input: { tenantId: string; campaign: MarketingCampaign; channel: CampaignChannel; actingUserId: string; runId?: string; labels?: ChannelLabels | Readonly<Record<string, unknown>>; launchSubject?: LaunchSubject; personalTenant?: string; planExempt?: true },
 ): Promise<ChannelStartResult> {
   const { tenantId, campaign, channel, actingUserId } = input;
   if (!campaign.channels.includes(channel)) throw refuse('This campaign does not use that channel.', 422, 'channel_not_in_campaign', { channel });
   if (campaign.status === 'archived' || campaign.status === 'completed') throw refuse('This campaign is closed, so its channels cannot be started.', 422, 'campaign_closed', { status: campaign.status });
   if (!campaign.briefId) throw refuse('This campaign has no brief to generate the channel from.', 422, 'brief_missing');
+  const labels = input.labels ? await parseCampaignLabels(tenantId, campaign, input.labels) : {};
   const prior = campaign.channelState?.[channel];
   if (prior && input.runId && prior.runId === input.runId) return resumedIfStarted(deps.storage, tenantId, campaign, channel, prior.runId);
   if (prior) throw refuse('This channel has been started already.', 409, 'already_started', { channel, state: prior.state });
@@ -220,7 +262,8 @@ export async function startChannel(
     throw refuse('This channel has been started already.', 409, 'already_started', { channel, state: claimed.prior.state });
   }
   const started = await dispatchChannelRun(deps, {
-    tenantId, campaign, channel, runId, actingUserId, inputs: {}, metadata: { channelStart: true },
+    tenantId, campaign, channel, runId, actingUserId, inputs: labelInputs(labels),
+    metadata: { channelStart: true, ...(Object.keys(labels).length > 0 ? { channelLabels: labels } : {}) },
     ...(input.personalTenant ? { personalTenant: input.personalTenant } : {}),
     ...(input.planExempt === true ? { planExempt: true as const } : {}),
   });

@@ -135,7 +135,9 @@ export function buildNodeCatalog(): CatalogNode[] {
     const required = requiredHostSurfacesFor(typeId);
     nodes.push({
       typeId,
-      version: mod.version,
+      // The node's own version, which a chain pins: this row is what the pin check reads
+      // when a loaded pack's manifest row is skipped below (a tombstoned pack).
+      version: mod.nodeVersion ?? mod.version,
       label: typeId,
       description: '',
       category: 'flow',

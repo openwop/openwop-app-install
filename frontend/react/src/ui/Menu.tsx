@@ -29,6 +29,10 @@ export interface MenuAction {
   onSelect: () => void;
   disabled?: boolean;
   title?: string;
+  /** Makes the item one of a single-choice group (`role="menuitemradio"`) and marks
+   *  whether it is the chosen one (`aria-checked`) — e.g. the open chat tab in the
+   *  compact tab switcher (ADR 1284 P2). Omit for a plain `menuitem`. */
+  checked?: boolean;
 }
 export interface MenuSeparator { id: string; separator: true }
 export type MenuEntry = MenuAction | MenuSeparator;
@@ -182,7 +186,8 @@ export function Menu({ label, triggerContent, triggerClassName, triggerTitle, it
           <button
             key={entry.id}
             ref={(el) => { itemRefs.current[i] = el; }}
-            role="menuitem"
+            role={entry.checked === undefined ? 'menuitem' : 'menuitemradio'}
+            {...(entry.checked === undefined ? {} : { 'aria-checked': entry.checked })}
             type="button"
             className="tb-menu-item"
             tabIndex={i === activeIndex ? 0 : -1}

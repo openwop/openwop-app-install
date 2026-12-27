@@ -40,3 +40,18 @@ export function armOutcome(results: Pick<DecideResults, 'verdict' | 'arms'>, ind
   if (isLoss(results)) return 'lost';
   return index === 0 && results.arms.some((a) => a.key === results.verdict.arm) ? 'lost' : null;
 }
+
+/** The figures behind a variant's win, for the plain answer at the top of the result:
+ *  its rate, the original's, and the likely range of the difference (in rate units)
+ *  when the server gave one. `null` for any other verdict, and for a loss. */
+export interface WinnerFigures { arm: string; rate: number; controlRate: number; range?: [number, number] }
+export function winnerFigures(results: Pick<DecideResults, 'verdict' | 'arms'>): WinnerFigures | null {
+  const v = results.verdict;
+  if (v.kind !== 'winner' || isLoss(results)) return null;
+  const control = results.arms[0];
+  const arm = results.arms.find((a) => a.key === v.arm);
+  if (!control || !arm) return null;
+  const cs = arm.confidenceSequence;
+  const range = cs && Number.isFinite(cs[0]) && Number.isFinite(cs[1]) ? cs : undefined;
+  return { arm: arm.key, rate: arm.rate, controlRate: control.rate, ...(range ? { range } : {}) };
+}

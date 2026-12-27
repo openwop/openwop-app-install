@@ -18,6 +18,7 @@ import { A11yPrefsButton } from './A11yPrefsButton.js';
 import { navItemIsActive } from './features.js';
 import { IconButton } from '../ui/IconButton.js';
 import { useFocusTrap } from '../ui/useFocusTrap.js';
+import { useMediaQuery } from '../ui/useMediaQuery.js';
 import { isAdminPath } from './features.js';
 import { useFeatureAccess, useFeatureBadge, useFeatureLocked } from '../featureToggles/FeatureAccessContext.js';
 import { isAdminCaller, useEffectiveAccess } from '../client/useEffectiveAccess.js';
@@ -32,6 +33,13 @@ import { navGroupTitle, navHint, navLabel } from './navText.js';
 const WorkspaceSwitcher = lazy(() => import('./WorkspaceSwitcher.js').then((m) => ({ default: m.WorkspaceSwitcher })));
 
 const COLLAPSE_KEY = 'openwop.sidebar.collapsed';
+/** ADR 1350 D1 — Material 3 window classes. Compact (under 600px) draws the
+ *  bottom bar and a modal drawer; medium (600–839px) always draws the rail;
+ *  expanded and up (840px+) draw the drawer, which the person may collapse. */
+const MEDIUM_WINDOW = '(min-width: 600px) and (max-width: 839px)';
+const COMPACT_WINDOW = '(max-width: 599px)';
+/** ADR 1350 D3 — Material 3 navigation icons are 24dp. */
+const NAV_ICON = 24;
 
 export function Sidebar({ netOpen, onToggleNet }: { netOpen: boolean; onToggleNet: () => void }): JSX.Element {
   const { t } = useTranslation('chrome');
@@ -103,6 +111,15 @@ export function Sidebar({ netOpen, onToggleNet }: { netOpen: boolean; onToggleNe
   // Mobile: the rail is an off-canvas drawer; close it on every route change.
   const [drawerOpen, setDrawerOpen] = useState(false);
   useEffect(() => { setDrawerOpen(false); }, [location.pathname]);
+  // ADR 1350 D1 — at medium width the rail is drawn whatever the stored
+  // preference says; the preference itself is left alone for wide windows.
+  const medium = useMediaQuery(MEDIUM_WINDOW);
+  const compactWindow = useMediaQuery(COMPACT_WINDOW);
+  // The compact drawer is always full width (its labels must show), so the
+  // stored preference applies only from 840px up.
+  const railed = medium || (collapsed && !compactWindow);
+  // The modal drawer exists only on compact windows: growing past 599px closes it.
+  useEffect(() => { if (!compactWindow) setDrawerOpen(false); }, [compactWindow]);
   // SHELL-1 — while the mobile drawer is open it is a modal surface: trap focus
   // inside it (+ restore to the More trigger on close, both via useFocusTrap) and
   // close on Escape. Inactive on desktop (drawerOpen is always false there).
@@ -134,7 +151,7 @@ export function Sidebar({ netOpen, onToggleNet }: { netOpen: boolean; onToggleNe
               {...(active && !locked ? { 'aria-current': 'page' as const } : {})}
               title={locked ? t('navLocked') : undefined}
             >
-              <Icon size={18} />
+              <Icon size={NAV_ICON} />
               <span>{label}</span>
             </Link>
           );
@@ -146,7 +163,7 @@ export function Sidebar({ netOpen, onToggleNet }: { netOpen: boolean; onToggleNe
           aria-controls="app-primary-navigation"
           onClick={() => setDrawerOpen(true)}
         >
-          <MoreHorizontalIcon size={18} />
+          <MoreHorizontalIcon size={NAV_ICON} />
           <span>{t('mobileMore')}</span>
         </Button>
       </nav>
@@ -155,7 +172,7 @@ export function Sidebar({ netOpen, onToggleNet }: { netOpen: boolean; onToggleNe
       <aside
         id="app-primary-navigation"
         ref={drawerRef}
-        className={`app-sidebar${collapsed ? ' is-collapsed' : ''}${drawerOpen ? ' is-open' : ''}`}
+        className={`app-sidebar${railed ? ' is-collapsed' : ''}${drawerOpen ? ' is-open' : ''}`}
         aria-label={t('primary')}
         {...(drawerOpen ? { role: 'dialog' as const, 'aria-modal': true } : {})}
       >
@@ -188,14 +205,18 @@ export function Sidebar({ netOpen, onToggleNet }: { netOpen: boolean; onToggleNe
                 />
               </span>
             </Link>
-            <IconButton
-              className="app-sidebar-collapse"
-              label={collapsed ? t('expandNavigation') : t('collapseNavigation')}
-              aria-pressed={collapsed}
-              onClick={() => setCollapsed((v) => !v)}
-              title={collapsed ? t('expand') : t('collapse')}
-              icon={collapsed ? <ChevronRightIcon size={16} /> : <ChevronLeftIcon size={16} />}
-            />
+            {/* The toggle only where it does something: 840px and up. Medium is
+                always the rail and the compact drawer always full (ADR 1350 D1). */}
+            {!medium && !compactWindow && (
+              <IconButton
+                className="app-sidebar-collapse"
+                label={collapsed ? t('expandNavigation') : t('collapseNavigation')}
+                aria-pressed={collapsed}
+                onClick={() => setCollapsed((v) => !v)}
+                title={collapsed ? t('expand') : t('collapse')}
+                icon={collapsed ? <ChevronRightIcon size={16} /> : <ChevronLeftIcon size={16} />}
+              />
+            )}
           </div>
 
           {/* Workspace switcher (ADR 0015 — workspace-as-tenant): lists the
@@ -222,9 +243,9 @@ export function Sidebar({ netOpen, onToggleNet }: { netOpen: boolean; onToggleNe
             const title = navGroupTitle(group, tn);
             // Header-less groups (the pinned Chat/Inbox/Agents cluster) render
             // flush and always-expanded — no toggle, never collapsed.
-            const sectionCollapsed = group.headerless ? false : (!collapsed && !expandedSections.has(group.id));
+            const sectionCollapsed = group.headerless ? false : (!railed && !expandedSections.has(group.id));
             return (
-            <NavRailSection key={group.id} classPrefix="app-nav" title={title} showHeader={!collapsed && !group.headerless} collapsed={sectionCollapsed} onToggle={() => toggleSection(group.id)}>
+            <NavRailSection key={group.id} classPrefix="app-nav" title={title} showHeader={!railed && !group.headerless} collapsed={sectionCollapsed} onToggle={() => toggleSection(group.id)}>
                 {group.items.map((item) => {
                   const Icon = item.icon;
                   const active = navItemIsActive(item, location.pathname);
@@ -251,12 +272,12 @@ export function Sidebar({ netOpen, onToggleNet }: { netOpen: boolean; onToggleNe
                       >
                         <NavRailItemContent
                           classPrefix="app-nav"
-                          icon={<Icon size={16} />}
+                          icon={<Icon size={NAV_ICON} />}
                           label={navLabel(item, tn)}
                           locked={locked}
                           lockedLabel={t('navLocked')}
                           badge={badge}
-                          compact={collapsed}
+                          compact={railed}
                         />
                       </NavLink>
                     </li>
@@ -280,8 +301,14 @@ export function Sidebar({ netOpen, onToggleNet }: { netOpen: boolean; onToggleNe
                     className={`app-nav-link${isAdminPath(location.pathname) ? ' is-active' : ''}`}
                     title={t('adminEntryHint')}
                   >
-                    <span className="app-nav-icon" aria-hidden><SettingsIcon size={16} /></span>
-                    <span className="app-nav-label">{tn('groupAdmin', { defaultValue: 'Admin' })}</span>
+                    <NavRailItemContent
+                      classPrefix="app-nav"
+                      icon={<SettingsIcon size={NAV_ICON} />}
+                      label={tn('groupAdmin', { defaultValue: 'Admin' })}
+                      locked={false}
+                      lockedLabel=""
+                      compact={railed}
+                    />
                   </Link>
                 </li>
               </ul>

@@ -24,6 +24,9 @@
  *  - a replay fork cut right after round 1's marked completion resumes with the
  *    region re-armed (the gate asked again), not with the gate completed and the
  *    downstream node released (§C.6, the fold in `snapshotFromEventPrefix`);
+ *  - a producer that FAILED, was not retried (or used up its retries), and was
+ *    revisited after a refine: a replay from the start and one cut right after
+ *    the failure both ask the gate before the producer runs again (ADR 0772 D2);
  *  - a gate WITHOUT a loopback edge keeps today's key `…:gate:0` and no marker,
  *    flag on or off (stored runs replay byte-identically).
  */
@@ -90,7 +93,34 @@ beforeAll(async () => {
       return { status: 'success', outputs: { decision: r?.action ?? 'unknown', seenLoopback: ctx.loopback ?? null } };
     },
   });
+  // Fails its first `failures` executions. A replay serves its outcomes, never runs it.
+  registry.register({
+    typeId: 'test.adr1058.flaky',
+    version: '1.0.0',
+    sideEffecting: true,
+    async execute(ctx) {
+      const n = bump(draftRuns, ctx.runId);
+      const failures = Number((ctx.config as Record<string, unknown> | undefined)?.['failures']);
+      return n <= failures
+        ? { status: 'failure', error: { code: 'internal_error', message: `attempt ${n}` } }
+        : { status: 'success', outputs: { draft: `draft-${n}` } };
+    },
+  });
+  /** The gate opens however the draft ended. */
+  const flaky = (workflowId: string, config: Record<string, unknown>): unknown => ({
+    workflowId,
+    nodes: [
+      { nodeId: 'draft', typeId: 'test.adr1058.flaky', config },
+      { nodeId: 'gate', typeId: 'core.approvalGate', config: { title: 'Review the draft', actions: ['accept', 'reject', 'refine'] } },
+    ],
+    edges: [
+      { id: 'd-g', sourceNodeId: 'draft', targetNodeId: 'gate', triggerRule: 'all_complete' },
+      { id: 'again', sourceNodeId: 'gate', targetNodeId: 'draft', loopback: { on: 'refine', maxIterations: 2 } },
+    ],
+  });
   for (const raw of [
+    flaky('wf.adr1058.failed-once', { failures: 1 }),
+    flaky('wf.adr1058.failed-retried', { failures: 2, retry: { maxAttempts: 2 } }),
     def('wf.adr1058.native', 'core.approvalGate', { on: 'refine', maxIterations: 2, historyInput: 'rounds' }),
     def('wf.adr1058.native-fail', 'core.approvalGate', { on: 'refine', maxIterations: 1, onExhausted: 'fail' }),
     def('wf.adr1058.reinvoke', 'test.adr1058.suspendGate', { on: 'refine', maxIterations: 2 }),
@@ -256,6 +286,44 @@ describe('ADR 1058 — a refine re-enters the producer, bounded', () => {
     const forkEvs = await events(fork);
     expect(forkEvs.some((e) => e.nodeId === 'apply'), 'the fork must not release the gate\'s forward edge').toBe(false);
     expect(keyOf(requests(forkEvs).at(-1)).endsWith(':gate:1')).toBe(true);
+  });
+
+  describe.each([
+    { wf: 'wf.adr1058.failed-once', what: 'a failed step with no retry policy', failed: 1 },
+    { wf: 'wf.adr1058.failed-retried', what: 'a failed step that used up its retries', failed: 2 },
+  ])('$what, revisited after a refine', ({ wf, failed }) => {
+    /** What happened to the draft and the gate, in order. */
+    const story = (evs: Ev[]): string[] => evs.flatMap((e) => {
+      if (e.nodeId === 'draft' && ['node.failed', 'node.completed'].includes(e.type)) {
+        const code = (e.payload?.['error'] as Json | undefined)?.['code'];
+        return [e.type === 'node.failed' ? `draft failed ${String(code)}` : 'draft completed'];
+      }
+      if (e.nodeId !== 'gate') return [];
+      return e.type === 'interrupt.requested' ? ['gate asked'] : e.type === 'node.completed' ? ['gate answered'] : [];
+    });
+    const EXPECTED = [...Array.from({ length: failed }, () => 'draft failed internal_error'), 'gate asked', 'gate answered', 'draft completed', 'gate asked', 'gate answered'];
+    async function answerBoth(runId: string): Promise<void> {
+      await waitRequests(runId, 1);
+      expect((await decide(runId, REFINE)).status).toBeLessThan(300);
+      await waitRequests(runId, 2);
+      expect((await decide(runId, { action: 'accept' })).status).toBeLessThan(300);
+      expect(await waitFor(() => status(runId), (s) => TERMINAL.includes(s))).toBe('completed');
+    }
+
+    it.each(['from the start', 'cut right after the last failure'])('a replay %s asks the gate before the step runs again', async (from) => {
+      const src = await startRun(wf);
+      await answerBoth(src);
+      const evs = await events(src);
+      expect(story(evs)).toEqual(EXPECTED);
+      const lastFailure = evs.filter((e) => e.type === 'node.failed' && e.nodeId === 'draft').at(-1)!.sequence;
+      const f = await api<{ runId: string }>(`/runs/${src}:fork`, { method: 'POST', body: JSON.stringify({ mode: 'replay', fromSeq: from === 'from the start' ? 0 : lastFailure + 1 }) });
+      expect(f.status, JSON.stringify(f.body)).toBe(201);
+      const fork = f.body.runId;
+      expect(story(await waitRequests(fork, 1)), 'before anybody answers').toEqual(EXPECTED.slice(0, failed + 1));
+      await answerBoth(fork);
+      expect(story(await events(fork))).toEqual(EXPECTED);
+      expect(draftRuns.get(bareRunId(fork)), 'the replay ran nothing itself').toBeUndefined();
+    });
   });
 
   it('a gate without a loopback edge keeps today\'s key and carries no marker (flag on)', async () => {

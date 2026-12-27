@@ -24,6 +24,22 @@ The Firebase configs and Dockerfile live at the repo root because the Firebase
 CLI and Cloud Build expect them there; `up.sh` `cd`s to the repo root before
 invoking `gcloud` / `firebase`, so it works unchanged from this subdirectory.
 
+## First: the preflight
+
+Before anything is deployed, name what the configuration is missing:
+
+```bash
+node scripts/pack-preflight.mjs --pack gcp --tier small-team --env-file my.env
+```
+
+It reads files and environment only (no cloud call, nothing sent) and never
+prints a value. Exit 1 lists the required settings still missing; "Check by
+hand" lists what only the platform can show (backups, bucket versioning, the
+vector extension). The tiers and the settings are in
+`deploy/pack-requirements.json` (ADR 1217 D1). After the deploy, run
+`node scripts/doctor.mjs` against the running install: the preflight checks the
+configuration, the doctor checks what the install observes.
+
 ## Quick path
 
 Dry-run first (prints every command without mutating cloud state):
@@ -39,6 +55,13 @@ bash deploy/gcp/up.sh
 # When the printed commands look right, execute:
 OPENWOP_DEPLOY_CONFIRM=1 ... bash deploy/gcp/up.sh
 ```
+
+The script creates three Secret Manager secrets once and binds them to the
+service: the session secret, the admin token and the local BYOK key
+(`openwop-byok-encryption-key`, 64 hex). The BYOK key seals host-wide secrets
+(billing keys, OAuth client secrets); KMS wraps tenant secrets. Keep a copy of it
+outside the project (`gcloud secrets versions access latest --secret=openwop-byok-encryption-key`):
+a restored database cannot open those secrets without it.
 
 See the root [`DEPLOY.md`](../../DEPLOY.md) for the full 16-step recipe and
 [`DEPLOY-SMOKE.md`](../../DEPLOY-SMOKE.md) for the post-deploy verification.

@@ -232,7 +232,12 @@ export function FrontPage({ orgId, slug, surface, embed }: { orgId: string; slug
         // (the module then asks whether this site collects heat data at all).
         const startHeat = (k: string): void => {
           void import('./heatCapture.js')
-            .then((m) => m.startHeatCapture({ orgId, visitorKey: k, page: r.page.slug || '/', ...(r.page.experiment ? { experimentId: r.page.experiment.experimentId } : {}) }))
+            .then((m) => m.startHeatCapture({
+              orgId, visitorKey: k, page: r.page.slug || '/',
+              ...(r.page.experiment ? { experimentId: r.page.experiment.experimentId } : {}),
+              // ADR 1279 — the version these sections are, so the map is drawn on them.
+              ...(r.page.layoutVersion !== undefined ? { version: r.page.layoutVersion } : {}),
+            }))
             .then((stop) => { if (live) stopHeat = stop; else stop(); })
             .catch(() => undefined);
         };

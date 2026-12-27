@@ -16,20 +16,20 @@
  * Registered through the ONE decide choke (`registerApprovalEligibility`), which both
  * decide lanes (`claimApproval`, `rejectApproval`) call with the outcome.
  */
+import { isAnyOfThem } from '../../host/approvalIdentity.js';
 import { registerApprovalEligibility, type ApprovalEligibilityCheck } from '../../host/approvalService.js';
 import { assertTenantScope } from '../../host/accessControlService.js';
 import { OpenwopError } from '../../types.js';
 
-export const warehouseLoadEligibility: ApprovalEligibilityCheck = async (tenantId, decidedBy, approval, opts) => {
+export const warehouseLoadEligibility: ApprovalEligibilityCheck = async (tenantId, decider, approval, opts) => {
   if (opts?.isOperator) return;
-  if (!decidedBy) {
+  if (!decider) {
     throw new OpenwopError('forbidden_scope', 'Deciding a warehouse load requires an identified approver.', 403, { approvalId: approval.approvalId });
   }
-  if (!opts?.isPersonalOwner) await assertTenantScope(tenantId, decidedBy, 'workspace:write');
+  if (!opts?.isPersonalOwner) await assertTenantScope(tenantId, decider.ref, 'workspace:write');
   // An absent outcome is a caller that predates the field: treat it as the stricter approve.
   if (opts?.outcome === 'rejected' || opts?.isPersonalOwner) return;
-  const deciders = new Set([decidedBy, ...(opts?.spellings ?? [])]);
-  if ((approval.submitters ?? []).some((s) => deciders.has(s))) {
+  if (await isAnyOfThem(tenantId, decider, approval.submitters ?? [])) {
     throw new OpenwopError(
       'forbidden_scope',
       'Separation of duties: the person who asked for this warehouse load cannot approve it. Another member with write access must decide.',

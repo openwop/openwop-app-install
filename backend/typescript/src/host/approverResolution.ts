@@ -177,6 +177,13 @@ export async function canonicalReviewerUserId(tenantId: string, reviewerRef: str
  *      member's `subject` may be an `oidc:` principal that must match the bound
  *      reviewer's userId); a member with no mappable identity is excluded.
  * `openGate` (no refs of any kind) is returned for the caller's own open policy.
+ *
+ * CORRECTED 2026-12-24 (rule 1b): rule 1 still matches raw first, and a direct
+ * subject is now ALSO canonicalized through the same resolver as rule 2. It
+ * matches only when that resolver says it is the reviewer's own userId. Without
+ * this, the person behind an `oidc:<sub>`-issued key could never release the
+ * untrusted-write hold on their own run from their bearer (`user:<id>`), which
+ * the RFC 0256 trust-approver bound leg measured as a 403.
  */
 export async function isEligibleApprover(
   reviewerRef: string,
@@ -191,11 +198,23 @@ export async function isEligibleApprover(
   }
   // Rule 1 — raw direct-subject match (authoritative, unchanged).
   if (directSubjects.includes(reviewerRef)) return { eligible: true, openGate: false };
+  const me = await canonicalReviewerUserId(ctx.tenantId, reviewerRef);
+  // Rule 1b (ADR 1009 P2b / RFC 0256 §C, user decision 2026-12-24) — a direct
+  // subject that the identity resolver maps to the SAME userId as the reviewer.
+  // The untrusted-write hold names the key's issuer, which for an unbound OIDC
+  // person is `oidc:<sub>`, while that person's bearer reviews as `user:<id>`.
+  // Fail closed: a mapping that errors or names nobody matches nothing, and an
+  // unmapped subject is never compared raw a second time.
+  for (const subject of directSubjects) {
+    if (!subject.includes(':') || !subjectToUserId) continue;
+    let mapped: string | null = null;
+    try { mapped = await subjectToUserId(ctx.tenantId, subject); } catch { mapped = null; }
+    if (mapped && mapped === me) return { eligible: true, openGate: false };
+  }
   // Rule 2 — group/role members, canonicalized to userId. Delegation is
   // EXCLUDED here (rule 3 owns it) so a delegate is never mistaken for a
   // directly-eligible member — that distinction is what keeps a
   // principal+delegate pair from counting twice (ADR 0198 §identity).
-  const me = await canonicalReviewerUserId(ctx.tenantId, reviewerRef);
   if (groupRefs.length > 0 || roleRefs.length > 0) {
     const expanded = await resolveEligibleApprovers(
       { approverGroupRefs: groupRefs, approverRoleRefs: roleRefs },

@@ -93,12 +93,18 @@ import { __hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { __sqliteHandleOf } from '../src/storage/sqlite/index.js';
 import { buildDataCatalog } from '../src/host/dataCatalog.js';
 import {
-  ORPHAN_SCAN_REPORT_KEY, compactOrphanReport, mergeCleanAt, mergeVerified, referenceTrustKey, scanOrphans, tenantOfRow, valuesAt,
+  ORPHAN_SCAN_REPORT_KEY, compactOrphanReport, mergeCleanAt, mergeVerified, referenceTrustKey, scanOrphans, tenantOfRow, valuesAt, referenceApplies, referenceIdsOf,
 } from '../src/host/orphanScan.js';
 import {
   buildReverseIndex, compareDelete, ref2bReadiness, REF2B_BEHAVIOUR_CHANGE, REF2B_EDGE_COVERED, REF2B_SEAM_COLLECTIONS, type InboundReference,
 } from '../src/host/deleteEngine.js';
 import { createOrg, deleteOrg } from '../src/host/accessControlService.js';
+import { saveDesignPolicy } from '../src/host/designPolicy.js';
+import { saveSiteLookDraft } from '../src/host/siteBrand.js';
+import { bumpSiteContent } from '../src/host/siteState.js';
+import { components, componentVersions } from '../src/features/cms/componentStore.js';
+import { proposals } from '../src/features/cms/proposalStore.js';
+import { frozenItems, releases, releaseTimers } from '../src/features/cms/releaseStore.js';
 import { configureKmsClient, createLocalAesKmsClient } from '../src/byok/kmsEncryption.js';
 import { createContact, deleteContact, getContactKeyClaim } from '../src/features/crm/contactsService.js';
 import { createActivity } from '../src/features/crm/entities/activities.js';
@@ -190,6 +196,8 @@ const campaignOf = (c: Ctx): MarketingCampaign => {
 };
 const workflowDef = (workflowId: string): WorkflowDefinition => ({ workflowId, nodes: [{ nodeId: 'n1', typeId: 'core.flow.noop@1.0.0' }], edges: [] });
 
+const siteRow = (c: Ctx) => ({ tenantId: c.tenant, orgId: c.id, createdBy: USER, updatedBy: USER, createdAt: iso(), updatedAt: iso() });
+
 const SEAMS: Record<string, Seam> = {
   'crm:contact': {
     create: async (c) => (await createContact({ tenantId: c.tenant, name: 'Ref Contact', email: `ref2b-${c.tenant}@example.com`, contactId: `crm:ref2b-${c.tenant}` })).contactId,
@@ -202,6 +210,10 @@ const SEAMS: Record<string, Seam> = {
         await put(c.storage, 'commerce:saved-pm', id, { id, tenantId: c.tenant, orgId: c.org, contactId: c.id, sourceOrderId: 'ord-ref2b', stripeCustomerId: 'cus_ref2b', paymentMethodId: 'pm_ref2b', consentAt: iso() });
       },
       'crm:activity.contactId': async (c) => { await createActivity({ tenantId: c.tenant, orgId: c.org, kind: 'note', body: 'n', contactId: c.id, createdBy: USER, validators: makeLinkValidators(c.tenant, c.org) }); },
+      // Written by `createContact` itself (its identifier index, ADR 0263). ADR 1222 D9.
+      'cdp:contact-ident.contactId': async (c) => {
+        must((await c.storage.kvList('hostext:cdp:contact-ident:')).some((r) => r.value.includes(`"${c.id}"`) && r.value.includes(c.tenant)), 'contact identifier index');
+      },
       // Written by `createContact` itself (the primary-email claim).
       'crm:contactkeyclaim.contactId': async (c) => { must(await getContactKeyClaim(c.tenant, `ref2b-${c.tenant}@example.com`), 'contact key claim'); },
       'crm:task.contactId': async (c) => { await createTask({ tenantId: c.tenant, orgId: c.org, title: 't', contactId: c.id, createdBy: USER, validators: makeLinkValidators(c.tenant, c.org) }); },
@@ -217,6 +229,9 @@ const SEAMS: Record<string, Seam> = {
     delete: async (c) => { must(await deleteCompany(c.tenant, c.org, c.id), 'deleteCompany'); },
     edges: {
       'csm:account.crmRef.companyId': async (c) => { await createAccount({ tenantId: c.tenant, name: 'Acct', crmRef: { orgId: c.org, companyId: c.id } }); },
+      // ADR 1222 D9 — the `tasks-crm-unlink` / `activities-crm-unlink` company halves.
+      'crm:activity.companyId': async (c) => { await createActivity({ tenantId: c.tenant, orgId: c.org, kind: 'note', body: 'n', companyId: c.id, createdBy: USER, validators: makeLinkValidators(c.tenant, c.org) }); },
+      'crm:task.companyId': async (c) => { await createTask({ tenantId: c.tenant, orgId: c.org, title: 't', companyId: c.id, createdBy: USER, validators: makeLinkValidators(c.tenant, c.org) }); },
     },
   },
   'crm:deal': {
@@ -301,7 +316,7 @@ const SEAMS: Record<string, Seam> = {
       },
       'chat:tool-summary-conv.conversationId': { sameRowAs: 'chat:tool-summary.conversationId' },
       // A comment on a message of the conversation. Its `resourceId` is
-      // `<conversationId>#<messageId>`, never the conversation id (see NOT_CLEAN).
+      // `<conversationId>#<messageId>`; ADR 1222 D7 declares it (`resourceType`, `idBefore: '#'`).
       'comments:thread.resourceId': async (c) => {
         const messageId = `msg-${c.id}`;
         await c.storage.appendChatMessage({ messageId, sessionId: c.id, role: 'user', content: JSON.stringify({ role: 'user', content: 'hi' }), meta: null, authorSubject: null, createdAt: iso() });
@@ -327,6 +342,18 @@ const SEAMS: Record<string, Seam> = {
       'access-members.orgId': async (c) => { await createMember({ orgId: c.id, tenantId: c.tenant, displayName: 'M' }); },
       'access-teams.orgId': async (c) => { await createTeam({ orgId: c.id, tenantId: c.tenant, name: 'T' }); },
       'orgs:invite.orgId': async (c) => { await createInvitation({ tenantId: c.tenant, orgId: c.id, email: 'ref2b@example.com', role: 'viewer' }); },
+      'cms:component.orgId': async (c) => { await components.put({ componentId: `cmp-${c.tenant}`, ...siteRow(c), name: 'C', version: 1, revision: 1, design: { sections: [], fields: [], looks: [] } as never }); },
+      'cms:componentversion.orgId': async (c) => { await componentVersions.put({ versionId: `cmp-${c.tenant}@1`, componentId: `cmp-${c.tenant}`, tenantId: c.tenant, orgId: c.id, version: 1, design: {} as never, publishedBy: USER, publishedAt: iso() }); },
+      'cms:designpolicy.orgId': async (c) => { await saveDesignPolicy(c.tenant, c.id, { designersOnly: true, lockStructure: false }, USER); },
+      'cms:release.orgId': async (c) => { await releases.put({ releaseId: `rel-${c.tenant}`, ...siteRow(c), name: 'R', version: 1, state: 'live', items: [] }); },
+      'cms:releaseitem.orgId': async (c) => { await frozenItems.put({ itemId: `rel-${c.tenant}/p`, releaseId: `rel-${c.tenant}`, tenantId: c.tenant, orgId: c.id, kind: 'page', pageId: 'p', baseVersion: 1, content: { title: 'P', sections: [] }, by: USER, at: iso() }); },
+      'cms:releasetimer.orgId': async (c) => { await releaseTimers.put({ releaseId: `rel-${c.tenant}`, tenantId: c.tenant, orgId: c.id, at: iso() }); },
+      'cms:proposal.orgId': async (c) => { await proposals.put({ proposalId: `prop-${c.tenant}`, tenantId: c.tenant, orgId: c.id, pageId: 'p', userId: USER, summary: 'S', items: [], createdAt: iso(), expiresAt: iso() }); },
+      'site:state.orgId': async (c) => { await bumpSiteContent(c.tenant, c.id, 'page'); },
+      'site:brand.orgId': async (c) => {
+        // A draft, not a published look: publishing moves `site:state`, whose key is the org id alone.
+        await saveSiteLookDraft(c.tenant, c.id, { brandId: null, style: { sectionRule: 'line' }, baseVersion: 0 }, USER);
+      },
     },
   },
   wfreg: {
@@ -382,6 +409,11 @@ const SEAMS: Record<string, Seam> = {
       },
       // Raw: the memo's writer is private to the pacing check.
       'campaign-intel:pacing.campaignId': async (c) => { await put(c.storage, 'campaign-intel:pacing', `${c.tenant}::${c.id}`, { key: `${c.tenant}::${c.id}`, tenantId: c.tenant, campaignId: c.id, band: 'warning', at: iso() }); },
+      // Raw: the writer computes a plan from imported history first (`saveBudgetPlan`).
+      'campaign-intel:prediction.campaignId': async (c) => {
+        const key = `${c.tenant}::${c.org}::p-${c.id}`;
+        await put(c.storage, 'campaign-intel:prediction', key, { key, predictionId: `p-${c.id}`, tenantId: c.tenant, orgId: c.org, campaignId: c.id, kind: 'forecast', inputs: { horizonDays: 7 }, result: [], assumptions: [], currency: null, historyFrom: '2026-01-01', historyTo: '2026-01-31', windowStart: '2026-02-01', windowEnd: '2026-02-07', createdBy: USER, createdAt: iso() });
+      },
       'campaign-intel:spend-cap.scope.campaignId': async (c) => { await createCap(c.tenant, c.org, { scope: { kind: 'campaign', campaignId: c.id }, limitMinor: 1000, currency: 'USD' }, USER); },
       // Raw: versions are written only by the finalize path (`snapshotCampaign`).
       'campaign-orchestration:campaignversion.campaignId': async (c) => {
@@ -455,7 +487,8 @@ const required = (collection: string): InboundReference[] => (reverse.get(collec
 const declOf = (ns: string) => catalog.find((e) => e.namespace === ns)?.declaration;
 
 /** Rows of `ref.source` in `tenant` that hold `id` in the DECLARED field, the way
- *  the engine matches them (`valuesAt`, the declared `valuePrefix`). */
+ *  the engine matches them (`valuesAt`, the declared `valuePrefix`; ADR 1222 D7:
+ *  the row's discriminator and the id before `idBefore`). */
 async function pointing(ref: InboundReference, tenant: string, id: string): Promise<string[]> {
   const stored = `${ref.valuePrefix ?? ''}${id}`;
   const prefix = `hostext:${ref.source}:`;
@@ -465,7 +498,9 @@ async function pointing(ref: InboundReference, tenant: string, id: string): Prom
     if (children.some((c) => key.startsWith(c))) continue;
     let row: unknown;
     try { row = JSON.parse(value); } catch { continue; }
-    if (!valuesAt(row, ref.field).values.includes(stored)) continue;
+    if (ref.when || ref.idBefore !== undefined) {
+      if (!referenceApplies(ref, row) || !referenceIdsOf(ref, row).values.includes(id)) continue;
+    } else if (!valuesAt(row, ref.field).values.includes(stored)) continue;
     const rowTenant = tenantOfRow(row);
     if (rowTenant !== undefined ? rowTenant === tenant : key.slice(prefix.length).startsWith(`${tenant}:`) || declOf(ref.source)?.tenantKey === 'host-global') out.push(key);
   }
@@ -567,6 +602,8 @@ function sqlSnapshot(): Map<string, SqlRow> {
  *  write for the same target id would land on (or collide with) the first
  *  tenant's row. No decoy is attempted for these. */
 const NO_DECOY_SEED: Record<string, string> = {
+  'cms:designpolicy.orgId': 'the row key is the org id: one row per organisation',
+  'site:state.orgId': 'the row key is the org id: one row per organisation',
   'channel-ingress:settings.laneKey': 'the row key is the lane key (`conn:<connectionId>`): one row per connection, whatever the tenant',
   'channel-ingress:sender.laneKey': 'the row key is `<laneKey>\\0<senderId>`: no tenant in it',
   'channel-ingress:pending.laneKey': 'the row key is `<laneKey>\\0<senderId>`: no tenant in it',
@@ -607,9 +644,6 @@ async function exercise(collection: string, seam: Seam): Promise<Observed> {
   let keepSeq = 0;
   const keep: Record<string, KeepVerdict> = {};
   for (const ref of (reverse.get(collection) ?? []).filter((r) => r.onDelete === 'keep')) {
-    // A keep row the bespoke delete REFUSES over is exercised alone (the
-    // `keep rows that block` case); here it would stop the whole delete.
-    if (`${collection} <- ${edgeKey(ref)}` in KEEP_BLOCKS) { keep[edgeKey(ref)] = 'blocks-delete'; continue; }
     keepSeq += 1;
     keepRows.set(edgeKey(ref), await seedKeep(ref, ctx, keepSeq));
   }
@@ -624,6 +658,18 @@ async function exercise(collection: string, seam: Seam): Promise<Observed> {
     // A host-global store's row belongs to no tenant: it is the real row, not a decoy.
     const keys = (await pointing(ref, decoyCtx.tenant, ctx.id)).filter((k) => !own.includes(k));
     decoyRows.set(edgeKey(ref), await Promise.all(keys.map(async (key) => ({ key, value: await storage.kvGet(key) }))));
+  }
+  // ADR 1222 D9 — a `refuse` edge is not seeded for this tenant (the delete would
+  // stop; `exerciseRefuse` covers it), but the engine still reads it, and reads
+  // `unverified` until the scan has resolved a real stored id on it. One row in a
+  // separate tenant that names a LIVE target gives the scan that, as a nightly pass
+  // over a real install would. `access-orgs` refuse sources have no rows, which the
+  // scan already verifies as `no-rows`.
+  if (collection !== 'access-orgs') {
+    for (const ref of required(collection).filter((r) => r.onDelete === 'refuse')) {
+      const w = await newTenant('refusewitness');
+      await seedKeep(ref, { ...w, id: await seam.create(w) }, 1);
+    }
   }
   await storeScan();
   // ADR 1235 A2 — a canary run per tenant: unrelated to the target, it must come
@@ -729,6 +775,23 @@ async function exercise(collection: string, seam: Seam): Promise<Observed> {
 async function exerciseRefuse(collection: string): Promise<Record<string, Verdict>> {
   const out: Record<string, Verdict> = {};
   for (const ref of required(collection).filter((r) => r.onDelete === 'refuse')) {
+    const pin = `${collection} <- ${edgeKey(ref)}`;
+    if (collection !== 'access-orgs') {
+      // The seam's own bespoke delete, over one row on the edge: it must throw the pinned refusal.
+      const seam = SEAMS[collection];
+      const refusal = REFUSALS[pin];
+      if (!seam || !refusal) throw new Error(`${pin}: no seam or no pinned refusal`);
+      const base = await newTenant('refuse');
+      const ctx: Ctx = { ...base, id: await seam.create(base) };
+      await seedKeep(ref, ctx, 1);
+      try {
+        await seam.delete(ctx);
+        out[edgeKey(ref)] = 'deleted-through';
+      } catch (err) {
+        out[edgeKey(ref)] = refusal.test(String(err)) ? 'refused' : `threw: ${String(err)}`;
+      }
+      continue;
+    }
     const base = await newTenant('refuse');
     const decl = declOf(ref.source);
     const rowId = decl?.tenantKey === 'id-prefix' ? `${base.tenant}${decl.rowKey?.separator ?? ':'}ref2b-refuse` : `ref2b-refuse-${base.tenant}`;
@@ -753,20 +816,19 @@ const all = (keys: readonly string[], v: Verdict): Record<string, Verdict> => Ob
 
 const EXPECTED: Record<string, Omit<Observed, 'decoys' | 'keep' | 'outside'>> = {
   'crm:contact': { target: 'gone', complete: true, edges: all(Object.keys(SEAMS['crm:contact']!.edges), 'clean') },
-  'crm:company': { target: 'gone', complete: false, edges: { 'csm:account.crmRef.companyId': 'unverified' } },
-  'crm:deal': { target: 'gone', complete: false, edges: all(Object.keys(SEAMS['crm:deal']!.edges), 'unverified') },
-  'commerce:product': { target: 'gone', complete: false, edges: all(Object.keys(SEAMS['commerce:product']!.edges), 'unverified') },
+  // ADR 1222 D8 — the kernel resolver lets the scan verify these references, so the three kernel-backed seams compare complete.
+  'crm:company': { target: 'gone', complete: true, edges: all(Object.keys(SEAMS['crm:company']!.edges), 'clean') },
+  'crm:deal': { target: 'gone', complete: true, edges: all(Object.keys(SEAMS['crm:deal']!.edges), 'clean') },
+  'commerce:product': { target: 'gone', complete: true, edges: all(Object.keys(SEAMS['commerce:product']!.edges), 'clean') },
   roster: { target: 'gone', complete: true, edges: all(Object.keys(SEAMS.roster!.edges), 'clean') },
   'connections:connection': { target: 'gone', complete: true, edges: all(Object.keys(SEAMS['connections:connection']!.edges), 'clean') },
-  'chat:conversation': {
-    target: 'gone', complete: false,
-    edges: { ...all(Object.keys(SEAMS['chat:conversation']!.edges), 'clean'), 'comments:thread.resourceId': 'not-seeded' },
-  },
+  // ADR 1222 D7 (REF-9) — the comment reference is discriminated, so a conversation delete compares complete.
+  'chat:conversation': { target: 'gone', complete: true, edges: all(Object.keys(SEAMS['chat:conversation']!.edges), 'clean') },
   'access-orgs': {
     target: 'gone', complete: true,
     edges: { ...all(Object.keys(SEAMS['access-orgs']!.edges), 'clean'), ...all(REFUSE_SOURCES.map((s) => `${s}.orgId`), 'refused') },
   },
-  wfreg: { target: 'gone', complete: true, edges: all(Object.keys(SEAMS.wfreg!.edges), 'clean') },
+  wfreg: { target: 'gone', complete: true, edges: { ...all(Object.keys(SEAMS.wfreg!.edges), 'clean'), 'scheduler:job.workflowId': 'refused' } },
   'campaign-orchestration:campaign': {
     target: 'gone', complete: true,
     edges: { ...all(Object.keys(SEAMS['campaign-orchestration:campaign']!.edges), 'clean'), 'campaign-studio:plan-link.campaignId': 'missed' },
@@ -792,10 +854,10 @@ const DECOYS: Record<string, Record<string, DecoyVerdict>> = {
     'chat:message-reactions.conversationId', 'chat:read-state.conversationId', 'chat:tool-summary-conv.conversationId', 'chat:tool-summary.conversationId',
     'conversation-tools:approval.conversationId', 'intent-ledger:ledgers.conversationId',
   ]),
-  'access-orgs': { 'access-custom-roles.orgId': 'deleted', 'access-groups.orgId': 'deleted', 'access-members.orgId': 'deleted', 'access-teams.orgId': 'deleted' },
+  'access-orgs': { 'access-custom-roles.orgId': 'deleted', 'access-groups.orgId': 'deleted', 'access-members.orgId': 'deleted', 'access-teams.orgId': 'deleted', ...survived(['cms:component.orgId', 'cms:componentversion.orgId', 'cms:proposal.orgId', 'cms:release.orgId', 'cms:releaseitem.orgId', 'cms:releasetimer.orgId', 'site:brand.orgId']) },
   wfreg: survived(['workflow:budget.workflowId', 'workflow:debug-pin.workflowId', 'workflow:eval-online.workflowId', 'workflow:eval-result.workflowId', 'workflow:eval-set.workflowId', 'workflow:spend-day.workflowId']),
   'campaign-orchestration:campaign': survived([
-    'autonomy:binding.campaignId', 'autonomy:veto.campaignId', 'campaign-connectors:perf.campaignId', 'campaign-intel:pacing.campaignId',
+    'autonomy:binding.campaignId', 'autonomy:veto.campaignId', 'campaign-connectors:perf.campaignId', 'campaign-intel:pacing.campaignId', 'campaign-intel:prediction.campaignId',
     'campaign-orchestration:campaignversion.campaignId', 'campaign-orchestration:project-link.campaignId', 'campaign-orchestration:run-index.campaignId',
     'campaign-studio:plan-link.campaignId',
   ]),
@@ -819,14 +881,12 @@ const DECOY_DELETED: Record<string, string> = {
  * keep edge not listed is `kept`. Each entry carries its reason in
  * `KEEP_CHANGED`, keyed `<collection> <- <edge>`.
  */
-const KEEP_NOT_KEPT: Record<string, Record<string, KeepVerdict>> = {
-  wfreg: { 'scheduler:job.workflowId': 'blocks-delete' },
-};
-const KEEP_CHANGED: Record<string, string> = {
-  'wfreg <- scheduler:job.workflowId': 'deleteTenantWorkflow refuses (`workflow_scheduled`) while a scheduler job names the workflow: the bespoke path treats this `keep` edge as `refuse`; the engine would delete the workflow and keep the job',
-};
-/** Keep edges whose row makes the bespoke delete refuse, with the refusal it returns. */
-const KEEP_BLOCKS: Record<string, RegExp> = {
+const KEEP_NOT_KEPT: Record<string, Record<string, KeepVerdict>> = {};
+const KEEP_CHANGED: Record<string, string> = {};
+/** `refuse` edges of a seam other than `access-orgs` (which `deleteOrg` reports as
+ *  `blocked`): the refusal its bespoke delete throws while one row names the target.
+ *  ADR 1222 D9 moved `scheduler:job.workflowId` here from a `keep` edge that blocked. */
+const REFUSALS: Record<string, RegExp> = {
   'wfreg <- scheduler:job.workflowId': /workflow_scheduled/,
 };
 
@@ -868,7 +928,6 @@ const TARGET_STORE: Record<string, string> = {
  */
 const OUTSIDE_PLAN: Record<string, Record<string, string>> = {
   'crm:contact': {
-    'cdp:contact-ident': 'deleteContact removes the contact\'s identifier index rows, but the catalog declares no reference from cdp:contact-ident to crm:contact, so the engine would leave them (a catalog gap: declare it as a cascade)',
     'consent:erasure-tombstone': 'deleteContact writes an erasure tombstone for the contact\'s identifiers; the engine only deletes and would write none',
     'crm:lead-profile-of': 'deleteContact closes the contact\'s lead-profile binding (closed: true); the engine would not',
   },
@@ -880,25 +939,12 @@ const OUTSIDE_PLAN: Record<string, Record<string, string>> = {
   },
   'chat:conversation': {
     'sql:chat_messages': 'deleteChatSession removes the conversation\'s messages in SQL; the catalog engine has no SQL step and would leave them',
-    'comments:thread': 'the bespoke delete removes comments on the conversation\'s messages; their resourceId is `<conversationId>#<messageId>` on a polymorphic reference the engine cannot match, so it would leave them',
   },
 };
 
 /** Why each verdict that is not `clean` / `refused` is what it is. A seam with an
  *  entry here is not edge-covered, so it is not in `REF2B_EDGE_COVERED`. */
 const NOT_CLEAN: Record<string, string> = {
-  'crm:company (compare not complete)': 'the live company rows are in the entity kernel (`entity:record`); `crm:company` is the read-dark legacy store, so the engine and the scan resolve no id against it',
-  'crm:company <- csm:account.crmRef.companyId': 'the bespoke path clears it, but the scan cannot resolve a company id against the legacy store, so the reference is never verified',
-  'crm:deal (compare not complete)': 'the live deal rows are in the entity kernel; `crm:deal` is the read-dark legacy store',
-  'crm:deal <- job-search:digest.dealId': 'deleted by the bespoke path; never verified (kernel-backed target)',
-  'crm:deal <- job-search:draft.dealId': 'deleted by the bespoke path; never verified (kernel-backed target)',
-  'crm:deal <- job-search:followup.dealId': 'deleted by the bespoke path; never verified (kernel-backed target)',
-  'commerce:product (compare not complete)': 'the live product rows are in the entity kernel; `commerce:product` is the legacy pre-kernel store',
-  'commerce:product <- discovery:collection.productIds': 'unlinked by the bespoke path; never verified (kernel-backed target)',
-  'commerce:product <- discovery:merch-rule.actions.productId': 'unlinked by the bespoke path; never verified (kernel-backed target)',
-  'commerce:product <- promotions:promo.scope.productIds': 'unlinked by the bespoke path; never verified (kernel-backed target)',
-  'chat:conversation (compare not complete)': 'the polymorphic `comments:thread.resourceId` reference can never be verified, so no compare of a conversation delete is complete',
-  'chat:conversation <- comments:thread.resourceId': 'a comment stores `<conversationId>#<messageId>`, never the conversation id, and the field is declared against seven targets: the declaration cannot be checked by value',
   'campaign-orchestration:campaign <- campaign-studio:plan-link.campaignId': 'declared `unlink`, but the bespoke path stamps `clearedAt` and leaves `campaignId` on the row',
 };
 
@@ -934,19 +980,6 @@ describe('ADR 1188 P2 / REF-2b — edge coverage of the eight bespoke delete sea
       expect({ collection, decoys: Object.fromEntries(Object.entries(decoys).filter(([, v]) => v !== 'none')) }).toEqual({ collection, decoys: DECOYS[collection]! });
     }, 120_000);
   }
-
-  it('ADR 1235 A2: a keep row the bespoke delete refuses over blocks it, alone, with its pinned refusal', async () => {
-    for (const [pin, refusal] of Object.entries(KEEP_BLOCKS)) {
-      const [collection = '', edge = ''] = pin.split(' <- ');
-      const seam = SEAMS[collection];
-      const ref = (reverse.get(collection) ?? []).find((r) => r.onDelete === 'keep' && edgeKey(r) === edge);
-      if (!seam || !ref) throw new Error(`${pin}: no seam or keep edge`);
-      const base = await newTenant('keepblock');
-      const ctx: Ctx = { ...base, id: await seam.create(base) };
-      await seedKeep(ref, ctx, 1);
-      await expect(seam.delete(ctx)).rejects.toThrow(refusal);
-    }
-  }, 120_000);
 
   it('ADR 1235 A2: only tests reach the SQLite handle (nothing under src/ outside storage/ names __sqliteHandleOf)', () => {
     const SRC = join(__dirname, '..', 'src');

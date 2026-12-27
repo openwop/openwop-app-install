@@ -46,6 +46,9 @@ case "${1:-}" in
     [ -n "$lane" ] && [ -f "$fork_run/selected.txt" ] || { echo "tracegate-package: shadow-compare needs <lane> and a fork run dir with selected.txt (skipped)"; exit 0; }
     mkdir -p "$PKG_LEDGER" 2>/dev/null || exit 0
     run="$(mktemp -d "${TMPDIR:-/tmp}/owp-tracegate-pkg-$lane.XXXXXX")" || exit 0
+    # Removed on every exit, an interrupt included, unless the run is kept for debugging.
+    trap '[ "${OPENWOP_CI_KEEP_RUN_ARTIFACTS:-0}" = 1 ] || rm -rf "$run"' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM
     [ "${OPENWOP_CI_KEEP_RUN_ARTIFACTS:-0}" != 1 ] || printf 'ci run artifact (tracegate-package-%s): %s\n' "$lane" "$run"
     t0=$(date +%s)
     # Only the INSTALLED package, never npx: a checkout whose root node_modules predates
@@ -56,7 +59,8 @@ case "${1:-}" in
       # perl's alarm is the portable timeout (macOS has no GNU timeout). The select runs in
       # its own process group, so a hang is killed with everything it started.
       TRACEGATE_LEDGER="$PKG_LEDGER" perl -e 'my $s = shift; my $pid = fork; if (!$pid) { setpgrp(0, 0); exec @ARGV or exit 127 }
-        local $SIG{ALRM} = sub { kill "KILL", -$pid; exit 124 }; alarm $s; waitpid $pid, 0; exit($? >> 8)' \
+        local $SIG{ALRM} = sub { kill "KILL", -$pid; exit 124 };
+        local $SIG{INT} = local $SIG{TERM} = sub { kill "KILL", -$pid; exit 143 }; alarm $s; waitpid $pid, 0; exit($? >> 8)' \
         "${TRACEGATE_PACKAGE_TIMEOUT_S:-60}" $CLI select --lane "$lane" --run "$run" --mode shadow >"$run/select.log" 2>&1
       rc=$?
     fi
@@ -113,7 +117,6 @@ console.log(status === 'ok'
     ? 'tracegate-package (shadow): tracegate-ci is not in this checkout\'s root node_modules (npm ci at the root); skipped, the gate is unaffected'
     : `tracegate-package (shadow): ${status} after ${secs}s, ignored (the gate is unaffected)`);
 EOF
-    if [ "${OPENWOP_CI_KEEP_RUN_ARTIFACTS:-0}" != 1 ]; then rm -rf "$run"; fi
     exit 0 ;;
 
   record)

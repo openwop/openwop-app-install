@@ -17,11 +17,11 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   WORKFLOW_ID_ORIGINS, authoredWalkthroughId, blankWorkflowId, cadenceWorkflowId, composedWorkflowId, copyWorkflowId,
-  dupWorkflowId, forkWorkflowId, isServerMintedWorkflowId, isSharedWorkflowId, mintUnique, seedWorkflowId,
+  dupWorkflowId, forkWorkflowId, hostDriverWorkflowId, isHostDriverWorkflowId, isServerMintedWorkflowId, isSharedWorkflowId, isSingleOwnerWorkflowId, mintUnique, seedWorkflowId,
   subWorkflowId, workflowIdOrigin, workflowKind,
 } from '../src/host/workflowId.js';
 import * as browser from '../../../frontend/react/src/builder/persistence/workflowId.js';
-import { stripComments } from './helpers/stripComments.js';
+import { stripIfNamed } from './helpers/stripComments.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = join(HERE, '..', '..', '..');
@@ -76,6 +76,19 @@ describe('the mint', () => {
     expect(clientCreatable).toEqual([...browser.BROWSER_MINTED_ORIGINS].sort());
     // Ids outside the grammar are not this rule's to refuse (other families, legacy).
     for (const id of ['wf_ab12cd34', 'tmpl.intake', 'openwop-app.uppercase', 'anything']) expect(isServerMintedWorkflowId(id)).toBe(false);
+  });
+
+  it('host-driver ids are the host\'s to write; they and the tenant-derived origins have one owner', () => {
+    // Literal on purpose: a chain dropped from the list must red here.
+    for (const id of ['kb.reindex:t:o:c', 'crm-ops.gmail-sync:gmailsync:1', 'knowledge-sync.run:1']) {
+      expect(isHostDriverWorkflowId(id), id).toBe(true);
+      expect(isServerMintedWorkflowId(id), id).toBe(true);
+      expect(isSingleOwnerWorkflowId(id), id).toBe(true);
+    }
+    expect(hostDriverWorkflowId('kb.reindex', 't:o:c')).toBe('kb.reindex:t:o:c');
+    for (const id of ['kb.reindex', 'kb.reindexer:x', 'my.kb.reindex:x']) expect(isHostDriverWorkflowId(id), id).toBe(false);
+    const minted = mintOne();
+    expect(Object.keys(minted).filter((o) => isSingleOwnerWorkflowId(minted[o]!)).sort()).toEqual(['cadence', 'sub']);
   });
 
   it('the other families mint here too, and are not in the wf grammar', () => {
@@ -154,9 +167,12 @@ function sources(dir: string, out: string[] = []): string[] {
   return out;
 }
 
+/** Every alternative of HAND_MINT and READS_SPELLING below contains one of these. */
+const ID_WORDS = ['wf', 'tmpl.', 'openwop-app.', 'walkthrough.'] as const;
+
 /** Strip comments so prose about ids (there is a lot of it) cannot trip the gate. */
 function code(text: string): string {
-  return stripComments(text);
+  return stripIfNamed(text, ID_WORDS);
 }
 
 // Building a workflow id by hand: a template literal of ANY family's shape that
@@ -184,9 +200,9 @@ describe('ratchet: nothing outside the mint builds or pattern-matches a workflow
     for (const probe of [
       "id.startsWith('wf_')", "id.includes('wf.seed')", "id.indexOf('wf.') === 0",
       "/^wf\\.seed\\./.test(id)", "id.match(/^wf_/)", "id.startsWith('walkthrough.')", "id.startsWith('tmpl.')", "/^(wf\\.seed\\.|tmpl\\.)/.exec(id)",
-    ]) expect(READS_SPELLING.test(probe), probe).toBe(true);
+    ]) expect(READS_SPELLING.test(code(probe)), probe).toBe(true);
     for (const probe of ['`wf.${slug}.${x}`', '`agent-wf-${id}`', '`walkthrough.recorded.${s}`', "'wf.' + slug"]) {
-      expect(HAND_MINT.test(probe), probe).toBe(true);
+      expect(HAND_MINT.test(code(probe)), probe).toBe(true);
     }
   });
 

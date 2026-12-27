@@ -61,7 +61,7 @@ beforeAll(async () => {
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { void (server.address() as AddressInfo); res(); }); });
   for (const id of ['campaign-brief', 'billing']) { const d = getToggleDefault(id); if (d) await saveConfig({ ...d, status: 'on' }, 'test'); }
   registerFeatureAgentTool({
-    contentTrust: 'trusted', effect: 'read',
+    contentTrust: 'trusted', contentOrigin: 'workspace', effect: 'read',
     def: { name: PROBE, description: 'ADR 1108 probe: the real get-brief with the loop scope', inputSchema: { type: 'object' } },
     run: async (_input, scope) => { const r = await runGetBriefTool({ briefId: 'cb-missing' }, scope); results.push(r); return r; },
   });

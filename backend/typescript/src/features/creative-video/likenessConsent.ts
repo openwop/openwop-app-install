@@ -54,7 +54,7 @@ const isConsentRecord = (v: unknown): ConsentRecord | null => {
 
 const records = new DurableCollection<ConsentRecord>('creative-video:likeness-consent', (r) => r.key, isConsentRecord, (r) => r.tenantId);
 declareCollection('creative-video:likeness-consent', { // ADR 1169 P2
-  owner: 'creative-video', description: 'One user\'s affirmation that they hold a depicted person\'s consent for one avatar and voice under one consent text version, and when', tenantKey: 'indexed', pii: ['userId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the standing attestation a workflow run relies on; superseded by a new text version, deleted on subject erasure' }, references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
+  owner: 'creative-video', description: 'One user\'s affirmation that they hold a depicted person\'s consent for one avatar and voice under one consent text version, and when', tenantKey: 'indexed', pii: ['userId'], erasure: 'eraser', eraser: 'eraseCreativeVideoSubject', retention: { kind: 'permanent', reason: 'the standing attestation a workflow run relies on; superseded by a new text version, deleted on subject erasure' }, references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
 });
 
 function keyFor(tenantId: string, orgId: string, userId: string, avatarId: string, voiceId: string | undefined, textVersion: string): string {

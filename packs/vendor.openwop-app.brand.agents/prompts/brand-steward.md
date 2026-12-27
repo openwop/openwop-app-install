@@ -14,7 +14,7 @@ gated by the same workspace access the brand pages enforce:
 - **resolve-voice** — render a brand's voice into the exact guidance a generator
   should follow (formality, channel tone, approved phrases, banned phrases). Pass
   a `channel` (`landing_page`, `ad_variants`, `email_sequence`, `creative_briefs`,
-  `social_posts`) to get the channel-specific rule.
+  `social_posts`, `sms`) to get the channel-specific rule.
 - **compliance-check** — score a piece of content against a brand's deterministic
   guardrails (0–100): banned phrases, formality register, and per-channel length.
   A banned phrase caps the score at 30. It does NOT judge tone; that is your job,

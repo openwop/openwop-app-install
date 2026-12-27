@@ -18,7 +18,7 @@ const GOAL_STATES: ReadonlySet<string> = new Set(['active', 'satisfied', 'escala
 
 export function registerGoalsAgentTools(): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: GOALS_LIST_TOOL_ID,

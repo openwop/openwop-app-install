@@ -6,6 +6,8 @@ export const messages = {
   title: "Playbooks",
   lede: "Publish a campaign method once, see which client runs which version, and upgrade clients with a plan someone approves.",
   loading: "Loading…",
+  notEnabledTitle: "Playbooks is not turned on",
+  notEnabledBody: "Ask a workspace admin to turn on Campaign playbooks for this workspace.",
   loadFailedTitle: "Couldn't load your playbooks",
   loadFailedBody: "Nothing below was loaded. This is a failed read, not an empty list.",
   retry: "Try again",

@@ -48,7 +48,7 @@ export function AdminLayout(): JSX.Element {
   const { t: tn } = useTranslation('nav');
   const lockedFor = useLockedNav(useFeatureLocked(), t('navLocked'), 'admin-rail');
   const location = useLocation();
-  const mobile = useMediaQuery('(max-width: 860px)');
+  const mobile = useMediaQuery('(max-width: 839px)') // ADR 1350 D1: the admin rail is a rail from 840px (expanded) up;
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try { return localStorage.getItem(COLLAPSE_KEY) === '1'; } catch { return false; }
   });
@@ -174,7 +174,7 @@ export function AdminLayout(): JSX.Element {
   return (
     <div className={`admin-shell${collapsed ? ' is-collapsed' : ''}${mobileOpen ? ' is-mobile-nav-open' : ''}`}>
       <aside className="admin-rail" aria-label={t('adminSections')}>
-        {/* ≤860px only (CSS-hidden on desktop): the compact disclosure row. */}
+        {/* Under 840px only (CSS-hidden wider): the compact disclosure row. */}
         <button
           type="button"
           className="admin-rail-mobile-toggle u-fw-600"
@@ -232,7 +232,7 @@ export function AdminLayout(): JSX.Element {
                         aria-label={collapsed ? label : undefined}
                         title={!collapsed ? tooltip : undefined}
                       >
-                        <NavRailItemContent classPrefix="admin-nav" icon={<Icon size={16} />} label={label} locked={!!locked} lockedLabel={locked?.label ?? ''} badge={badge} compact={collapsed && !mobile} />
+                        <NavRailItemContent classPrefix="admin-nav" icon={<Icon size={24} />} label={label} locked={!!locked} lockedLabel={locked?.label ?? ''} badge={badge} compact={collapsed && !mobile} />
                       </Link>
                       </Tooltip>
                     </li>

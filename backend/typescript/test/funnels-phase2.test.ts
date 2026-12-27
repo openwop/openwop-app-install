@@ -22,6 +22,15 @@
  * message, reds the uniform-404 case; dropping the outcome-vocabulary 400, the
  * unknown-from 400 or `complete: true` reds the routed-advance case; dropping the
  * `!vk` emit guard, the utm stamp or the completion outcome reds the events case.
+ *
+ * ADR 1326 D2 (Campaign Studio FUN-03, the visit half), the last describe: a
+ * consented visitor's place, tags and branch are kept and offered on the next
+ * entry; finishing, "start again", a refusal, a withdrawal, an erasure and a funnel
+ * delete each remove it; an anonymous visit keeps nothing. Sabotage witnesses
+ * (routes.ts, funnelVisits.ts): not offering `resume` reds the place case; ignoring
+ * the kept tags reds the branch case; not forgetting on completion reds it too;
+ * keeping a refused visitor's row, dropping the withdrawal hook, matching erasure
+ * on the subject only, or skipping the funnel-delete sweep each reds the removal case.
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -33,6 +42,9 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { resolveNextStepIx } from '../src/features/funnels/funnelRouting.js';
 import { funnelPublishDigest, type Funnel } from '../src/features/funnels/funnelsService.js';
+import { eraseFunnelVisitSubject, exportFunnelVisitSubject, keepVisit, readVisit } from '../src/features/funnels/funnelVisits.js';
+import { recordConsent } from '../src/features/consent/consentService.js';
+import { CONSENT_TOKEN_HEADER, resolveConsentTokenSubject } from '../src/features/consent/visitorConsent.js';
 
 let BASE: string; let server: http.Server; let n = 0;
 
@@ -57,10 +69,10 @@ interface Res<T> { status: number; body: T }
 /** The public step read (`PublicFunnelStep`, the fields this file reads). */
 interface StepBody { stepCount: number; step: { stepId: string; pageSlug: string } }
 interface ErrorBody { error: string; message: string }
-function client() {
+function client(extra: Record<string, string> = {}) {
   let cookie = '';
   const call = async <T>(method: string, path: string, body?: unknown): Promise<Res<T>> => {
-    const res = await fetch(`${BASE}${path}`, { method, headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+    const res = await fetch(`${BASE}${path}`, { method, headers: { 'content-type': 'application/json', ...extra, ...(cookie ? { cookie } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
     for (const c of getSetCookies(res.headers)) { const m = /(__session=[^;]+)/.exec(c); if (m) cookie = m[1]!; }
     // The wire is untyped: each caller names the body shape it then asserts exactly.
     const out = (res.status === 204 ? undefined : await res.json().catch(() => undefined)) as T;
@@ -70,6 +82,7 @@ function client() {
     get: <T = unknown>(p: string) => call<T>('GET', p),
     post: <T = unknown>(p: string, b?: unknown) => call<T>('POST', p, b),
     patch: <T = unknown>(p: string, b?: unknown) => call<T>('PATCH', p, b),
+    del: <T = unknown>(p: string) => call<T>('DELETE', p),
   };
 }
 const anon = () => client(); // no login — the public surface
@@ -374,5 +387,135 @@ describe('ADR 0559 — the per-funnel resume-link opt-in', () => {
     expect(funnelPublishDigest({ ...base, resumeLinks: undefined })).toBe(legacy);
     // Opting in is a visitor-visible change, so it changes what an approver approved.
     expect(funnelPublishDigest({ ...base, resumeLinks: true })).not.toBe(legacy);
+  });
+});
+
+describe('ADR 1326 D2 — a kept visit (FUN-03)', () => {
+  interface EntryBody extends StepBody { resume?: { stepIx: number; stepId: string } }
+  async function tagFunnel() {
+    const { user, orgId, tenantId } = await marketer();
+    const p = await publishedPage(user, orgId, `Kept ${n}`);
+    const created = await user.post<{ funnel: { funnelId: string } }>(authed(orgId), {
+      name: 'Kept', slug: 'kept',
+      steps: [
+        { stepId: 's1', kind: 'landing', pageId: p.pageId },
+        { stepId: 's2', kind: 'optin', pageId: p.pageId, routing: [{ when: { utm: { key: 'source', value: 'ads' } }, goto: 's4' }] },
+        { stepId: 's3', kind: 'sales', pageId: p.pageId },
+        { stepId: 's4', kind: 'thankyou', pageId: p.pageId },
+      ],
+    });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const funnelId = created.body.funnel.funnelId;
+    expect((await user.post(authed(orgId, `/${funnelId}/publish`))).status).toBe(200);
+    return { user, orgId, tenantId, funnelId };
+  }
+
+  it('the place and the link tags are kept: the next entry offers the step, and the branch is the same', async () => {
+    const { orgId, tenantId, funnelId } = await tagFunnel();
+    const v = anon();
+    const vk = `kept-${Date.now()}-${n++}`;
+    const first = await v.get<EntryBody>(pub(orgId, `/kept?vk=${vk}&utm_source=ads`));
+    expect(first.body.resume).toBeUndefined();
+    expect((await v.get<StepBody>(pub(orgId, `/kept/next?from=s1&vk=${vk}&utm_source=ads&submission=sub-1`))).body.step.stepId).toBe('s2');
+    const kept = await readVisit(tenantId, funnelId, { subject: vk, visitorKey: vk });
+    expect(kept).toMatchObject({ stepId: 's2', utm: { source: 'ads' }, submissions: { s1: 'sub-1' } });
+
+    // A later visit: the entry offers step 2 and does not move the visitor.
+    const back = await v.get<EntryBody>(pub(orgId, `/kept?vk=${vk}`));
+    expect(back.body.step.stepId).toBe('s1');
+    expect(back.body.resume).toEqual({ stepIx: 1, stepId: 's2' });
+    // Continuing with no tags in the address still takes the tagged branch...
+    expect((await v.get<StepBody>(pub(orgId, `/kept/next?from=s2&vk=${vk}`))).body.step.stepId).toBe('s4');
+    // ...which a visitor with no kept visit does not.
+    expect((await v.get<StepBody>(pub(orgId, `/kept/next?from=s2&vk=other-${vk}`))).body.step.stepId).toBe('s3');
+    // Another visitor key never sees this place (a third key: `other-` now has its own, at s3).
+    expect((await v.get<EntryBody>(pub(orgId, `/kept?vk=third-${vk}`))).body.resume).toBeUndefined();
+    expect((await v.get<EntryBody>(pub(orgId, `/kept?vk=other-${vk}`))).body.resume).toEqual({ stepIx: 2, stepId: 's3' });
+
+    // Finishing removes it.
+    expect((await v.get<{ complete?: boolean }>(pub(orgId, `/kept/next?from=s4&vk=${vk}`))).body.complete).toBe(true);
+    expect(await readVisit(tenantId, funnelId, { subject: vk, visitorKey: vk })).toBeNull();
+    expect((await v.get<EntryBody>(pub(orgId, `/kept?vk=${vk}`))).body.resume).toBeUndefined();
+
+    // Anonymous (no visitor key) keeps nothing anywhere.
+    await v.get(pub(orgId, '/kept/next?from=s1&utm_source=ads'));
+    expect((await v.get<EntryBody>(pub(orgId, '/kept'))).body.resume).toBeUndefined();
+  });
+
+  it('start again, a refusal, a withdrawal, an erasure and a funnel delete each remove the kept visit', async () => {
+    const { user, orgId, tenantId, funnelId } = await tagFunnel();
+    const v = anon();
+    const at = async (vk: string): Promise<void> => {
+      expect((await v.get(pub(orgId, `/kept/next?from=s1&vk=${vk}`))).status).toBe(200);
+      expect(await readVisit(tenantId, funnelId, { subject: vk, visitorKey: vk })).not.toBeNull();
+    };
+    const gone = async (vk: string): Promise<void> => { expect(await readVisit(tenantId, funnelId, { subject: vk, visitorKey: vk })).toBeNull(); };
+    const base = `rm-${Date.now()}-${n++}`;
+
+    // Start again: only the visitor who kept it can remove it; the answer is the same 204.
+    await at(`${base}-a`);
+    expect((await v.del(pub(orgId, `/kept/visit?vk=${base}-z`))).status).toBe(204);
+    expect(await readVisit(tenantId, funnelId, { subject: `${base}-a`, visitorKey: `${base}-a` })).not.toBeNull();
+    expect((await v.del(pub(orgId, `/kept/visit?vk=${base}-a`))).status).toBe(204);
+    await gone(`${base}-a`);
+
+    // Under a consent token the row is keyed by the token's subject, so the visitor
+    // key is what tells two visitors apart: the same token with another key removes
+    // nothing; with the key that kept it, the place goes.
+    // The consent lane mints the token; it is on only for this block (the file
+    // keeps it off, see beforeAll).
+    const tokenConsent = getToggleDefault('consent')!;
+    await saveConfig({ ...tokenConsent, status: 'on' }, 'test');
+    try {
+      const minted = await anon().post<{ subjectToken: string }>(`/host/openwop-app/public-consent/${orgId}`, { categories: { analytics: true } });
+      expect(minted.status, JSON.stringify(minted.body)).toBe(201);
+      const tokenSubject = resolveConsentTokenSubject(tenantId, minted.body.subjectToken)!;
+      const tokened = client({ [CONSENT_TOKEN_HEADER]: minted.body.subjectToken });
+      const kept2 = { funnelId, steps: [{ stepId: 's1', kind: 'landing' as const }, { stepId: 's2', kind: 'optin' as const }] };
+      await keepVisit(tenantId, kept2, { subject: tokenSubject, visitorKey: `${base}-t1` }, { stepId: 's2' });
+      expect((await tokened.del(pub(orgId, `/kept/visit?vk=${base}-t2`))).status).toBe(204);
+      expect(await readVisit(tenantId, funnelId, { subject: tokenSubject, visitorKey: `${base}-t1` })).not.toBeNull();
+      expect((await tokened.del(pub(orgId, `/kept/visit?vk=${base}-t1`))).status).toBe(204);
+      expect(await readVisit(tenantId, funnelId, { subject: tokenSubject, visitorKey: `${base}-t1` })).toBeNull();
+    } finally {
+      await saveConfig(tokenConsent, 'test');
+    }
+
+    // Withdrawal: an explicit analytics refusal runs the hook.
+    await at(`${base}-b`);
+    await recordConsent({ tenantId, subjectKey: `${base}-b`, categories: { analytics: false }, source: 'test' });
+    await gone(`${base}-b`);
+
+    // A refusal seen on a public read deletes the row the visitor still has (here
+    // written after the refusal, so only the read can remove it).
+    const consentDefault = getToggleDefault('consent');
+    if (consentDefault) await saveConfig({ ...consentDefault, status: 'on' }, 'test');
+    try {
+      const funnel = { funnelId, steps: [{ stepId: 's1', kind: 'landing' as const }, { stepId: 's2', kind: 'optin' as const }] };
+      await keepVisit(tenantId, funnel, { subject: `${base}-b`, visitorKey: `${base}-b` }, { stepId: 's2' });
+      expect(await readVisit(tenantId, funnelId, { subject: `${base}-b`, visitorKey: `${base}-b` })).not.toBeNull();
+      const refused = await v.get<EntryBody>(pub(orgId, `/kept?vk=${base}-b`));
+      expect(refused.status).toBe(200);
+      expect(refused.body.resume).toBeUndefined();
+      await gone(`${base}-b`);
+    } finally {
+      if (consentDefault) await saveConfig({ ...consentDefault, status: 'off' }, 'test');
+    }
+
+    // Erasure reaches a row kept under a consent-token subject through its visitor key.
+    const funnel = { funnelId, steps: [{ stepId: 's1', kind: 'landing' as const }, { stepId: 's2', kind: 'optin' as const }] };
+    await keepVisit(tenantId, funnel, { subject: `visitor:${base}`, visitorKey: `${base}-c` }, { stepId: 's2' });
+    // The export lists the same row the eraser removes, found the same way.
+    expect(await exportFunnelVisitSubject(tenantId, `${base}-c`)).toEqual({ funnelVisits: [expect.objectContaining({ funnelId, stepId: 's2' })] });
+    expect(await exportFunnelVisitSubject('another-tenant', `${base}-c`)).toEqual({});
+    expect(await eraseFunnelVisitSubject(tenantId, `${base}-c`)).toEqual({ rowsTouched: 1 });
+    expect(await exportFunnelVisitSubject(tenantId, `${base}-c`)).toEqual({});
+    expect(await readVisit(tenantId, funnelId, { subject: `visitor:${base}`, visitorKey: `${base}-c` })).toBeNull();
+
+    // A funnel delete takes its rows with it.
+    await at(`${base}-d`);
+    expect((await user.post(authed(orgId, `/${funnelId}/unpublish`))).status).toBeLessThan(300);
+    expect((await user.del(authed(orgId, `/${funnelId}`))).status).toBeLessThan(300);
+    await gone(`${base}-d`);
   });
 });

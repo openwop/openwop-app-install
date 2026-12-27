@@ -1,12 +1,12 @@
 {
   "name": "vendor.openwop-app.workflows.forms-intake",
-  "version": "1.3.2",
+  "version": "1.4.0",
   "kind": "workflow-chain",
   "description": "Self-serve intake portal (ADR 0246/0247, STRAT-PORTAL). Bridges the forms feature to priority-matrix idea intake WITHOUT either feature importing the other: a public/authed form submission emits host.forms.submission.created (ADR 0208), this chain re-reads the submission under authz via ctx.features.forms.getSubmission, and — when the form's owner has configured an intake binding — files it as an idea on the bound priority-matrix list through the existing submit-idea verb, which also stamps the idea's intake overlay with sourceChannel='form' + the sourceSubmissionId for provenance (ADR 0247 OQ-5). A form with no binding cleanly no-ops (the conditional edge). The anonymous submitter never chooses the list (owner-configured binding); the target list's org-ownership is enforced at the submit-idea write boundary (expectedOrgId). Bind it per tenant to host.forms.submission.created via the ADR 0208 event→workflow bindings.",
   "author": "openwop-app",
   "license": "Apache-2.0",
   "engines": { "openwop": ">=1.0.0 <3.0.0" },
-  "keywords": ["Forms", "Priority Matrix", "Intake"],
+  "keywords": ["Forms", "Priority Matrix", "Intake", "Slack"],
   "chains": [
     {
       "chainId": "forms-intake.route-submission",
@@ -34,6 +34,43 @@
       },
       "outputs": {
         "value": { "type": "string", "description": "The filed idea's card id. WF-FORM-1: this used to be declared as `cardId` and was STRUCTURALLY UNREACHABLE — `outputRole:'primary'` lands on the `done` noop, which returns only `{value: ctx.inputs.value}`, and the bare `file → done` edge delivered `{cardId,title,status}` (no key named `value`). So every run — filed, degraded, skipped — reported `{value: undefined}`, and the ADR 0247 OQ-2 graceful degrade was indistinguishable from a success at the run boundary. Port-qualifying BOTH ends makes the declared output reachable AND the two paths distinguishable in one change. Absent when the form has no intake binding, or when the owner-bound list was deleted (the degrade path)." }
+      }
+    },
+    {
+      "chainId": "forms-intake.notify-chat",
+      "version": "1.4.0",
+      "label": "Forms: Post New Responses to Slack",
+      "description": "ADR 0330 addition A3 (Campaign Studio FRM-11). On openwop-app.forms.submission-created, post \"New response: <form title>\" and a link to the form to a Slack channel. The text never carries an answer or the person's name: a chat post leaves the submissions' access rule, so a lead's details stay in the app. The event fires for every form, so `params.formId` names the form this copy is for; another form's response is skipped, and so is a held (quarantined) one. A manual run has no submission to read and fails with FORMS_SUBMISSION_NOT_FOUND. Made by the form page's \"Post new responses to Slack\" button, which fills in the form and channel and binds the copy to the event. The posted message's ts reaches the declared output through a port-qualified edge to the `done` terminal (the WF-FORM-1 shape).",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["formId", "channel"],
+        "properties": {
+          "formId": { "type": "string", "minLength": 1, "description": "The form whose new responses are posted." },
+          "channel": { "type": "string", "minLength": 1, "default": "#form-responses",
+            "description": "Slack channel ID (C0123456789) or name (#leads). The form page always fills it in; the default only keeps a blank copy complete, and a blank copy posts nothing because the notice node needs formId." }
+        }
+      },
+      "capabilities": ["side-effectful"],
+      "dag": {
+        "nodes": [
+          { "id": "trigger", "typeId": "core.trigger.event@1.0.0", "name": "Form submission created", "position": { "x": 0, "y": 0 }, "config": { "eventName": "openwop-app.forms.submission-created" }, "inputs": {} },
+          { "id": "notice", "typeId": "feature.forms.nodes.response-notice@1.0.0", "name": "Compose the post (title and link only)", "position": { "x": 320, "y": 0 }, "config": { "formId": "{{params.formId}}" }, "inputs": {} },
+          { "id": "post", "typeId": "core.openwop.integration.slack-message@1.0.0", "name": "Post to Slack", "position": { "x": 640, "y": 0 }, "config": { "channel": "{{params.channel}}" }, "inputs": {} },
+          { "id": "skip", "typeId": "core.flow.noop@1.0.0", "name": "Another form, or a held response: nothing to post", "position": { "x": 640, "y": 160 }, "config": {}, "inputs": {} },
+          { "id": "refuse", "typeId": "core.flow.stop-and-error@1.0.0", "name": "No submission to post about", "position": { "x": 640, "y": 320 }, "config": { "code": "FORMS_SUBMISSION_NOT_FOUND", "message": "There is no submission to post about. This chain is EVENT-IGNITED: it reads the ids that host.forms.submission.created carries, so a manual run has nothing to read. Bind it to that event (the form page's button does this)." }, "inputs": {} },
+          { "id": "done", "typeId": "core.flow.noop@1.0.0", "name": "Posted", "position": { "x": 960, "y": 0 }, "config": {}, "inputs": {} }
+        ],
+        "edges": [
+          { "from": "trigger.payload", "to": "notice" },
+          { "from": "notice.text", "to": "post.text", "condition": { "type": "equals", "left": "route", "right": "post" } },
+          { "from": "notice", "to": "skip", "condition": { "type": "equals", "left": "route", "right": "skip" } },
+          { "from": "notice", "to": "refuse", "condition": { "type": "equals", "left": "route", "right": "refuse" } },
+          { "from": "post.ts", "to": "done.value", "triggerRule": "all_complete" }
+        ]
+      },
+      "outputs": {
+        "value": { "type": "string", "description": "The posted Slack message's ts. Absent when the response was skipped (another form, or held)." }
       }
     }
   ]

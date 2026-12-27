@@ -19,14 +19,19 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 const models: string[] = [];
 let failModel: string | null = null;
+let failAll = false;
+let unavailable = false;
 vi.mock('../src/aiProviders/aiProvidersHost.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/aiProviders/aiProvidersHost.js')>();
   return {
     ...actual,
-    createAiProvidersAdapter: vi.fn(() => ({
-      callAIWithTools: vi.fn(async (req: { model: string }) => {
+    createAiProvidersAdapter: vi.fn((scope: import('../src/aiProviders/aiProvidersHost.js').AdapterScope) => ({
+      callAIWithTools: vi.fn(async (req: { provider: string; model: string }) => {
         models.push(req.model);
-        if (req.model === failModel) throw Object.assign(new Error('model not available for this key'), { code: 'model_not_supported' });
+        // The real adapter says so once its policy check has passed.
+        scope.onToolModelCall?.(req.provider, req.model);
+        if (unavailable) throw new actual.AiProviderError('provider_unavailable', 'Provider 5xx.', { status: 503 });
+        if (failAll || req.model === failModel) throw Object.assign(new Error('model not available for this key'), { code: 'model_not_supported' });
         return { content: `answered by ${req.model}`, toolCalls: [] };
       }),
     })),
@@ -55,11 +60,13 @@ const agent: ResolvedAgentManifest = {
   packName: 'core.openwop.test', packVersion: '0',
 };
 const policyResolver: ProviderPolicyResolver = { resolveForRun: async () => [] };
-const turn = (route: { provider: string; model: string } | null) => runConversationAgentToolTurn({
+const turn = (route: { provider: string; model: string } | null, onModelCall?: (provider: string, model: string) => void, modelOverride?: { provider: string; model: string }) => runConversationAgentToolTurn({
   run, agent,
   systemPrompt: 'sp', history: [], runId: run.runId, nodeId: 'n', conversationId: 'c',
   policyResolver,
   route,
+  ...(onModelCall ? { onModelCall } : {}),
+  ...(modelOverride ? { modelOverride } : {}),
 });
 
 let reset: () => void = () => {};
@@ -95,5 +102,37 @@ describe('ADR 1016 — the BYOK tool loop honours this turn\'s route', () => {
     expect(models).toEqual([BIG, OWN]);
     expect(out?.served).toEqual({ provider: 'anthropic', model: OWN });
     expect(out?.error).toBeUndefined();
+  });
+
+  it('a turn that fell back and still failed names BOTH models it called, in order', async () => {
+    // Naming only the last one sent people to the setting that was not chosen.
+    models.length = 0; failModel = null; failAll = true;
+    const noted: string[] = [];
+    try {
+      const out = await turn({ provider: 'anthropic', model: BIG }, (p, m) => { noted.push(`${p}/${m}`); });
+      expect(models).toEqual([BIG, OWN]);
+      expect(noted).toEqual([`anthropic/${BIG}`, `anthropic/${OWN}`]);
+      expect(out?.error?.message).toMatch(new RegExp(` \\(anthropic/${BIG}, then anthropic/${OWN}\\)$`));
+    } finally { failAll = false; }
+  });
+
+  it('a turn on a model picked in the chat names that model, not the saved one, after two 503s', async () => {
+    // Prod run d7574c01, 2026-12-23: both calls went to the picked model, no fallback.
+    models.length = 0; failModel = null; unavailable = true;
+    vi.stubEnv('OPENWOP_PROVIDER_429_RETRY_MS', '1');
+    try {
+      const out = await turn(null, undefined, { provider: 'anthropic', model: BIG });
+      expect(run.inputs, 'the saved model is another one').toMatchObject({ model: OWN });
+      expect(models, 'one retry, no fallback').toEqual([BIG, BIG]);
+      expect(out?.error?.message).toBe(`Provider 5xx. (anthropic/${BIG})`);
+    } finally { unavailable = false; vi.unstubAllEnvs(); }
+  });
+
+  it('a turn that called one model names that one', async () => {
+    failAll = true;
+    try {
+      const out = await turn(null);
+      expect(out?.error?.message).toMatch(new RegExp(` \\(anthropic/${OWN}\\)$`));
+    } finally { failAll = false; }
   });
 });

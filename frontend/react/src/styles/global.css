@@ -18,6 +18,8 @@
   --site-shell-max: initial;          /* content width, default 1140px */
   --site-section-pad: initial;        /* section padding top and bottom */
   --site-section-rule: initial;       /* the border between sections, e.g. 0 */
+  --site-button-radius: initial;      /* customer sites: button corners (ADR 1363) */
+  --site-type-scale: initial;         /* customer sites: heading size, default 1 */
   --site-card-bg: initial;            /* card, panel, plan and FAQ fill */
   --site-card-border: initial;        /* their border */
   --site-card-radius: initial;        /* their corners */
@@ -182,6 +184,8 @@
   .chatinput-mic-btn.is-recording,
   .chatinput-mic-btn.is-live { animation: none; }
 }
+:root[data-reduce-motion="reduce"] .chatinput-mic-btn.is-recording,
+:root[data-reduce-motion="reduce"] .chatinput-mic-btn.is-live { animation: none; }
 
 /* Conversation-load skeleton — bubble-shaped placeholder rows (reusing the
  * shared .skeleton shimmer) shown while an earlier page of messages hydrates,
@@ -719,7 +723,8 @@ body:has(.app-shell, .app-gate) {
  * A sticky, full-height column on --paper-2 with a --rule right border, so
  * the app reads as a platform rather than a top-nav site. Brand + workspace
  * switcher (top), grouped nav (scroll), account chrome (bottom). Collapses to
- * an icon-only strip; becomes an off-canvas drawer ≤860px. */
+ * an icon-only strip; becomes an off-canvas drawer under 600px, and is always
+ * the strip from 600 to 839px (ADR 1350 D1). */
 .app-sidebar {
   flex: 0 0 var(--sidebar-w);
   width: var(--sidebar-w);
@@ -875,6 +880,18 @@ body:has(.app-shell, .app-gate) {
   cursor: pointer;
 }
 .app-workspace-select:focus-visible { outline: 2px solid var(--clay); outline-offset: 2px; border-radius: var(--radius); }
+/* The picker row: the active name and its caret are their own boxes, so the
+   name ellipsizes BEFORE the caret (the caret keeps its width), and the native
+   select lies invisibly over the row. It still takes the pointer, the keyboard
+   and the accessible name; an arrow drawn inside it (the #5883 select rule, or
+   an adopter's own) never shows, so it cannot land on the text. The row's
+   title carries the full name. */
+.app-workspace-picker { position: relative; display: flex; align-items: center; gap: var(--space-1); min-width: 0; color: var(--ink); }
+.app-workspace-picker > .app-workspace-name { flex: 0 1 auto; min-width: 0; }
+.app-workspace-picker-caret { display: inline-flex; flex: 0 0 auto; color: var(--ink-3); }
+.app-workspace-picker > .app-workspace-select { position: absolute; inset: 0; inline-size: 100%; block-size: 100%; min-block-size: 0; opacity: 0; cursor: pointer; }
+.app-workspace-picker:has(> .app-workspace-select:focus-visible) { outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text)); outline-offset: 2px; border-radius: var(--radius); }
+.app-workspace-picker:has(> .app-workspace-select:disabled) { color: var(--ink-3); }
 /* Inline "new workspace" name input revealed under the switcher. */
 .app-workspace-block { display: flex; flex-direction: column; }
 .app-workspace-create {
@@ -1088,14 +1105,14 @@ body:has(.app-shell, .app-gate) {
 .app-sidebar-foot .theme-toggle button { flex: 1; display: inline-flex; align-items: center; justify-content: center; }
 /* Icon-collapsed rail (grade-pass AM-7): the footer used to disappear entirely
  * (`display: none`), leaving ZERO path to the account menu / a11y / language
- * in that chrome state. DESKTOP-ONLY rules (min-width guard: the ≤860px drawer
+ * in that chrome state. RAIL-WIDTH-ONLY rules (min-width guard: the under-600px drawer
  * ignores `.is-collapsed` and renders the full footer): keep the ACCOUNT ROW
  * as a compact icon column (bell + avatar; the popover already opens
  * up-and-rightward from `left: 0`); the wide controls (network, theme
  * segmented, fallback a11y/lang) stay hidden — a11y + language live in the
  * account menu when signed in (theme lives at Settings → General) and all
  * return when the rail expands. */
-@media (min-width: 861px) {
+@media (min-width: 600px) {
   .app-sidebar.is-collapsed .app-sidebar-foot { padding: var(--space-2); }
   .app-sidebar.is-collapsed .app-sidebar-foot > :not(.app-sidebar-account-row) { display: none; }
   .app-sidebar.is-collapsed .app-sidebar-account-row { flex-direction: column; align-items: center; }
@@ -1110,11 +1127,12 @@ body:has(.app-shell, .app-gate) {
   }
 }
 
-/* Mobile quick access + drawer scrim (shown only ≤860px) */
+/* Mobile quick access + drawer scrim (compact windows only, under 600px;
+ * ADR 1350 D1: medium windows get the rail, not the bar) */
 .app-sidebar-scrim { display: none; }
 .app-mobile-nav { display: none; }
 
-@media (max-width: 860px) {
+@media (max-width: 599px) {
   /* The body portal cannot inherit .app-body properties. Reserve shell space
      only while the production navigation exists; public pages keep zero. */
   body:has(.app-mobile-nav) {
@@ -1192,7 +1210,8 @@ body:has(.app-shell, .app-gate) {
   button.app-mobile-nav__item.is-active { background: var(--clay-soft); color: var(--clay-text); }
   .app-mobile-nav__item:focus-visible { outline: 2px solid var(--clay-text); outline-offset: -2px; }
   .app-mobile-nav__item span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .toast-stack { bottom: calc(68px + env(safe-area-inset-bottom)); }
+  /* Clear the bar: its height plus a 4px gap (OVL-6; was a literal 68px). */
+  .toast-stack { bottom: calc(var(--app-mobile-nav-block-size) + var(--space-1) + env(safe-area-inset-bottom)); }
 }
 
 /* Brand mark in the header — per
@@ -1609,10 +1628,14 @@ label, legend.field-label {
    not a field caption. The mono-uppercase caption register above (DESIGN.md
    §1: mono = eyebrows, metadata, status) made those sentences shout and read
    poorly ("AUTO-TRANSLATE MISSING SECTIONS ON SUBMIT…"). `<CheckboxField>`
-   only; a raw <label> keeps the caption register (RFCW-UX-7). */
+   only; a raw <label> keeps the caption register (RFCW-UX-7). Size: the
+   Material 3 body-medium role (14/20), which M3 gives a selection control's
+   label text; it was a 13px utility off the M3 scale (ADR 1352). */
 label.field-check-label {
   margin-bottom: 0;
   font-family: var(--sans);
+  font-size: var(--app-body-medium);
+  line-height: var(--app-body-medium-line);
   letter-spacing: normal;
   text-transform: none;
   color: var(--ink);
@@ -1968,7 +1991,7 @@ pre {
   .table--stack tbody tr { display: block; padding: var(--space-2) 0; border-bottom: 1px solid var(--rule); }
   .table--stack tbody tr:last-child { border-bottom: 0; }
   .table--stack tbody td { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); border-bottom: 0; text-align: start; }
-  .table--stack tbody td .data-stack-label { display: inline; font-weight: var(--weight-head); font-size: 12px; color: var(--ink-3); flex-shrink: 0; }
+  .table--stack tbody :is(td, th) .data-stack-label { display: inline; font-weight: var(--weight-head); font-size: 12px; color: var(--ink-3); flex-shrink: 0; }
 }
 
 /* ── <DataTable> — the shared sortable/sticky data-grid primitive (§5.1) ── */
@@ -1979,7 +2002,6 @@ pre {
   z-index: 1;
   background: var(--paper-2);
   border-bottom: 1px solid var(--rule);
-  text-align: start;
   font-family: var(--mono);
   font-size: 10px;
   letter-spacing: 0.08em;
@@ -1989,13 +2011,24 @@ pre {
   padding: var(--space-2) var(--space-3);
   white-space: nowrap;
 }
-.data-table tbody td {
+/* Row headers (ADR 1353): a `<th>` in the body (`<DataTable>` `rowHeader`, or
+ * hand-written `scope="row"`) is a body cell that names its row, so it takes
+ * the body cell's padding, rule and colour, in the emphasis weight, instead of
+ * the browser's bold centred heading. `:is()` keeps the td rule at its old
+ * (0,1,2) weight; a `scope="col"` sub-heading in the body is left alone. */
+.data-table tbody :is(td, th:where([scope="row"], :not([scope]))) {
   padding: var(--space-2-5) var(--space-3);
   border-bottom: 1px solid var(--rule);
   color: var(--ink-2);
   vertical-align: middle;
 }
-.data-table tbody tr:last-child td { border-bottom: 0; }
+.data-table tbody th:where([scope="row"], :not([scope])) { font-weight: var(--weight-emphasis); }
+.data-table tbody tr:last-child :is(td, th:where([scope="row"], :not([scope]))) { border-bottom: 0; }
+/* Alignment carries no weight, so `.data-col--right` / `--center` (0,1,0) set
+ * it on header and row-header cells alike. `thead th` used to say `start` at
+ * (0,1,2), which beat them: right-aligned columns had start-aligned headings
+ * (ADR 1353). */
+:where(.data-table thead th, .data-table tbody th) { text-align: start; }
 .data-row--clickable { cursor: pointer; }
 .data-table tbody tr.data-row--clickable:hover { background: var(--clay-wash); }
 .data-col--right { text-align: end; }
@@ -2004,7 +2037,7 @@ pre {
 /* compact density */
 .data-table--compact { font-size: 12px; }
 .data-table--compact thead th { padding: var(--space-1-5) var(--space-3); }
-.data-table--compact tbody td { padding: var(--space-1-5) var(--space-3); }
+.data-table--compact tbody :is(td, th:where([scope="row"], :not([scope]))) { padding: var(--space-1-5) var(--space-3); }
 
 /* opt-in stacked headers (`stackHeaders`) — wide tables let long column titles
  * wrap onto multiple lines instead of forcing the column to the full title
@@ -2019,6 +2052,8 @@ pre {
 /* the sort <button> is the cell content: undo the UA's centered text so a
  * wrapped title reads like the plain-th case */
 .data-table--stack-headers .data-sort-btn { white-space: normal; overflow-wrap: break-word; text-wrap: balance; text-align: start; }
+.data-table--stack-headers .data-col--right .data-sort-btn { text-align: end; }
+.data-table--stack-headers .data-col--center .data-sort-btn { text-align: center; }
 
 /* sortable header — the <button> owns the cell padding so the whole header is the hit target */
 .data-th--sortable { padding: 0; }
@@ -2072,6 +2107,20 @@ pre {
 .data-col--check input { cursor: pointer; margin: 0; vertical-align: middle; }
 .data-table tbody tr.is-selected,
 .data-table tbody tr.is-selected:hover { background: var(--clay-soft); }
+/* Form fields in cells (ADR 1353). A text field, select or textarea fills its
+ * cell but keeps a reading width, so an auto-sized column cannot squeeze it to
+ * nothing while the table scrolls sideways. Checkboxes, radios, ranges,
+ * colour, file and button inputs are not matched and keep their own size.
+ * Zero weight past the element: any class rule on the field still wins. */
+:where(.data-table :is(td, th)) :is(input, select, textarea):where(:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="button"], [type="submit"], [type="reset"], [type="image"], [type="hidden"])) {
+  inline-size: 100%;
+  min-inline-size: 12ch;
+}
+/* Phone reflow (BIZ-3) for row headers: the same flex row as a body cell, its
+ * label span beside the value (the td rule in the reflow block above). */
+@media (max-width: 640px) {
+  .table--stack tbody th:where([scope="row"], :not([scope])) { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); text-align: start; }
+}
 /* DataTable opt-in text filter (JSUX-LIST-1 filter half). */
 .data-filter { margin-bottom: var(--space-2); }
 .data-filter__input { max-width: 280px; }
@@ -4949,36 +4998,49 @@ button.handoff-chip--button[aria-expanded="true"] { background: var(--paper-2); 
 }
 
 /* StepRail (ui/StepRail.tsx, ADR 1154 D9) — an ordered path of step LINKS.
- * Wraps on narrow viewports; the current step is marked by aria-current. */
-.step-rail { margin: 0 0 var(--space-4); }
+ * One connected track where the page is wide enough, three to a row where it is
+ * not; the current step is marked by aria-current. It reads its own width, not
+ * the viewport's: the sidebar can be open or closed. */
+/* A size container has no width of its own, so in a flex row it would be 0px wide. */
+.step-rail { container-type: inline-size; inline-size: 100%; margin: 0 0 var(--space-5); }
 .step-rail__list {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-  gap: var(--space-2);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-1);
   list-style: none;
   padding: 0;
   margin: 0;
 }
+.step-rail__item { min-width: 0; }
 .step-rail__link {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: var(--space-1-5);
-  padding: var(--space-2) var(--space-3);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-content: center;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  min-block-size: var(--app-top-bar-height);
+  padding: var(--space-2);
   border: 1px solid var(--rule);
-  border-radius: var(--radius);
+  border-radius: var(--app-shape-md);
   color: var(--ink-2);
   text-decoration: none;
   height: 100%;
 }
-.step-rail__link:hover { background: var(--paper-2); }
-.step-rail__link[aria-current="step"] {
-  border-color: var(--clay);
-  color: var(--ink);
-  font-weight: var(--weight-emphasis);
+.step-rail__name { min-width: 0; font-size: var(--text-body); font-weight: var(--weight-head); overflow-wrap: anywhere; }
+.step-rail__index { font-size: var(--text-sm); color: inherit; }
+.step-rail__state { grid-column: 1 / -1; display: flex; align-items: center; gap: var(--space-1); min-width: 0; font-size: var(--text-sm); line-height: var(--app-line-title); }
+.step-rail__state > svg { flex: none; }
+@container (min-width: 900px) {
+  /* Still a grid: a grid-to-flex switch here left every step 0px wide in Chromium
+   * when an open page grew past this width. */
+  .step-rail__list { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+  .step-rail__item:has(> [aria-current="step"]) { grid-column: span 2; }
+  .step-rail__link { column-gap: var(--space-3); row-gap: 0; padding: var(--space-2) var(--space-3); }
+  .step-rail__index { grid-row: 1 / span 2; }
+  .step-rail__state { grid-column: 2; }
+  .step-rail__item:first-child .step-rail__link { border-start-start-radius: var(--app-shape-xl); border-end-start-radius: var(--app-shape-xl); }
+  .step-rail__item:last-child .step-rail__link { border-start-end-radius: var(--app-shape-xl); border-end-end-radius: var(--app-shape-xl); }
 }
-.step-rail__name { display: inline-flex; align-items: center; gap: var(--space-1-5); font-size: var(--text-body); }
-.step-rail__index { font-family: var(--mono); font-size: var(--text-sm); color: var(--ink-3); }
 /* ADR 1246 D3/D4 (P5) — the Create workspace: core-message banner, channel cards. */
 .create-message { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-4); padding: var(--space-3) var(--space-4); border: 1px solid transparent; border-radius: var(--app-card-radius); background: var(--app-surface-container); }
 .create-message .eyebrow { font-family: var(--label-font, var(--sans)); font-size: var(--text-sm); letter-spacing: var(--app-tracking-label); text-transform: var(--label-case, none); color: var(--ink-3); font-weight: var(--app-weight-label); }
@@ -4986,12 +5048,12 @@ button.handoff-chip--button[aria-expanded="true"] { background: var(--paper-2); 
 .channel-card--empty { border-style: dashed; }
 .create-footer { padding-top: var(--space-3); border-top: 1px solid var(--app-outline-variant); }
 
-/* ADR 1246 D7 — the home's compact step bar: six segments, done / current /
- * ahead. Decorative; the row says the step in words beside it. */
+/* ADR 1246 D7 — the home's compact step bar: six segments, done / current
+ * (wider) / ahead. Decorative; the row says the step in words beside it. */
 .step-bar { display: flex; gap: var(--space-1); width: 180px; max-width: 100%; }
-.step-bar__seg { flex: 1 1 0; height: 6px; border-radius: var(--app-shape-full); background: var(--rule); }
-.step-bar__seg--done { background: var(--ink); }
-.step-bar__seg--now { background: var(--clay); }
+.step-bar__seg { flex: 1 1 0; height: 8px; border-radius: var(--app-shape-full); background: var(--app-outline-variant); }
+.step-bar__seg--done { background: var(--clay); }
+.step-bar__seg--now { flex-grow: 2.2; background: var(--clay-text); }
 
 /* BYOK provider grid — 3 tiles wide on desktop, stacks on narrow viewports
  * so each tile keeps a comfortable click target on phones. */
@@ -6857,6 +6919,14 @@ button.figure-tile.figure-tile--active:hover {
    so the box opts into relative positioning just for that case. */
 .modal--has-close { position: relative; }
 .modal-close { position: absolute; inset-block-start: var(--space-2); inset-inline-end: var(--space-2); z-index: 1; }
+/* Opt-in Material 3 dialog anatomy (OVL-7): <Modal headline supportingText
+   actions>. Each slot renders only when passed, so existing dialogs are
+   unchanged. The box's own gap spaces them; the action row adds 12px more for
+   M3's 24px above the buttons. A close (×) keeps clear of the headline. */
+.modal-headline { margin: 0; font-family: var(--sans); font-size: var(--app-headline-small); line-height: var(--app-headline-small-line); font-weight: var(--weight-body); color: var(--ink); }
+.modal--has-close > .modal-headline { padding-inline-end: var(--space-6); }
+.modal-supporting { margin: 0; font-size: var(--app-body-medium); line-height: var(--app-body-medium-line); color: var(--ink-2); }
+.modal-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: var(--space-2); margin-block-start: var(--space-3); }
 /* Artifact preview: a wider dialog whose header is fixed and whose body
  * scrolls internally. Built on the Modal primitive (surface-card + the scrim/
  * focus-trap it owns); these overrides widen the box, drop surface-card's
@@ -7267,6 +7337,9 @@ a.btn-accent-solid:hover { color: var(--color-on-scrim); }
 .kbase-doc-reader { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 60vh; overflow-y: auto; padding: var(--space-3); background: var(--app-surface-container); border: 1px solid transparent; border-radius: var(--app-shape-sm); font-size: var(--text-sm); line-height: var(--leading); }
 /* DL-UX-7 — a taller reader on wide viewports (the 60vh box feels cramped on desktop). */
 @media (min-width: 920px) { .kbase-doc-reader { max-height: 72vh; } }
+/* KNO-06 (ADR 1286) — the passage a draft cited, quoted and marked in the document. */
+.kbase-cited-quote { padding-left: var(--space-3); border-left: 3px solid var(--color-warning); white-space: pre-wrap; overflow-wrap: anywhere; }
+.kbase-cited-mark { background: color-mix(in oklab, var(--color-warning) 22%, transparent); color: inherit; border-radius: 2px; }
 /* ADR 0774 KSUX-3 — wraps: the lane action, the run-status chip and "View run"
    need ~330px in fr/pt-BR against ~236px inside a 280px lane. */
 .kb-card-foot { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-top: var(--space-2); }
@@ -7323,14 +7396,17 @@ a.btn-accent-solid:hover { color: var(--color-on-scrim); }
   gap: var(--space-2);
   text-align: start;
   padding: var(--space-3) var(--space-4);
-  border: 1px solid var(--rule);
-  border-radius: var(--radius-lg);
+  border: 1px solid var(--app-outline-variant);
+  border-radius: var(--app-card-radius);
   background: var(--paper);
   color: var(--ink);
   cursor: pointer;
 }
-.welcome-card:hover { border-color: var(--clay-text); background: var(--paper-2); color: var(--ink); }
-.welcome-card:disabled { opacity: 0.55; cursor: not-allowed; }
+/* M3 outlined card (CHAT-5): hover and press are state layers over the card's
+ * own fill, the outline stays; disabled content at 0.38. */
+.welcome-card:hover { border-color: var(--app-outline-variant); background: linear-gradient(var(--app-state-hover), var(--app-state-hover)), var(--paper); color: var(--ink); }
+.welcome-card:active:not(:disabled) { background: linear-gradient(var(--app-state-pressed), var(--app-state-pressed)), var(--paper); }
+.welcome-card:disabled { opacity: var(--app-disabled-opacity); cursor: not-allowed; }
 .welcome-card-head { display: flex; align-items: center; gap: var(--space-2-5); }
 .welcome-card-icon {
   width: 32px;
@@ -7853,7 +7929,7 @@ a.btn-accent-solid:hover { color: var(--color-on-scrim); }
    textarea. The hover reaction picker rides the existing .message-actions /
    .msgbubble-actions reveal. */
 .msgbubble-reactions { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-top: var(--space-1-5); }
-.msgbubble-reaction-chip { display: inline-flex; align-items: center; gap: var(--space-1); font-size: var(--text-sm); line-height: 1; padding: var(--space-1) var(--space-1-5); min-height: 28px; border-radius: var(--app-shape-sm); border: 1px solid var(--app-outline-variant); background: transparent; color: var(--ink-2); cursor: pointer; }
+.msgbubble-reaction-chip { display: inline-flex; align-items: center; gap: var(--space-1); font-size: var(--text-sm); line-height: 1; padding: var(--space-1) var(--space-2); min-height: 32px; border-radius: var(--app-shape-sm); border: 1px solid var(--app-outline-variant); background: transparent; color: var(--ink-2); cursor: pointer; } /* M3 chip: 32dp (CHAT-6) */
 .msgbubble-reaction-chip.is-mine { border-color: transparent; background: var(--app-container); color: var(--app-on-container); }
 .msgbubble-reaction-chip.is-static { cursor: default; } /* CH2UX-2 — read-only viewer: counts, not a toggle */
 .msgbubble-reaction-count { font-family: var(--sans); font-size: var(--text-eyebrow); font-variant-numeric: tabular-nums; }
@@ -7872,14 +7948,15 @@ a.btn-accent-solid:hover { color: var(--color-on-scrim); }
    read as an avatar), editorial left-aligned title on the composer spine, the
    single accent use on the #name span. One orchestrated reveal, guarded. */
 .chanempty { max-width: 520px; padding: var(--space-6) var(--space-4); }
-.chanempty-glyph { width: 48px; height: 48px; border-radius: var(--app-shape-lg); background: var(--app-container); border: 1px solid transparent; color: var(--app-on-container); display: flex; align-items: center; justify-content: center; margin-bottom: var(--space-3); animation: openwop-chanempty-rise var(--dur-enter, 240ms) var(--ease-enter, ease-out) both; }
-.chanempty-title { font-size: var(--text-title); font-weight: var(--weight-head); line-height: 1.25; color: var(--ink); margin: 0 0 var(--space-2); animation: openwop-chanempty-rise var(--dur-enter, 240ms) var(--ease-enter, ease-out) 60ms both; }
+.chanempty-glyph { width: 48px; height: 48px; border-radius: var(--app-shape-lg); background: var(--app-container); border: 1px solid transparent; color: var(--app-on-container); display: flex; align-items: center; justify-content: center; margin-bottom: var(--space-3); animation: openwop-chanempty-rise var(--app-dur-emphasized) var(--app-ease-emphasized-decelerate) both; }
+.chanempty-title { font-size: var(--text-title); font-weight: var(--weight-head); line-height: 1.25; color: var(--ink); margin: 0 0 var(--space-2); animation: openwop-chanempty-rise var(--app-dur-emphasized) var(--app-ease-emphasized-decelerate) 60ms both; }
 .chanempty-name { color: var(--clay-text); }
 .chanempty-body { font-size: var(--text-body); line-height: var(--app-line-body); color: var(--ink-2); margin: 0; max-width: var(--app-measure);  }
 @keyframes openwop-chanempty-rise { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 @media (prefers-reduced-motion: reduce) {
   .chanempty-glyph, .chanempty-title { animation: none; }
 }
+:root[data-reduce-motion="reduce"] .chanempty-glyph, :root[data-reduce-motion="reduce"] .chanempty-title { animation: none; }
 
 /* MessageBubble.tsx — the bubble box (CHAT-5): geometry + role variants. */
 .msgbubble-box {
@@ -7909,6 +7986,16 @@ a.btn-accent-solid:hover { color: var(--color-on-scrim); }
 .msgbubble-citation { font-size: var(--text-eyebrow); padding: 2px var(--space-2); border-radius: var(--app-shape-sm); background: var(--paper); border: 1px solid var(--app-outline-variant); color: var(--ink); text-decoration: none; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: border-color var(--app-dur-short) var(--app-ease); }
 /* Same as the attachment pill: the citation keeps its ink, cues on border. */
 .msgbubble-citation:hover { border-color: var(--app-outline-variant); background: var(--app-state-hover);  }
+/* Compact window class (< 600px, M3): the phone chat reads as two kinds of
+ * bubble. Yours is the tonal one on the end side with its end-end corner
+ * tucked toward you; the assistant's is outlined on the start side with its
+ * start-start corner tucked toward its avatar. Logical corners, so RTL
+ * mirrors. Colours stay the brand's --color-msg-* tokens. */
+@media (max-width: 599px) {
+  .msgbubble-box { border-radius: var(--app-shape-lg); }
+  .msgbubble-box[data-role='user'] { border-end-end-radius: var(--app-shape-xs); }
+  .msgbubble-box[data-role='assistant'] { border-color: var(--app-outline-variant); border-start-start-radius: var(--app-shape-xs); }
+}
 
 /* SelectionRewrite.tsx (ADR 0565) — floating verb toolbar above a selected
    span in a completed assistant reply. Fixed-positioned (anchored to the
@@ -7942,7 +8029,9 @@ a.btn-accent-solid:hover { color: var(--color-on-scrim); }
 .chatinput-file-remove { display: inline-flex; align-items: center; justify-content: center; background: transparent; border: none; padding: 0; cursor: pointer; color: var(--ink-3, var(--ink)); min-height: 0; }
 /* grade-ux CHATUX-12 — placed AFTER the base rules so source order lets it win. */
 @media (pointer: coarse) {
-  .sesshist-action-btn, .msgbubble-action-btn, .chatinput-file-remove { min-height: 44px; min-width: 44px; }
+  .sesshist-action-btn, .msgbubble-action-btn { min-height: 44px; min-width: 44px; }
+  /* CHAT-1: the composer's own controls take M3's 48dp touch target. */
+  .chatinput-file-remove { min-height: 48px; min-width: 48px; }
   .sesshist-action-btn.secondary, .sesshist-mini-btn.secondary, .msgrender-copy-btn.secondary { min-block-size: 44px; }
 }
 /* Next-message modifier chips (web search, workflow tools) — they live at the
@@ -7967,17 +8056,24 @@ a.btn-accent-solid:hover { color: var(--color-on-scrim); }
 .composer-modifier.is-pending,
 .composer-modifier.is-pending:hover:not([aria-pressed="true"]) { color: var(--color-warning-text); border-color: var(--color-warning); }
 .ct-requested-input { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 8rem; overflow: auto; font-family: var(--mono); background: var(--app-surface-container); padding: var(--space-2) var(--space-3); border-radius: var(--app-card-radius); }
-/* ADR 0768 follow-up C8 — the bar WRAPS. With the conversations rail and the
+/* ADR 0768 follow-up C8 — the field WRAPS. With the conversations rail and the
    Workbench both open at 1280px the thread column is ~270px; six fixed 36px
    controls then left the textarea 16px wide and pushed Send outside the column
-   (seen live 2026-10-01). The textarea keeps a 12rem basis and the controls
-   drop to a second row when the column cannot hold both. */
-.chatinput-bar { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: flex-end; gap: var(--space-2); padding: var(--space-2); background: var(--app-surface-container); border: 1px solid transparent; border-radius: var(--app-shape-xl); }
-/* M3 (ADR 1267): the composer is one filled field, so focus rings the whole bar
- * (2px: border + inner ring, the field focus of material3.css) instead of the
- * wave-1 field outline drawing a rectangle inside the rounded bar. */
-.chatinput-bar:has(.chatinput-textarea:focus-visible) { border-color: var(--focus-ring-color, var(--clay-text)); box-shadow: inset 0 0 0 1px var(--focus-ring-color, var(--clay-text)); }
-.chatinput-bar .chatinput-textarea:focus-visible { outline: none; }
+   (seen live 2026-10-01). The textarea keeps a 12rem basis and the in-field
+   controls drop to a second row inside the pill when the column cannot hold
+   both; Send has its own slot outside the pill, so it never leaves the column. */
+/* M3 (ADR 1267): the bar is a row of two parts, the filled pill field and the
+ * Send/Stop circle after it, bottom-aligned so Send stays by the last line as
+ * the text grows. The field's in-field actions wrap inside the pill. The field
+ * is 56px tall at rest (M3 text field); its padding centres the 40px actions. */
+.chatinput-bar { --chatinput-field-block: 56px; display: flex; align-items: flex-end; gap: var(--space-2); }
+.chatinput-field { flex: 1 1 0; min-width: 0; min-block-size: var(--chatinput-field-block); box-sizing: border-box; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: flex-end; gap: var(--space-1); padding-block: calc((var(--chatinput-field-block) - 40px - 2px) / 2); padding-inline: var(--space-3) var(--space-1); background: var(--app-surface-container); border: 1px solid transparent; border-radius: var(--app-shape-xl); }
+.chatinput-field > .chatinput-textarea { align-self: center; }
+/* The composer is one filled field, so focus rings the whole pill (2px: border
+ * + inner ring, the field focus of material3.css) instead of the wave-1 field
+ * outline drawing a rectangle inside it. */
+.chatinput-field:has(.chatinput-textarea:focus-visible) { border-color: var(--focus-ring-color, var(--clay-text)); box-shadow: inset 0 0 0 1px var(--focus-ring-color, var(--clay-text)); }
+.chatinput-field .chatinput-textarea:focus-visible { outline: none; }
 .chatinput-textarea { flex: 1 1 12rem; min-width: 0; background: transparent; border: none; outline: none; resize: none; min-height: max(24px, var(--control-height, 36px)); max-height: var(--chat-input-height-max, 320px); padding: var(--space-1-5) var(--space-2); font-family: inherit; font-size: var(--text-body); line-height: 24px; color: var(--ink); width: 100%; }
 /* 16px on phones: iOS zooms the page on focusing any field set smaller. */
 @media (max-width: 640px) { .chatinput-textarea { font-size: var(--text-lg); } }
@@ -7989,10 +8085,10 @@ a.btn-accent-solid:hover { color: var(--color-on-scrim); }
    is-live states below so those fills win the (0,2,0) tie while hovered. */
 .chatinput-attach-btn:hover,
 .chatinput-mic-btn:hover { background: var(--app-state-hover); border-color: transparent; color: var(--ink);  }
-.chatinput-mic-btn.is-recording { background: var(--color-danger); color: var(--color-on-scrim); animation: openwop-mic-pulse 1.2s ease-in-out infinite; }
+.chatinput-mic-btn.is-recording { background: var(--color-danger); color: var(--color-on-scrim); animation: openwop-mic-pulse var(--app-dur-pulse) var(--app-ease) infinite; }
 /* Live conversation active (ADR 0147) — clay pulse, distinct from the danger
    pulse of clip recording so the hot mic reads as "in a conversation". */
-.chatinput-mic-btn.is-live { background: var(--clay); color: var(--color-on-scrim); border-color: var(--clay); animation: openwop-mic-pulse 1.2s ease-in-out infinite; }
+.chatinput-mic-btn.is-live { background: var(--clay); color: var(--color-on-scrim); border-color: var(--clay); animation: openwop-mic-pulse var(--app-dur-pulse) var(--app-ease) infinite; }
 /* RT-8 — the live pill: real-audio waveform + the hot stop button as ONE unit.
    The canvas paints token colors (clay = the caller, info-azure = the model)
    resolved at draw time, so theme flips apply without a remount. */
@@ -8012,6 +8108,32 @@ a.btn-accent-solid:hover { color: var(--color-on-scrim); }
 .chatinput-sigil-btn:hover:not(:disabled) { background: var(--app-state-hover); border-color: transparent; }
 .chatinput-sigil-btn:disabled { color: var(--ink-3); opacity: 0.6; cursor: not-allowed; }
 .chatinput-sigil-btn--wide { inline-size: auto; min-width: 44px; padding: 0 var(--space-2); border-radius: var(--app-shape-full); font-size: var(--text-sm); }
+/* CHAT-1 (M3 touch targets): on a touch screen every in-field icon button keeps
+ * its 40px circle but answers to a 48px target, drawn by a transparent ::after
+ * 4px past each edge. The field's gap grows to 8px there, so neighbouring
+ * targets meet instead of overlapping, and the field's 7px block padding holds
+ * the 4px overhang. Send and Stop are already 48px. */
+@media (pointer: coarse) {
+  .chatinput-field { column-gap: var(--space-2); }
+  .chatinput-attach-btn,
+  .chatinput-mic-btn,
+  .chatinput-sigil-btn,
+  .chatinput-voice-remove { position: relative; }
+  .chatinput-attach-btn::after,
+  .chatinput-mic-btn::after,
+  .chatinput-sigil-btn::after { content: ""; position: absolute; inset: calc((40px - 48px) / 2); border-radius: var(--app-shape-full); }
+  /* The voice clip's Remove is a 32px text pill wider than 48px: only its
+   * height needs the overhang. */
+  .chatinput-voice-remove::after { content: ""; position: absolute; inset-block: calc((32px - 48px) / 2); inset-inline: 0; border-radius: var(--app-shape-full); }
+}
+/* CHAT-8: the pending voice clip, a tokenised row in the file chips' style. */
+.chatinput-voice-attachment { display: flex; align-items: center; gap: var(--space-2); margin-block-end: var(--space-1-5); padding: var(--space-1-5) var(--space-2-5); background: var(--app-surface-container); border-radius: var(--app-shape-sm); font-size: var(--text-sm); }
+.chatinput-voice-attachment-label { flex: 1 1 auto; min-width: 0; }
+.chatinput-voice-attachment-warning { margin-inline-start: var(--space-1-5); color: var(--color-warning-text); }
+/* CHAT-8: the composer's small print (attach and recorder errors, the voice
+   menu's hints) at M3 label-small, which follows the font-scale pref, in place
+   of the 11px utility. */
+.chatinput-meta { font-size: var(--app-label-small); }
 
 /* ADR 0768 P1 — the Needs-you tray: pinned above the composer while an
    interrupt is open and its card is off screen. Status colour rides the top
@@ -8034,6 +8156,9 @@ a.btn-accent-solid:hover { color: var(--color-on-scrim); }
    the work stays visible above it. */
 .workbench-aside--mobile { position: absolute; inset-inline: 0; inset-block-end: 0; block-size: min(75dvh, 640px); inline-size: 100%; max-inline-size: none; z-index: 20; border-inline-start: 0; border-block-start: 1px solid var(--rule-2); border-radius: var(--app-card-radius) var(--app-card-radius) 0 0; box-shadow: var(--app-elev-3); overflow: hidden; }
 .workbench-aside--mobile .workbench-head { border-radius: var(--app-card-radius) var(--app-card-radius) 0 0; }
+/* ADR 1267 CHAT-7 amendment — 840–1199px: the Workbench overlays the thread's
+   end edge as a drawer instead of docking, so the thread keeps its width. */
+.workbench-aside--overlay { position: absolute; inset-block: 0; inset-inline-end: 0; max-inline-size: 100%; z-index: 20; box-shadow: var(--app-elev-3); }
 .workbench-head { display: flex; align-items: flex-end; gap: var(--space-3); min-height: var(--app-nav-item-height); padding: 0 var(--space-2) 0 var(--space-4); background: var(--app-surface-low); border-bottom: 1px solid var(--app-outline-variant); }
 .workbench-eyebrow { align-self: center; font-family: var(--label-font, var(--sans)); font-size: var(--text-sm); letter-spacing: var(--app-tracking-label); text-transform: var(--label-case, none); color: var(--ink-3); font-weight: var(--app-weight-label); }
 .workbench-tabs { display: flex; gap: var(--space-3); flex: 1; min-width: 0; }
@@ -8086,10 +8211,12 @@ a.btn-accent-solid:hover { color: var(--color-on-scrim); }
 .slash-inputs > .slash-inputs-usual:first-child { margin-top: 0; }
 /* Stop is not a failure: a neutral outlined control beside where Send was
  * (DESIGN.md §3 rule 1 — danger is for run-state, not emphasis). */
-.chatinput-stop-btn { display: inline-flex; align-items: center; justify-content: center; border-radius: 50%; min-width: 40px; width: 40px; height: 40px; padding: 0; background: var(--paper); color: var(--ink); border: 1px solid var(--app-field-outline); }
+/* Send and Stop share the slot after the field: a 48px circle (M3 minimum
+ * target), centred on the 56px resting field by its block-end margin. */
+.chatinput-stop-btn { display: inline-flex; flex: none; align-items: center; justify-content: center; border-radius: 50%; min-width: 48px; width: 48px; height: 48px; margin-block-end: calc((var(--chatinput-field-block, 56px) - 48px) / 2); padding: 0; background: var(--paper); color: var(--ink); border: 1px solid var(--app-field-outline); }
 .chatinput-stop-btn:hover { background: var(--app-state-hover); color: var(--ink); border-color: var(--app-field-outline); }
-.chatinput-send-btn { border-radius: 50%; min-width: 40px; width: 40px; height: 40px; padding: 0; justify-content: center; }
-.chatinput-send-btn.btn-accent-solid { min-block-size: 40px; padding: 0; }
+.chatinput-send-btn { flex: none; border-radius: 50%; min-width: 48px; width: 48px; height: 48px; margin-block-end: calc((var(--chatinput-field-block, 56px) - 48px) / 2); padding: 0; justify-content: center; }
+.chatinput-send-btn.btn-accent-solid { min-block-size: 48px; padding: 0; }
 
 /* ActiveAgentsPanel.tsx */
 .activeagents-header { padding: var(--space-3) var(--space-3) var(--space-2); border-bottom: 1px solid var(--app-outline-variant); display: flex; align-items: center; gap: var(--space-2); }
@@ -8214,6 +8341,10 @@ a.btn-accent-solid:hover { color: var(--color-on-scrim); }
 /* Mobile: the rail takes over the chat area as a full-width opaque layer
  * (the --color-surface bg fully covers, so no scrim is needed). */
 .leftrail-aside--mobile { width: 100%; position: absolute; inset: 0; z-index: 20; border-right: none; }
+/* ADR 1267 CHAT-7 amendment — 840–1199px: the rail overlays the thread's start
+ * edge as a drawer (its own width, raised) instead of docking beside it, so the
+ * thread keeps its width; it docks again from 1200px. */
+.leftrail-aside--overlay { position: absolute; inset-block: 0; inset-inline-start: 0; max-inline-size: 100%; z-index: 20; box-shadow: var(--app-elev-3); }
 .leftrail-tabstrip { display: flex; flex-direction: column; flex-shrink: 0; width: var(--leftrail-rail-w); padding: var(--space-2) 0; gap: var(--space-1); border-right: 1px solid var(--app-outline-variant); background: var(--app-surface-low); }
 /* Each mode: icon over a persistent micro-label (Teams model — density WITHOUT
  * hiding the label from recognition), active marked by a clay left-edge tick. */
@@ -8256,6 +8387,26 @@ a.btn-accent-solid:hover { color: var(--color-on-scrim); }
  * double-adjust on the browsers where it does fire. */
 .msgfeed-log { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; display: flex; flex-direction: column; padding-block: var(--chat-feed-pad); padding-inline: max(var(--chat-feed-pad), calc((100% - var(--chat-content-width)) / 2)); }
 .msgfeed-card-indent { margin-inline-start: 12px; margin-inline-end: max(0px, calc(100% - var(--max-bubble-width, 75ch) - 12px)); }
+/* Compact window class (< 600px, M3): in a chat card's offer row (the
+ * approval and clarification cards, the held tool call) the secondary choice
+ * beside a filled one is an M3 text button, so the filled choice is the one
+ * the eye lands on. Only a row that HAS a filled button (a bare/utility-class
+ * <Button variant="primary"> or .btn-accent-solid) changes; a lone outlined
+ * button keeps its outline, and a destructive one keeps its danger outline. */
+@media (max-width: 599px) {
+  .msgfeed-card-indent :has(> button:is(:not([class]), [class^="u-"], .btn-accent-solid)) > button.secondary:not(.u-text-danger) {
+    min-block-size: 40px;
+    padding-inline: var(--space-3);
+    background: transparent;
+    border-color: transparent;
+    color: var(--clay-text);
+  }
+  .msgfeed-card-indent :has(> button:is(:not([class]), [class^="u-"], .btn-accent-solid)) > button.secondary:not(.u-text-danger):hover:not(:disabled) {
+    background: color-mix(in oklab, var(--clay-text) 8%, transparent);
+    border-color: transparent;
+    color: var(--clay-text);
+  }
+}
 /* Floating "Jump to latest" pill — appears when the user has scrolled up off the
    bottom during a stream. Centered near the composer; color is pinned on :hover
    so the global `button:hover` clay/paper rule can't flip it to black-on-black in
@@ -8740,23 +8891,37 @@ button.teampage-skill-chip:not(:disabled):hover { background: var(--clay-soft); 
 .embed-context-strip strong { color: var(--ink); font-weight: var(--weight-emphasis); }
 .embed-conv--pocket .embed-context-strip { margin: var(--space-2) var(--space-2) 0; }
 
-/* ADR 0768 P5 — the Pocket: the one embedded chat as a compact, NON-modal
-   popover over a feature surface, launched from a pill. Below 640px it is a
-   full-width bottom sheet. */
+/* ADR 0768 P5 — the Pocket: the one embedded chat, NON-modal, launched from a
+   pill on a feature surface. ADR 1267 CHAT-7 (owner decision 2026-12-22), on
+   the Material 3 window classes (ADR 1350): under 840px it opens full screen,
+   from 840px it opens as a side pane beside the page, which gives up
+   --chat-pane-w at its inline end. Both keep the bottom reserve, so the
+   navigation bar and a tutorial offer stay reachable. chat/lib/chatPaneLayout.ts
+   holds the same 839 / 840 pair for the script side. */
 .chat-pocket, .chat-pocket-launcher { --chat-pocket-bottom-reserve: max(var(--app-mobile-nav-reserve), var(--tutorial-hint-occupied-bottom)); }
 .chat-pocket-launcher { position: fixed; inset-inline-end: var(--space-5); inset-block-end: calc(var(--space-5) + var(--chat-pocket-bottom-reserve)); z-index: 30; display: inline-flex; align-items: center; gap: var(--space-2); min-height: 44px; padding: 0 var(--space-3) 0 var(--space-1-5); border-radius: var(--radius-pill); background: var(--ink); color: var(--paper); border: 0; box-shadow: 0 8px 24px var(--ink-shadow); font-weight: var(--weight-emphasis); }
 .chat-pocket-launcher:hover { background: var(--ink-2); color: var(--paper); }
 .chat-pocket-launcher__kbd { font-family: var(--mono); font-size: var(--text-eyebrow); color: var(--rule-2); }
 .chat-pocket__avatar { display: inline-flex; align-items: center; justify-content: center; inline-size: 32px; block-size: 32px; border-radius: 50%; background: var(--clay-wash); color: var(--clay-text); font-weight: var(--weight-head); font-size: var(--text-sm); flex-shrink: 0; }
-.chat-pocket { position: fixed; inset-inline-end: var(--space-5); inset-block-end: calc(var(--space-5) + var(--chat-pocket-bottom-reserve)); z-index: 30; inline-size: min(420px, calc(100vw - 2 * var(--space-5))); block-size: min(620px, max(0px, calc(100dvh - var(--chat-pocket-bottom-reserve) - 2 * var(--space-6)))); display: flex; flex-direction: column; background: var(--paper); border: 1px solid var(--rule-2); border-radius: var(--radius-lg); box-shadow: 0 16px 40px var(--ink-shadow); overflow: hidden; animation: chat-pocket-in var(--dur-enter) var(--ease-enter); }
+/* CHAT-9 (owner decision 2026-12-22): things appearing in the chat use Material 3
+   emphasized motion, 400ms on the emphasized-decelerate curve; reduced motion
+   (the OS setting or the in-app one) turns it off below. */
+.chat-pocket { position: fixed; inset-block-start: 0; inset-block-end: var(--chat-pocket-bottom-reserve); display: flex; flex-direction: column; background: var(--paper); border: 0; border-radius: 0; overflow: hidden; animation: chat-pocket-in var(--app-dur-emphasized) var(--app-ease-emphasized-decelerate); }
+@media (max-width: 839px) {
+  .chat-pocket { inset-inline: 0; inline-size: 100%; z-index: 45; }
+}
+@media (min-width: 840px) {
+  .chat-pocket { inset-inline-end: 0; inline-size: var(--chat-pane-w); z-index: 30; border-inline-start: 1px solid var(--app-outline-variant); }
+  body:has(.chat-pocket:not([hidden])) .app-shell { padding-inline-end: var(--chat-pane-w); }
+}
 .chat-pocket__head { display: flex; align-items: center; gap: var(--space-2-5); padding: var(--space-2-5) var(--space-3); border-bottom: 1px solid var(--rule); }
 .chat-pocket__title { flex: 1; margin: 0; font-size: var(--text-body); font-weight: var(--weight-head); }
 .chat-pocket__body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .chat-pocket__hint { margin: 0; padding: var(--space-4); color: var(--ink-2); font-size: var(--text-sm); line-height: var(--leading-prose); }
-@keyframes chat-pocket-in { from { opacity: 0; transform: translateY(8px) scale(0.98); } to { opacity: 1; transform: none; } }
+@keyframes chat-pocket-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
 @media (prefers-reduced-motion: reduce) { .chat-pocket { animation: none; } }
+:root[data-reduce-motion="reduce"] .chat-pocket { animation: none; }
 @media (max-width: 639px) {
-  .chat-pocket { inset-inline: 0; inset-block-end: var(--chat-pocket-bottom-reserve); inline-size: 100%; block-size: min(85dvh, 640px, max(0px, calc(100dvh - var(--chat-pocket-bottom-reserve) - var(--space-4)))); border-radius: var(--radius-lg) var(--radius-lg) 0 0; border-inline: 0; border-block-end: 0; }
   .chat-pocket-launcher { inset-inline-end: var(--space-4); inset-block-end: calc(var(--space-4) + var(--chat-pocket-bottom-reserve)); }
   .chat-pocket-launcher__kbd { display: none; }
 }
@@ -9450,7 +9615,15 @@ button.teampage-skill-chip:not(:disabled):hover { background: var(--clay-soft); 
 .cms-public-page--loading { min-height: 100svh; }
 /* The CMS "Public" preview iframe (PublicPreviewFrame) — a real published-page
  * render, isolated from the admin shell. Tall, scrolls internally. */
+/* ADR 1366 — one page of a release, as it will go live. */
+.cms-release-preview { width: min(1100px, 100%); }
 .cms-public-frame { width: 100%; height: min(72vh, 900px); border: 1px solid var(--rule); border-radius: var(--radius); background: var(--paper); display: block; }
+/* ADR 1366 D4 — a page as it is now beside the page as it will be. */
+.release-compare { display: grid; gap: var(--space-3); }
+@media (min-width: 1024px) { .release-compare { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+/* ADR 1363 — the site styles beside the page they change. */
+.site-look { display: grid; gap: var(--space-4); }
+@media (min-width: 1024px) { .site-look { grid-template-columns: minmax(260px, 340px) minmax(0, 1fr); } }
 /* The preview stage centers the device wrapper; the wrapper's max-width is set
  * per selected viewport (desktop = full) so an operator can check breakpoints. */
 .cms-preview-stage { display: flex; justify-content: center; }
@@ -9459,6 +9632,14 @@ button.teampage-skill-chip:not(:disabled):hover { background: var(--clay-soft); 
    show the page at full width; sections are edited and arranged in place on
    it (CmsCanvas, inside the preview frame). Page holds the page-wide settings,
    grouped. */
+/* ADR 1368 D1 — the assistant beside the page; a drawer over it where there is no room. */
+.cms-beside { display: grid; grid-template-columns: minmax(0, 1fr) 24rem; gap: var(--space-4); align-items: start; }
+.cms-assistant { position: sticky; top: var(--space-3); height: calc(100vh - var(--space-6) * 2); overflow: hidden; }
+.cms-assistant-suggestions { max-height: 45%; overflow-y: auto; }
+@media (max-width: 1200px) {
+  .cms-beside { display: block; }
+  .cms-assistant { position: fixed; inset: var(--space-3) var(--space-3) var(--space-3) auto; height: auto; width: min(24rem, calc(100vw - 2 * var(--space-3))); z-index: 30; box-shadow: -4px 0 18px var(--ink-shadow); }
+}
 .cms-mode-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .cms-mode-tabs { margin: 0; }
 .cms-ws-canvas { display: grid; gap: var(--space-3); min-width: 0; }
@@ -9486,6 +9667,18 @@ button.teampage-skill-chip:not(:disabled):hover { background: var(--clay-soft); 
 /* The section's own card inside the in-place editor: one card, not two. */
 .cms-cv-editor .surface-card { border: 0; padding: 0; background: transparent; box-shadow: none; }
 .cms-cv-editor-head { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+/* ADR 1364 — words edited where they stand: the box takes the text's own look. */
+[data-cms-field] { cursor: text; }
+[data-cms-field]:is(:hover, :focus-visible) { outline: 2px solid var(--clay); outline-offset: 2px; border-radius: 2px; }
+.cms-cv-box { outline: 2px solid var(--clay); outline-offset: 2px; border-radius: 2px; min-width: 2ch; white-space: pre-wrap; overflow-wrap: anywhere; cursor: text; }
+img[data-cms-field] { cursor: pointer; }
+.cms-cv-drawn { position: relative; }
+.cms-cv-itembar { position: absolute; z-index: 6; display: flex; gap: var(--space-1); padding: var(--space-1); border-radius: var(--radius); background: var(--paper); color: var(--ink); box-shadow: 0 6px 18px var(--ink-shadow, rgb(0 0 0 / 0.2)); transform: translateY(-100%); }
+.cms-cv-rich { outline: none; white-space: pre-wrap; }
+.cms-cv-richbar { position: sticky; top: 0; z-index: 7; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); padding: var(--space-1); border-radius: var(--radius); background: var(--paper); color: var(--ink); box-shadow: 0 6px 18px var(--ink-shadow, rgb(0 0 0 / 0.2)); font-family: var(--sans); font-size: var(--text-body); }
+.cms-cv-linkbox { display: flex; flex: 1 1 14rem; align-items: center; gap: var(--space-1); }
+.cms-cv-count { display: inline-block; padding: 0 var(--space-1); border-radius: var(--radius); background: var(--paper); color: var(--ink-2); font-family: var(--sans); font-size: var(--text-sm); }
+.cms-cv-count[hidden] { display: none; }
 @media (prefers-reduced-motion: no-preference) { .cms-cv-handle, .cms-cv-toolbar, .cms-cv-insert { transition: opacity var(--dur-ui) var(--ease-standard); } }
 @media (hover: none) { .cms-cv-handle, .cms-cv-toolbar, .cms-cv-insert { opacity: 1; } .cms-cv-chrome { position: static; height: auto; padding-bottom: var(--space-2); } }
 .cms-save-state[data-state="unsaved"], .cms-save-state[data-state="unsavedLive"] { color: var(--color-warning-text, var(--ink-2)); }
@@ -9500,6 +9693,18 @@ button.teampage-skill-chip:not(:disabled):hover { background: var(--clay-soft); 
    the empty frame then sat above the editor. */
 .cms-preview-stage[hidden] { display: none; }
 .cms-preview-device { width: 100%; transition: max-width 0.2s ease; }
+/* Contained, so the row takes the room there is and never makes it: it measures its own
+   width to pick a scale, and unscaled it pushed the whole editor off the screen. */
+.cms-sizes { display: flex; align-items: flex-start; gap: var(--space-4); contain: inline-size; }
+.cms-size { flex: none; min-width: 0; }
+.cms-size__bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-1); min-height: var(--space-6); }
+.cms-size__view { height: min(72vh, 900px); overflow: hidden; border-radius: var(--radius); outline: 1px solid var(--rule); }
+.cms-size[data-selected="true"] .cms-size__view { outline: 2px solid var(--clay); outline-offset: 2px; }
+.cms-size__page { transform-origin: 0 0; }
+[dir="rtl"] .cms-size__page { transform-origin: 100% 0; }
+/* The line is on the view: a border here would lay the page out 2px too narrow. */
+.cms-size__page > .cms-public-frame { height: 100%; border: 0; }
+.cms-size__hints { margin: var(--space-2) 0 0; padding: 0; list-style: none; display: grid; gap: var(--space-1); overflow-wrap: anywhere; }
 .fp-shell { width: 100%; max-width: var(--site-shell-max, 1140px); margin: 0 auto; padding-inline-start: var(--space-5); padding-inline-end: var(--space-5); }
 .fp-shell--narrow { max-width: 760px; }
 
@@ -10708,6 +10913,15 @@ a.fp-post__share { text-decoration: none; }
 .fp-matrix__legend { margin: var(--space-4) 0 0; font-family: var(--mono); font-size: var(--text-sm); color: var(--ink-3); }
 .fp-matrix__note { margin: var(--space-2) 0 0; font-family: var(--sans); font-size: var(--text-sm); line-height: var(--leading-prose); color: var(--ink-3); }
 
+/* ADR 1367 D3 — a collection list on a page: rows, a table, pictures, details, pages. */
+.fp-list-rows { display: grid; gap: var(--space-3); }
+.fp-list-scroll { overflow-x: auto; }
+.fp-list-img { display: block; inline-size: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: var(--radius); }
+.fp-list-scroll .fp-list-img { inline-size: 64px; margin-block-end: var(--space-2); }
+.fp-list-meta { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-3); margin: 0; padding: 0; list-style: none; font-size: var(--text-sm); color: var(--ink-3); }
+.fp-list-pages { display: flex; gap: var(--space-4); margin: var(--space-4) 0 0; }
+@media (min-width: 600px) { .fp-list-rows .fp-list-img { inline-size: 200px; } }
+
 /* ── ADR 0486 — public command bar + the ONE navigation disclosure.
    The high-frequency path stays visible (page action + account); low-frequency
    display utilities live inside Menu at every width. This keeps the header to
@@ -11596,6 +11810,10 @@ a.fp-post__share { text-decoration: none; }
 }
 .ab-export-warnings li { margin-bottom: var(--space-1); }
 .ab-data__graph-box { block-size: 24rem; border: 1px solid var(--rule); border-radius: var(--radius-lg); overflow: hidden; }
+/* ADR 1281 (FUN-01) — the funnel flow editor (GraphSurface). */
+.funnel-flow { block-size: 28rem; border: 1px solid var(--rule); border-radius: var(--radius-lg); overflow: hidden; }
+.funnel-flow__node { display: grid; gap: var(--space-1); align-content: start; block-size: 100%; padding: var(--space-2); min-inline-size: 0; }
+.funnel-flow__node .chip { justify-self: start; }
 .ab-data__entity { padding: var(--space-2); font-size: var(--text-eyebrow); overflow: hidden; }
 .ab-data__entity ul { margin: var(--space-1) 0 0; padding-inline-start: var(--space-3); color: var(--ink-3); }
 /* ADR 0737 Phase 3 — type-owned app action/binding workspace. */
@@ -14747,3 +14965,115 @@ mark.fp-mark { padding: 0 0.06em; background: linear-gradient(transparent 62%, c
 .brief-editor__eyebrow { font-size: var(--text-eyebrow); letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-2); }
 .brief-editor__persona-add { display: flex; flex-direction: column; gap: var(--space-2); margin-top: var(--space-2); }
 .brief-editor__footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); padding-top: var(--space-4); border-top: 1px solid var(--rule); }
+/* ADR 1279 (BEH-09) — the click map over the layout visitors saw: the page drawn at the
+   device's width and scaled to the frame (HeatLayout sets the scale and the height). */
+.heatmap-layout { position: relative; width: 100%; max-width: 480px; overflow: hidden; border: 1px solid var(--rule); border-radius: var(--radius-lg); background: var(--paper); }
+.heatmap-layout-page { transform-origin: top left; pointer-events: none; user-select: none; }
+.heatmap-layout-overlay { position: absolute; inset: 0; pointer-events: none; }
+.heatmap-layout-overlay .heatmap-grid { width: 100%; height: 100%; max-width: none; aspect-ratio: auto; border: 0; border-radius: 0; background: transparent; }
+
+/* PAG-04 device settings (ADR 1287) — generated by sectionDevices.ts deviceCss(); do not edit by hand. */
+[data-owp-ordered] { display: flex; flex-direction: column; }
+@media (min-width: 1024px) {
+  [data-owp-ordered] > * { order: 21; }
+  [data-owp-hide~="desktop"]:not([data-owp-show-hidden] *) { display: none !important; }
+  [data-owp-show-hidden] [data-owp-hide~="desktop"] { opacity: 0.4; }
+  [data-owp-pad-d="none"] { padding-top: 0 !important; padding-bottom: 0 !important; }
+  [data-owp-pad-d="compact"] { padding-top: var(--space-5) !important; padding-bottom: var(--space-5) !important; }
+  [data-owp-pad-d="roomy"] { padding-top: calc(var(--space-6) * 3.5) !important; padding-bottom: calc(var(--space-6) * 3.5) !important; }
+  [data-owp-align-d="start"] { text-align: start; }
+  [data-owp-align-d="center"] { text-align: center; }
+  [data-owp-align-d="end"] { text-align: end; }
+  [data-owp-size-d="smaller"] { zoom: 0.9; }
+  [data-owp-size-d="larger"] { zoom: 1.12; }
+  [data-owp-cols-d="one"] * { grid-template-columns: minmax(0, 1fr) !important; }
+  [data-owp-order-d="1"] { order: 1; }
+  [data-owp-order-d="2"] { order: 2; }
+  [data-owp-order-d="3"] { order: 3; }
+  [data-owp-order-d="4"] { order: 4; }
+  [data-owp-order-d="5"] { order: 5; }
+  [data-owp-order-d="6"] { order: 6; }
+  [data-owp-order-d="7"] { order: 7; }
+  [data-owp-order-d="8"] { order: 8; }
+  [data-owp-order-d="9"] { order: 9; }
+  [data-owp-order-d="10"] { order: 10; }
+  [data-owp-order-d="11"] { order: 11; }
+  [data-owp-order-d="12"] { order: 12; }
+  [data-owp-order-d="13"] { order: 13; }
+  [data-owp-order-d="14"] { order: 14; }
+  [data-owp-order-d="15"] { order: 15; }
+  [data-owp-order-d="16"] { order: 16; }
+  [data-owp-order-d="17"] { order: 17; }
+  [data-owp-order-d="18"] { order: 18; }
+  [data-owp-order-d="19"] { order: 19; }
+  [data-owp-order-d="20"] { order: 20; }
+}
+@media (min-width: 600px) and (max-width: 1023px) {
+  [data-owp-ordered] > * { order: 21; }
+  [data-owp-hide~="tablet"]:not([data-owp-show-hidden] *) { display: none !important; }
+  [data-owp-show-hidden] [data-owp-hide~="tablet"] { opacity: 0.4; }
+  [data-owp-pad-t="none"] { padding-top: 0 !important; padding-bottom: 0 !important; }
+  [data-owp-pad-t="compact"] { padding-top: var(--space-5) !important; padding-bottom: var(--space-5) !important; }
+  [data-owp-pad-t="roomy"] { padding-top: calc(var(--space-6) * 3.5) !important; padding-bottom: calc(var(--space-6) * 3.5) !important; }
+  [data-owp-align-t="start"] { text-align: start; }
+  [data-owp-align-t="center"] { text-align: center; }
+  [data-owp-align-t="end"] { text-align: end; }
+  [data-owp-size-t="smaller"] { zoom: 0.9; }
+  [data-owp-size-t="larger"] { zoom: 1.12; }
+  [data-owp-cols-t="one"] * { grid-template-columns: minmax(0, 1fr) !important; }
+  [data-owp-order-t="1"] { order: 1; }
+  [data-owp-order-t="2"] { order: 2; }
+  [data-owp-order-t="3"] { order: 3; }
+  [data-owp-order-t="4"] { order: 4; }
+  [data-owp-order-t="5"] { order: 5; }
+  [data-owp-order-t="6"] { order: 6; }
+  [data-owp-order-t="7"] { order: 7; }
+  [data-owp-order-t="8"] { order: 8; }
+  [data-owp-order-t="9"] { order: 9; }
+  [data-owp-order-t="10"] { order: 10; }
+  [data-owp-order-t="11"] { order: 11; }
+  [data-owp-order-t="12"] { order: 12; }
+  [data-owp-order-t="13"] { order: 13; }
+  [data-owp-order-t="14"] { order: 14; }
+  [data-owp-order-t="15"] { order: 15; }
+  [data-owp-order-t="16"] { order: 16; }
+  [data-owp-order-t="17"] { order: 17; }
+  [data-owp-order-t="18"] { order: 18; }
+  [data-owp-order-t="19"] { order: 19; }
+  [data-owp-order-t="20"] { order: 20; }
+}
+@media (max-width: 599px) {
+  [data-owp-ordered] > * { order: 21; }
+  [data-owp-hide~="mobile"]:not([data-owp-show-hidden] *) { display: none !important; }
+  [data-owp-show-hidden] [data-owp-hide~="mobile"] { opacity: 0.4; }
+  [data-owp-pad-m="none"] { padding-top: 0 !important; padding-bottom: 0 !important; }
+  [data-owp-pad-m="compact"] { padding-top: var(--space-5) !important; padding-bottom: var(--space-5) !important; }
+  [data-owp-pad-m="roomy"] { padding-top: calc(var(--space-6) * 3.5) !important; padding-bottom: calc(var(--space-6) * 3.5) !important; }
+  [data-owp-align-m="start"] { text-align: start; }
+  [data-owp-align-m="center"] { text-align: center; }
+  [data-owp-align-m="end"] { text-align: end; }
+  [data-owp-size-m="smaller"] { zoom: 0.9; }
+  [data-owp-size-m="larger"] { zoom: 1.12; }
+  [data-owp-cols-m="one"] * { grid-template-columns: minmax(0, 1fr) !important; }
+  [data-owp-order-m="1"] { order: 1; }
+  [data-owp-order-m="2"] { order: 2; }
+  [data-owp-order-m="3"] { order: 3; }
+  [data-owp-order-m="4"] { order: 4; }
+  [data-owp-order-m="5"] { order: 5; }
+  [data-owp-order-m="6"] { order: 6; }
+  [data-owp-order-m="7"] { order: 7; }
+  [data-owp-order-m="8"] { order: 8; }
+  [data-owp-order-m="9"] { order: 9; }
+  [data-owp-order-m="10"] { order: 10; }
+  [data-owp-order-m="11"] { order: 11; }
+  [data-owp-order-m="12"] { order: 12; }
+  [data-owp-order-m="13"] { order: 13; }
+  [data-owp-order-m="14"] { order: 14; }
+  [data-owp-order-m="15"] { order: 15; }
+  [data-owp-order-m="16"] { order: 16; }
+  [data-owp-order-m="17"] { order: 17; }
+  [data-owp-order-m="18"] { order: 18; }
+  [data-owp-order-m="19"] { order: 19; }
+  [data-owp-order-m="20"] { order: 20; }
+}
+/* end PAG-04 device settings */

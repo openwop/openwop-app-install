@@ -37,7 +37,7 @@ import { projectCompensation } from '../host/compensationProjection.js';
 import { advertisesCompensation } from '../host/compensationCapability.js';
 import { snapshotCostRollup } from '../observability/costEmitter.js';
 import { workflowBudgetExhausted } from '../host/workflowBudgets.js';
-import { emitTerminalFailure, executeRun, snapshotFromEventPrefix, type SerializedSnapshot } from '../executor/executor.js';
+import { emitTerminalFailure, executeRun, RUN_DISPATCH_LEASE_MS, snapshotFromEventPrefix, type SerializedSnapshot } from '../executor/executor.js';
 import { forkDispatchOptions } from '../executor/forkInterrupts.js';
 import { requestRunPause, clearRunPause, abortRunForPause, type RunPauseRequest } from '../executor/runLifecycle.js';
 import { buildRunRecord, dispatchRunInBackground, stripCallerAttribution } from '../host/runDispatch.js';
@@ -99,7 +99,8 @@ import { storedRunId } from '../host/evals/runIds.js';
 import { resolveRunArtifact } from '../host/runArtifactRead.js';
 import { artifact10 } from '../host/a2aCodec10.js';
 import { callerSubject as actingSubjectOf, personalTenantOf } from '../host/requestSubject.js';
-import { PLAN_EXEMPT_METADATA_KEY, planExemptStampOf } from '../host/operatorPlanExemption.js';
+import { RUN_KEY_ISSUER_METADATA_KEY } from '../host/untrustedWriteHold.js';
+import { PLAN_EXEMPT_METADATA_KEY, PLAN_EXEMPT_PERSONAL_TENANT_KEY, planExemptStampOf } from '../host/operatorPlanExemption.js';
 import {
   claimIdempotentLedger,
   redactKey,
@@ -111,6 +112,7 @@ import { scrubSecretShaped } from '../host/redactSecrets.js';
 import { sendError } from '../middleware/errorEnvelope.js';
 import { hostSatisfies } from '../bootstrap/agentPackResolver.js';
 import { isForkMode } from '../host/forkModes.js';
+import { getInstanceId } from '../host/instanceId.js';
 import { effectIdFor } from '../host/effectIdentity.js';
 import { councilRosterExceededRefusal } from '../host/exchange/councilTurn.js';
 
@@ -515,6 +517,7 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
             storage, hostSuite, body: body as unknown as Record<string, unknown>, tenantId,
             wireMajor: currentContract() === 2 ? 2 : 1,
             ...(evalKey && heldClaimToken && heldNamespace ? { idempotency: { key: evalKey, claimToken: heldClaimToken, endpoint: heldNamespace } } : {}),
+            mayReadRun: await runClientReader(req, tenantId),
             // RFC 0252 §C — a source is one THIS caller could read, payload included
             // (a member reads only their own run's payload, #4543). Never a stream token.
             readSourceRun: async (wireId) => {
@@ -829,6 +832,12 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
       // ADR 0474 P1b (review F5) — stamped AFTER the build so the reserved-key
       // strip has run and a client value can never pose as the host's resolution.
       run.metadata = { ...(run.metadata ?? {}), launchResolved: wf.launchResolved };
+      // ADR 1009 P2b — the person who minted the `owk_` key that started this run, so
+      // the untrusted-write hold asks THAT person (in a session, never the key).
+      // Stamped after the build, like `launchResolved`: the key is reserved.
+      if (req.principal?.auth?.kind === 'api-key' && req.principal.auth.issuer) {
+        run.metadata = { ...run.metadata, [RUN_KEY_ISSUER_METADATA_KEY]: req.principal.auth.issuer };
+      }
       // ADR 0902 D2 — the task-deck parent linkage is host-written. The ONE HTTP
       // caller allowed to supply it is the sub-run dispatcher, which presents the
       // wildcard service credential (`resolveInternalToken`); its parent must be a
@@ -1282,7 +1291,7 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
           // ADR 0778 D2 (`APCD-1`) — and an approval gate's token only to a caller
           // who clears the always-on decide floor (`decideTokenProjector`).
           const mayResolve = typeof req.query?.streamToken !== 'string'
-            && (await decideTokenProjector(req, run.tenantId, await holdsProtocolScope(req, 'approvals:respond'))(first));
+            && (await decideTokenProjector(req, run, await holdsProtocolScope(req, 'approvals:respond'))(first));
           snapshot.interrupt = {
             kind: first.kind,
             nodeId: first.nodeId,
@@ -1927,9 +1936,33 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
       const meta = { ...((run.metadata ?? {}) as Record<string, unknown>) };
       delete meta.pauseRequest; delete meta.pausedAt; delete meta.pauseIdempotencyKey; delete meta.pauseResponse; delete meta.pausedNodeIds;
       const resumedAt = new Date().toISOString();
-      await storage.updateRun(run.runId, { metadata: meta as never });
+      const resumeFrom = run.schedulerSnapshot
+        ? { resumeSnapshot: JSON.parse(run.schedulerSnapshot) as SerializedSnapshot }
+        : { resumeFromNodeIndex: 0 };
+      // ADR 0740 — claim exactly the paused run read above. An answer or another
+      // `:resume` may have taken it since; then this one starts nothing.
+      const claimedAt = Date.now();
+      const claim = typeof storage.claimRunExecution === 'function'
+        ? await storage.claimRunExecution(run.runId, getInstanceId(), claimedAt, claimedAt + RUN_DISPATCH_LEASE_MS, run).catch(async (err: unknown) => {
+          // It may have been written although the store did not confirm it.
+          const row = await storage.getRun(run.runId);
+          if (row?.status === 'running' && row.dispatchOwner === getInstanceId() && row.dispatchLeaseExpiresAt === claimedAt + RUN_DISPATCH_LEASE_MS) return 'claimed' as const;
+          throw err;
+        })
+        : null;
+      if (claim !== null && claim !== 'claimed') {
+        const status = (await storage.getRun(run.runId))?.status;
+        if (status === undefined) { sendError(res, 404, 'not_found', `run ${run.runId} not found`); return; }
+        sendError(res, 409, isTerminalRunStatus(status) ? 'run_terminal' : 'run_state_conflict', `Run ${run.runId} changed before it could be resumed; it is ${status}.`, { runStatus: status }); return;
+      }
+      try {
+        await storage.updateRun(run.runId, { metadata: meta as never });
+      } catch (err) {
+        // Nothing has started, so the run stays paused and can be resumed again.
+        if (claim) await storage.updateRun(run.runId, { status: 'paused' }).catch(() => undefined);
+        throw err;
+      }
       clearRunPause(run.runId);
-      const serialized = (run as unknown as { schedulerSnapshot?: string }).schedulerSnapshot;
       // Re-enter through `executeRun` — the same path HITL resume takes: it
       // emits `run.resumed`, sets `running`, and drains from the ready set.
       //
@@ -1938,13 +1971,14 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
       // 202 and expect `run.resumed` in it. Answering first raced the write:
       // green locally, red on prod's certification floor
       // (`openwop.floor.v2-run-pause-resume`, rev 00780). The wait is bounded
-      // and also ends if `executeRun` settles without starting (a claim lost to
-      // another instance, or an error), so the route can never hang on it. The
+      // and also ends if `executeRun` settles without starting (an error), so the
+      // route can never hang on it. The
       // run itself still continues detached.
       let started!: () => void;
       const startedOrSettled = new Promise<void>((resolve) => { started = resolve; });
       void executeRun(storage, { ...run, metadata: meta as never }, wf.definition, {
-        ...(serialized ? { resumeSnapshot: JSON.parse(serialized) as SerializedSnapshot } : { resumeFromNodeIndex: 0 }),
+        ...resumeFrom,
+        ...(claim === 'claimed' ? { executionPreclaimed: true } : {}),
         ...(hostSuite.providerPolicyResolver ? { policyResolver: hostSuite.providerPolicyResolver } : {}),
         onStarted: () => started(),
       }).catch((err) => log.warn('run_resume_failed', { runId: run.runId, error: err instanceof Error ? err.message : String(err) }))
@@ -2181,9 +2215,13 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
           // would let user B's fork hold A's implicit-owner authority in A's sandbox.
           const forkingPersonalTenant = personalTenantOf(req);
           if (forkingPersonalTenant) m.personalTenant = forkingPersonalTenant; else delete m.personalTenant;
+          delete m.orgScopeSubjectStartedRun; // ADR 1211 D5.1 — that person did not start the fork
           // ADR 1108 — the plan exemption is the FORKING caller's too: a fork by a
           // customer of the operator's run must not keep the operator's stamp.
           if (planExemptStampOf(req)) m[PLAN_EXEMPT_METADATA_KEY] = true; else delete m[PLAN_EXEMPT_METADATA_KEY];
+          // An actorless source names its operator here (D7). The fork has its own caller
+          // (`personalTenant` above), so it must not go on naming the source's.
+          delete m[PLAN_EXEMPT_PERSONAL_TENANT_KEY];
           // ADR 0556 P3 / RFC 0154 — the same confused-deputy reasoning as
           // `actingUserId` above, one layer down. `...sourceRun` copies the
           // recorded AUTHORITY verbatim, which is right for the delegation depth

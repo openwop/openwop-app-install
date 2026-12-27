@@ -62,5 +62,21 @@ export function buildFormsSurface(scope: BundleScope): FeatureSurface {
         ...(form.intakeBinding ? { intakeBinding: form.intakeBinding } : {}),
       };
     },
+    /** ADR 0330 addition A3 (FRM-11) — the text a chat post about one new response
+     *  carries: the form's title and a link to the form, NEVER an answer or a name
+     *  (the post leaves the submissions' access rule). `route`: `post`; `skip` for a
+     *  held submission or another form than `onlyFormId` (the event fires for every
+     *  form); `refuse` when there is no such submission. */
+    responseNotice: async (args) => {
+      const form = await getForm(tenantId, str(args.orgId), str(args.formId));
+      const sub = form ? await getSubmission(tenantId, str(args.orgId), str(args.formId), str(args.submissionId)) : null;
+      if (!form || !sub) return { route: 'refuse', text: '' };
+      const only = str(args.onlyFormId);
+      if ((only && only !== form.formId) || sub.flagged) return { route: 'skip', text: '' };
+      const base = (process.env.OPENWOP_PUBLIC_BASE_URL ?? '').trim().replace(/\/+$/, '');
+      const title = (form.title || 'Untitled form').replace(/[\r\n]+/g, ' ').slice(0, 200);
+      const link = base ? `\n${base}/forms/${encodeURIComponent(form.formId)}` : '';
+      return { route: 'post', text: `New response: ${title}${link}` };
+    },
   };
 }

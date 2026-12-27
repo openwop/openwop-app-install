@@ -37,8 +37,8 @@ export async function createProductFieldDef(input: { tenantId: string; orgId: st
   const spec = buildFieldSpec(input, []); // no reference fields for products (v1)
   // Pin the product-field vocabulary to BUILT-IN kinds (ADR 0408 D2 —
   // extension kinds never reach commerce; this narrows the seam's widened
-  // FieldSpec.type honestly) and reject `media` (no storefront surface, v1).
-  if (!isBuiltinFieldType(spec.type) || spec.type === 'media') {
+  // FieldSpec.type honestly) and reject `media` and `longText` (no storefront surface, v1).
+  if (!isBuiltinFieldType(spec.type) || spec.type === 'media' || spec.type === 'longText') {
     throw new OpenwopError('validation_error', `type \`${spec.type}\` is not supported for product fields.`, 400, { field: 'type' });
   }
   const existing = await listProductFieldDefs(input.tenantId, input.orgId);

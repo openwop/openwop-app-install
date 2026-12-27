@@ -22,6 +22,7 @@
  */
 import { createLogger } from '../observability/logger.js';
 import { afterEntityDeleted } from './entityDeleted.js';
+import { noteTestWipe, restoreMapUnion } from './testWipes.js';
 
 const log = createLogger('host.crmRecordLifecycle');
 
@@ -184,8 +185,19 @@ export async function fireCrmRecordUnmerged(e: CrmRecordMergedEvent): Promise<nu
   return ran;
 }
 
+/** ADR 1222 D9 — the keys of every registered delete, merge and unmerge handler,
+ *  sorted. The data-catalog test holds each one to the stores it touches, so a new
+ *  handler is red until its stores declare their reference (or say why they cannot). */
+export function registeredCrmRecordHookKeys(): { deleted: string[]; merged: string[]; unmerged: string[] } {
+  return { deleted: [...handlers.keys()].sort(), merged: [...mergeHandlers.keys()].sort(), unmerged: [...unmergeHandlers.keys()].sort() };
+}
+
 /** Test-only: drop all registrations so suites don't leak handlers across files. */
 export function __resetCrmRecordLifecycleHooks(): void {
+  const saved = [new Map(handlers), new Map(mergeHandlers), new Map(unmergeHandlers)] as const;
+  noteTestWipe('crmRecordLifecycleHooks', () => {
+    restoreMapUnion(handlers, saved[0]); restoreMapUnion(mergeHandlers, saved[1]); restoreMapUnion(unmergeHandlers, saved[2]);
+  });
   handlers.clear();
   mergeHandlers.clear();
   unmergeHandlers.clear();

@@ -55,7 +55,7 @@ export function EditThisPageLink({ orgId, slug }: { orgId: string; slug: string 
   return (
     <Link
       className="btn-ghost btn-sm cms-edit-this-page"
-      to={`/cms/${encodeURIComponent(orgId)}/${encodeURIComponent(pageId)}`}
+      to={`/cms/p/${encodeURIComponent(orgId)}/${encodeURIComponent(pageId)}`}
       aria-label={label}
     >
       <PencilIcon size={13} aria-hidden />

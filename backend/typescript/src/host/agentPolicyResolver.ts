@@ -51,7 +51,7 @@ export type PolicyVerdict =
    *  resolver only confirms the action class is permitted at `guided`. */
   | 'guided'
   /** Permitted to auto-run — the agent is at `auto` and the action class is on
-   *  the `withinPolicyActions` allowlist (and readiness is satisfied). */
+   *  the `withinPolicyActions` allowlist, or there is none (and readiness is satisfied). */
   | 'auto';
 
 /** Why a verdict resolved the way it did — for logging, the proposal string,
@@ -88,12 +88,10 @@ const READINESS_NONE: ConnectionReadiness = { required: [], entries: [], allConf
  *     configured, the effective level is forced to `review`
  *     (`gateAutonomyByReadiness`).
  *  4. Autonomy:
- *       - effective level `auto`  → `auto` ONLY if `withinPolicyActions`
- *         includes actionClass; otherwise `review`. An EMPTY or ABSENT
- *         allowlist at `auto` permits NOTHING to auto-run (conservative,
- *         fail-closed): "autonomous within policy" with no policy = no
- *         autonomy. Anything off-list → `review`.
- *       - effective level `guided` / `review` → `review` here. (The caller's
+ *       - effective level `auto`  → a NON-EMPTY `withinPolicyActions` restricts:
+ *         on-list → `auto`, off-list → `review`. An EMPTY or ABSENT allowlist
+ *         restricts nothing: every action class is `auto` (ADR 0493).
+ *       - effective level `guided` → `guided`; `review` → `review`. (The caller's
  *         own `guided` middle-rule — run routine, propose HIGH-priority —
  *         layers ON TOP of this resolver; this module only decides whether the
  *         action class is permitted to auto-run at all, not the priority split.)

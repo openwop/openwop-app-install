@@ -844,6 +844,8 @@ LOG
   printf '%s\n' '{"requirementId":"openwop.it.v2-beta.b","disposition":"blocked","detail":"v2 discovery unreachable"}'
   printf '%s\n' '{"requirementId":"openwop.it.v2-gamma.c","disposition":"blocked","detail":"v2 discovery unreachable"}'; } > "$M2T/deadhost.jsonl"
 check "$(m2 deadhost.log deadhost.jsonl)" "1" "major-2 ratchet FAILS when the host died mid-run (all ✓, ledger blocked; it used to pass)"
+M2_WHY="$(OPENWOP_M2_KNOWN_RED="$M2T/known-red.txt" OPENWOP_M2_KNOWN_BLOCKED="$M2T/known-blocked.txt" OPENWOP_M2_LEDGER="$M2T/deadhost.jsonl" OPENWOP_M2_LOG="$M2T/deadhost.log" bash "$ROOT/scripts/check-conformance-major2.sh" 2>&1)"
+check "$(printf '%s\n' "$M2_WHY" | grep -A1 'v2-beta\.b$' | grep -c 'why: v2 discovery unreachable')" "1" "  ...and prints WHY each requirement was blocked"
 printf '%s\n' 'openwop.it.v2-beta.b  # admitted' 'openwop.it.v2-gamma.c  # admitted' > "$M2T/known-blocked.txt"
 check "$(m2 deadhost.log deadhost.jsonl)" "0" "  ...and PASSES when exactly those blocked rows are admitted"
 printf '%s\n' 'openwop.it.v2-beta.b  # admitted' 'openwop.it.v2-gamma.c  # admitted' 'openwop.it.v2-delta.d  # no longer blocked' > "$M2T/known-blocked.txt"
@@ -884,6 +886,18 @@ grep -q "clients/desktop: electron" "$AUD/out" && ok "  ...and names the desktop
 # Desktop must audit ALL deps: electron is a devDependency and the shell has no
 # dependencies, so --omit=dev there scans an empty tree.
 grep -qE "ws: 'clients/desktop', omitDev: false" "$ROOT/scripts/check-audit.mjs" && ok "  ...and desktop is audited WITHOUT --omit=dev" || bad "  ...and desktop is audited WITHOUT --omit=dev"
+# An audit that never ran must not read as a clean tree, also with NO exceptions
+# (an exception used to hide this by going STALE).
+ex ""
+echo '{"vulnerabilities":{}}' > "$AUD/backend__typescript.json"; echo '{"vulnerabilities":{}}' > "$AUD/clients__desktop.json"
+check "$(aud)" "0" "check-audit PASSES on three clean reports with an empty exceptions list"
+echo '{"message":"request to https://registry.npmjs.org failed","error":{"code":"ENOTFOUND","summary":"registry unreachable","detail":""}}' > "$AUD/clients__desktop.json"
+check "$(aud)" "1" "  ...and FAILS when one audit could not reach the registry (it used to pass)"
+grep -q "clients/desktop: the audit did not run.*registry unreachable" "$AUD/out" && ok "  ...and names the workspace and the reason" || bad "  ...and names the workspace and the reason"
+echo '{}' > "$AUD/clients__desktop.json"
+check "$(aud)" "1" "  ...and FAILS on a report with no vulnerability map"
+echo '{"vulnerabilities":{},"error":{"code":"E500"}}' > "$AUD/clients__desktop.json"
+check "$(aud)" "1" "  ...and FAILS on an error beside an empty map"
 rm -rf "$AUD"
 
 echo "== merge-train lock (one train per shared worktree) =="

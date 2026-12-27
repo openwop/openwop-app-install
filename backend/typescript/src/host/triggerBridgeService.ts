@@ -41,6 +41,7 @@ import { onWorkflowForked } from './workflowsRegistry.js';
 import { casRepoint } from './forkRepoint.js';
 import { registerKvAgeOut } from './kvAgeOut.js';
 import { createLogger } from '../observability/logger.js';
+import { OpenwopError } from '../types.js';
 
 const log = createLogger('host.trigger-bridge');
 
@@ -403,7 +404,12 @@ export async function registerSubscription(input: {
   secretFingerprint?: string;
 }): Promise<TriggerSubscription> {
   const existing = await subscriptions.get(input.subscriptionId);
-  if (existing) return existing;
+  if (existing) {
+    if (existing.tenantId !== input.tenantId) {
+      throw new OpenwopError('conflict', 'This subscription id is not available.', 409, { subscriptionId: input.subscriptionId });
+    }
+    return existing;
+  }
   const sub: TriggerSubscription = {
     subscriptionId: input.subscriptionId,
     source: input.source,

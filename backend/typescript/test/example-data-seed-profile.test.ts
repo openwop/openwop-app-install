@@ -36,6 +36,7 @@ import type { AddressInfo } from 'node:net';
 import http from 'node:http';
 import { createApp } from '../src/index.js';
 import { __resetAgentProfileStore } from '../src/host/agentProfileService.js';
+import { listAllTenantCollections } from '../src/features/kb/kbService.js';
 
 let server: http.Server;
 let BASE: string;
@@ -130,6 +131,23 @@ describe('demo-seed → agentProfile persistence (ADR 0031 §1c)', () => {
     expect(itProfile.autonomy.withinPolicyActions).toContain('ticket.tag');
   });
 
+  it('clearing the agents and loading them again reuses their knowledge collections, not a copy each time', async () => {
+    // beforeEach already ran one clear + heal seed; run two more. Deleting an agent
+    // keeps its collections, and the seed used to mint a new set on every reload:
+    // four copies of each on a live workspace (2026-12-23).
+    for (let i = 0; i < 2; i += 1) {
+      expect((await clearAgents()).status).toBe(200);
+      expect((await seed({ heal: true })).body.seeded).toBe(true);
+    }
+    const named = (await listAllTenantCollections('default')).filter((c) => c.name === 'Exec Operating Cadence');
+    expect(named).toHaveLength(1);
+    expect(named[0]!.documentCount).toBeGreaterThan(0);
+    // And the reloaded agent is bound to it, so its chat can still read it.
+    const iris = byRole(await roster(), 'chief-of-staff');
+    const kb = await api<{ collections: Array<{ collectionId: string }> }>(`/host/openwop-app/agents/${encodeURIComponent(iris.rosterId)}/knowledge`);
+    expect(kb.body.collections.map((c) => c.collectionId)).toContain(named[0]!.collectionId);
+  });
+
   it('silent re-seed does not duplicate — one profile per rosterId, unchanged', async () => {
     const before = await roster();
     const sales = byRole(before, 'sales-execution');
@@ -168,5 +186,21 @@ describe('demo-seed → agentProfile persistence (ADR 0031 §1c)', () => {
     // (values from seed-data/exampleAgents.json, chief-of-staff).
     expect(restored.body.permissions?.never).toEqual(['message.broadcast', 'decision.finalize']);
     expect(restored.body.metrics).toEqual(['memos_drafted', 'blockers_surfaced']);
+  });
+
+  it('loading demo data again keeps the settings of a renamed demo agent', async () => {
+    const sales = byRole(await roster(), 'sales-execution');
+    const rename = (persona: string) => api(`/host/openwop-app/roster/${encodeURIComponent(sales.rosterId)}`, { method: 'PATCH', body: JSON.stringify({ persona }) });
+    expect((await rename('My Seller')).status).toBe(200);
+    try {
+      const put = await api(`/host/openwop-app/agents/${encodeURIComponent(sales.rosterId)}/profile`, {
+        method: 'PUT', body: JSON.stringify({ roleKey: 'sales-execution', permissions: { read: [], write: [], never: ['wf.mine'] }, autonomy: { specLevel: 'recommend' } }),
+      });
+      expect(put.status).toBe(200);
+      expect((await seed({ heal: true })).status).toBe(200);
+      expect((await profileOf(sales.rosterId)).body.permissions).toEqual({ read: [], write: [], never: ['wf.mine'] });
+    } finally {
+      await rename(sales.persona); // the shared clear finds demo agents by name
+    }
   });
 });

@@ -51,6 +51,7 @@ const api = vi.hoisted(() => ({
   getReindexJob: vi.fn<Kb['getReindexJob']>(),
   cancelReindex: vi.fn<Kb['cancelReindex']>(),
   getDocument: vi.fn<Kb['getDocument']>(),
+  getPassage: vi.fn<Kb['getPassage']>(),
 }));
 vi.mock('../kbClient.js', async (importOriginal) => {
   const orig = await importOriginal<typeof import('../kbClient.js')>();
@@ -140,13 +141,13 @@ describe('KB-UX-1 — a failed search does not render the previous answer', () =
     view();
 
     fireEvent.change(await screen.findByLabelText('Ask a question…'), { target: { value: 'pto' } });
-    fireEvent.click(screen.getByRole('button', { name: /Search/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
     // The honest empty state exists and is reachable — the positive control
     // without which the absence below proves nothing.
     expect(await screen.findByText('No matches — add documents, or try a different question.')).toBeTruthy();
 
     api.search.mockRejectedValueOnce(new Error('search_500'));
-    fireEvent.click(screen.getByRole('button', { name: /Search/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
 
     expect(await screen.findByText('Search failed')).toBeTruthy();
     expect(screen.queryByText('No matches — add documents, or try a different question.')).toBeNull();
@@ -161,11 +162,11 @@ describe('KB-UX-1 — a failed search does not render the previous answer', () =
     view();
 
     fireEvent.change(await screen.findByLabelText('Ask a question…'), { target: { value: 'pto' } });
-    fireEvent.click(screen.getByRole('button', { name: /Search/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
     expect(await screen.findByText('15 days of PTO')).toBeTruthy();
 
     api.search.mockRejectedValueOnce(new Error('search_500'));
-    fireEvent.click(screen.getByRole('button', { name: /Search/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
 
     expect(await screen.findByText('Search failed')).toBeTruthy();
     // The previous query's answer, under the new question, was the whole defect.
@@ -176,11 +177,11 @@ describe('KB-UX-1 — a failed search does not render the previous answer', () =
     api.search.mockResolvedValueOnce([]);
     view();
     fireEvent.change(await screen.findByLabelText('Ask a question…'), { target: { value: 'pto' } });
-    fireEvent.click(screen.getByRole('button', { name: /Search/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
     expect(await screen.findByText('No matches — add documents, or try a different question.')).toBeTruthy();
 
     api.search.mockRejectedValueOnce(new Error('search_500'));
-    fireEvent.click(screen.getByRole('button', { name: /Search/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
     await screen.findByText('Search failed');
 
     // Retry, and HOLD the request open. This is the frame the "clear the flag
@@ -206,7 +207,7 @@ describe('KB-UX-1 — a failed search does not render the previous answer', () =
     ]);
     view();
     fireEvent.change(await screen.findByLabelText('Ask a question…'), { target: { value: 'pto' } });
-    fireEvent.click(screen.getByRole('button', { name: /Search/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
 
     expect(await screen.findByText('unscored passage')).toBeTruthy();
     expect(screen.getByText('0.812')).toBeTruthy();   // positive control
@@ -344,7 +345,7 @@ describe('KNO-05 — a search passage opens its document', () => {
     ]);
     view();
     fireEvent.change(await screen.findByLabelText('Ask a question…'), { target: { value: 'pto' } });
-    fireEvent.click(screen.getByRole('button', { name: /Search/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
     expect(await screen.findByText('In: Leave › Paid time off')).toBeTruthy();
     expect(screen.getByText('Page 2')).toBeTruthy();
     // A passage whose document is not in the list offers no button.
@@ -353,6 +354,69 @@ describe('KNO-05 — a search passage opens its document', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: /back to documents/i })).toBeTruthy());
     expect(api.getDocument).toHaveBeenCalledWith('o1', 'c1', 'd1');
   });
+});
+
+/* ─── Campaign Studio KNO-06: a citation opens the document at its passage ───── */
+// Red when: the passage is not read through the document's collection; the mark is
+// placed where the text differs from the passage; a changed passage (fingerprint) is
+// not said; a passage gone from the document reads as a failure, or a failure as gone;
+// the reader keeps its preview cut with the mark past it.
+describe('KNO-06 — a cited passage, quoted and marked in the document', () => {
+  const DOC = { documentId: 'd1', title: 'Company facts', source: { kind: 'text' as const }, chunkCount: 2, createdAt: '2026-08-18T00:00:00.000Z' };
+  // Longer than the reader's 40,000-character preview, so the passage sits past the cut.
+  const TEXT = `${'Intro. '.repeat(6000)}Acme serves 450 warehouses.`;
+  const START = TEXT.indexOf('Acme serves');
+  const PASSAGE = { documentId: 'd1', title: 'Company facts', chunkIndex: 1, text: 'Acme serves 450 warehouses.', headingPath: ['About', 'Scale'], pageNumber: 3, fingerprint: 'aaaa1111', start: START, end: START + 27 };
+  const openAt = async (path: string): Promise<void> => {
+    api.listDocuments.mockResolvedValue([DOC]);
+    api.getDocument.mockResolvedValue({ ...DOC, text: TEXT });
+    view(path);
+    await screen.findByRole('button', { name: /back to documents/i });
+  };
+
+  it('quotes the passage with where it is, and marks it in the full text (past the preview cut)', async () => {
+    api.getPassage.mockResolvedValue(PASSAGE);
+    await openAt('/kb?org=o1&collection=c1&doc=d1&passage=1&fp=aaaa1111');
+    const card = await screen.findByTestId('cited-passage');
+    expect(api.getPassage).toHaveBeenCalledWith('o1', 'c1', 'd1', 1);
+    expect(card.textContent).toContain('About › Scale › Page 3');
+    expect(card.textContent).toContain('It is highlighted in the document below.');
+    expect(card.textContent).not.toContain('changed since');
+    expect(screen.getByTestId('cited-mark').textContent).toBe('Acme serves 450 warehouses.');
+    // No "show full" button: the mark is past the preview, so the whole text is shown.
+    expect(screen.queryByRole('button', { name: /show full document/i })).toBeNull();
+  });
+
+  it('a changed passage says so; one that no longer lines up with the text is quoted but not marked', async () => {
+    api.getPassage.mockResolvedValue({ ...PASSAGE, fingerprint: 'bbbb2222', start: START + 1, end: START + 28 });
+    await openAt('/kb?org=o1&collection=c1&doc=d1&passage=1&fp=aaaa1111');
+    const card = await screen.findByTestId('cited-passage');
+    expect(card.textContent).toContain('This passage has changed since it was cited.');
+    expect(card.textContent).toContain("It couldn't be highlighted in the document below.");
+    expect(screen.queryByTestId('cited-mark')).toBeNull();
+  });
+
+  it('a passage gone from the document is said apart from a failed read, which offers a retry', async () => {
+    const { KbPassageMissing } = await vi.importActual<typeof import('../kbClient.js')>('../kbClient.js');
+    api.getPassage.mockRejectedValueOnce(new KbPassageMissing('gone'));
+    await openAt('/kb?org=o1&collection=c1&doc=d1&passage=7');
+    expect(await screen.findByText(/This passage is no longer in the document/)).toBeTruthy();
+    cleanup();
+    api.getPassage.mockRejectedValueOnce(new Error('down')).mockResolvedValue(PASSAGE);
+    await openAt('/kb?org=o1&collection=c1&doc=d1&passage=1');
+    expect(await screen.findAllByText("The cited passage didn't load.")).not.toHaveLength(0);
+    expect(screen.queryByText(/no longer in the document/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByTestId('cited-mark')).toBeTruthy();
+  });
+
+  it('without ?passage nothing is read and nothing is marked; a malformed one is ignored', async () => {
+    await openAt('/kb?org=o1&collection=c1&doc=d1');
+    await openAtAgain('/kb?org=o1&collection=c1&doc=d1&passage=1.5');
+    expect(api.getPassage).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('cited-passage')).toBeNull();
+  });
+  const openAtAgain = async (path: string): Promise<void> => { cleanup(); await openAt(path); };
 });
 
 /* ─── Campaign Studio KNO-12 (part): where a document is used ───── */

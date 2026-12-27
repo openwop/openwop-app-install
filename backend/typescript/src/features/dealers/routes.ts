@@ -170,7 +170,7 @@ export function registerDealerRoutes(deps: RouteDeps): void {
   // reviews inbox (`/v1/host/openwop-app/reviews/:reviewId/actions/{approve,reject}`),
   // whose decision core dispatches to this feature's registered gate handler
   // (`registrationApproval.ts`). No path writes the registration state without the
-  // gate. A resurrected decision route fails `dealers.test.ts`.
+  // gate. A resurrected decision route fails `dealers-partner-portal.test.ts`.
 
   // ── PUBLIC partner portal (NO auth — the token IS the credential; uniform 404) ──
   // Tenant/org/dealer are resolved FROM the token, never the request (CTI-1). Rides

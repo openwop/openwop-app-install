@@ -17,6 +17,15 @@
 # `npm run ci:full`) and the deploy path both call THIS script. Two copies would
 # drift, and the env partition below is exactly the kind of detail that drifts.
 #
+# CORRECTED 2026-12-23 (ADR 1360 P2): both callers above are wrong. `ci.sh` calls
+# this only under OPENWOP_CI_RELEASE_CONFORMANCE=1 (not OPENWOP_CI_LIVE), and no
+# deploy script calls it at all (`grep -rn release-conformance scripts/` finds
+# only ci.sh and the gate-tooling self-test). Its other caller is a person
+# cutting the colocated companion bundle by hand: `--keep`, then
+# `scripts/companion-bound-person.mjs`, then the suite CLI `--certify`
+# (docs/steward/CERTIFY-RUNBOOK.md § "Harness-issuer rows"). The single-copy
+# reason still holds.
+#
 # Usage:
 #   scripts/release-conformance.sh [--keep] [--filter <pattern>]
 set -euo pipefail

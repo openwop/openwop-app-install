@@ -150,6 +150,19 @@ OG image from the Media Library, canonical, noindex) writing the Phase-1 API.
    > per-tenant master toggle was redundant with the editorial `published` status.
    > Sharing (ADR 0013) covers private/draft access.
 
+## Correction (2026-12-23): SEO saves carry a version
+
+`PUT …/pages/:pageId/seo` replaces the whole record and was last-writer-wins, so
+two editors could silently undo each other. It now follows the ADR 0775 P4
+convention (`host/entityVersion.ts`): the read returns an `etag`, a save may send
+`If-Match`, or `If-None-Match: *` when it read no record, and a stale one is
+`409 conflict` with `details.reason: 'stale_write'`. Both editors (Publishing and
+the CMS page editor) send it. The generated draft description is
+create-only. After a refusal the CMS editor merges field by field
+(`publishing/mergeEdits.ts`): only the fields this person changed go on top of the
+newer record. A caller that sends neither, and the boot seeds, save
+unconditionally as before. Host extension only; no wire change.
+
 ## Open questions
 
 - [ ] **Server-side HTML render + inline `<head>`** (OG/JSON-LD/canonical) and

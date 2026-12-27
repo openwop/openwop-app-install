@@ -21,10 +21,10 @@ import type { BoundSite } from '../../host/boundSite.js';
 import { fieldVisibility } from '../../host/formFieldConditions.js';
 import {
   PUBLIC_FORM_SECTION_PARAM, publicFormAnchor,
-  type PublicFormOutcome, type PublicFormPlacement, type PublicFormPort,
+  type FormPublishState, type PublicFormOutcome, type PublicFormPlacement, type PublicFormPort,
 } from '../../host/publicFormPort.js';
-import { endingFor, redirectTarget, HONEYPOT_FIELD, MAX_FIELD_LEN, isPageBreak, validateValues, type FormDef, type FormField, type Submission } from './formsService.js';
-import { resolvePublicForm, submitPublicForm, UTM_KEYS } from './publicSubmit.js';
+import { endingFor, getForm, redirectTarget, HONEYPOT_FIELD, MAX_FIELD_LEN, isPageBreak, validateValues, type FormDef, type FormField, type Submission } from './formsService.js';
+import { formsEnabledFor, resolvePublicForm, submitPublicForm, UTM_KEYS } from './publicSubmit.js';
 import { issueTimingToken, timingTokenReusable } from './submitTiming.js';
 import { siteFormBundle, type SiteFormT } from './siteFormStrings.js';
 
@@ -34,6 +34,10 @@ const log = createLogger('forms.siteForm');
  *  collide with the form's plumbing (`owp_*`) or the decoy. */
 const FIELD_PREFIX = 'f_';
 const P = { token: 'owp_token', referrer: 'owp_referrer', sessionKey: 'owp_session', consentToken: 'owp_consent', timing: 'owp_timing' } as const;
+/** ADR 1323 D2 — the version of a consent box's words this page showed, one per box. */
+const CONSENT_VERSION_PREFIX = 'owp_cv_';
+/** ADR 1289 D9 — the ad click the runtime adds at submit, after an advertising yes. */
+const AD_CLICK = { gclid: 'owp_gclid', gbraid: 'owp_gbraid', wbraid: 'owp_wbraid', fbclid: 'owp_fbclid', fbclidAt: 'owp_fbclid_at' } as const;
 const UTM_PREFIX = 'owp_';
 const MAX_HIDDEN = 1_024;
 
@@ -41,9 +45,10 @@ function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
-/** The values a visitor typed: strings, and `true` for a ticked checkbox. The
- *  shape the SPA sends, so conditions and validation judge the same thing. */
-type Values = Record<string, string | true>;
+/** The values a visitor typed: strings, `true` for a ticked checkbox, and the ticked
+ *  options of a multiple-choice question (ADR 1323 D1). The shape the SPA sends, so
+ *  conditions and validation judge the same thing. */
+type Values = Record<string, string | true | string[]>;
 interface FieldProblem { key: string; label: string; message: string }
 /** Where the visitor came from; carried in the form because the post replaces the URL. */
 interface Attribution { referrer?: string; utm: Record<string, string> }
@@ -105,9 +110,17 @@ function whenHint(field: FormField, form: FormDef, t: SiteFormT): string {
 
 function fieldHtml(field: FormField, form: FormDef, anchor: string, view: View, t: SiteFormT): string {
   const id = `${anchor}-${field.key}`;
+  // ADR 1323 D1 — a hidden field is not a question: no label, no box. Its value is the
+  // link's (written by `render` from this page's own address) and the server applies the
+  // fixed value either way.
+  if (field.type === 'hidden') {
+    const v = view.values[field.key];
+    return typeof v === 'string' && v ? hidden(FIELD_PREFIX + field.key, v) : '';
+  }
   const problem = view.problems?.find((p) => p.key === field.key);
   const hint = whenHint(field, form, t);
   const describedBy = [
+    ...(field.consent ? [`${id}-consent`] : []),
     ...(field.description ? [`${id}-help`] : []),
     ...(hint ? [`${id}-when`] : []),
     ...(problem ? [`${id}-error`] : []),
@@ -128,9 +141,32 @@ function fieldHtml(field: FormField, form: FormDef, anchor: string, view: View, 
   const text = typeof value === 'string' ? value : '';
   const mark = field.required ? ' <span aria-hidden="true">*</span>' : '';
   const label = `<label for="${esc(id)}">${esc(field.label)}${mark}</label>`;
+  // ADR 1323 D1 — a group of boxes (multiple choice) or of radio buttons (a select drawn
+  // as radios) is one question: a fieldset named by its legend, one input per option.
+  const group = (kind: 'checkbox' | 'radio', isOn: (o: string) => boolean): string => {
+    const groupAttrs = [
+      ...(describedBy ? [`aria-describedby="${esc(describedBy)}"`] : []),
+      ...(problem ? ['aria-invalid="true"'] : []),
+      ...(field.required ? ['aria-required="true"'] : []),
+    ].map((a) => ` ${a}`).join('');
+    return `<fieldset id="${esc(id)}"${groupAttrs}>\n<legend>${esc(field.label)}${mark}</legend>\n`
+      + (field.options ?? []).map((o, n) => {
+        const oid = `${id}-${n}`;
+        // Only one radio of a required group needs `required`; a box group has none
+        // (each box would then be required). The server judges either way.
+        const req = kind === 'radio' && field.required && !field.when && n === 0 ? ' required' : '';
+        return `<input type="${kind}" id="${esc(oid)}" name="${esc(FIELD_PREFIX + field.key)}" value="${esc(o)}"${isOn(o) ? ' checked' : ''}${req}> <label for="${esc(oid)}">${esc(o)}</label><br>\n`;
+      }).join('')
+      + '</fieldset>\n';
+  };
 
   let control: string;
   switch (field.type) {
+    case 'multiselect': {
+      const picked = Array.isArray(value) ? value : [];
+      control = group('checkbox', (o) => picked.includes(o));
+      break;
+    }
     case 'checkbox':
       control = `<input type="checkbox" ${attrs} value="true"${value === true ? ' checked' : ''}> ${label}\n`;
       break;
@@ -140,6 +176,7 @@ function fieldHtml(field: FormField, form: FormDef, anchor: string, view: View, 
       control = `${label}<br>\n<textarea ${attrs} rows="4">\n${esc(text)}</textarea>\n`;
       break;
     case 'select':
+      if (field.display === 'radio') { control = group('radio', (o) => o === text); break; }
       control = `${label}<br>\n<select ${attrs}>\n<option value="">${esc(t('selectPlaceholder'))}</option>\n`
         + (field.options ?? []).map((o) => `<option value="${esc(o)}"${o === text ? ' selected' : ''}>${esc(o)}</option>\n`).join('')
         + '</select>\n';
@@ -157,12 +194,28 @@ function fieldHtml(field: FormField, form: FormDef, anchor: string, view: View, 
       control = `${label}<br>\n<input type="${type}" ${attrs}${bounds} value="${esc(text)}">\n`;
     }
   }
-  return `<div data-owp-field="${esc(field.key)}"${field.required ? ' data-owp-required' : ''}`
+  return `<div data-owp-field="${esc(field.key)}"${field.required ? ' data-owp-required' : ''}${field.type === 'multiselect' ? ' data-owp-multi' : ''}`
     + `${field.when ? ` data-owp-when="${esc(JSON.stringify(field.when))}"` : ''}>\n${control}`
+    // ADR 1323 D2 — the consent words in full, under the box they belong to.
+    + (field.consent ? `<p id="${esc(id)}-consent" data-owp-consent>${esc(field.consent.text)}</p>\n` : '')
     + (field.description ? `<p id="${esc(id)}-help"><small>${esc(field.description)}</small></p>\n` : '')
     + (hint ? `<p id="${esc(id)}-when" data-owp-when-hint><small>${esc(hint)}</small></p>\n` : '')
     + (problem ? `<p id="${esc(id)}-error" data-owp-error>${esc(problem.message)}</p>\n` : '')
-    + '</div>\n';
+    + '</div>\n'
+    // Outside the question, so a script hiding the question never disables it; the server
+    // asks for it only when the box is shown and ticked.
+    + (field.consent ? hidden(CONSENT_VERSION_PREFIX + field.key, String(field.consent.version)) : '');
+}
+
+/** ADR 1323 D2 — the consent versions this page showed, as posted. */
+function consentVersionsOfPost(form: FormDef, body: Record<string, unknown>): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const f of form.fields) {
+    if (!f.consent) continue;
+    const n = Number(posted(body, CONSENT_VERSION_PREFIX + f.key));
+    if (Number.isInteger(n) && n > 0) out[f.key] = n;
+  }
+  return out;
 }
 
 /** ADR 0558 — the fields as plain HTML, one `<fieldset>` per step. With no
@@ -197,7 +250,8 @@ function formHtml(form: FormDef, at: PublicFormPlacement, view: View, t: SiteFor
   // validation is off so one validator (the server's) judges every visitor, as
   // the SPA form does.
   const action = `?${PUBLIC_FORM_SECTION_PARAM}=${encodeURIComponent(at.sectionId)}#${anchor}`;
-  return `<form id="${esc(anchor)}" data-owp-form method="post" action="${esc(action)}" tabindex="-1" novalidate>\n`
+  // ADR 1322 D1 — `data-owx-form`: the form's public id (already in `/f/:formId`), for consented form analysis.
+  return `<form id="${esc(anchor)}" data-owp-form data-owx-form="${esc(form.formId)}" method="post" action="${esc(action)}" tabindex="-1" novalidate>\n`
     + (at.showTitle ? `<h2>${esc(form.title)}</h2>\n` : '')
     + summary
     + fieldsHtml(form, anchor, view, t)
@@ -232,6 +286,22 @@ function attributionOfView(req: Request, site: BoundSite): Attribution {
   return { utm, ...(referrer ? { referrer } : {}) };
 }
 
+/** ADR 1323 D1 — the hidden fields filled from this page's own address. Capped like any
+ *  answer; a field whose parameter is absent posts nothing and the server applies its
+ *  fixed value. */
+function hiddenValuesOfView(req: Request, form: FormDef): Values {
+  const values: Values = {};
+  const at = req.originalUrl.indexOf('?');
+  if (at < 0) return values;
+  const query = new URLSearchParams(req.originalUrl.slice(at + 1));
+  for (const f of form.fields) {
+    const param = f.type === 'hidden' ? f.hidden?.param : undefined;
+    const v = param ? query.get(param)?.trim() : undefined;
+    if (v) values[f.key] = v.slice(0, MAX_FIELD_LEN);
+  }
+  return values;
+}
+
 /** One posted control. A repeated name (only a hand-made post has one) is ignored. */
 function posted(body: Record<string, unknown>, name: string): string {
   const v = body[name];
@@ -245,10 +315,23 @@ function attributionOfPost(body: Record<string, unknown>): Attribution {
   return { utm, ...(referrer ? { referrer } : {}) };
 }
 
+/** ADR 1323 D1 — every value posted under one name: a box group posts its name once per
+ *  ticked box. Non-strings are dropped. */
+function postedList(body: Record<string, unknown>, name: string): string[] {
+  const v = body[name];
+  const list = Array.isArray(v) ? v : v === undefined ? [] : [v];
+  return list.filter((x): x is string => typeof x === 'string' && x !== '');
+}
+
 function valuesOfPost(form: FormDef, body: Record<string, unknown>): Values {
   const values: Values = {};
   for (const f of form.fields) {
     if (isPageBreak(f)) continue; // ADR 0558 — a step marker posts nothing
+    if (f.type === 'multiselect') {
+      const picked = postedList(body, FIELD_PREFIX + f.key);
+      if (picked.length > 0) values[f.key] = picked;
+      continue;
+    }
     const v = posted(body, FIELD_PREFIX + f.key);
     if (f.type === 'checkbox') { if (v === 'true') values[f.key] = true; } else if (v !== '') {
       // A browser posts line breaks as CRLF; store what the SPA would.
@@ -281,14 +364,15 @@ function problemsOf(form: FormDef, values: Values, t: SiteFormT): FieldProblem[]
       const d: Record<string, unknown> | null = err instanceof OpenwopError ? err.details ?? {} : null;
       // A refusal of the whole body (its size) is not this field's problem.
       if (d === null || d.field !== f.key) continue;
-      const message = value === undefined || (typeof value === 'string' && value.trim() === '') ? t('errRequired')
+      const message = value === undefined || (typeof value === 'string' && value.trim() === '') || (Array.isArray(value) && value.length === 0) ? t('errRequired')
         : typeof value === 'string' && value.length > MAX_FIELD_LEN ? t('errTooLong')
           : typeof d.min === 'number' ? t('errMin', { min: d.min })
             : typeof d.max === 'number' ? t('errMax', { max: d.max })
               : typeof d.step === 'number' ? t('errStep', { step: d.step })
-                : f.type === 'number' ? t('errNumber') : f.type === 'email' ? t('errEmail') : f.type === 'select' ? t('errEnum')
+                : f.type === 'number' ? t('errNumber') : f.type === 'email' ? t('errEmail') : f.type === 'select' || f.type === 'multiselect' ? t('errEnum')
                   : f.type === 'tel' ? t('errPhone') : f.type === 'date' ? t('errDate') : t('errRequired');
-      out.push({ key: f.key, label: f.label, message });
+      // ADR 1323 D1 — the author's own words, when they wrote some, for any failed check.
+      out.push({ key: f.key, label: f.label, message: f.errorMessage ?? message });
     }
   }
   return out;
@@ -317,7 +401,7 @@ async function render(req: Request, site: BoundSite, at: PublicFormPlacement): P
   try {
     const form = await formFor(site, at);
     if (!form) return notice(t('unavailable'), at, 'status');
-    return formHtml(form, at, { values: {}, token: randomUUID(), ...timingOf(form.formId, undefined), from: attributionOfView(req, site) }, t);
+    return formHtml(form, at, { values: hiddenValuesOfView(req, form), token: randomUUID(), ...timingOf(form.formId, undefined), from: attributionOfView(req, site) }, t);
   } catch (err) {
     // A failed read is not "this form is gone"; say what is true of each.
     log.warn('site_form_unreadable', { tenantId: site.tenantId, formId: at.formId, error: err instanceof Error ? err.message : String(err) });
@@ -362,9 +446,22 @@ async function submit(req: Request, site: BoundSite, at: PublicFormPlacement, bo
       ...(posted(body, P.sessionKey) ? { sessionKey: posted(body, P.sessionKey) } : {}),
       ...(posted(body, P.consentToken) ? { consentToken: posted(body, P.consentToken) } : {}),
       ...(posted(body, P.timing) ? { timing: posted(body, P.timing) } : {}),
+      consentVersions: consentVersionsOfPost(form, body),
+      // Shape-checked by `adClickOf`, and kept only with a verified consent token.
+      adClick: Object.fromEntries(Object.entries(AD_CLICK).map(([k, name]) => [k, posted(body, name)]).filter(([, v]) => v)),
+      // ADR 0948 D13 — set by the page's server, never read from the post.
+      ...(at.context ? { context: { ...at.context } } : {}),
     });
   } catch (err) {
     const status = err instanceof OpenwopError ? err.httpStatus : 500;
+    // ADR 1323 D2 — the words changed after this page was drawn: show the new words with
+    // the box unticked, and say why at the box. Nothing was stored.
+    const changed = err instanceof OpenwopError && err.details?.reason === 'consent_text_changed' && Array.isArray(err.details.fields) ? err.details.fields as string[] : null;
+    if (changed) {
+      const unticked = Object.fromEntries(Object.entries(values).filter(([k]) => !changed.includes(k)));
+      const problems = form.fields.filter((f) => changed.includes(f.key)).map((f) => ({ key: f.key, label: f.label, message: t('errConsentChanged') }));
+      return { status: 409, html: formHtml(form, at, { ...view, values: unticked, problems }, t) };
+    }
     if (status >= 500) log.error('site_form_submit_failed', { tenantId: site.tenantId, formId: form.formId, error: err instanceof Error ? err.message : String(err) });
     const banner = t(status === 429 ? 'errorCapacity' : status === 413 ? 'errorTooLarge' : status >= 500 ? 'errorGeneric' : 'errorRejected');
     return { status, html: formHtml(form, at, { ...view, banner }, t) };
@@ -375,7 +472,20 @@ async function submit(req: Request, site: BoundSite, at: PublicFormPlacement, bo
   const ending = endingFor(form, submission.values);
   const redirect = await redirectTarget(form, ending);
   const link = ending.linkUrl ? `<p><a href="${esc(ending.linkUrl)}" rel="noopener" data-owp-form-ending-link>${esc(t('endingContinue'))}</a></p>\n` : '';
-  return { status: 200, html: notice(ending.message || t('successDefault'), at, 'status', `${link}<p><a href="?">${esc(t('submitAnother'))}</a></p>\n`), ...(redirect ? { redirect } : {}) };
+  // ADR 1289 D10 — the lead's event id, for the page's ad tag to report the lead in the
+  // browser under the same id the server conversion uses (campaign-connectors
+  // `leadEventId`), so the platform counts it once. Only for a clean submission whose
+  // post carried a consent token (the runtime sends one only under a yes, and the tag
+  // loads only under an advertising yes), and never on a redirect. It names only the
+  // visitor's own submission.
+  const lead = !redirect && !submission.flagged && posted(body, P.consentToken)
+    ? `<span hidden data-owp-lead="${esc(`form:${submission.submissionId}`)}"></span>\n` : '';
+  return { status: 200, html: notice(ending.message || t('successDefault'), at, 'status', `${link}<p><a href="?">${esc(t('submitAnother'))}</a></p>\n${lead}`), ...(redirect ? { redirect } : {}), submissionId: submission.submissionId };
 }
 
-export const siteFormPort: PublicFormPort = { render, submit };
+async function state(tenantId: string, orgId: string, formId: string): Promise<FormPublishState> {
+  if (!await formsEnabledFor(tenantId)) return 'unknown';
+  return (await getForm(tenantId, orgId, formId))?.status ?? 'missing';
+}
+
+export const siteFormPort: PublicFormPort = { render, submit, state };

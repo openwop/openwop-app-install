@@ -19,7 +19,7 @@
     "electron-builder": "^26.18.0"
   },
   "overrides": {
-    "tar": "8.0.0",
+    "tar": "8.1.9",
     "app-builder-lib": {
       "semver": "7.8.6",
       "@electron/get": {
@@ -30,8 +30,29 @@
       },
       "tiny-async-pool": {
         "semver": "5.7.3"
+      },
+      "minimatch": "11.0.16",
+      "@electron/asar": {
+        "minimatch": "3.1.5",
+        "glob": {
+          "minimatch": "3.1.5"
+        }
+      },
+      "dir-compare": {
+        "minimatch": "3.1.5"
+      },
+      "filelist": {
+        "minimatch": "5.1.9"
+      },
+      "@electron/universal": {
+        "minimatch": "11.0.16",
+        "dir-compare": {
+          "minimatch": "3.1.5"
+        }
       }
-    }
+    },
+    "plist": "^5.0.1",
+    "node-gyp": "13.2.0"
   },
   "build": {
     "appId": "dev.openwop.desktop",

@@ -70,6 +70,7 @@ export const CHANNEL_POST_APPROVAL_NODE: Readonly<Record<CampaignChannel, string
   email_sequence: 'feature.campaign-channels.nodes.publish-email-sequence',
   creative_briefs: 'feature.campaign-channels.nodes.create-creative-briefs',
   social_posts: 'feature.campaign-channels.nodes.publish-social-posts',
+  sms: 'feature.campaign-channels.nodes.publish-sms',
 };
 
 /**

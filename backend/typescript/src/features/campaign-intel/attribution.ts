@@ -27,7 +27,7 @@ import { listRecords } from '../campaign-connectors/performanceService.js';
 import { listAttributionEvents, type AnalyticsEvent } from '../analytics/analyticsService.js';
 import { contactsBySession } from '../analytics/identityLinkService.js';
 import { currencyExponent } from '../../host/currencyUnits.js';
-import { buildTouchPaths, type PathCoverage, type TouchPath } from './touchPaths.js';
+import { buildTouchPaths, isTouch, toTouch, type PathCoverage, type TouchPath } from './touchPaths.js';
 import { getAttributionSettings, type AttributionSettings } from './attributionSettings.js';
 import { CONVERSION_UNITS, creditPath, ATTRIBUTION_MODELS, type AttributionModel } from './attributionModels.js';
 import { listEngagement } from '../email/engagementService.js';
@@ -177,6 +177,15 @@ function campaignResolver(campaigns: Campaigns, aliasTo: ReadonlyMap<string, str
     return aliased && ids.has(aliased) ? aliased : null;
   };
   return { byKey, resolve };
+}
+
+/** ADR 1275 (CRM-03) — the same resolver for one org, with the campaigns' names:
+ *  what a contact's touch maps to is exactly what attribution credits. */
+export async function orgCampaignResolver(tenantId: string, orgId: string): Promise<{ resolve: (utmCampaign: string) => string | null; nameOf: (campaignId: string) => string | null }> {
+  const [campaigns, aliases] = await Promise.all([listCampaigns(tenantId, orgId), listAliases(tenantId, orgId)]);
+  const { resolve } = campaignResolver(campaigns, new Map(aliases.map((a) => [a.utmCampaign, a.campaignId] as const)));
+  const names = new Map(campaigns.map((c) => [c.id, c.name] as const));
+  return { resolve, nameOf: (id) => names.get(id) ?? null };
 }
 
 function pathsFor(events: readonly AnalyticsEvent[], linked: ReadonlyMap<string, string>, resolve: (utmCampaign: string) => string | null, settings: AttributionSettings): { paths: TouchPath[]; coverage: PathCoverage } {
@@ -419,6 +428,31 @@ export interface AttributionContext {
   settingsVersion: number;
   paths: TouchPath[];
   coverage: PathCoverage;
+  /** utm_campaign → campaign id, aliases included (the one resolver the paths used). */
+  resolve: (utmCampaign: string) => string | null;
+}
+
+/** ADR 1305 D5 — per campaign: the sessions that landed with its links (`visits`), and
+ *  the conversions whose path's last touch is that campaign (`leads`). The same
+ *  resolver and paths every attribution read uses. */
+export function landingByCampaign(ctx: Pick<AttributionContext, 'events' | 'paths' | 'resolve'>): Map<string, { visits: number; leads: number }> {
+  const sessions = new Map<string, Set<string>>();
+  for (const e of ctx.events) {
+    if (!e.sessionKey || !isTouch(e)) continue;
+    const id = toTouch(e, ctx.resolve).campaignId;
+    if (!id) continue;
+    (sessions.get(id) ?? sessions.set(id, new Set()).get(id)!).add(e.sessionKey);
+  }
+  const out = new Map<string, { visits: number; leads: number }>();
+  for (const [id, set] of sessions) out.set(id, { visits: set.size, leads: 0 });
+  for (const p of ctx.paths) {
+    const id = p.touches[p.touches.length - 1]?.campaignId;
+    if (!id) continue;
+    const row = out.get(id) ?? { visits: 0, leads: 0 };
+    row.leads += 1;
+    out.set(id, row);
+  }
+  return out;
 }
 
 export async function loadAttributionContext(tenantId: string, orgId: string): Promise<AttributionContext> {
@@ -431,7 +465,7 @@ export async function loadAttributionContext(tenantId: string, orgId: string): P
   ]);
   const { resolve } = campaignResolver(campaigns, new Map(aliases.map((a) => [a.utmCampaign, a.campaignId] as const)));
   const { paths, coverage } = pathsFor(events, linked, resolve, settingsRow.settings);
-  return { campaigns, events, settings: settingsRow.settings, settingsVersion: settingsRow.version, paths, coverage };
+  return { campaigns, events, settings: settingsRow.settings, settingsVersion: settingsRow.version, paths, coverage, resolve };
 }
 
 /** Per-touch credits of one path under `model` (units and, when the

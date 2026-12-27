@@ -16,6 +16,8 @@ import { DataTable, type DataColumn } from '../../ui/DataTable.js';
 import { ViewToggle, useViewMode } from '../../ui/ViewToggle.js';
 import { toast } from '../../ui/toast.js';
 import { Modal } from '../../ui/Modal.js';
+import { ContactTouchesModal } from './ContactTouchesModal.js';
+import { ContactFormDetailsModal } from './ContactFormDetailsModal.js';
 import { TextField } from '../../ui/Field.js';
 import { announce } from '../../ui/announce.js';
 import { UserIcon, SparklesIcon } from '../../ui/icons/index.js';
@@ -410,6 +412,9 @@ export function ContactsTab(): JSX.Element {
   // field could be defined and set at create time and then never corrected;
   // an agent-written value stayed unreachable to the human it describes.
   const [fieldsEditing, setFieldsEditing] = useState<Contact | null>(null);
+  // ADR 1275 (CRM-03) — the contact whose campaign touches are open.
+  const [touchesFor, setTouchesFor] = useState<Contact | null>(null);
+  const [formDetailsFor, setFormDetailsFor] = useState<Contact | null>(null); // ADR 1323 D5
   const saveCustomFields = useCallback(async (c: Contact, draft: CustomFieldDraft) => {
     const missing = missingRequired(defs, draft);
     if (missing.length > 0) { toast.error(t('customFieldRequiredMissing', { fields: missing.map((d) => d.label).join(', ') })); return; }
@@ -558,6 +563,8 @@ export function ContactsTab(): JSX.Element {
         {defs.length > 0 ? (
           <Button variant="quiet" onClick={() => setFieldsEditing(c)} aria-label={t('customFieldsEditLabel', { name: c.name })}>{t('customFieldsEdit')}</Button>
         ) : null}
+        <Button variant="quiet" onClick={() => setTouchesFor(c)} aria-label={t('touchesOpenLabel', { name: c.name })}>{t('touchesOpen')}</Button>
+        <Button variant="quiet" onClick={() => setFormDetailsFor(c)} aria-label={t('formDetailsOpenLabel', { name: c.name })}>{t('formDetailsOpen')}</Button>
         <Button variant="quiet" onClick={() => void triage(c.contactId)}>{t('triage')}</Button>
         <Button variant="quiet" onClick={() => void remove(c.contactId, c.name)} aria-label={t('deleteRowLabel', { name: c.name })}>{t('common:delete')}</Button>
       </span>
@@ -750,6 +757,8 @@ export function ContactsTab(): JSX.Element {
                     {defs.length > 0 ? (
                       <Button variant="quiet" onClick={() => setFieldsEditing(c)} aria-label={t('customFieldsEditLabel', { name: c.name })}>{t('customFieldsEdit')}</Button>
                     ) : null}
+                    <Button variant="quiet" onClick={() => setTouchesFor(c)} aria-label={t('touchesOpenLabel', { name: c.name })}>{t('touchesOpen')}</Button>
+        <Button variant="quiet" onClick={() => setFormDetailsFor(c)} aria-label={t('formDetailsOpenLabel', { name: c.name })}>{t('formDetailsOpen')}</Button>
                     <Button variant="quiet" onClick={() => void triage(c.contactId)}>{t('triage')}</Button>
                     <Button variant="quiet" onClick={() => void remove(c.contactId, c.name)} aria-label={t('deleteRowLabel', { name: c.name })}>{t('common:delete')}</Button>
                   </span>
@@ -782,6 +791,8 @@ export function ContactsTab(): JSX.Element {
           onSubmit={(value) => void saveEmail(emailEditing, value)}
         />
       ) : null}
+      {touchesFor ? <ContactTouchesModal contact={touchesFor} onClose={() => setTouchesFor(null)} /> : null}
+      {formDetailsFor ? <ContactFormDetailsModal contact={formDetailsFor} onClose={() => { setFormDetailsFor(null); load(); }} /> : null}
       {fieldsEditing ? (
         <EditCustomFieldsModal
           contact={fieldsEditing}

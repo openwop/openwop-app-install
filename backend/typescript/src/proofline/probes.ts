@@ -143,10 +143,11 @@ function fieldsRead(fn: ((item: unknown) => unknown) | null): string[] {
 /**
  * Write one synthetic row through the collection's OWN `put` (its key, tenant
  * marker and write metadata). Fields its id function, tenant function and
- * validator read are filled in; `fields` (PII paths or a reference) override.
- * Returns the row key, or why the row could not be seeded.
+ * validator read are filled in; a declared ADR 1182 `schema` fills its required
+ * fields and drops what it does not allow; `fields` (PII paths or a reference)
+ * override. Returns the row key, or why the row could not be seeded.
  */
-async function seed(namespace: string, n: number, fields: Record<string, string>): Promise<{ key: string } | { skip: string }> {
+async function seed(namespace: string, n: number, fields: Record<string, string>, schema?: Record<string, unknown> | null): Promise<{ key: string } | { skip: string }> {
   const probe = hostExtCollectionProbe(namespace);
   if (!probe) return { skip: 'no live collection handle' };
   const tenantFields = new Set(fieldsRead(probe.tenantOf));
@@ -157,13 +158,55 @@ async function seed(namespace: string, n: number, fields: Record<string, string>
     // row keyed `${tenantId}:…` under a made-up tenant is one no tenant's eraser can see.
     row[f] = tenantFields.has(f) || f === 'tenantId' ? PROBE_TENANT : idFields.has(f) ? `probe-${n}-${f}` : `probe-${f}`;
   }
+  if (schema) fitToSchema(row, schema, new Set([...tenantFields, 'tenantId']));
   for (const [path, value] of Object.entries(fields)) setPath(row, path, value);
   if (probe.validate && probe.validate(JSON.parse(JSON.stringify(row)) as unknown) == null) return { skip: 'the collection validator refuses a synthetic row' };
   let id: string;
   try { id = probe.idOf(row); } catch (err) { return { skip: `idOf threw: ${err instanceof Error ? err.message : String(err)}` }; }
   if (typeof id !== 'string' || id.length === 0) return { skip: 'idOf gave no id for a synthetic row' };
+  // A schema refusal here throws, and the caller records `seed-failed`, which both
+  // probes report as a survivor. Never turn it into a skip: a store that stops
+  // seeding would then drop out of the probe silently, and a missing cascade with it.
   await probe.put(row);
   return { key: `hostext:${namespace}:${id}` };
+}
+
+/** A value a JSON-schema property accepts: its const, its first enum value, or
+ *  the least value of its type (an object gets its own required fields). */
+function sampleFor(prop: unknown, name: string): unknown {
+  const p = (prop ?? {}) as Record<string, unknown>;
+  if ('const' in p) return p.const;
+  if (Array.isArray(p.enum) && p.enum.length > 0) return p.enum[0];
+  const type = Array.isArray(p.type) ? p.type.find((t) => t !== 'null') : p.type;
+  if (type === 'integer' || type === 'number') return typeof p.minimum === 'number' ? p.minimum : 0;
+  if (type === 'boolean') return false;
+  if (type === 'array') return [];
+  if (type === 'object') { const o: Record<string, unknown> = {}; fitToSchema(o, p, new Set()); return o; }
+  return `probe-${name}`;
+}
+
+function fitsType(value: unknown, prop: unknown): boolean {
+  const p = (prop ?? {}) as Record<string, unknown>;
+  if ('const' in p) return value === p.const;
+  if (Array.isArray(p.enum)) return p.enum.includes(value);
+  const types = (Array.isArray(p.type) ? p.type : p.type === undefined ? [] : [p.type]) as string[];
+  if (types.length === 0) return true;
+  return types.some((t) => (t === 'integer' ? Number.isInteger(value) : t === 'array' ? Array.isArray(value)
+    : t === 'object' ? typeof value === 'object' && value !== null && !Array.isArray(value)
+    : t === 'null' ? value === null : typeof value === t));
+}
+
+/** Shape `row` to a top-level object schema: fill required fields, replace a
+ *  value of the wrong type (never a tenant field), drop what it does not allow. */
+function fitToSchema(row: Record<string, unknown>, schema: Record<string, unknown>, keep: ReadonlySet<string>): void {
+  const props = (schema.properties ?? {}) as Record<string, unknown>;
+  for (const [f, prop] of Object.entries(props)) {
+    if (f in row && !keep.has(f) && !fitsType(row[f], prop)) row[f] = sampleFor(prop, f);
+  }
+  for (const f of Array.isArray(schema.required) ? schema.required as string[] : []) {
+    if (!(f in row)) row[f] = sampleFor(props[f], f);
+  }
+  if (schema.additionalProperties === false) for (const f of Object.keys(row)) if (!(f in props)) delete row[f];
 }
 
 const empty = (): Record<Outcome, number> => ({ deleted: 0, scrubbed: 0, survived: 0, 'seed-failed': 0 });
@@ -184,7 +227,7 @@ export async function runProbes(m: HostManifest): Promise<ProbeReport> {
     if (d.tenantKey === 'host-global') { subjectSkipped.push({ namespace: e.namespace, why: 'host-global' }); continue; }
     if (d.pii.length === 0) { subjectSkipped.push({ namespace: e.namespace, why: 'no PII field declared' }); continue; }
     try {
-      const r = await seed(e.namespace, seeded.length, Object.fromEntries(d.pii.map((f) => [f, PROBE_SUBJECT])));
+      const r = await seed(e.namespace, seeded.length, Object.fromEntries(d.pii.map((f) => [f, PROBE_SUBJECT])), d.schema);
       if ('skip' in r) subjectSkipped.push({ namespace: e.namespace, why: r.skip });
       else seeded.push({ namespace: e.namespace, key: r.key, outcome: 'survived' });
     } catch (err) {
@@ -234,7 +277,7 @@ export async function runProbes(m: HostManifest): Promise<ProbeReport> {
       if (!registered.has(e.namespace)) { orgSkipped.push({ namespace: e.namespace, why: 'not registered' }); continue; }
       if (e.declaration!.tenantKey === 'host-global') { orgSkipped.push({ namespace: e.namespace, why: 'host-global' }); continue; }
       try {
-        const s1 = await seed(e.namespace, 10_000 + orgSeeded.length, { [r.field]: `${r.valuePrefix ?? ''}${org.orgId}` });
+        const s1 = await seed(e.namespace, 10_000 + orgSeeded.length, { [r.field]: `${r.valuePrefix ?? ''}${org.orgId}` }, e.declaration!.schema);
         if ('skip' in s1) { orgSkipped.push({ namespace: e.namespace, why: s1.skip }); continue; }
         orgSeeded.push({ namespace: e.namespace, field: r.field, onDelete: r.onDelete, key: s1.key, outcome: 'survived' });
       } catch (err) {

@@ -22,6 +22,9 @@ import { StateCard } from '../../ui/StateCard.js';
 import { InlineState } from '../../ui/InlineState.js';
 import { Modal } from '../../ui/Modal.js';
 import { SelectField, TextField } from '../../ui/Field.js';
+import { RefusalNotice } from '../../ui/Refusal.js';
+import { refusalOf, type Refusal } from '../../client/planLimit.js';
+import { PageHeader } from '../../ui/PageHeader.js';
 import { StepRail, type StepRailState } from '../../ui/StepRail.js';
 import { useFeatureVisible } from '../../featureToggles/FeatureAccessContext.js';
 import { useOrgSelection } from '../../ui/useOrgSelection.js';
@@ -33,7 +36,7 @@ import { stageComposerDraft } from '../../chat/composerSeed.js';
 import { CampaignLedgerSection } from './CampaignLedgerSection.js';
 import { CampaignResultsPanel } from './CampaignResultsPanel.js';
 import { FollowUpCard } from './CampaignNextMoves.js';
-import { DecidedSoFar, LinkedWork, NextStepCard, StillAhead } from './CampaignOverview.js';
+import { DecidedSoFar, LinkedWork, NextStepCard, nextStepOf, StillAhead } from './CampaignOverview.js';
 import { CampaignPlansSection } from './CampaignPlansSection.js';
 import { StatusChip } from './CampaignStatusChip.js';
 import {
@@ -41,12 +44,13 @@ import {
   FeatureDisabledError, CAMPAIGN_STATUSES, CAMPAIGN_STRATEGIST_AGENT,
   type MarketingCampaign, type CampaignStatus, type AdDispatch, type CampaignLinks, type CampaignProductRef, type WorkspaceBrief,
 } from './campaignStudioClient.js';
+import { StudioActionBar } from './StudioActionBar.js';
 import { BriefStepLinks, CreateBoard, PreflightChecklist } from './CampaignStepPanels.js';
 import { LaunchEstimatePanel } from './LaunchEstimatePanel.js';
 import { CampaignGoalSection, GOAL_ANCHOR } from './CampaignGoalSection.js';
 import { CampaignScheduleSection } from './CampaignScheduleSection.js';
 import { CampaignOwnerSection } from './CampaignOwnerSection.js';
-import { CAMPAIGN_STEPS, campaignStepPath, getCampaignProgress, isCampaignStep, listCampaignPersonas, type CampaignPersonaOption, type CampaignProgress, type CampaignStep } from './progressClient.js';
+import { CAMPAIGN_STEPS, campaignStepPath, getCampaignProgress, isCampaignStep, listCampaignLabelOptions, type CampaignLabelOptions, type CampaignProgress, type CampaignStep } from './progressClient.js';
 
 const CommandSection = lazy(() => import('./CommandSection.js').then((m) => ({ default: m.CommandSection })));
 const CampaignVariantsSection = lazy(() => import('./CampaignVariantsSection.js').then((m) => ({ default: m.CampaignVariantsSection })));
@@ -62,6 +66,8 @@ const ClientRequestsSection = lazy(() => import('./ClientRequestsSection.js').th
 // Mounted only while campaign-brief is visible (a build without it never runs it).
 const BriefStepEditor = lazy(() => import('../campaign-brief/BriefStepEditor.js').then((m) => ({ default: m.BriefStepEditor })));
 const ReallocationPlansPanel = lazy(() => import('../campaign-intel/ReallocationPlansPanel.js').then((m) => ({ default: m.ReallocationPlansPanel })));
+// ADR 1305 D8 — the Plan step shows the campaign's saved budget plan (made on /campaign-intelligence).
+const CampaignBudgetPlanPanel = lazy(() => import('../campaign-intel/SavedPredictionsPanel.js').then((m) => ({ default: m.CampaignBudgetPlanPanel })));
 
 type TFn = ReturnType<typeof useTranslation>['t'];
 
@@ -93,36 +99,36 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
   const [parentName, setParentName] = useState<string | undefined>(undefined);
   const [links, setLinks] = useState<CampaignLinks | null>(null);
   const [linksFailed, setLinksFailed] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  // ADR 1154 D9 — the guided flow rides the console toggle. P6 step 3 retired the
-  // tabs, so `campaigns.guided` no longer chooses anything. With the console off
-  // (each campaign page its own menu entry), this page is the detail it was:
-  // every section, in one column, no rail.
-  const guided = featureVisible('campaigns');
+  const [error, setError] = useState<Refusal | null>(null);
+  // ADR 1154 D9 (correction 2026-12-22) — this page is ALWAYS the guided flow.
+  // The `campaigns` toggle now chooses only the menu layout; it decides where
+  // the way back leads (the Studio home, or the campaigns list when each page
+  // has its own menu entry).
+  const studioOn = featureVisible('campaigns');
+  const backTo = studioOn ? STUDIO_HOME : '/campaigns';
   const [progress, setProgress] = useState<CampaignProgress | null>(null);
   const [progressFailed, setProgressFailed] = useState(false);
   const loadProgress = useCallback(async () => {
     setProgressFailed(false);
     try { setProgress(await getCampaignProgress(campaignId)); } catch { setProgress(null); setProgressFailed(true); }
   }, [campaignId]);
-  useEffect(() => { if (guided) void loadProgress(); }, [guided, loadProgress]);
-  // GEN-04 — the brief's personas a channel draft can be written for (the retry dialog).
-  const [personas, setPersonas] = useState<CampaignPersonaOption[] | 'failed' | null>(null);
+  useEffect(() => { void loadProgress(); }, [loadProgress]);
+  // GEN-04 / ADR 1347 D4 — what a channel draft can be written for (the retry dialog).
+  const [labelOptions, setLabelOptions] = useState<CampaignLabelOptions | 'failed' | null>(null);
   useEffect(() => {
-    if (!guided) return;
     let live = true;
-    listCampaignPersonas(campaignId).then((p) => { if (live) setPersonas(p); }, () => { if (live) setPersonas('failed'); });
+    listCampaignLabelOptions(campaignId).then((o) => { if (live) setLabelOptions(o); }, () => { if (live) setLabelOptions('failed'); });
     return () => { live = false; };
-  }, [guided, campaignId]);
+  }, [campaignId]);
   // ADR 1246 D7 (P5) — the Create step's core-message banner reads the brief
   // through the one workspace read; only on that step.
   const [workspaceBrief, setWorkspaceBrief] = useState<WorkspaceBrief | null | 'failed' | undefined>(undefined);
   useEffect(() => {
-    if (!guided || step !== 'create') return;
+    if (step !== 'create') return;
     let live = true;
     getCampaignWorkspace(campaignId).then((w) => { if (live) setWorkspaceBrief(w.brief); }, () => { if (live) setWorkspaceBrief('failed'); });
     return () => { live = false; };
-  }, [guided, step, campaignId]);
+  }, [step, campaignId]);
   // ADR 1154 P6 — the launch run finishes after the click. Re-read progress until
   // the Launch step settles (done, or waiting on a person), so the rail and the
   // status catch up without a reload. Bounded: the run may wait days on approvals.
@@ -139,8 +145,8 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
     }, LAUNCH_WATCH_INTERVAL_MS);
     return () => clearInterval(timer);
   }, [watchingLaunch, launchSettled, loadProgress]);
-  /** Which sections show: all of them off the guided flow; one step's (or the overview's) on it. */
-  const on = (where: CampaignStep | 'overview'): boolean => !guided || (step ?? 'overview') === where;
+  /** Which sections show: one step's, or the overview's. */
+  const on = (where: CampaignStep | 'overview'): boolean => (step ?? 'overview') === where;
 
   const loadLinks = useCallback(async (id: string) => {
     setLinksFailed(false);
@@ -175,9 +181,10 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
     return () => { live = false; };
   }, [progressStatus, heldStatus, campaignId]);
 
-  // ADR 1246 D7 (P4) — on the guided flow, back goes to the Studio home (the
-  // old /campaigns list is not part of the flow), shown as a breadcrumb.
-  const back = (): void => { void navigate(guided ? STUDIO_HOME : '/campaigns'); };
+  // ADR 1246 D7 (P4) — back goes to the Studio home (the old /campaigns list is
+  // not part of the flow), shown as a breadcrumb; to the list only when the
+  // `campaigns` menu layout is off (ADR 1154 D9 correction).
+  const back = (): void => { void navigate(backTo); };
   // CC-HUB-2 — the Strategist used to open on an empty composer, so the person had
   // to say which campaign they meant. Stage a one-shot draft naming it (the CC-UX-2
   // / ADR 0334 5b precedent). It asks for readiness first and never starts the run:
@@ -200,24 +207,16 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
 
   return (
     <div>
-      {error ? <Notice variant="error" announce={error}>{error}</Notice> : null}
-      {guided ? (
-        <nav aria-label={t('breadcrumbLabel')} className="u-fs-13 muted u-mb-2" data-testid="campaign-breadcrumb">
-          <Link to={STUDIO_HOME}>{t('breadcrumbStudio')}</Link> <span aria-hidden="true">/</span> <span aria-current="page">{campaign.name}</span>
-        </nav>
-      ) : null}
-      <CampaignHeader t={t} campaign={campaign} guided={guided} onBack={back} onRun={run} onChanged={(c) => setCampaign(c)} onError={setError} />
+      {error ? <RefusalNotice refusal={error} /> : null}
+      <CampaignHeader t={t} campaign={campaign} step={step} backTo={backTo} backLabel={studioOn ? t('breadcrumbStudio') : t('backToCampaigns')} onRun={run} onChanged={(c) => setCampaign(c)} onError={setError} />
       <AdPauseNotice t={t} campaign={campaign} onChanged={(c) => setCampaign(c)} onError={setError} />
       {/* R2 CO-SP-8 — facts the payload already carried and the detail threw
           away: objective, org, dates, the (cycle-checked!) parent reference.
           CO-SP-7 — the planned budget, WITH its ISO currency when recorded
           (formatCurrencyMinor derives the currency's own decimals, so JPY-class
           amounts don't misrender 100×); labeled bare when currency is absent. */}
-      {guided ? (
-        <GuidedRail t={t} campaignId={campaign.id} step={step} progress={progress} failed={progressFailed} onRetry={() => void loadProgress()} retryLabel={tc('retry')} />
-      ) : null}
+      <StudioTrack t={t} campaignId={campaign.id} step={step} progress={progress} failed={progressFailed} onRetry={() => void loadProgress()} retryLabel={tc('retry')} />
       {on('overview') ? <>
-      {campaign.objective ? <p className="muted u-mt-0">{campaign.objective}</p> : null}
       {orgsFailed ? <InlineState kind="failed" message={t('orgNameFailed')} announce={t('orgNameFailed')} announcePolite
         action={<Button variant="link" size="sm" onClick={retryOrgs}>{tc('retry')}</Button>} /> : null}
       <p className="u-fs-13 muted u-mt-0">
@@ -233,8 +232,8 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
       </p>
       </> : null}
 
-      {guided && step === 'brief' && progress ? <BriefStepLinks briefId={campaign.briefId} step={progress.steps.find((s) => s.step === 'brief')} next={progress.next} /> : null}
-      {guided && step === 'brief' && campaign.briefId && featureVisible('campaign-brief') ? (
+      {step === 'brief' && progress ? <BriefStepLinks briefId={campaign.briefId} step={progress.steps.find((s) => s.step === 'brief')} next={progress.next} /> : null}
+      {step === 'brief' && campaign.briefId && featureVisible('campaign-brief') ? (
         <Suspense fallback={<InlineState kind="loading" message={tc('loading')} />}>
           <BriefStepEditor briefId={campaign.briefId} onChanged={() => void loadProgress()} />
         </Suspense>
@@ -243,7 +242,7 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
           the step had no approve control: the kernel's approval lived only in
           the inbox and the chat. While the step needs a decision, the same
           review cards the Review step draws are shown here too. */}
-      {guided && step === 'brief' && progress?.steps.find((s) => s.step === 'brief')?.state === 'needs-you' ? (
+      {step === 'brief' && progress?.steps.find((s) => s.step === 'brief')?.state === 'needs-you' ? (
         <Suspense fallback={<InlineState kind="loading" message={tc('loading')} />}>
           <CampaignReviewsSection campaignId={campaign.id} onDecided={() => void loadProgress()} />
         </Suspense>
@@ -261,8 +260,8 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
         <Notice variant="info">{t('noKernel')} <Button variant="link" onClick={run}>{t('runWithStrategist')}</Button></Notice>
       )}
 
-      {guided && step === 'create' && progress ? (
-        <CreateBoard progress={progress} reviewPath={campaignStepPath(campaign.id, 'review')} campaignId={campaign.id} onRetried={() => void loadProgress()} {...(personas ? { personas } : {})}
+      {step === 'create' && progress ? (
+        <CreateBoard progress={progress} reviewPath={campaignStepPath(campaign.id, 'review')} campaignId={campaign.id} orgId={campaign.orgId} onRetried={() => void loadProgress()} {...(labelOptions ? { labelOptions } : {})}
           {...(workspaceBrief !== undefined ? { brief: workspaceBrief } : {})} briefPath={campaignStepPath(campaign.id, 'brief')} />
       ) : on('create') ? (
       <section className="surface-card u-mb-4">
@@ -277,13 +276,22 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
 
       {/* ADR 1246 D6 — the overview reads, never stores: what to do next and why,
           what is decided, what is still ahead, everything linked, and recent
-          activity. The first three need the progress read, so they are guided only. */}
-      {guided && !step && progress ? <NextStepCard campaignId={campaign.id} progress={progress} /> : null}
-      {guided && !step ? <DecidedSoFar campaign={campaign} /> : null}
-      {guided && !step && progress ? <StillAhead campaignId={campaign.id} progress={progress} /> : null}
-      {on('overview') ? <LinkedWork campaignId={campaign.id} links={links} linksFailed={linksFailed} onRetry={() => void loadLinks(campaign.id)} /> : null}
+          activity. The first three need the progress read. */}
+      {!step ? (
+        <div className="studio-overview">
+          {progress ? <NextStepCard campaignId={campaign.id} progress={progress} /> : null}
+          <div className="studio-columns">
+            <LinkedWork campaignId={campaign.id} links={links} linksFailed={linksFailed} onRetry={() => void loadLinks(campaign.id)} />
+            <div>
+              <DecidedSoFar campaign={campaign} />
+              {progress ? <StillAhead campaignId={campaign.id} progress={progress} /> : null}
+              {featureVisible('team-intent-ledger') ? <CampaignLedgerSection campaignId={campaign.id} /> : null}
+            </div>
+          </div>
+        </div>
+      ) : null}
 
-      {on('plan') ? <CampaignGoalSection campaign={campaign} onSaved={(c) => { setCampaign(c); if (guided) void loadProgress(); }} /> : null}
+      {on('plan') ? <CampaignGoalSection campaign={campaign} onSaved={(c) => { setCampaign(c); void loadProgress(); }} /> : null}
 
       {on('plan') ? <CampaignScheduleSection campaign={campaign} onSaved={(c) => setCampaign(c)} /> : null}
 
@@ -296,11 +304,15 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
       {on('plan') ? <CampaignPlansSection campaign={campaign} links={links} linksFailed={linksFailed}
         onChanged={() => void loadLinks(campaign.id)} onRetry={() => void loadLinks(campaign.id)} /> : null}
 
+      {on('plan') && featureVisible('campaign-intel') ? (
+        <Suspense fallback={null}><CampaignBudgetPlanPanel orgId={campaign.orgId} campaignId={campaign.id} /></Suspense>
+      ) : null}
+
       {on('review') ? (
       <Suspense fallback={<InlineState kind="loading" message={tc('loading')} />}>
-        {guided && step === 'review' ? <CampaignReviewsSection campaignId={campaign.id} onDecided={() => void loadProgress()} /> : null}
+        {step === 'review' ? <CampaignReviewsSection campaignId={campaign.id} onDecided={() => void loadProgress()} /> : null}
         {/* ADR 1154 P6 — client requests of this campaign that wait on the agency. */}
-        {guided && step === 'review' ? <ClientRequestsSection attention={progress?.attention} /> : null}
+        {step === 'review' ? <ClientRequestsSection attention={progress?.attention} /> : null}
         <VetoWindowsSection campaignId={campaign.id} />
         <AutonomyPolicyPanel scope={{ kind: 'campaign', campaignId: campaign.id }} />
       </Suspense>
@@ -310,35 +322,37 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
           checklist and ONE launch button: the checklist (built-in items + the
           advisory checks, failing first, each with its step and a fix link) and
           Go Live. Autopilot (draft everything AND launch) is an alternative path,
-          not a step of this one, so it leaves the guided Launch step; it stays on
-          the page when the guided flow is off. */}
-      {guided && step === 'launch' && progress ? <PreflightChecklist progress={progress} campaignId={campaign.id} /> : null}
-      {guided && step === 'launch' && progress ? <LaunchEstimatePanel progress={progress} /> : null}
-      {!guided && featureVisible('campaign-autopilot') ? <Suspense fallback={null}><AutopilotSection key={campaign.id} campaignId={campaign.id} /></Suspense> : null}
+          not a step of this one, so it leaves the guided Launch step. ADR 1154 D9
+          (correction 2026-12-22): the page is always guided now, so Autopilot
+          lives on the campaign overview. */}
+      {step === 'launch' && progress ? <PreflightChecklist progress={progress} campaignId={campaign.id} /> : null}
+      {step === 'launch' && progress ? <LaunchEstimatePanel progress={progress} /> : null}
+      {on('overview') && featureVisible('campaign-autopilot') ? <Suspense fallback={null}><AutopilotSection key={campaign.id} campaignId={campaign.id} /></Suspense> : null}
       {on('launch') && featureVisible('campaign-autopilot') ? <Suspense fallback={null}><GoLiveSection key={campaign.id} campaignId={campaign.id} onStarted={() => { void loadProgress(); setWatchingLaunch(true); }} /></Suspense> : null}
       {on('create') ? <Suspense fallback={null}><CommandSection key={campaign.id} campaignId={campaign.id} /></Suspense> : null}
       {on('create') && featureVisible('campaign-orchestration.variant-factory') ? <Suspense fallback={null}><CampaignVariantsSection key={campaign.id} campaignId={campaign.id} /></Suspense> : null}
-      {guided && step === 'measure' ? <CampaignResultsPanel campaign={campaign} intelVisible={featureVisible('campaign-intel')} /> : null}
+      {step === 'measure' ? <CampaignResultsPanel campaign={campaign} intelVisible={featureVisible('campaign-intel')} /> : null}
       {/* ADR 1246 D8 / P7 — "When this campaign ends": a follow-up from what worked here. */}
-      {guided && step === 'measure' && featureVisible('campaign-brief') ? <FollowUpCard campaign={campaign} /> : null}
-      {guided && step === 'measure' && featureVisible('campaign-intel') ? (
+      {step === 'measure' && featureVisible('campaign-brief') ? <FollowUpCard campaign={campaign} /> : null}
+      {step === 'measure' && featureVisible('campaign-intel') ? (
         <Suspense fallback={null}><ReallocationPlansPanel orgId={campaign.orgId} campaignId={campaign.id} /></Suspense>
       ) : null}
-      {/* ADR 1246 D6 — recent activity on the overview; Measure keeps it too. */}
-      {(on('overview') || on('measure')) && featureVisible('team-intent-ledger') ? <CampaignLedgerSection campaignId={campaign.id} /> : null}
+      {/* ADR 1246 D6 — recent activity on Measure too (the overview draws its own, above). */}
+      {on('measure') && featureVisible('team-intent-ledger') ? <CampaignLedgerSection campaignId={campaign.id} /> : null}
 
       {on('launch') ? <LaunchState t={t} campaign={campaign} creativeBriefsOn={featureVisible('creative-briefs')} /> : null}
 
+      <StudioNextBar t={t} campaignId={campaign.id} step={step} progress={progress} />
     </div>
   );
 }
 
 /**
- * ADR 1154 D9 — the step rail and the one "next" line, both from the server's
- * progress read. A failed read is a failure with a retry; the rail is never
- * drawn from a guess, and an `unknown` step says unknown.
+ * ADR 1154 D9 — the step track, from the server's progress read. A failed read is
+ * a failure with a retry; the track is never drawn from a guess, and an `unknown`
+ * step says unknown.
  */
-function GuidedRail({ t, campaignId, step, progress, failed, onRetry, retryLabel }: {
+function StudioTrack({ t, campaignId, step, progress, failed, onRetry, retryLabel }: {
   t: TFn; campaignId: string; step?: CampaignStep | undefined; progress: CampaignProgress | null; failed: boolean; onRetry: () => void; retryLabel: string;
 }): JSX.Element {
   if (failed) {
@@ -351,43 +365,69 @@ function GuidedRail({ t, campaignId, step, progress, failed, onRetry, retryLabel
     const state: StepRailState = stateOf.get(id)?.state ?? 'unknown';
     return { id, label: t(`step_${id}`), to: campaignStepPath(campaignId, id), state, stateLabel: t(`stepState_${camel(state)}`) };
   });
-  // A waiting decision is cleared on Review, wherever the campaign otherwise stands.
-  const nextStep: CampaignStep = progress.next === 'review-waiting' ? 'review' : progress.current;
-  const waiting = stateOf.get('review')?.waiting ?? 0;
-  return (
+  return <StepRail label={t('stepsLabel')} items={items} {...(step ? { currentId: step } : {})} />;
+}
+
+/**
+ * ADR 1246 P9 — the bar that closes every guided page: the server's one "next"
+ * action, and on a step the steps either side of it and the overview. Without a
+ * progress read it names no next action; the ways out stay.
+ */
+function StudioNextBar({ t, campaignId, step, progress }: { t: TFn; campaignId: string; step?: CampaignStep | undefined; progress: CampaignProgress | null }): JSX.Element | null {
+  if (!step && !progress) return null;
+  const at = step ? CAMPAIGN_STEPS.indexOf(step) : -1;
+  const before = step ? CAMPAIGN_STEPS[at - 1] : undefined;
+  const after = step ? CAMPAIGN_STEPS[at + 1] : undefined;
+  const waiting = progress?.steps.find((s) => s.step === 'review')?.waiting ?? 0;
+  const hint = progress ? (
     <>
-      <StepRail label={t('stepsLabel')} items={items} {...(step ? { currentId: step } : {})} />
-      <p className="u-fs-13 u-mt-0">
-        <strong>{t('nextLabel')}</strong>{' '}
-        <Link to={`${campaignStepPath(campaignId, nextStep)}${progress.next === 'set-goal' ? `#${GOAL_ANCHOR}` : ''}`}>{t(`next_${camel(progress.next)}`)}</Link>
-        {waiting > 0 ? <span className="muted"> · {t('reviewWaiting', { count: waiting })}</span> : null}
-        {step ? <span> · <Link to={campaignStepPath(campaignId)}>{t('overviewLink')}</Link></span> : null}
-      </p>
+      <strong>{t('nextLabel')}</strong>{' '}
+      <Link to={`${campaignStepPath(campaignId, nextStepOf(progress))}${progress.next === 'set-goal' ? `#${GOAL_ANCHOR}` : ''}`}>{t(`next_${camel(progress.next)}`)}</Link>
+      {waiting > 0 ? <span className="muted"> · {t('reviewWaiting', { count: waiting })}</span> : null}
     </>
+  ) : null;
+  return (
+    <StudioActionBar label={t('actionBarLabel')} hint={hint}>
+      {step ? (
+        <>
+          {before ? <Link className="btn-ghost" to={campaignStepPath(campaignId, before)}>{t('stepBackTo', { step: t(`step_${before}`) })}</Link> : null}
+          <Link className="btn-ghost" to={campaignStepPath(campaignId)}>{t('overviewLink')}</Link>
+          {after ? <Link className="btn-accent" to={campaignStepPath(campaignId, after)}>{t('stepGoTo', { step: t(`step_${after}`) })}</Link> : null}
+        </>
+      ) : null}
+    </StudioActionBar>
   );
 }
 
-function CampaignHeader({ t, campaign, guided, onBack, onRun, onChanged, onError }: { t: TFn; campaign: MarketingCampaign; guided: boolean; onBack: () => void; onRun: () => void; onChanged: (c: MarketingCampaign) => void; onError: (m: string) => void }): JSX.Element {
+/** The page header. On a step the title is the step and the campaign is named
+ *  under it and in the breadcrumb; otherwise the title is the campaign. */
+function CampaignHeader({ t, campaign, step, backTo, backLabel, onRun, onChanged, onError }: { t: TFn; campaign: MarketingCampaign; step?: CampaignStep | undefined; backTo: string; backLabel: string; onRun: () => void; onChanged: (c: MarketingCampaign) => void; onError: (m: Refusal) => void }): JSX.Element {
   const [statusBusy, setStatusBusy] = useState(false);
   const setStatus = async (status: CampaignStatus): Promise<void> => {
     if (statusBusy) return;
     setStatusBusy(true);
     try { onChanged(await updateCampaign(campaign.id, { status })); }
-    catch (e) { onError(e instanceof Error ? e.message : t('actionFailed')); }
+    catch (e) { onError(refusalOf(e, e instanceof Error ? e.message : t('actionFailed'))); }
     finally { setStatusBusy(false); }
   };
-  return (
-    <div className="action-bar u-flex u-items-center u-gap-2 u-mb-4">
-      {/* On the guided flow the breadcrumb above is the way back. */}
-      {guided ? null : <Button variant="quiet" size="sm" onClick={onBack}><ArrowLeftIcon size={14} /> {t('backToCampaigns')}</Button>}
-      <h1 className="u-m-0 u-flex-1 u-fs-18">{campaign.name}</h1>
+  const breadcrumb = (
+    <nav aria-label={t('breadcrumbLabel')} data-testid="campaign-breadcrumb">
+      <Link to={backTo}>{backLabel}</Link> <span aria-hidden="true">/</span>{' '}
+      {step ? (
+        <><Link to={campaignStepPath(campaign.id)}>{campaign.name}</Link> <span aria-hidden="true">/</span> <span aria-current="page">{t(`step_${step}`)}</span></>
+      ) : <span aria-current="page">{campaign.name}</span>}
+    </nav>
+  );
+  const actions = (
+    <>
       <StatusChip status={campaign.status} t={t} />
       <SelectField label={t('statusLabel')} disabled={statusBusy} value={campaign.status} onChange={(e) => void setStatus(e.target.value as CampaignStatus)} className="u-mb-0">
         {CAMPAIGN_STATUSES.map((s) => <option key={s} value={s}>{t(`status_${s}`)}</option>)}
       </SelectField>
-      <Button variant="primary" size="sm" onClick={onRun}><SparklesIcon size={13} /> {t('runWithStrategist')}</Button>
-    </div>
+      <Button variant="accent" onClick={onRun}><SparklesIcon size={16} aria-hidden /> {t('runWithStrategist')}</Button>
+    </>
   );
+  return <PageHeader breadcrumb={breadcrumb} title={step ? t(`step_${step}`) : campaign.name} lede={step ? campaign.name : campaign.objective} actions={actions} />;
 }
 
 /** A paused or archived campaign: which of its ads may still be running, with a
@@ -607,6 +647,8 @@ function LaunchState({ t, campaign, creativeBriefsOn }: { t: TFn; campaign: Mark
     // there is no page to open, so the row carries no link.
     creative_briefs: creativeBriefsOn ? { to: '/creative-briefs', label: t('openCreativeBriefs') } : undefined,
     social_posts: { to: '/documents', label: t('openDocuments') },
+    // ADR 1347 D9 — the approved texts are SMS templates on the Email page.
+    sms: { to: '/email', label: t('openEmail') },
   };
 
   return (

@@ -110,7 +110,7 @@ describe('CAPI delivery transport (ADR 0297 D1 follow-on)', () => {
 
   it('dispatch flips queued rows to sent; the platform filter skips google pixels; failures stay queued', async () => {
     await upsertPixel(TENANT, ORG, { platform: 'meta', pixelId: 'px-9' });
-    await upsertPixel(TENANT, ORG, { platform: 'google', pixelId: 'gg-1' }); // client-side-only — must not wedge
+    await upsertPixel(TENANT, ORG, { platform: 'google', pixelId: 'AW-1001' }); // client-side-only — must not wedge
     await relayConversion(TENANT, ORG, { eventId: 'evt-q1', eventName: 'purchase', email: 'q@x.test', value: 50, currency: 'usd' });
 
     const transport = async (platform: string, event: ConversionEvent): Promise<void> => {

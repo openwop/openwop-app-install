@@ -70,6 +70,7 @@ describe('ORGUX-2 — typed refusals map to localized keys', () => {
   it.each([
     [{ error: 'forbidden', details: { code: 'owner_required' } }, 'errorOwnerTier'],
     [{ error: 'forbidden', details: { reason: 'owner_required' } }, 'errorOwnerTier'],
+    [{ error: 'forbidden', details: { code: 'workspace_only_session' } }, 'errorWorkspaceOnlySession'],
     [{ error: 'conflict', details: { reason: 'transfer_to_self' } }, 'errorTransferToSelf'],
     [{ error: 'conflict', details: { reason: 'last_owner' } }, 'errorLastOwner'],
     [{ error: 'conflict', details: { reason: 'identity_locked', field: 'subject' } }, 'errorIdentityLocked'],

@@ -35,7 +35,7 @@ interface ImportClaim {
 }
 const importClaims = new DurableCollection<ImportClaim>('portability:import-claims', (c) => c.key);
 declareCollection('portability:import-claims', { // ADR 1169 P2
-  owner: 'portability', description: 'A claim that one imported item was created once, so a repeated import does not duplicate it', tenantKey: 'id-prefix', pii: ['ownerUserId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'import is idempotent by content, so a claim is never released' },
+  owner: 'portability', description: 'A claim that one imported item was created once, so a repeated import does not duplicate it', tenantKey: 'id-prefix', pii: ['ownerUserId'], erasure: 'eraser', eraser: 'erasePortabilitySubject', retention: { kind: 'permanent', reason: 'import is idempotent by content, so a claim is never released' },
 });
 
 async function claimImport(tenantId: string, kind: string, dedupKey: string, ownerUserId?: string): Promise<boolean> {
@@ -97,13 +97,17 @@ export async function exportPortabilitySubject(tenantId: string, subjectKey: str
 // cycle checking beats lazy import()). Host services + the email→crm-precedent
 // feature import (connections). The prompt library provides its kind through the
 // host seam (core-shrink W2).
-import { listRoster, createRosterEntry, getRosterEntry } from '../../host/rosterService.js';
-import { getAgentProfile, upsertAgentProfile } from '../../host/agentProfileService.js';
+import { listRoster, createRosterEntry, getRosterEntry, autonomyOf, type RosterEntry } from '../../host/rosterService.js';
+import { createAgentProfileIfAbsent, getAgentProfile, profileFieldValue, specLevelForLevel, type NamedProfileField } from '../../host/agentProfileService.js';
+import { parseProfileBody } from '../../host/agentProfileInput.js';
 import { getJob, registerJob, listJobs, scheduleSubject } from '../../host/schedulingService.js';
 import { getChart, putChart } from '../../host/orgChartService.js';
 import { portabilityKindProvider } from '../../host/portabilityKindSeam.js';
 import { listConnections } from '../connections/connectionsService.js';
 import { resolveSubjectAccess, levelSatisfies } from '../../host/subjectAccess.js';
+
+/** An imported schedule's id prefix. Its job stays editable: the operator reviews and enables it. */
+export const IMPORTED_JOB_PREFIX = 'import:';
 
 /** Credential-bearing payload keys (case-insensitive) whose literal string value
  *  must NEVER travel in a bundle (refs only). */
@@ -241,6 +245,15 @@ export function planImport(rawBundle: unknown): ImportPlan {
 //     `{imported, refs}` shape).
 // ─────────────────────────────────────────────────────────────────────────────
 
+/** What one import run has settled so far. */
+interface ImportContext {
+  /** Every roster ref the bundle holds. */
+  rosterRefs: ReadonlySet<string>;
+  /** Roster ref → the member it created or matched HERE. The target mints its own ids
+   *  from the persona, so a renamed agent arrives under a different one. */
+  members: Map<string, RosterEntry>;
+}
+
 interface KindHandler {
   /** Export this kind's items for a tenant. `caller` is the acting subject (or
    *  null for an unauthenticated/system export); handlers whose rows carry a
@@ -248,11 +261,25 @@ interface KindHandler {
    *  `schedule` handler (ADR 0608 R2, `CPC-13`). */
   exportItems(tenantId: string, caller: string | null): Promise<ExportItem[]>;
   /** Materialize one item into this tenant. Returns the per-item outcome. */
-  importItem(tenantId: string, actor: string, item: ExportItem): Promise<{ status: 'imported' | 'skipped'; message?: string }>;
+  importItem(tenantId: string, actor: string, item: ExportItem, ctx: ImportContext): Promise<{ status: 'imported' | 'skipped'; message?: string }>;
 }
 
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
 const strArr = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+
+/** Profile fields a bundle leaves out and lists by name (`PROFILE_FIELD_RULES` decides
+ *  which; a missing row does not compile). `settable`: a person can set it again here. */
+const NAMED_PROFILE_FIELDS: Record<NamedProfileField, { name: string; settable: boolean }> = {
+  capabilities: { name: 'capabilities', settable: true },
+  'memoryScope': { name: 'whose memory it uses', settable: false }, // quoted: see PROFILE_FIELD_RULES
+  escalation: { name: 'escalation contacts', settable: true },
+  channels: { name: 'channels', settable: true },
+  adminControls: { name: 'admin controls', settable: true },
+  riskCompliance: { name: 'risk and compliance notes', settable: true },
+  knowledge: { name: 'knowledge and memory settings', settable: true },
+  twin: { name: 'digital twin link', settable: true },
+  metrics: { name: 'success metrics', settable: true },
+};
 
 const KIND_HANDLERS: Record<ExportKind, KindHandler> = {
   roster: {
@@ -271,7 +298,7 @@ const KIND_HANDLERS: Record<ExportKind, KindHandler> = {
         },
       }));
     },
-    async importItem(tenantId, _actor, item) {
+    async importItem(tenantId, _actor, item, ctx) {
       const persona = str(item.payload.persona);
       if (!persona) return { status: 'skipped', message: 'payload.persona missing' };
       // Idempotency: the target host mints its own rosterIds, so dedupe by
@@ -280,7 +307,10 @@ const KIND_HANDLERS: Record<ExportKind, KindHandler> = {
       // exact-string compare let a same-slug import fall through to a 409).
       const slugOf = (p: string): string => p.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
       const existing = (await listRoster(tenantId)).find((r) => slugOf(r.persona) === slugOf(persona));
-      if (existing) return { status: 'skipped', message: `persona '${persona}' already present (${existing.rosterId})` };
+      if (existing) {
+        ctx.members.set(item.ref, existing);
+        return { status: 'skipped', message: `persona '${persona}' already present (${existing.rosterId})` };
+      }
       if (!(await claimImport(tenantId, 'roster', persona))) {
         return { status: 'skipped', message: `persona '${persona}' claimed by a concurrent import` };
       }
@@ -296,6 +326,7 @@ const KIND_HANDLERS: Record<ExportKind, KindHandler> = {
         // Inert-import posture: imported members start disabled for review.
         enabled: false,
       });
+      ctx.members.set(item.ref, entry);
       return { status: 'imported', message: `roster ${entry.rosterId} (disabled for review)` };
     },
   },
@@ -318,24 +349,47 @@ const KIND_HANDLERS: Record<ExportKind, KindHandler> = {
             ...(p.department ? { department: p.department } : {}),
             ...(p.configParameters ? { configParameters: p.configParameters } : {}),
             ...(p.hitl ? { hitl: p.hitl } : {}),
+            ...(p.permissions ? { permissions: p.permissions } : {}),
+            ...(p.requiredConnections ? { requiredConnections: p.requiredConnections } : {}),
+            ...(p.autonomy.withinPolicyActions ? { withinPolicyActions: p.autonomy.withinPolicyActions } : {}),
+            notExported: Object.keys(NAMED_PROFILE_FIELDS).filter((path) => profileFieldValue(p, path) !== undefined),
           },
         });
       }
       return items;
     },
-    async importItem(tenantId, _actor, item) {
+    async importItem(tenantId, _actor, item, ctx) {
       const profileId = str(item.payload.profileId);
       const roleKey = str(item.payload.roleKey);
       if (!profileId || !roleKey) return { status: 'skipped', message: 'payload.profileId/roleKey missing' };
-      await upsertAgentProfile(tenantId, profileId, {
-        roleKey,
-        ...(item.payload.department ? { department: item.payload.department as never } : {}),
-        ...(item.payload.configParameters && typeof item.payload.configParameters === 'object'
-          ? { configParameters: item.payload.configParameters as Record<string, unknown> } : {}),
-        ...(Array.isArray(item.payload.hitl) ? { hitl: strArr(item.payload.hitl) } : {}),
-        autonomy: { specLevel: 'recommend' },
+      // The profile goes to the member its roster item landed on. Only a bundle without
+      // that roster item falls back to the member with the same id.
+      const rosterRef = [`roster:${profileId}`, ...(item.dependsOn ?? [])].find((r) => ctx.rosterRefs.has(r));
+      const member = rosterRef !== undefined ? ctx.members.get(rosterRef) : await getRosterEntry(tenantId, profileId);
+      if (!member) throw new Error(`agent ${profileId} has no matching roster member here, so its settings were not imported`);
+      const { rosterId } = member;
+      // An existing agent keeps its settings, as an existing roster member or schedule does.
+      const kept = { status: 'skipped' as const, message: `agent ${rosterId} already has a profile; its settings were kept` };
+      if (await getAgentProfile(tenantId, rosterId)) return kept;
+      const { department, configParameters, hitl, permissions, requiredConnections, withinPolicyActions, notExported } = item.payload;
+      // The profile route's own validator. A value it refuses fails this item (the
+      // per-item catch reports the field) instead of landing an agent without it.
+      const level = autonomyOf(member); // ADR 0493: the roster member owns the level
+      const input = parseProfileBody({
+        roleKey, department, configParameters, hitl, permissions, requiredConnections,
+        autonomy: { level, specLevel: specLevelForLevel(level), withinPolicyActions },
       });
-      return { status: 'imported', message: `profile ${profileId} upserted` };
+      if (!(await createAgentProfileIfAbsent(tenantId, rosterId, input))) return kept;
+      const listed = strArr(notExported);
+      const leftOut = Object.entries(NAMED_PROFILE_FIELDS).filter(([path]) => listed.includes(path) || item.payload[path] !== undefined);
+      const names = (settable: boolean): string => leftOut.filter(([, f]) => f.settable === settable).map(([, f]) => f.name).join(', ');
+      return {
+        status: 'imported',
+        message: `profile ${rosterId} imported, ${level === 'review' ? 'starting on review' : `keeping its member's autonomy level (${level})`}`
+          + (names(true) ? `; not included, set by hand: ${names(true)}` : '')
+          + (names(false) ? `; not carried over: ${names(false)}` : '')
+          + (Array.isArray(notExported) ? '' : '; the bundle does not list what it left out, so check this agent\'s settings'),
+      };
     },
   },
 
@@ -420,7 +474,7 @@ const KIND_HANDLERS: Record<ExportKind, KindHandler> = {
       // duplicates — and two tenants importing the same bundle never collide in
       // the global jobId space (getJob is not tenant-scoped; an unqualified id
       // would leak cross-tenant existence and wrongly skip).
-      const jobId = `import:${encodeURIComponent(tenantId)}:${item.ref.replace(/[^a-zA-Z0-9:_-]/g, '_')}`;
+      const jobId = `${IMPORTED_JOB_PREFIX}${encodeURIComponent(tenantId)}:${item.ref.replace(/[^a-zA-Z0-9:_-]/g, '_')}`;
       const existing = await getJob(jobId);
       if (existing && existing.tenantId === tenantId) return { status: 'skipped', message: `schedule ${jobId} already imported` };
       if (!(await claimImport(tenantId, 'schedule', jobId))) {
@@ -485,13 +539,14 @@ export async function applyImport(tenantId: string, actor: string, rawBundle: un
   const { bundle, order } = validateForImport(rawBundle);
   const byRef = new Map(bundle.items.map((i) => [i.ref, i]));
   const items: ImportItemResult[] = [];
+  const ctx: ImportContext = { rosterRefs: new Set(bundle.items.filter((i) => i.kind === 'roster').map((i) => i.ref)), members: new Map() };
   let imported = 0;
   // Materialize in dependency (topo) order; one failed item never aborts the rest.
   for (const ref of order) {
     const item = byRef.get(ref);
     if (!item) continue;
     try {
-      const out = await KIND_HANDLERS[item.kind].importItem(tenantId, actor, item);
+      const out = await KIND_HANDLERS[item.kind].importItem(tenantId, actor, item, ctx);
       if (out.status === 'imported') imported += 1;
       items.push({ ref, kind: item.kind, status: out.status, ...(out.message ? { message: out.message } : {}) });
     } catch (err) {

@@ -7,10 +7,10 @@
  */
 import { lazy, type ComponentType, type LazyExoticComponent } from 'react';
 
-export type SettingsGroup = 'general' | 'accessibility' | 'ai' | 'privacy' | 'security' | 'account';
+export type SettingsGroup = 'general' | 'accessibility' | 'ai' | 'privacy' | 'security' | 'account' | 'workspace';
 
 /** Tab order (the ADR 0139 `GROUP_ORDER` twin). */
-export const SETTINGS_GROUP_ORDER: readonly SettingsGroup[] = ['general', 'accessibility', 'ai', 'privacy', 'security', 'account'];
+export const SETTINGS_GROUP_ORDER: readonly SettingsGroup[] = ['general', 'accessibility', 'ai', 'privacy', 'security', 'account', 'workspace'];
 
 export interface SettingsPanel {
   /** Stable key + URL hash (`/settings#a11y`). */
@@ -36,6 +36,8 @@ export const SETTINGS_PANELS: readonly SettingsPanel[] = [
   // ADR 0389 P1 — Firebase-delegated two-factor auth (`/settings#security`).
   { id: 'security', group: 'security', order: 0, titleKey: 'panelSecurity', component: lazy(() => import('./SecurityPanel.js').then((m) => ({ default: m.SecurityPanel }))) },
   { id: 'account', group: 'account', order: 0, titleKey: 'panelAccount', component: lazy(() => import('./AccountPanel.js').then((m) => ({ default: m.AccountPanel }))) },
+  // Addition 2026-12-22: links to the workspace settings pages (`/settings#workspace`). Last, so personal settings stay first.
+  { id: 'workspace', group: 'workspace', order: 0, titleKey: 'panelWorkspace', component: lazy(() => import('./WorkspacePanel.js').then((m) => ({ default: m.WorkspacePanel }))) },
 ];
 
 /** Panels for one group, ordered (the `navGroups()` twin). */

@@ -16,6 +16,8 @@ import { createHash } from 'node:crypto';
 import type { RunRecord } from '../../types.js';
 import type { Storage } from '../../storage/index.js';
 import { OpenwopError } from '../../types.js';
+import { runAiDefaultFor } from '../../host/runAiDefault.js';
+import { getProviderConfig } from '../../providers/catalog.js';
 import { startWorkflowRun, type StartRunDeps } from '../../host/runStarter.js';
 import { claimIgnition, recordIgnitionRun, releaseIgnition, ignitionKey } from '../../host/ignitionGuard.js';
 import { createLogger } from '../../observability/logger.js';
@@ -183,7 +185,7 @@ export interface BriefSeedsLastRun {
   /** Present once the seeds step completed. */
   proposals?: BriefSeedsProposals;
   /** A failed run's typed error (`grounding_insufficient`, `generation_empty`, …). */
-  error?: { code: string; message: string };
+  error?: { code: string; message: string; /** The AI provider's name, when it was the provider that failed. */ provider?: string };
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -227,7 +229,14 @@ export async function lastBriefSeedsRun(storage: Storage, tenantId: string, brie
   const run = runs.find((r) => { const tag = r.metadata?.campaignBrief; return isObj(tag) && tag.briefId === briefId && tag.kind === 'seeds'; });
   if (!run) return null;
   const last: BriefSeedsLastRun = { runId: run.runId, status: run.status, createdAt: run.createdAt };
-  if (run.error) last.error = { code: run.error.code, message: run.error.message };
+  if (run.error) {
+    last.error = { code: run.error.code, message: run.error.message };
+    const used = run.error.code.startsWith('provider_') ? runAiDefaultFor(run.configurable, run.metadata) : null;
+    const entry = used ? getProviderConfig(used.provider) : null;
+    // A managed tier's label is an offer ("Try it free"), not a provider's name.
+    const provider = entry?.managed ? undefined : entry?.label;
+    if (provider) last.error.provider = provider;
+  }
   let outputs: Record<string, unknown> | null = null;
   for (const e of await storage.listEvents(run.runId)) {
     if (e.type !== 'node.completed' || !e.nodeId || !(e.nodeId === 'extract_seeds' || e.nodeId.endsWith('_extract_seeds'))) continue;

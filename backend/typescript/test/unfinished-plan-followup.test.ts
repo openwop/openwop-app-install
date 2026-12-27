@@ -38,7 +38,8 @@ const lastUser = (r: AiToolCallRequest): string => {
   return typeof m?.content === 'string' ? m.content : '';
 };
 
-const opts = { provider: 'p', model: 'm', credentialRef: 'r', systemPrompt: 'sp', messages: [{ role: 'user' as const, content: 'draft it' }], tools: [draw], agentId: 'a', persona: 'P' };
+// ADR 1009 P2b — these fixture tools are the workspace's own (no label of their own), so the untrusted-write hold, which has its own cases (adr1009-approval-trust), does not apply.
+const opts = { toolOrigin: (): 'workspace' => 'workspace', provider: 'p', model: 'm', credentialRef: 'r', systemPrompt: 'sp', messages: [{ role: 'user' as const, content: 'draft it' }], tools: [draw], agentId: 'a', persona: 'P' };
 
 describe('unfinished-work follow-up (ADR 0773 B.7)', () => {
   it('a stop with work pending gets the tool\'s own follow-up, and the turn continues until the work reports done', async () => {

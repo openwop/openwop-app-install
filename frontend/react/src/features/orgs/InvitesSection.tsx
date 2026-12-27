@@ -17,6 +17,7 @@ import { confirm } from '../../ui/confirm.js';
 import { MailIcon } from '../../ui/icons/index.js';
 import { useFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
 import { acceptLinkFor, createInvite, inviteErrorDetails, listInvites, revokeInvite, type OrgInvite } from './invitesClient.js';
+import { useWorkspaceOnlySession } from '../../client/useWorkspaceOnlySession.js';
 import { formatDateTime, formatRelativeTime } from '../../i18n/format.js';
 import { copyToClipboard } from '../../ui/copyToClipboard.js';
 
@@ -44,6 +45,8 @@ export function InvitesSection({ orgId, canManage, assignableRoleIds, roleLabel 
   const [lastLink, setLastLink] = useState<string | null>(null);
   /** R2 IN-SP-7 — a failed list read is NOT "no pending invites". */
   const [listFailed, setListFailed] = useState(false);
+
+  const workspaceOnly = useWorkspaceOnlySession(orgsFeature.enabled && canManage);
 
   const refresh = useCallback(() => {
     setListFailed(false);
@@ -148,7 +151,8 @@ export function InvitesSection({ orgId, canManage, assignableRoleIds, roleLabel 
       <h4 className="u-fs-13 u-flex u-items-center u-gap-1-5 u-mb-2">
         <MailIcon size={14} /> {t('invitesHeading')}
       </h4>
-      <form onSubmit={(e) => void onInvite(e)} className="action-bar u-wrap u-mb-2">
+      {/* ADR-1345 — the list and Revoke stay; inviting would outlast this session's sign-on. */}
+      {workspaceOnly ? <Notice variant="info">{t('inviteWorkspaceOnly')}</Notice> : <form onSubmit={(e) => void onInvite(e)} className="action-bar u-wrap u-mb-2">
         <input
           type="email"
           required
@@ -164,7 +168,7 @@ export function InvitesSection({ orgId, canManage, assignableRoleIds, roleLabel 
         {/* ORGINV-UX-10 — `loading` sets aria-busy + disabled and KEEPS the
             accessible name; the old label swap renamed the control mid-flight. */}
         <Button variant="primary" type="submit" loading={busy} disabled={!email.trim()}>{t('inviteSend')}</Button>
-      </form>
+      </form>}
       {/* ORGINV-UX-7(a) — a FAILED action is announced (assertive, via the shell
           region — `ui/Notice.tsx:18` disclaims the inline role=alert). The
           wrapper carries the id the rejected input's `aria-describedby` targets:
@@ -243,7 +247,7 @@ export function InvitesSection({ orgId, canManage, assignableRoleIds, roleLabel 
                       {t('inviteExpires', { when: formatRelativeTime(inv.expiresAt) })}
                     </time>
                   )}
-                {(expired || declined) && (
+                {(expired || declined) && !workspaceOnly && (
                   <Button variant="secondary" size="sm" disabled={busy} onClick={() => void onResend(inv)}>{t('inviteResend')}</Button>
                 )}
                 <Button variant="secondary" size="sm" onClick={() => void onRevoke(inv)}>{t('inviteRevoke')}</Button>

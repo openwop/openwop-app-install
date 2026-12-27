@@ -17,6 +17,8 @@
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { createSamlReplayCache } from '../src/host/auth/samlSso.js';
+import { __runKvAgeOutOnce } from '../src/host/kvAgeOut.js';
+import { openStorage } from '../src/storage/index.js';
 
 /** Minimal kv stand-in over a Map — structurally matches the `KvStore` subset
  *  createSamlReplayCache needs, so no cast is required. */
@@ -63,6 +65,23 @@ describe('createSamlReplayCache', () => {
     vi.setSystemTime(new Date('2026-01-01T00:11:00Z'));
     expect(await cache.getAsync('req-3')).toBeNull();
     expect(map.has('saml:reqid:req-3')).toBe(false);
+  });
+
+  it('a sign-in nobody finished leaves no row behind: the sweep removes it after two days, and not before, like a used assertion', async () => {
+    const storage = await openStorage('memory://');
+    try {
+      // One of each kind: the environment provider's and a workspace connection's.
+      await createSamlReplayCache(storage).saveAsync('left-env', 'v');
+      await createSamlReplayCache(storage, 'wsc-1', 'browser-1').saveAsync('left-ws', 'v');
+      const rows = async (): Promise<string[]> => (await storage.kvList('saml:')).map((r) => r.key).sort();
+      await storage.kvSet('saml:assertion:used', JSON.stringify({ claimedAt: new Date().toISOString() }));
+      const all = ['saml:assertion:used', 'saml:reqid:left-env', 'saml:reqid:wsc-1:left-ws'];
+      expect(await rows()).toEqual(all);
+      await __runKvAgeOutOnce(storage, new Date(Date.now() + 47 * 60 * 60_000));
+      expect(await rows()).toEqual(all);
+      await __runKvAgeOutOnce(storage, new Date(Date.now() + 49 * 60 * 60_000));
+      expect(await rows()).toEqual([]);
+    } finally { await storage.close(); }
   });
 
   it('persists in shared storage (mint + consume can cross instances)', async () => {

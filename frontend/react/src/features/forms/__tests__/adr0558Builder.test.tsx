@@ -43,8 +43,8 @@ const form = (over: Partial<FormDef> = {}): FormDef => ({
   createToContact: false, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-02T00:00:00.000Z',
   ...over,
 });
-const renderDetail = () => render(
-  <MemoryRouter initialEntries={['/forms/f1?org=o1']}>
+const renderDetail = (tab?: 'analysis' | 'submissions') => render(
+  <MemoryRouter initialEntries={[tab ? `/forms/f1?org=o1&tab=${tab}` : '/forms/f1?org=o1']}>
     <Routes><Route path="/forms/:formId" element={<FormDetailPage />} /></Routes>
   </MemoryRouter>);
 
@@ -102,7 +102,7 @@ describe('ADR 0558 — the builder page-break row', () => {
     vi.stubGlobal('Blob', SpyBlob);
     vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:x');
     vi.spyOn(URL, 'revokeObjectURL').mockReturnValue(undefined);
-    renderDetail();
+    renderDetail('submissions');
     fireEvent.click(await screen.findByRole('button', { name: /download csv/i }));
     await waitFor(() => expect(captured).toContain('Ada'));
     const header = captured.replace(/^\ufeff/, '').split('\r\n')[0]!;

@@ -2,9 +2,11 @@
  * ADR 0384 SEO-2 + ADR 0391 BLOG-1 — the TTL'd, bounded public-read memo.
  *  - unit: the `TtlLruCache` primitive expires on TTL and bounds entries (LRU);
  *  - integration: the `/blog` list (which rides `listPublishedWithSeo`) serves a
- *    memoized result within the TTL — a post published AFTER the first read is
- *    NOT visible until the cache is dropped (proving the second read did not
- *    rescan), and with the TTL disabled every read rescans.
+ *    memoized result within the TTL — a stored title changed behind the site's
+ *    back is NOT visible until the cache is dropped (proving the second read did
+ *    not rescan). A publish moves the site's number, which is in the memo key
+ *    (ADR 1370 P1), so a new post is in the very next list. With the TTL
+ *    disabled every read rescans.
  *
  * TST-BQR-10. Red when: a slot never expires; a TTL of 0 is honoured as a
  * cache; the LRU bound is off by one or a get does not bump recency; the
@@ -17,6 +19,7 @@ import { getSetCookies } from './headerCookies.js';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
+import { hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { TtlLruCache } from '../src/features/publishing/publicReadCache.js';
 import { __resetPublicReadCaches } from '../src/features/publishing/publishingService.js';
@@ -112,16 +115,25 @@ const blogTitles = async (orgId: string): Promise<string[]> =>
   (await client().get<BlogBody>(`/host/openwop-app/public/${encodeURIComponent(orgId)}/blog`)).body.posts.map((p) => p.title);
 
 describe('BLOG-1 — the /blog list memo', () => {
-  it('serves a memoized result within the TTL (a later publish is hidden until the cache drops)', async () => {
+  it('serves a memoized result within the TTL, and a publish is in the next list', async () => {
     const { orgId, owner } = await seedOrgWithPost();
     __resetPublicReadCaches(); // clean start (default 60s TTL)
     expect(await blogTitles(orgId)).toEqual(['First Post']); // populates the memo
 
-    await publishPost(owner, orgId, 'Second Post'); // published AFTER the memo filled
+    // Rewrite the stored title directly: nothing tells the site its content moved.
+    let changed = 0;
+    for (const row of await hostExtStorage().kvList('hostext:')) {
+      if (!row.value.includes(orgId) || !row.value.includes('"title":"First Post"')) continue;
+      await hostExtStorage().kvSet(row.key, row.value.replaceAll('"title":"First Post"', '"title":"Behind Its Back"'));
+      changed += 1;
+    }
+    expect(changed).toBeGreaterThan(0);
     expect(await blogTitles(orgId)).toEqual(['First Post']); // cache hit — no rescan
+    __resetPublicReadCaches();
+    expect(await blogTitles(orgId)).toEqual(['Behind Its Back']); // the rewrite was real
 
-    __resetPublicReadCaches(); // TTL-only invalidation, proven by the drop
-    expect((await blogTitles(orgId)).sort()).toEqual(['First Post', 'Second Post']);
+    await publishPost(owner, orgId, 'Second Post'); // the memo is full again; a publish moves the key
+    expect((await blogTitles(orgId)).sort()).toEqual(['Behind Its Back', 'Second Post']);
   });
 
   it('with the TTL disabled (0), every read rescans', async () => {

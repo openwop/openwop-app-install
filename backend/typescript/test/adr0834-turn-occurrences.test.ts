@@ -16,7 +16,8 @@ import { openStorage } from '../src/storage/index.js';
 import type { ChatMessage } from '../src/providers/dispatch.js';
 
 const tool = (name: string): CompiledTool => ({ def: { name, description: name, inputSchema: { type: 'object' } }, validate: () => ({ ok: true }) });
-const base: ChatToolLoopOpts = { provider: 'openai', model: 'fixture', credentialRef: 'openai:synthetic', systemPrompt: 'Fixture.', messages: [{ role: 'user', content: 'Go.' }], tools: [tool('read'), tool('send')], agentId: 'a', persona: 'A' };
+// ADR 1009 P2b — these fixture tools are the workspace's own (no label of their own), so the untrusted-write hold, which has its own cases (adr1009-approval-trust), does not apply.
+const base: ChatToolLoopOpts = { toolOrigin: (): 'workspace' => 'workspace', provider: 'openai', model: 'fixture', credentialRef: 'openai:synthetic', systemPrompt: 'Fixture.', messages: [{ role: 'user', content: 'Go.' }], tools: [tool('read'), tool('send')], agentId: 'a', persona: 'A' };
 afterEach(() => { __resetHostExtPersistence(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
 describe('ADR 0834 — call occurrences within a turn', () => {

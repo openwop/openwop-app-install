@@ -16,7 +16,7 @@
  * If these wrappers prove broadly useful, promote them to a published
  * `@openwop/openwop-browser` package per the analysis plan §6.1.
  */
-import { OpenwopClient } from '@openwop/openwop';
+import { OpenwopClient, WopError, projectId } from '@openwop/openwop';
 import type {
   CreateRunRequest,
   CreateRunResponse,
@@ -263,14 +263,36 @@ export async function getDebugBundle(runId: string): Promise<DebugBundle> {
 }
 
 
-export async function pollEvents(runId: string, lastSequence = 0): Promise<PollEventsResponse> {
+export async function pollEvents(runId: string, lastSequence = 0, limit?: number): Promise<PollEventsResponse> {
   // v2 renamed the cursor: `lastSequence` (v1) → `afterSequence` (v2). The
   // wrapper keeps the app-facing name so nine call sites are untouched.
   // Major 2 also renames 36 event TYPES (`schemas/v2/event-codemap.json`);
   // the SPA keeps its v1 dialect, so every inbound event is translated at
   // this seam — see `eventVocabulary.ts`.
-  const page = unbindRunIds(await client.runs.pollEvents(await bound(runId), { afterSequence: lastSequence }));
+  const wireId = await bound(runId);
+  const page = unbindRunIds(limit === undefined
+    ? await client.runs.pollEvents(wireId, { afterSequence: lastSequence })
+    : await readEventPage(wireId, lastSequence, limit));
   return { ...page, events: page.events.map(toClientEvent) };
+}
+
+/** The same read with `limit`, which the SDK method does not take. A raw read like
+ *  `listMyRuns`, but a refusal stays a `WopError`: callers tell a dead run by its code. */
+async function readEventPage(wireId: string, afterSequence: number, limit: number): Promise<PollEventsResponse> {
+  const params = new URLSearchParams({ afterSequence: String(afterSequence), limit: String(limit) });
+  const res = await sdkFetch(`${config.baseUrl}/runs/${projectId(wireId)}/events/poll?${params.toString()}`, {
+    method: 'GET',
+    headers: { accept: 'application/json', 'OpenWOP-Version': '2.0' },
+  });
+  const text = await res.text();
+  let body: unknown;
+  try { body = JSON.parse(text); } catch { /* not JSON: refused below */ }
+  if (!res.ok) {
+    const env = body as Partial<NonNullable<WopError['envelope']>> | null | undefined;
+    throw new WopError(res.status, text, typeof env?.error === 'string' && typeof env.message === 'string' ? { ...env, error: env.error, message: env.message } : undefined, res.headers.get('traceparent') ?? undefined);
+  }
+  assertArrayField(body, 'events', 'pollEvents response');
+  return body as unknown as PollEventsResponse;
 }
 
 /**

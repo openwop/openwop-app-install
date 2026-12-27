@@ -15,6 +15,8 @@ const api = vi.hoisted(() => ({
   listOrgs: vi.fn(), listProductsPage: vi.fn(), getProductsByIds: vi.fn(), listOrdersPage: vi.fn(),
   listQuotes: vi.fn(), listProductFields: vi.fn(), listPriceLists: vi.fn(),
   listCoupons: vi.fn(), getPaymentsReadiness: vi.fn(), getProductMedia: vi.fn(),
+  // The Store's sales figures (above the tabs) read the summary; this test is not about it.
+  commerceSummary: vi.fn(async () => { throw new Error('summary not under test'); }),
 }));
 import { makeFeatureAccess } from '../../../featureToggles/__testing__/makeFeatureAccess.js';
 vi.mock('../commerceClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), ...api }));

@@ -7,6 +7,8 @@
  */
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { surfaceStr as str, type FeatureSurface } from '../../host/featureSurfaces.js';
+import { runFileReader } from '../../host/accessControlService.js';
+import { runFileMaker } from '../../host/actingRun.js';
 import { OpenwopError } from '../../types.js';
 import { createBrief, listBriefs, getBrief } from './creativeBriefsService.js';
 import { assertRenderCapacity, getRender, renderForBrief, renderVariantsForBrief, reelPromptForBrief, storeReelRender } from './render/renderService.js';
@@ -39,6 +41,8 @@ function requireOrg(args: Record<string, unknown>): string {
 
 export function buildCreativeBriefsSurface(scope: BundleScope): FeatureSurface {
   const tenantId = scope.tenantId;
+  const reader = runFileReader(scope); // ADR 1211 D5.1 — whose project files this run may open
+  const maker = () => runFileMaker(scope); // the same, for a step that makes a file from them
   return {
     create: async (args) => {
       const orgId = str(args.orgId);
@@ -75,6 +79,7 @@ export function buildCreativeBriefsSurface(scope: BundleScope): FeatureSurface {
       if (!orgId) throw new OpenwopError('validation_error', 'Field `orgId` is required.', 400, { field: 'orgId' });
       const record = await renderForBrief(tenantId, orgId, scope.actingUserId ?? scope.runId ?? 'workflow', {
         briefId: str(args.briefId),
+        ...(await maker()),
         templateId: str(args.templateId),
         ...(typeof args.directionIndex === 'number' ? { directionIndex: args.directionIndex } : {}),
         ...(args.copy && typeof args.copy === 'object' ? { copy: args.copy as Record<string, unknown> } : {}),
@@ -125,6 +130,7 @@ export function buildCreativeBriefsSurface(scope: BundleScope): FeatureSurface {
       if (!orgId) throw new OpenwopError('validation_error', 'Field `orgId` is required.', 400, { field: 'orgId' });
       const result = await renderVariantsForBrief(tenantId, orgId, scope.actingUserId ?? scope.runId ?? 'workflow', {
         briefId: str(args.briefId),
+        ...(await maker()),
         templateIds: args.templateIds,
         ...(typeof args.directionIndex === 'number' ? { directionIndex: args.directionIndex } : {}),
         ...(args.copy && typeof args.copy === 'object' ? { copy: args.copy as Record<string, unknown> } : {}),
@@ -141,13 +147,13 @@ export function buildCreativeBriefsSurface(scope: BundleScope): FeatureSurface {
       await assertProductGroundedEnabled(tenantId, scope.actingUserId);
       // ADR 0945 Q1 — an edit-mode caller is refused HERE, before any paid call.
       if (str(args.mode) === 'edit') await assertEditModeEnabled(tenantId, orgId);
-      return productShotSource(tenantId, orgId, str(args.productId), str(args.sourceAssetId) || undefined);
+      return productShotSource(tenantId, orgId, str(args.productId), { ...(await maker()), ...(str(args.sourceAssetId) ? { sourceAssetId: str(args.sourceAssetId) } : {}), ...(str(args.backgroundAssetId) ? { backgroundAssetId: str(args.backgroundAssetId) } : {}) });
     },
     composeProductShot: async (args) => {
       const orgId = requireOrg(args);
       await assertProductGroundedEnabled(tenantId, scope.actingUserId);
       const render = await composeProductShot(tenantId, orgId, scope.actingUserId ?? scope.runId ?? 'workflow', {
-        productId: str(args.productId), briefId: str(args.briefId), templateId: str(args.templateId),
+        productId: str(args.productId), briefId: str(args.briefId), templateId: str(args.templateId), ...(await maker()),
         cutoutAssetId: str(args.cutoutAssetId), backgroundAssetId: str(args.backgroundAssetId),
         ...(typeof args.directionIndex === 'number' ? { directionIndex: args.directionIndex } : {}),
         ...(args.copy && typeof args.copy === 'object' ? { copy: args.copy as Record<string, unknown> } : {}),
@@ -157,13 +163,13 @@ export function buildCreativeBriefsSurface(scope: BundleScope): FeatureSurface {
     checkFidelity: async (args) => {
       const orgId = requireOrg(args);
       await assertProductGroundedEnabled(tenantId, scope.actingUserId);
-      return { verdict: await checkFidelity(tenantId, orgId, str(args.assetId), { ...(scope.runId ? { runId: scope.runId } : {}), ...(str(args.maskAssetId) ? { maskAssetId: str(args.maskAssetId) } : {}) }) };
+      return { verdict: await checkFidelity(tenantId, orgId, str(args.assetId), { ...reader, ...(scope.runId ? { runId: scope.runId } : {}), ...(str(args.maskAssetId) ? { maskAssetId: str(args.maskAssetId) } : {}) }) };
     },
     // ADR 0945 P2 — edit mode's protection mask (bytes in-node only).
     protectionMask: async (args) => {
       const orgId = requireOrg(args);
       await assertProductGroundedEnabled(tenantId, scope.actingUserId);
-      return protectionMask(tenantId, orgId, str(args.productId), str(args.cutoutAssetId), str(args.provider));
+      return protectionMask(tenantId, orgId, str(args.productId), str(args.cutoutAssetId), str(args.provider), reader.subject);
     },
   };
 }

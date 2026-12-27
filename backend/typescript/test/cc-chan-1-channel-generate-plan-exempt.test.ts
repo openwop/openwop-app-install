@@ -32,6 +32,8 @@ import { createScopedAgentToolProvider, type AgentToolCallScope } from '../src/h
 import { createOrg } from '../src/host/accessControlService.js';
 import { createBrief } from '../src/features/campaign-brief/briefService.js';
 import { CAMPAIGN_CHANNELS_GENERATE_TOOL_ID } from '../src/features/campaign-channels/agentTools.js';
+import { CAMPAIGN_RUN_TAG_KEY, registerCampaignRefResolver } from '../src/host/campaignRefs.js';
+import { registerCampaignRunTagHooks } from '../src/features/campaign-orchestration/campaignRunTag.js';
 import type { Storage } from '../src/storage/storage.js';
 
 const OPERATOR_PERSONAL = 'user:chan1-operator';
@@ -96,5 +98,33 @@ describe('CC-CHAN-1 — campaign-channels.generate and the operator plan exempti
     const r = await call({ ...customer, planExempt: true }, { briefId: customerBriefId, channel: 'email_sequence' });
     expect(r.isError).toBe(true);
     expect(r.content).toContain('not_entitled');
+  });
+});
+
+// ADR-1307 D7. Sabotage: swallowing the lookup error (`.catch(() => null)`) reds the first case.
+describe('campaign-channels.generate and the campaign of the brief', () => {
+  const runsStarted = async (): Promise<number> => (await storage.listRuns({ tenantId: FREE_WS })).length;
+
+  it('refuses, and starts nothing, when the campaign lookup fails; the next try is not blocked', async () => {
+    const orgId = (await createOrg({ tenantId: FREE_WS, createdBy: 'chan1-operator', name: 'Lookup Co', ownerSubject: 'chan1-operator' })).orgId;
+    const brief = await createBrief(FREE_WS, orgId, 'chan1-operator', { name: 'Lookup launch', productName: 'Acme', channels: emailChannel });
+    const before = await runsStarted();
+    const fail = async (): Promise<never> => { throw new Error('store down'); };
+    registerCampaignRefResolver({ get: fail, forBrief: fail, ofBriefRecord: fail, runTagForBrief: fail });
+    try {
+      const r = await call(operator, { briefId: brief.id, channel: 'email_sequence' });
+      expect(r.isError).toBe(true);
+      expect(body(r).error).toBe('campaign_unreadable');
+      expect(r.content).not.toContain('store down');
+      expect(await runsStarted()).toBe(before);
+    } finally {
+      registerCampaignRunTagHooks(); // the real resolver again
+    }
+    // No campaign is not a failure: it starts, untagged, naming its brief.
+    const ok = await call(operator, { briefId: brief.id, channel: 'email_sequence' });
+    expect(ok.isError, ok.content).toBeFalsy();
+    const metadata = (await storage.getRun(body(ok).runId!))?.metadata;
+    expect(metadata).toMatchObject({ campaignChannel: { briefId: brief.id } });
+    expect(metadata).not.toHaveProperty(CAMPAIGN_RUN_TAG_KEY);
   });
 });

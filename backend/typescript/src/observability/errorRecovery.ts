@@ -227,6 +227,11 @@ function classifyAiProviderError(err: AiProviderError): ClassifiedError {
       userMessage: 'The free tier is temporarily unavailable. Retry, or add your own API key to keep going.',
     };
   }
+  if (codeString === 'managed_request_refused' || codeString === 'managed_not_offered') {
+    // The message is the host's own sentence (`managedProvider.ts`), and a retry of the
+    // same request gets the same answer.
+    return { category: 'config', action: 'reconfigure', userMessage: err.message };
+  }
   switch (err.code) {
     case 'provider_not_supported':
     case 'model_not_supported':

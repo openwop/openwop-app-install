@@ -194,6 +194,19 @@ describe('ADR 0740 — executeRun under duplicate delivery', () => {
     expect(bodyRuns.get(run.runId)).toBe(1);
   });
 
+  it('a RESUME whose holder never returns is refused after the window, not run beside it', async () => {
+    const run = await seedRun({ status: 'running' });
+    await storage.setRunDispatchLease(run.runId, 'the-execution-it-succeeds', FAR());
+    const real = Date.now.bind(Date);
+    let ahead = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => { ahead += 5_000; return real() + ahead; });
+    let resumed: Awaited<ReturnType<typeof executeRun>>;
+    try { resumed = await executeRun(storage, run, def('test.adr0740.counted'), { resumeFromNodeIndex: 0 }); } finally { clock.mockRestore(); }
+    expect(resumed).toMatchObject({ duplicateDelivery: true, status: 'running' });
+    expect(bodyRuns.get(run.runId), 'it ran beside the execution that holds the run').toBeUndefined();
+    expect((await storage.getRun(run.runId))?.dispatchOwner).toBe('the-execution-it-succeeds');
+  });
+
   it('HAZARD: fails OPEN — a Storage without the primitive, or one that throws, still executes', async () => {
     const run1 = await seedRun();
     const withoutPrimitive = new Proxy(storage, { get: (t, k, r) => (k === 'claimRunExecution' ? undefined : Reflect.get(t, k, r)) });

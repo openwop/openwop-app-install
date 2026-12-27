@@ -23,6 +23,10 @@ export interface KbCollection {
   retrievalConfig?: { mode?: RetrievalMode; embedder?: EmbedderMode; enrichment?: EnrichmentMode; rerank?: { kind: RerankerKind; topN?: number } };
   /** ADR 0398 P3 — the pinned per-collection embedding spec (set via a reindex). */
   embeddingSpec?: EmbeddingSpec;
+  /** ADR 1285 — role ids that may read it (empty ⇒ owners and admins only); absent ⇒ everyone. */
+  restrictedTo?: string[] | undefined;
+  /** ADR 1285 — the brands its untagged documents belong to; absent ⇒ none. */
+  brands?: string[] | undefined;
 }
 
 /** ADR 0351 — which embedder vectorizes the collection. ADR 0904 D1: `default` (absent
@@ -84,6 +88,9 @@ export interface KbDocument {
    *  the document is left out of search and answers. Absent ⇒ not set. */
   reviewBy?: string;
   expiresAt?: string;
+  /** ADR 1285 — role ids that may read it (empty ⇒ owners and admins only), and its brands. */
+  restrictedTo?: string[] | undefined;
+  brands?: string[] | undefined;
 }
 
 export interface SearchHit {
@@ -130,14 +137,16 @@ async function asJson<T>(res: Response, ctx: string): Promise<T> {
   return (await res.json()) as T;
 }
 
+interface ErrorBody { message?: string; details?: Record<string, unknown> }
+
 /** Build the typed failure for a non-ok response, parsing the JSON body for the
  *  developer-facing detail. Shared by `asJson` and the two no-content DELETEs —
  *  which is the point: a route that returns 204 on success still returns a JSON
  *  problem body on failure, and skipping the parse is how `KBX-4` happened. */
 async function requestError(res: Response, ctx: string): Promise<KbRequestError> {
-  let detail = '';
-  try { detail = ((await res.json()) as { message?: string })?.message ?? ''; } catch { /* non-JSON */ }
-  return new KbRequestError(detail || `${ctx} returned ${res.status}`, res.status);
+  let body: ErrorBody | null = null;
+  try { body = (await res.json()) as ErrorBody | null; } catch { /* non-JSON */ }
+  return new KbRequestError(body?.message || `${ctx} returned ${res.status}`, res.status, body?.details);
 }
 
 export async function listOrgs(): Promise<Org[]> {
@@ -204,6 +213,20 @@ export interface KbDocumentDetail extends KbDocument {
 export async function getDocument(orgId: string, collectionId: string, documentId: string): Promise<KbDocumentDetail> {
   const res = await fetch(`${col(orgId, collectionId)}/documents/${encodeURIComponent(documentId)}`, fetchOpts({ headers: authedHeaders() }));
   return asJson<KbDocumentDetail>(res, 'getDocument');
+}
+
+/** KNO-06 (ADR 1286) — one passage of a document, as the chunker cuts it, with where it
+ *  sits in the document's text (absent when it could not be placed). */
+export interface KbPassage {
+  documentId: string; title: string; chunkIndex: number; text: string; headingPath: string[];
+  pageNumber?: number; fingerprint: string; start?: number; end?: number;
+}
+/** A passage that is no longer in the document (404), apart from a failed read. */
+export class KbPassageMissing extends Error {}
+export async function getPassage(orgId: string, collectionId: string, documentId: string, chunkIndex: number): Promise<KbPassage> {
+  const res = await fetch(`${col(orgId, collectionId)}/documents/${encodeURIComponent(documentId)}/passages/${chunkIndex}`, fetchOpts({ headers: authedHeaders() }));
+  if (res.status === 404) throw new KbPassageMissing('passage not found');
+  return asJson<KbPassage>(res, 'getPassage');
 }
 
 export async function ingestText(orgId: string, collectionId: string, title: string, text: string, labels?: DocumentLabels): Promise<KbDocument> {
@@ -318,7 +341,90 @@ export async function search(orgId: string, collectionId: string, query: string,
   return (await asJson<{ results: SearchHit[] }>(res, 'search')).results;
 }
 
+/** ADR 1309 D2 — one passage from a search of the whole library of an org. */
+export interface LibraryHit {
+  collectionId: string;
+  collectionName: string;
+  documentId: string;
+  title: string;
+  /** The passage's index in its document, for `?passage=`; null when unknown. */
+  chunkIndex: number | null;
+  text: string;
+  headingPath: string[];
+  pageNumber: number | null;
+  relevance: number;
+}
+
+/** ADR 1309 D2 — search every collection of the org the caller may read, ranked together. */
+export async function searchLibrary(orgId: string, query: string, topK = 12): Promise<LibraryHit[]> {
+  const res = await fetch(`${base(orgId)}/search`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ query, topK }) }));
+  return (await asJson<{ results: LibraryHit[] }>(res, 'searchLibrary')).results;
+}
+
 export async function ragQuery(orgId: string, collectionId: string, query: string, topK = 8, filter?: DocumentFilter, opts?: { minScore?: number }): Promise<RagResult> {
   const res = await fetch(`${col(orgId, collectionId)}/rag`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ query, topK, ...filter, ...(opts?.minScore !== undefined ? { minScore: opts.minScore } : {}) }) }));
   return asJson<RagResult>(res, 'ragQuery');
+}
+
+// ── ADR 1283 (KNO-03) — a document's structure, and corrections to its text ──
+export type FactKind = 'percent' | 'money' | 'date' | 'number';
+export interface DocumentStructure {
+  revision: number;
+  title: string;
+  pages: number;
+  headings: Array<{ level: number; text: string; offset: number; page?: number }>;
+  tables: Array<{ offset: number; page?: number; heading?: string; rows: string[][]; truncated: boolean }>;
+  facts: Array<{ text: string; kinds: FactKind[]; offset: number; page?: number; heading?: string }>;
+  truncated: { headings: number; tables: number; facts: number } | null;
+  corrected?: { count: number; lastAt: string };
+}
+export interface CorrectionEdit { find: string; replace: string }
+
+/** A refused correction, with the server's reason (`revision_conflict`,
+ *  `edit_not_found`, `edit_ambiguous`, `edit_invalid`, `edit_empties`, …). */
+export class KbCorrectionError extends KbRequestError {
+  constructor(message: string, status: number, readonly reason?: string) { super(message, status); this.name = 'KbCorrectionError'; }
+}
+
+export async function getDocumentStructure(orgId: string, collectionId: string, documentId: string): Promise<DocumentStructure> {
+  const res = await fetch(`${col(orgId, collectionId)}/documents/${encodeURIComponent(documentId)}/structure`, fetchOpts({ headers: authedHeaders() }));
+  return asJson<DocumentStructure>(res, 'getDocumentStructure');
+}
+
+/** Replace exact passages of the document's text, against the revision that was read. */
+export async function correctDocument(orgId: string, collectionId: string, documentId: string, edits: CorrectionEdit[], expectedRevision: number): Promise<{ applied: number; document: KbDocument & { revision?: number } }> {
+  const res = await fetch(`${col(orgId, collectionId)}/documents/${encodeURIComponent(documentId)}/corrections`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ edits, expectedRevision }) }));
+  if (!res.ok) {
+    let body: { message?: string; details?: { reason?: string } } = {};
+    try { body = (await res.json()) as typeof body; } catch { /* non-JSON */ }
+    throw new KbCorrectionError(body.message || `correctDocument returned ${res.status}`, res.status, body.details?.reason);
+  }
+  return (await res.json()) as { applied: number; document: KbDocument & { revision?: number } };
+}
+
+// ── ADR 1285 (KNO-13) — who may read, and which brands ──
+export interface AccessOptions {
+  roles: Array<{ roleId: string; name: string; builtIn: boolean }>;
+  brands: Array<{ brandId: string; name: string; archived: boolean }>;
+}
+export async function getAccessOptions(orgId: string): Promise<AccessOptions> {
+  const res = await fetch(`${base(orgId)}/access-options`, fetchOpts({ headers: authedHeaders() }));
+  return asJson<AccessOptions>(res, 'getAccessOptions');
+}
+/** `null` clears the restriction; `[]` keeps it to owners and admins. */
+export async function setCollectionAccess(orgId: string, collectionId: string, restrictedTo: string[] | null): Promise<KbCollection> {
+  const res = await fetch(`${col(orgId, collectionId)}/access`, fetchOpts({ method: 'PUT', headers: jsonHeaders(), body: JSON.stringify({ restrictedTo }) }));
+  return (await asJson<{ collection: KbCollection }>(res, 'setCollectionAccess')).collection;
+}
+export async function setCollectionBrands(orgId: string, collectionId: string, brands: string[] | null): Promise<KbCollection> {
+  const res = await fetch(`${col(orgId, collectionId)}/brands`, fetchOpts({ method: 'PUT', headers: jsonHeaders(), body: JSON.stringify({ brands }) }));
+  return (await asJson<{ collection: KbCollection }>(res, 'setCollectionBrands')).collection;
+}
+export async function setDocumentAccess(orgId: string, collectionId: string, documentId: string, restrictedTo: string[] | null): Promise<KbDocument> {
+  const res = await fetch(`${col(orgId, collectionId)}/documents/${encodeURIComponent(documentId)}/access`, fetchOpts({ method: 'PUT', headers: jsonHeaders(), body: JSON.stringify({ restrictedTo }) }));
+  return asJson<KbDocument>(res, 'setDocumentAccess');
+}
+export async function setDocumentBrands(orgId: string, collectionId: string, documentId: string, brands: string[] | null): Promise<KbDocument> {
+  const res = await fetch(`${col(orgId, collectionId)}/documents/${encodeURIComponent(documentId)}/brands`, fetchOpts({ method: 'PUT', headers: jsonHeaders(), body: JSON.stringify({ brands }) }));
+  return asJson<KbDocument>(res, 'setDocumentBrands');
 }

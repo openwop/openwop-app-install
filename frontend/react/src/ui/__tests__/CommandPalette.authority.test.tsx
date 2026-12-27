@@ -11,10 +11,11 @@
  * projection), and nothing on the rendered path calls it.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { BoxesIcon } from '../icons/index.js';
 import { CommandPalette } from '../CommandPalette.js';
+import { registerCommandSource } from '../commandContributions.js';
 import type { ResolvedNav } from '../../chrome/navConfig/resolveNav.js';
 
 const nav = vi.hoisted((): { admin: ResolvedNav['admin'] } => ({ admin: [] }));
@@ -38,6 +39,24 @@ Object.defineProperty(Element.prototype, 'scrollIntoView', {
 });
 
 const ADMIN_ONLY = ['Create a run', 'Compare runs', 'Re-seed example data'];
+
+describe('CommandPalette commands a screen offers', () => {
+  // Sabotage: list the many rows before anything is typed.
+  it('shows one of many only once something is typed', () => {
+    const run = vi.fn();
+    const drop = registerCommandSource('t', () => [
+      { id: 'r', label: 'Releases', hint: '', group: 'Site', icon: BoxesIcon, run },
+      { id: 'p', label: 'Spring menu', hint: '/spring', group: 'Pages', icon: BoxesIcon, onSearch: true, run },
+    ]);
+    render(<MemoryRouter><CommandPalette openSignal={1} /></MemoryRouter>);
+    expect(screen.getByRole('option', { name: /Releases/ })).toBeTruthy();
+    expect(screen.queryByRole('option', { name: /Spring menu/ })).toBeNull();
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'spring' } });
+    fireEvent.click(screen.getByRole('option', { name: /Spring menu/ }));
+    expect(run).toHaveBeenCalledTimes(1);
+    drop();
+  });
+});
 
 describe('CommandPalette authority projection', () => {
   it('keeps workspace actions and removes admin-only shortcuts for a non-admin', () => {

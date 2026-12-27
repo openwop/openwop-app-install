@@ -46,6 +46,7 @@ import type {
   RelayDeviceRecord,
 } from '../messaging/types.js';
 import type { ReassignTenantOptions, ReassignTenantResult } from './tenantMigration.js';
+import type { HostExtIndexSpec } from './hostExtIndexDdl.js';
 import type { IdempotentClaim } from '../host/idempotentResponse.js';
 import type { WorkspaceFileRow } from '../host/workspaceStore.js';
 import type { AnalyticsOutboxRow, AppendEventOptions, StoredAnalyticsOutboxRow, ListPendingAnalyticsOutboxOptions, AnalyticsOutboxBacklog } from './analyticsOutbox.js';
@@ -298,6 +299,52 @@ export type KvFencedResult =
   | { fenced: true }
   | { fenced: false; result: boolean | { swapped: boolean; actual: string | null } };
 
+/** ADR 1221 D1 — what `kvExpiredPage` / `kvCountExpired` select. */
+export interface KvExpiredQuery {
+  /** The collection name, as stamped in `host_ext_kv.ns`. */
+  ns: string;
+  /** Rows whose `expires_at` is strictly before this ISO-8601 instant. */
+  beforeIso: string;
+  /** Tenants whose rows are never selected (legal holds). */
+  excludeTenants: readonly string[];
+  /** `only`: just the rows with no `tenant_id`, which D4 has the caller
+   *  resolve. Default: they are included with the rest. Part of the shared
+   *  fragment, so a page and a count with the same query agree. */
+  untenanted?: 'include' | 'only';
+}
+/** The keyset cursor: the last row of the previous page. */
+export interface KvExpiredCursor { expiresAt: string; key: string }
+export interface KvExpiredRow {
+  key: string;
+  tenantId: string | null;
+  updatedAt: string;
+  expiresAt: string;
+  /** ADR 1221 P3 — the row's version when the page read it. The sweep deletes
+   *  only while `kvGet` still reports it, so a row rewritten after the page (a
+   *  fresh `expires_at`) is never deleted on the stale reading. */
+  version: number;
+}
+
+/** ADR 1220 D4 / P4 — a row the `kv-expiry-stamp` conversion may stamp: in a
+ *  listed namespace, `expires_at` NULL. `value` is present only for the
+ *  namespaces the caller asked values for, and only when it is at most
+ *  `maxBytes`; a larger one reads `oversize` and the caller fetches it alone. */
+export interface KvExpiryUnstampedRow {
+  key: string;
+  ns: string;
+  version: number;
+  updatedAt: string;
+  value?: string;
+  oversize?: true;
+}
+/** ADR 1220 D4 / P4 — fill `expires_at` on one row, only while it is still
+ *  NULL and the row is unchanged since it was read. */
+export interface KvExpiryStamp {
+  key: string;
+  expiresAt: string;
+  expect: { version: number; updatedAt: string };
+}
+
 /** ADR 1180 P2 — `meta` as the `[ns, tenant_id, expires_at]` SQL parameters
  *  both adapters bind. An absent or EMPTY string binds NULL, which the write's
  *  COALESCE reads as "keep the stored value": an empty stamp is never written. */
@@ -372,6 +419,18 @@ export interface Storage {
     status?: string;
     limit?: number;
     before?: { createdAt: string; runId: string };
+  }): Promise<readonly RunRecord[]>;
+  /** ADR 1226 D6 / P5a — every tenant's runs that reached a terminal state in
+   *  `[fromIso, toIso)` (`completed_at`, which only a terminal transition sets),
+   *  newest first (`completed_at DESC, run_id DESC`, a total order, so the
+   *  `before` cursor, the previous page's last row, is exact). The run-cost
+   *  reconcile job's read; served by `idx_runs_completed`. Optional: a backend
+   *  without it runs no reconcile. */
+  listRunsCompletedBetween?(q: {
+    fromIso: string;
+    toIso: string;
+    limit: number;
+    before?: { completedAt: string; runId: string };
   }): Promise<readonly RunRecord[]>;
   /** #4531 — the home tiles' "my runs" read, done in the database. Scans at most
    *  `scanCap` of the tenant's newest runs (`created_at DESC, run_id DESC` on the
@@ -497,8 +556,13 @@ export interface Storage {
    * dispatched on any OTHER instance is legitimate by definition — the previous
    * execution RETURNED. A plain owner/expiry CAS would reject it, intermittently
    * and only in multi-instance deploys.
+   *
+   * `seen` is for a resume, which acts on the run it READ. The claim then also
+   * needs the row to still have that status and that scheduler snapshot, and it
+   * sets the row to `running` in the same statement. So of two resumes that read
+   * the same parked run only one wins, and the other gets `held` and reads again.
    */
-  claimRunExecution(runId: string, owner: string, nowMs: number, leaseExpiresAt: number): Promise<RunExecutionClaim>;
+  claimRunExecution(runId: string, owner: string, nowMs: number, leaseExpiresAt: number, seen?: Pick<RunRecord, 'status' | 'schedulerSnapshot'>): Promise<RunExecutionClaim>;
   /**
    * RENEW the dispatch lease **only if `owner` still holds it** (ADR 0585 P0b).
    * Returns `true` when the row was updated, `false` when this instance is no
@@ -694,6 +758,15 @@ export interface Storage {
    *  tenant's file prefix, so an exporter mid-batch finds the tenant gone at
    *  its re-check and deletes its late file instead of stamping it. OPTIONAL. */
   deleteAnalyticsOutboxForTenant?(tenantId: string): Promise<{ deleted: number }>;
+  /** ADR 1186 ANA-7a — the rows of `tenantId` whose `subject_ref` is one of
+   *  `subjectRefs`, exported or not, oldest first, at most `limit`. The subject
+   *  access export reads it. An empty `subjectRefs` returns `[]`. OPTIONAL. */
+  listAnalyticsOutboxForSubject?(tenantId: string, subjectRefs: readonly string[], limit: number): Promise<StoredAnalyticsOutboxRow[]>;
+  /** ADR 1186 ANA-7a — delete the rows of `tenantId` whose `subject_ref` is one
+   *  of `subjectRefs`, exported or not (the subject eraser). Rows of another
+   *  tenant with the same ref are never touched. An empty `subjectRefs` deletes
+   *  nothing. OPTIONAL. */
+  deleteAnalyticsOutboxForSubject?(tenantId: string, subjectRefs: readonly string[]): Promise<{ deleted: number }>;
   /** ADR 1192 review M4 — the distinct tenants that still own at least one of
    *  `ids` (exported or not). A tenant torn down between the exporter's read
    *  and its stamp owns none: its late file is deleted, not stamped. */
@@ -818,6 +891,18 @@ export interface Storage {
    * Returns the number of rows cleared.
    */
   retireExpiredWebhookSecrets(now: number): Promise<number>;
+  /**
+   * ADR 0755 correction (2026-12-23) — replace the recorded registrant of ONE webhook in
+   * `tenantId`, only while it still is `expected` (`null` = nobody recorded). Two
+   * callers: an admin confirming a webhook nobody is recorded for, and the subject
+   * erasure. Returns false when no row matched, and always on a Postgres boot held
+   * below the migration that adds the column.
+   */
+  setWebhookCreator(tenantId: string, subscriptionId: string, expected: string | null, next: string): Promise<boolean>;
+  /** The tenants that own at least one webhook nobody is recorded for (ADR 0755). Empty on
+   *  a Postgres boot held below the migration that adds the column: nobody could be
+   *  recorded there yet. */
+  listTenantsWithUnknownWebhookCreators(): Promise<readonly string[]>;
   /**
    * WHROT-3 backfill — blank the enqueue-time `secret` copy on up to `limit`
    * terminal (`delivered`/`dead`) delivery rows still holding one: the rows
@@ -975,6 +1060,20 @@ export interface Storage {
   /** Delete a file; true when one existed (so the route can 404). */
   deleteWorkspaceFile(tenantId: string, workspaceId: string, path: string): Promise<boolean>;
 
+  // ── ADR 1219 D3 (BLOB-10) — media bytes in their own table ──
+  // For installs with no object store: the bytes of a `media:bytes` row whose
+  // `bytesAt` is `'table'`. Raw bytes, never base64. Every method names the
+  // tenant, and a row is found only under its own tenant. Optional: a backend
+  // without them never holds a `'table'` row.
+  /** Insert or replace one asset's bytes. */
+  mediaBytesPut?(input: { tenantId: string; token: string; content: Buffer; createdAt: string }): Promise<void>;
+  /** The whole of one asset's bytes, or null when absent for this tenant. */
+  mediaBytesGet?(tenantId: string, token: string): Promise<Buffer | null>;
+  /** `length` bytes from `start` (fewer at the end), or null when absent for this tenant. */
+  mediaBytesGetRange?(tenantId: string, token: string, start: number, length: number): Promise<Buffer | null>;
+  /** Delete one asset's bytes; true when a row existed. */
+  mediaBytesDelete?(tenantId: string, token: string): Promise<boolean>;
+
   // ── HTTP idempotency ledger (caller-supplied keys) ──
   /**
    * ADR 0549 — atomically claim `(tenantId, endpoint, key)` for a request whose
@@ -1115,7 +1214,13 @@ export interface Storage {
    *  `cursor: null` ⇒ no parents remain for this table. */
   backfillParentTenant(table: ParentTenantTable, afterKey: string | null, limit: number): Promise<{ cursor: string | null; updated: number }>;
   /** Rows still missing a derivable `tenant_id`, per table (Data Health). Covers
-   *  ADR 1165's tables and the ISO-9 parent-tenant tables. */
+   *  ADR 1165's tables and the ISO-9 parent-tenant tables.
+   *
+   *  TK-W3-2 — each run-child and parent-tenant table also has a
+   *  `<table>.unfillable` key: rows with a NULL `tenant_id` that no conversion
+   *  can fill, because their run, session or relay device is gone (or, for
+   *  `run_budget`, the bucket names no tenant). The plain `<table>` key excludes
+   *  them, so a zero there never means "no NULLs left". */
   countRowsMissingTenant(): Promise<Record<string, number>>;
 
   /** Read-side of the audit log (ADR 0028 — the governance audit VIEW
@@ -1360,6 +1465,16 @@ export interface Storage {
    * every tenant (a host job); returns ids, never row content.
    */
   walkRunChildRuns(table: RunChildTable, afterRunId: string, limit: number): Promise<Array<{ runId: string; live: boolean }>>;
+  /**
+   * ADR 1222 D5 (P7c) — the run-children lane of orphan cleanup. Of `table`'s
+   * rows whose `run_id` is in `runIds` (at most 100) AND whose `runs` row does
+   * not exist NOW, count (`dryRun`) or delete the ones that may go, and count
+   * the ones a hold keeps. A row is held when `heldTenants` is non-empty and
+   * the row's tenant is held or NULL (unknown). The run's absence is re-checked in the same statement, so a
+   * run that came back is never touched. A host job (`orphan-cleanup`).
+   * OPTIONAL: absent, the run-children lane is not offered.
+   */
+  cleanRunChildOrphans?(table: RunChildTable, runIds: readonly string[], opts: { heldTenants: readonly string[]; dryRun: boolean }): Promise<{ rows: number; held: number }>;
   /** Prune webhook deliveries in a TERMINAL status (`delivered`/`dead`) whose
    *  `updated_at` (epoch ms) is older than `cutoffMs`. Pending/retrying rows are
    *  never touched. Returns rows deleted. */
@@ -1909,20 +2024,22 @@ export interface Storage {
    *  device belongs to a tenant in `exceptTenants` (legal hold). Returns what it
    *  deleted; `tenantId` is absent when the row's device no longer exists. */
   pruneRelayOutbound(cutoffIso: string, exceptTenants: readonly string[]): Promise<ReadonlyArray<{ egressId: string; relayId: string; channel: RelayChannel; tenantId?: string }>>;
-  upsertMessagingConnector(record: MessagingConnectorRecord): Promise<void>;
+  // The five messaging upserts below save a row only for its own tenant: when the id
+  // already belongs to another tenant nothing is written and the answer is false.
+  upsertMessagingConnector(record: MessagingConnectorRecord): Promise<boolean>;
   getMessagingConnector(connectorId: string): Promise<MessagingConnectorRecord | null>;
   listMessagingConnectors(tenantId: string | undefined): Promise<readonly MessagingConnectorRecord[]>;
-  upsertMessagingSession(record: MessagingSessionRecord): Promise<void>;
+  upsertMessagingSession(record: MessagingSessionRecord): Promise<boolean>;
   getMessagingSession(sessionKey: string): Promise<MessagingSessionRecord | null>;
   listMessagingSessions(tenantId: string | undefined): Promise<readonly MessagingSessionRecord[]>;
   deleteMessagingSession(sessionKey: string): Promise<boolean>;
   // policies (per-connector access control) / routing / identity / delivery log
-  upsertMessagingPolicy(record: MessagingPolicyRecord): Promise<void>;
+  upsertMessagingPolicy(record: MessagingPolicyRecord): Promise<boolean>;
   getMessagingPolicy(connectorId: string): Promise<MessagingPolicyRecord | null>;
-  upsertMessagingRoutingRule(record: MessagingRoutingRuleRecord): Promise<void>;
+  upsertMessagingRoutingRule(record: MessagingRoutingRuleRecord): Promise<boolean>;
   listMessagingRoutingRules(tenantId: string | undefined): Promise<readonly MessagingRoutingRuleRecord[]>;
   deleteMessagingRoutingRule(ruleId: string): Promise<boolean>;
-  upsertMessagingIdentity(record: MessagingIdentityRecord): Promise<void>;
+  upsertMessagingIdentity(record: MessagingIdentityRecord): Promise<boolean>;
   getMessagingIdentity(identityId: string): Promise<MessagingIdentityRecord | null>;
   listMessagingIdentities(tenantId: string | undefined): Promise<readonly MessagingIdentityRecord[]>;
   deleteMessagingIdentity(identityId: string): Promise<boolean>;
@@ -2049,10 +2166,61 @@ export interface Storage {
   /** ADR 0868 — the number of keys under `keyPrefix`, counted in the database
    *  (no values transferred). OPTIONAL: falls back to `kvList(...).length`. */
   kvCount?(keyPrefix: string): Promise<number>;
+  /** ADR 1220 D5 / P10 — the rows of one collection (`ns`) per `tenant_id`
+   *  stamp, counted in the database from the `(ns, tenant_id)` index; a NULL
+   *  stamp is one group. Aggregates only, every tenant (the agreement gauge).
+   *  OPTIONAL: the gauge reports itself unsupported without it. */
+  kvTenantCounts?(ns: string): Promise<ReadonlyArray<{ tenantId: string | null; n: number }>>;
   /** ADR 1177 — keys under `keyPrefix` last written before `beforeIso`, counted
    *  in the database. The retention-class report's age test. OPTIONAL: the
    *  report says "not counted" on a backend without it. */
   kvCountOlderThan?(keyPrefix: string, beforeIso: string): Promise<number>;
+  /**
+   * ADR 1221 D1/D4 — the class sweep's selection: rows of collection `ns`
+   * (the `ns` column) whose `expires_at` is before `beforeIso`. The tenants in
+   * `excludeTenants` (legal holds) are excluded IN THE DATABASE, so kept rows
+   * never fill a page. A row with no `tenant_id` is RETURNED, not excluded: the
+   * caller resolves its tenant (D4). Keys and metadata only, no values.
+   * Keyset-paged by (expires_at, key), on the `host_ext_kv_ns_expires` index.
+   * OPTIONAL: the report and the sweep say `unsupported` without it.
+   */
+  kvExpiredPage?(q: KvExpiredQuery & { after?: KvExpiredCursor; limit: number }): Promise<ReadonlyArray<KvExpiredRow>>;
+  /** ADR 1221 D4 — how many rows `kvExpiredPage` would return over every page.
+   *  Built from the SAME SQL fragment, so the count can never include a row the
+   *  sweep keeps (the defect ADR 1172 fixed for the engine prune). */
+  kvCountExpired?(q: KvExpiredQuery): Promise<number>;
+  /** ADR 1220 D3 (DOC-6) — the declared-feature-store indexes on `host_ext_kv`
+   *  (names matching `hek_i_` + 8 hex) and whether each is usable (`valid`: a
+   *  Postgres `CREATE INDEX CONCURRENTLY` that failed leaves an INVALID one).
+   *  OPTIONAL: absent, or a throw (pg-mem), means the backend cannot report them. */
+  listHostExtIndexes?(): Promise<ReadonlyArray<{ name: string; valid: boolean }>>;
+  /** ADR 1220 D3 — build one declared index from its spec (`hostExtIndexDdl.ts`);
+   *  `CONCURRENTLY` on Postgres, so it never blocks writes. Idempotent. */
+  buildHostExtIndex?(spec: HostExtIndexSpec): Promise<void>;
+  /** ADR 1220 D3 — drop one declared index by name. Refuses a name that is not
+   *  `hek_i_` + 8 hex, so it can never drop an index it did not build. */
+  dropHostExtIndex?(name: string): Promise<void>;
+  /**
+   * ADR 1220 D4 / P4 — the `kv-expiry-stamp` conversion's page: rows in
+   * `namespaces` (the `ns` column) whose `expires_at` is NULL, in key order
+   * after `after`, across every tenant. Values only for `withValue`
+   * namespaces, capped at `maxBytes` (see {@link KvExpiryUnstampedRow}).
+   * OPTIONAL: the conversion is not registered without it.
+   */
+  kvListExpiryUnstamped?(q: { namespaces: readonly string[]; withValue?: readonly string[]; maxBytes?: number; after?: string; limit: number }): Promise<ReadonlyArray<KvExpiryUnstampedRow>>;
+  /** ADR 1220 D4 / P4 — a stamp is not a write: `v`, `version` and
+   *  `updated_at` are untouched. A row is stamped only while `expires_at` is
+   *  NULL and `version` / `updated_at` still match, so a concurrent writer's
+   *  own stamp always wins. Returns how many rows were stamped. */
+  kvStampExpiryBatch?(stamps: readonly KvExpiryStamp[]): Promise<number>;
+  /** ADR 1220 D4 / P4 — rows in `namespaces` with `expires_at` NULL. */
+  kvCountExpiryUnstamped?(namespaces: readonly string[]): Promise<number>;
+  /** ADR 1220 D4 / P4b — set `expires_at` to NULL on up to `limit` rows of `ns`
+   *  that have one, in key order. Like a stamp, not a write: `v`, `version` and
+   *  `updated_at` are untouched. The restamp job calls it when the window the
+   *  namespace was stamped with is no longer its window; the stamp conversion
+   *  then stamps the rows again. Returns how many rows it cleared. */
+  kvClearExpiryBatch?(q: { ns: string; limit: number }): Promise<number>;
   /**
    * ADR 0871 — growth of the durable host surfaces, one row per family. Groups
    * the `hostsurf:<family>:<encoded tenant>:` keys by family and tenant in the

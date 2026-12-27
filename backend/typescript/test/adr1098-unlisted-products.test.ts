@@ -171,6 +171,7 @@ const LANES: Record<string, { rule: 'public' | 'outward' | 'operator'; why?: str
   'features/commerce/commerceService.ts': { rule: 'public', why: 'defines the readers; createOrderCore activeOnly refuses unlisted' },
   'features/commerce/routes.ts': { rule: 'public', why: 'public-store list and detail; admin routes are member lanes' },
   'features/commerce/ucp/routes.ts': { rule: 'public' },
+  'features/commerce/productGrid.ts': { rule: 'public', why: 'a site page\'s product grid shows only what the public store lists (ADR 1315 P2)' },
   'features/campaign-connectors/catalogFeed.ts': { rule: 'public' },
   'features/discovery/discoveryService.ts': { rule: 'public' },
   'features/recommendations/recommendationsService.ts': { rule: 'public' },

@@ -32,6 +32,13 @@
  * load's identity-generation check; clientStatus's generation check; Try again.
  * A late old-workspace clients answer is held by TWO checks (the effect's
  * `cancelled` flag and the identity generation); the probes break both at once.
+ *
+ * ADR 1278 (PLT-01) — the client Setup section: the five areas in order with the next
+ * step marked; findings in words (an unknown code still says "needs attention");
+ * Fix opens the owning page with this client as the shell org; Check now replaces
+ * the list with the live answer and says why when it cannot run (30 s spacing, no
+ * edit access, a failure); a failed read is said with a retry; a feature that is
+ * off says so and is not counted; it is mounted on the page for the chosen client.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, render as rtlRender, cleanup, screen, fireEvent, waitFor, within } from '@testing-library/react';
@@ -53,7 +60,10 @@ const h = vi.hoisted(() => ({
   getTeam: vi.fn<Client['getTeam']>(),
   listApprovers: vi.fn<Client['listApprovers']>(), addApprover: vi.fn<Client['addApprover']>(),
   removeApprover: vi.fn<Client['removeApprover']>(), sendApprovalLinks: vi.fn<Client['sendApprovalLinks']>(),
+  getClientSetup: vi.fn<Client['getClientSetup']>(), checkClientSetup: vi.fn<Client['checkClientSetup']>(),
 }));
+const shell = vi.hoisted(() => ({ setShellOrgId: vi.fn() }));
+vi.mock('../../../ui/shellOrg.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), ...shell }));
 vi.mock('../campaignOpsClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), ...h }));
 vi.mock('../ClientReportsSection.js', () => ({ ClientReportsSection: () => null })); // own tests: clientReportsSection.test.tsx
 vi.mock('../ClientIntakeSection.js', () => ({ ClientIntakeSection: () => null })); // own tests: clientIntakeSection.test.tsx
@@ -66,7 +76,20 @@ import { OperationsPage, stepReasonKey } from '../OperationsPage.js';
 import { fireAuthChanged } from '../../../client/config.js';
 import { splitChange } from '../ChangeDiff.js';
 import { reviewDueIso, reviewDueProblem } from '../ReviewDue.js';
-import { CampaignOpsError, type ChangeRequest, type ChangeSet, type ClientAccount } from '../campaignOpsClient.js';
+import { CampaignOpsError, type ChangeRequest, type ChangeSet, type ClientAccount, type ClientSetup } from '../campaignOpsClient.js';
+import { ClientSetupSection } from '../ClientSetupSection.js';
+import { Routes, Route, useLocation } from 'react-router-dom';
+
+const SETUP_NONE: ClientSetup = {
+  orgId: 'o1', done: 1, total: 5, next: 'domain', checkedAt: '2026-12-21T10:00:00.000Z', live: false,
+  items: [
+    { area: 'domain', status: 'missing', codes: ['no_domain'], fixPath: '/domains' },
+    { area: 'brand', status: 'warn', codes: ['no_voice'], facts: { brand: 'Acme' }, fixPath: '/brand' },
+    { area: 'tracking', status: 'ok', facts: { lastPageviewAt: '2026-12-20T09:00:00.000Z' }, fixPath: '/analytics' },
+    { area: 'sender', status: 'warn', codes: ['no_postal_address', 'brand_new_code'], facts: { sender: 'hello@acme.example' }, fixPath: '/email' },
+    { area: 'integrations', status: 'missing', codes: ['no_active_connection', 'attention:meta-ads'], facts: { connections: 1, active: 0, probeSkipped: 1 }, fixPath: '/connections' },
+  ],
+};
 
 const client = (mode: 'preview' | 'live'): ClientAccount => ({ tenantId: 't', orgId: 'o1', displayName: 'Acme', status: 'active', mode, approvalPolicy: 'agency', createdAt: '', updatedAt: '' });
 const cs: ChangeSet = { changeSetId: 'cs1', requestId: 'r1', requestVersion: 1, entries: [], hash: 'h-123', status: 'in_review', createdAt: '' };
@@ -82,6 +105,8 @@ beforeEach(() => {
   h.listRequests.mockResolvedValue([]);
   h.listChangeSets.mockResolvedValue([]);
   h.listJobs.mockResolvedValue([]);
+  h.getClientSetup.mockResolvedValue(SETUP_NONE);
+  shell.setShellOrgId.mockReset();
   h.listApprovers.mockResolvedValue({ approvers: [], portalEnabled: false });
 });
 afterEach(cleanup);
@@ -415,5 +440,99 @@ describe('Operations explicit recovery and stale action status', () => {
     expect(screen.queryByText('Sent.')).toBeNull();
     expect(screen.queryByText('Private previous workspace change')).toBeNull();
     expect(screen.getByRole('option', { name: 'New workspace client' })).toBeTruthy();
+  });
+});
+
+describe('ADR 1278 (PLT-01) — the client Setup section', () => {
+  function Where(): JSX.Element { return <p>at {useLocation().pathname}</p>; }
+  const show = (): void => {
+    rtlRender(
+      <MemoryRouter initialEntries={['/campaign-ops']}>
+        <Routes>
+          <Route path="/campaign-ops" element={<ClientSetupSection orgId="o1" />} />
+          <Route path="*" element={<Where />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+  };
+  const row = (area: string): HTMLElement => document.querySelector(`[data-area="${area}"]`) as HTMLElement;
+
+  it('lists the five areas in order, marks the next step, and says each finding in words', async () => {
+    show();
+    await screen.findByText('1 of 5 done');
+    const areas = [...document.querySelectorAll('[data-area]')].map((e) => e.getAttribute('data-area'));
+    expect(areas).toEqual(['domain', 'brand', 'tracking', 'sender', 'integrations']);
+    expect(row('domain').getAttribute('aria-current')).toBe('step');
+    expect(within(row('domain')).getByText('Next step')).toBeTruthy();
+    expect(row('brand').getAttribute('aria-current')).toBeNull();
+    expect(within(row('domain')).getByText('No custom domain has been added.')).toBeTruthy();
+    expect(within(row('brand')).getByText('Brand: Acme')).toBeTruthy();
+    expect(within(row('sender')).getByText('No postal address: marketing email will be refused.')).toBeTruthy();
+    // A code this screen does not know yet is still said, never dropped.
+    expect(within(row('sender')).getByText('Needs attention.')).toBeTruthy();
+    expect(within(row('integrations')).getByText('meta-ads needs attention.')).toBeTruthy();
+    expect(within(row('integrations')).getByText(/not re-tested/)).toBeTruthy();
+    // A done area offers no Fix.
+    expect(within(row('tracking')).queryByRole('button', { name: /^Fix/ })).toBeNull();
+    expect(screen.getByText(/Shows what was last recorded/)).toBeTruthy();
+  });
+
+  it('Fix opens the owning page with this client as the shell org', async () => {
+    show();
+    await screen.findByText('1 of 5 done');
+    fireEvent.click(screen.getByRole('button', { name: 'Fix Email sender' }));
+    expect(await screen.findByText('at /email')).toBeTruthy();
+    expect(shell.setShellOrgId).toHaveBeenCalledWith('o1');
+  });
+
+  it('Check now shows the live answer; when it cannot run it says why', async () => {
+    h.checkClientSetup.mockResolvedValueOnce({ ...SETUP_NONE, live: true, done: 5, next: null, items: SETUP_NONE.items.map((i) => ({ area: i.area, status: 'ok' as const })) });
+    show();
+    await screen.findByText('1 of 5 done');
+    fireEvent.click(screen.getByRole('button', { name: 'Check now' }));
+    expect(await screen.findByText('Everything is set up for this client.')).toBeTruthy();
+    expect(screen.getByText('5 of 5 done')).toBeTruthy();
+    expect(screen.getByText(/^Checked live/)).toBeTruthy();
+    expect(h.checkClientSetup).toHaveBeenCalledWith('o1');
+
+    for (const [err, words] of [
+      [new CampaignOpsError('wait', 429), 'This client was checked a moment ago. Try again in 30 seconds.'],
+      [new CampaignOpsError('no', 403), 'You can see this setup, but checking it live needs edit access to this client.'],
+      [new CampaignOpsError('boom', 500), 'The check did not finish. Try again.'],
+    ] as const) {
+      h.checkClientSetup.mockRejectedValueOnce(err);
+      fireEvent.click(screen.getByRole('button', { name: 'Check now' }));
+      expect(await screen.findByText(words)).toBeTruthy();
+    }
+    expect(screen.getByText('5 of 5 done'), 'a failed check keeps the last answer').toBeTruthy();
+  });
+
+  it('a failed read is said with a retry, never shown as not set up', async () => {
+    h.getClientSetup.mockRejectedValueOnce(new CampaignOpsError('boom', 500));
+    show();
+    expect(await screen.findByText('Could not read this client’s setup.')).toBeTruthy();
+    expect(document.querySelector('[data-area]')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('1 of 5 done')).toBeTruthy();
+  });
+
+  it('an area that is off says so and offers no fix; Campaign Ops off hides the section', async () => {
+    h.getClientSetup.mockResolvedValueOnce({ ...SETUP_NONE, total: 4, items: SETUP_NONE.items.map((i) => (i.area === 'domain' ? { area: 'domain', status: 'off' } : i)), next: 'brand' });
+    show();
+    await screen.findByText('1 of 4 done');
+    expect(within(row('domain')).getByText('This feature is off for this workspace, so it is not counted.')).toBeTruthy();
+    expect(within(row('domain')).queryByRole('button', { name: /^Fix/ })).toBeNull();
+    expect(row('brand').getAttribute('aria-current')).toBe('step');
+    cleanup();
+    h.getClientSetup.mockRejectedValueOnce(new CampaignOpsError('Campaign Ops is not enabled for this tenant.', 404));
+    show();
+    await waitFor(() => expect(h.getClientSetup).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByTestId('client-setup')).toBeNull());
+  });
+
+  it('is mounted on the page for the chosen client', async () => {
+    render(<OperationsPage />);
+    expect(await screen.findByTestId('client-setup')).toBeTruthy();
+    expect(h.getClientSetup).toHaveBeenCalledWith('o1');
   });
 });

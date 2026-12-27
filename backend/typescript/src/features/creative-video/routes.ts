@@ -10,6 +10,8 @@ import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { authorizeOrgScope, requireFeatureEnabled, requireString, optionalString } from '../featureRoute.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
+import { callerSubject } from '../../host/requestSubject.js';
+import { assetReadFilter, filterReadableAssets } from '../media/mediaService.js';
 import { generateVideo, textToVideo, resolveVideoJob, jobView, creativeVideoEnabled } from './videoService.js';
 import { listJobs } from './entities/videoJob.js';
 import { recordLikenessConsent, LIKENESS_CONSENT_TEXT_VERSION } from './likenessConsent.js';
@@ -58,7 +60,8 @@ export function registerCreativeVideoRoutes(deps: RouteDeps): void {
   app.get(`${ORG}/jobs`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await authz(req, 'workspace:read');
-      res.json({ jobs: (await listJobs(tenantId, orgId)).map(jobView) });
+      // ADR 1211 D5.1 — a private project's jobs are listed only to someone who can open its files.
+      res.json({ jobs: (await filterReadableAssets(await listJobs(tenantId, orgId), assetReadFilter(tenantId, callerSubject(req)))).map(jobView) });
     } catch (err) { next(err); }
   });
 
@@ -68,7 +71,7 @@ export function registerCreativeVideoRoutes(deps: RouteDeps): void {
       // Resolve = read + one poll if still in flight, so polling this endpoint drives
       // a long job to completion (grade-code CV-2 — the FE polls it).
       const brokerDeps = { storage: hostExtStorage(), tenantId, runId: `hostext:video:${orgId}`, actingUserId: user.userId, orgId };
-      const job = await resolveVideoJob(brokerDeps, tenantId, orgId, req.params.jobId);
+      const job = await resolveVideoJob(brokerDeps, tenantId, orgId, req.params.jobId, callerSubject(req));
       if (!job) throw new OpenwopError('not_found', 'Job not found.', 404, {});
       res.json(jobView(job));
     } catch (err) { next(err); }

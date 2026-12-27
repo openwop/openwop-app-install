@@ -91,6 +91,10 @@ export const HEAT_VIEW = {
     { section: INTRO, avgMs: 4000, views: 1 },
   ],
   arms: [] as Array<{ arm: string; views: number; suppressed: boolean }>,
+  // BEH-01 (ADR 1288) — the fixture's visit sends no source (a tab from before it).
+  // Left untyped (`never[]`): a `source: string` here is not a `HeatSource`, and this
+  // file has no imports (the backend type-checks it too).
+  sources: [],
   sections: [
     { id: HERO, type: 'hero', heading: 'Ship the release', position: 1 },
     { id: INTRO, type: 'richText', heading: '', position: 2 },

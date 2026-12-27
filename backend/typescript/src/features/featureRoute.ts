@@ -17,7 +17,9 @@ import { assertOrgScope, assertTenantScope, type Scope } from '../host/accessCon
 import { callerSubject, isOwnPersonalWorkspace, personalTenantOf } from '../host/requestSubject.js';
 import { credentialScopesIn, keyDeclarationPermits } from '../host/protocolAuthorization.js';
 import { resolveCallerUser } from './users/usersGuards.js';
-import type { User } from './users/usersService.js';
+import { getUser, ownOidcIdOf, type User } from './users/usersService.js';
+import { isDelegatedSubject } from '../host/delegatedSubject.js';
+import { mintDeciderIdentity, personKeyOf, recordedIdentity, type DeciderIdentity } from '../host/approvalIdentity.js';
 import { VENDOR_ROOT } from '../middleware/protocolVersion.js';
 
 /** The caller's tenant ('default' for the single-principal demo). */
@@ -298,6 +300,54 @@ export async function callerOwnerSpellings(req: Request): Promise<string[]> {
     // No durable User row: the request's own spellings above are all there is.
   }
   return [...out];
+}
+
+function oidcIdOf(user: User | null | undefined): string[] {
+  const id = ownOidcIdOf(user);
+  return id ? [id] : [];
+}
+
+/**
+ * ADR 1355 — the authenticated caller, as the identity every approval lane takes.
+ * The ONE place a person's or a key's identity is built (with
+ * {@link actingDeciderIdentity} for a run's acting person). GRANT ids are exactly
+ * {@link callerSubjectSpellings}; the rest only ever refuse or count once.
+ *
+ * `canonical` — the lane authorized the caller as their durable user
+ * (`resolveCallerUser`), so that is the id it decides and records as.
+ */
+export async function deciderIdentityOf(req: Request, opts: { canonical?: true } = {}): Promise<DeciderIdentity | undefined> {
+  const raw = callerSubject(req);
+  if (!raw) return undefined;
+  const ref = opts.canonical ? (await resolveCallerUser(req)).userId : raw;
+  const grantIds = await callerSubjectSpellings(req);
+  const auth = req.principal?.auth;
+  if (auth?.kind === 'api-key') {
+    // The key acts for its issuer. An unbound issuer pairs by derivation; a bound
+    // one by their own row, read by its primary key.
+    const own = auth.issuer.startsWith('user:') ? oidcIdOf(await getUser(auth.issuer)) : [];
+    return mintDeciderIdentity({ ref, grantIds, alsoKnownAs: [auth.issuer, ...own], person: personKeyOf(auth.issuer) });
+  }
+  const alsoKnownAs = req.principal?.principalId ? [req.principal.principalId] : [];
+  let person: string | undefined;
+  if (auth?.kind === 'subject') {
+    try {
+      const user = await resolveCallerUser(req);
+      person = user.userId;
+      alsoKnownAs.push(...oidcIdOf(user));
+    } catch {
+      // No durable row: the request's own ids are all there is.
+    }
+  }
+  return mintDeciderIdentity({ ref, grantIds, alsoKnownAs, ...(person ? { person } : {}) });
+}
+
+/** ADR 1355 — the person a run acts for (host-stamped on the run), deciding from
+ *  inside it. The run carries one id, so that is all this may grant on. */
+export async function actingDeciderIdentity(tenantId: string, actingUserId: string): Promise<DeciderIdentity> {
+  const own = actingUserId.startsWith('user:') ? oidcIdOf(await getUser(actingUserId)) : [];
+  if (isDelegatedSubject(actingUserId)) return recordedIdentity(tenantId, actingUserId);
+  return mintDeciderIdentity({ ref: actingUserId, grantIds: [actingUserId], alsoKnownAs: own });
 }
 
 /**

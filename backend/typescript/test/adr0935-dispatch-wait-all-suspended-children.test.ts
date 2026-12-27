@@ -249,6 +249,23 @@ describe('ADR 0935 — a parallel wave waits for a child at its approval gate', 
     expect((await events(parentId)).filter((e) => e.type === 'dispatch.joined')).toHaveLength(1);
   });
 
+  it('the store does not answer the parent\'s claim once: the settled wave still resumes it', async () => {
+    const { parentId, gateChildId } = await startWave();
+    const parent = bareRunId(parentId);
+    const claim = storage.claimRunExecution.bind(storage);
+    let refused = 0;
+    vi.spyOn(storage, 'claimRunExecution').mockImplementation(async (runId, ...rest) => {
+      if (runId === parent && refused === 0) { refused += 1; throw new Error('store blip'); }
+      return claim(runId, ...rest);
+    });
+    const [gate] = await openInterrupts(gateChildId);
+    if (!gate) throw new Error('fixture child has no gate');
+    await api(`/interrupts/${gate.token}`, { method: 'POST', body: JSON.stringify({ resumeValue: { action: 'accept' } }) });
+    expect(await waitStatus(parentId, (s) => TERMINAL.includes(s))).toBe('completed');
+    expect(refused).toBe(1);
+    expect((await events(parentId)).filter((e) => e.type === 'dispatch.joined')).toHaveLength(1);
+  });
+
   it('a fresh storage connection recovers a resolved undispatched wave and restores earlier children/mappings after cache loss', async () => {
     const { parentId, gateChildId } = await startWave(true);
     const parent = bareRunId(parentId);
@@ -356,6 +373,20 @@ describe('ADR 0935 — durable generation and history fences', () => {
     expect((await claimDispatchWaitResume(other, next, next.resolvedValue, RUN_DISPATCH_LEASE_MS))?.runId).toBe(parent.runId);
     expect((await storedDispatchWave(parent.tenantId, parent.runId, winner.nodeId))?.fanOutEventId)
       .toBe(nextValue.fanOutEventId);
+  });
+
+  it.each(['getRun', 'findFirstEventByPayload'] as const)('a failed %s right after the generation was taken is tried again', async (read) => {
+    const parent = await seedParent();
+    const { interrupt } = await seedResolved(parent, 'a');
+    const claim = storage.claimInvocation.bind(storage);
+    let failures = 0;
+    vi.spyOn(storage, 'claimInvocation').mockImplementation(async (...args) => {
+      const won = await claim(...args);
+      vi.spyOn(storage, read).mockImplementationOnce(async () => { failures += 1; throw new Error('store blip'); });
+      return won;
+    });
+    expect((await claimDispatchWaitResume(storage, interrupt, interrupt.resolvedValue, RUN_DISPATCH_LEASE_MS))?.runId).toBe(parent.runId);
+    expect(failures).toBe(1);
   });
 
   it('concurrent resolution history writes and a lost commit acknowledgement leave exactly one verified event', async () => {

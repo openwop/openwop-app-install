@@ -33,6 +33,7 @@ import { getEmailSendApprovalHandler, getApproval } from '../src/host/approvalSe
 import { createContact } from '../src/features/crm/contactsService.js';
 import { createOrg } from '../src/host/accessControlService.js';
 import { DurableCollection } from '../src/host/hostExtPersistence.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 const T = 'tPinRace';
 let ORG = '';
@@ -53,7 +54,7 @@ async function approved(): Promise<{ templateId: string; campaignId: string; app
   const tpl = await createTemplate({ tenantId: T, orgId: ORG, name: 'N', subject: 'Approved subject', body: 'B', createdBy: 'editor' });
   const c = await createCampaign({ tenantId: T, orgId: ORG, templateId: tpl.templateId, createdBy: 'editor' });
   const { approval } = await submitForReview(T, ORG, c.campaignId, 'editor');
-  const decided = await getEmailSendApprovalHandler()!(T, approval.approvalId, 'approved', { decidedByUserId: 'owner', expectedContentHash: approval.emailSend?.reviewHash });
+  const decided = await getEmailSendApprovalHandler()!(T, approval.approvalId, 'approved', { decider: actor('owner'), expectedContentHash: approval.emailSend?.reviewHash });
   expect(decided?.changed).toBe(true);
   expect((await getCampaign(T, ORG, c.campaignId))?.status).toBe('approved');
   return { templateId: tpl.templateId, campaignId: c.campaignId, approvalId: approval.approvalId };

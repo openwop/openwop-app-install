@@ -6,9 +6,15 @@
  * position escape from transformed ancestors) + useFocusTrap.
  *
  * Dialogs provide only their content; `onClose` fires on scrim click + Escape.
+ *
+ * OVL-7 (ADR 1267, 2026-12-23): optional Material 3 anatomy slots. `headline`
+ * renders an <h2>, `supportingText` a paragraph that also describes the dialog
+ * (unless `describedBy` names another element), and `actions` a trailing,
+ * end-aligned button row. Each renders only when passed, so a dialog that
+ * passes none is unchanged.
  */
 
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useId, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ModalPortal } from './ModalPortal.js';
 import { useFocusTrap } from './useFocusTrap.js';
@@ -28,6 +34,9 @@ export function Modal({
   errorAnnounce,
   showClose = false,
   describedBy,
+  headline,
+  supportingText,
+  actions,
 }: {
   onClose: () => void;
   /** Accessible name for the dialog (aria-label). */
@@ -57,8 +66,19 @@ export function Modal({
   /** ADR 0818 — the id of the element that DESCRIBES the dialog (its warning
    *  text), so a screen reader speaks it on open, not only the name. */
   describedBy?: string | undefined;
+  /** OVL-7 — the dialog's visible headline (M3 headline-small), drawn as an
+   *  <h2> above the body. The accessible name stays `label`. */
+  headline?: ReactNode;
+  /** OVL-7 — one or two sentences under the headline (M3 supporting text).
+   *  Also the dialog's description when `describedBy` is not given. */
+  supportingText?: ReactNode;
+  /** OVL-7 — the dialog's buttons, laid out as M3's trailing action row
+   *  (end-aligned, confirming action last). Shown while `loading` too. */
+  actions?: ReactNode;
 }): JSX.Element {
   const { t } = useTranslation('common');
+  const supportingId = useId();
+  const describedById = describedBy ?? (supportingText ? supportingId : undefined);
   const ref = useFocusTrap<HTMLDivElement>(true);
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => { if (e.key === 'Escape') onClose(); };
@@ -80,12 +100,14 @@ export function Modal({
           role="dialog"
           aria-modal="true"
           aria-label={label}
-          aria-describedby={describedBy}
+          aria-describedby={describedById}
           aria-busy={loading ? 'true' : undefined}
         >
           {showClose ? (
             <IconButton label={t('close')} icon={<XIcon size={16} />} className="modal-close icon-button" onClick={onClose} />
           ) : null}
+          {headline ? <h2 className="modal-headline">{headline}</h2> : null}
+          {supportingText ? <p id={supportingId} className="modal-supporting">{supportingText}</p> : null}
           {error ? (
             <div className="u-mb-2">
               <Notice variant="error" {...(errorAnnounce ? { announce: errorAnnounce } : {})}>{error}</Notice>
@@ -108,6 +130,7 @@ export function Modal({
           ) : (
             children
           )}
+          {actions ? <div className="modal-actions">{actions}</div> : null}
         </div>
       </div>
     </ModalPortal>

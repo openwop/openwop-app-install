@@ -140,8 +140,7 @@ const SEED_DEBT: readonly string[] = [
   'marketplace:review', 'media:asset', 'media:collection', 'memextract:grant', 'modelrouter:config',
   'navigation-settings:config', 'notebook-source-summary', 'notifications:prefs', 'orgs:invite', 'podcast-episode',
   'podcast-episode-profile', 'podcast-speaker-profile', 'podcasts:show', 'portability:import-claims',
-  'priority-matrix:list', 'priority-matrix:peer', 'priority-matrix:schedule', 'priority-matrix:score',
-  'priority-matrix:session', 'priority-matrix:vote', 'priority:evidence', 'priority:intake', 'priority:score-change',
+  'priority:evidence', 'priority:intake', 'priority:score-change',
   'production:plan', 'production:vendor', 'profiles:profile', 'profiles:ws-share', 'projects:client-thread',
   'projects:memory-proposal', 'projects:project', 'promotions:promo', 'prompts:entry', 'prompts:entry-version',
   'proposals', 'publishing:seo', 'reco:placement', 'sales-maps:geocode', 'schedchat:config', 'service-desk:config',
@@ -153,7 +152,7 @@ const SEED_DEBT: readonly string[] = [
   'whatsapp:delivery-failure', 'whatsapp:dispatch', 'whatsapp:dispatch-sid', 'workspace-operator-activation',
 ];
 /** Measured 2026-12-10 when P1 landed (245). Lower it when you seed one; never raise it. */
-const SEED_DEBT_CEILING = 245;
+const SEED_DEBT_CEILING = 239;
 
 /** The SEED_EXEMPT names as reviewed (8, 2026-12-10). Both lists change together. */
 const SEED_EXEMPT_PINNED: readonly string[] = [

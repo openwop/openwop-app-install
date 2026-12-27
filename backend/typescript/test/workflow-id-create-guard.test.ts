@@ -15,8 +15,11 @@ import type { AddressInfo } from 'node:net';
 import http from 'node:http';
 import { createApp } from '../src/index.js';
 import { getSetCookies } from './headerCookies.js';
-import { blankWorkflowId, cadenceWorkflowId, copyWorkflowId, dupWorkflowId, forkWorkflowId, subWorkflowId } from '../src/host/workflowId.js';
-import { getRegisteredWorkflowAsync } from '../src/host/workflowsRegistry.js';
+import { HOST_DRIVER_CHAIN_IDS, blankWorkflowId, cadenceWorkflowId, copyWorkflowId, dupWorkflowId, forkWorkflowId, hostDriverWorkflowId, subWorkflowId } from '../src/host/workflowId.js';
+import { getRegisteredWorkflowAsync, registerWorkflowDurable } from '../src/host/workflowsRegistry.js';
+import { recordOwnership } from '../src/host/workflowOwnership.js';
+import { recordRevision } from '../src/host/workflowRevisions.js';
+import { revisionHashOf } from '../src/host/definitionHash.js';
 
 describe('ADR 0794 — tenant routes create only client-minted origins', () => {
   let server: http.Server;
@@ -82,5 +85,57 @@ describe('ADR 0794 — tenant routes create only client-minted origins', () => {
       expectRefused(await mallory('POST', '/host/openwop-app/workflows', def(id)), id);
       expect(await getRegisteredWorkflowAsync(id)).toBeFalsy();
     }
+  });
+
+  it('a host-driver id is refused while free, to a session and to the operator key', async () => {
+    for (const chainId of HOST_DRIVER_CHAIN_IDS) {
+      const id = hostDriverWorkflowId(chainId, 'org:victim:org-1:col-1');
+      expectRefused(await mallory('POST', '/host/openwop-app/workflows', def(id)), id);
+      const operator = await fetch(`${BASE}/host/openwop-app/workflows`, {
+        method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer dev-token' }, body: JSON.stringify(def(id)),
+      });
+      expectRefused({ status: operator.status, body: (await operator.json()) as Record<string, unknown> }, id);
+      expect(await getRegisteredWorkflowAsync(id), `${id} must not have been registered`).toBeFalsy();
+    }
+  });
+
+  it('a host-driver id is refused to a caller that holds its ownership row: neither a save nor a restore', async () => {
+    // The control: the same two calls on an ordinary owned id both succeed, so the
+    // refusals below come from the id and not from the fixture.
+    for (const [id, allowed] of [[blankWorkflowId(), true], ...HOST_DRIVER_CHAIN_IDS.map((c) => [hostDriverWorkflowId(c, 'mine'), false] as const)] as Array<readonly [string, boolean]>) {
+      const older = { ...def(id), metadata: { name: 'older' } };
+      const head = { ...def(id), metadata: { name: 'head' } };
+      await registerWorkflowDurable(head);
+      await recordOwnership('org:mallory', id, { name: 'head', nodeCount: 1 });
+      await recordRevision('org:mallory', older);
+
+      const restore = await mallory('POST', `/host/openwop-app/workflows/${encodeURIComponent(id)}/rollback`, { revisionHash: revisionHashOf(older) });
+      expect(restore.status, `restore ${id}: ${JSON.stringify(restore.body)}`).toBe(allowed ? 200 : 404);
+      if (!allowed) expect(restore.body).toMatchObject({ error: 'not_found', message: 'workflow not found' });
+      expect((await getRegisteredWorkflowAsync(id))?.metadata?.name, `restore ${id}`).toBe(allowed ? 'older' : 'head');
+
+      const save = await mallory('POST', '/host/openwop-app/workflows', { ...def(id), metadata: { name: 'saved' } });
+      if (allowed) expect(save.status, JSON.stringify(save.body)).toBe(201);
+      else expectRefused(save, id);
+      expect((await getRegisteredWorkflowAsync(id))?.metadata?.name, `save ${id}`).toBe(allowed ? 'saved' : 'head');
+    }
+  });
+
+  it('the owner\'s list leaves host-driver workflows out, unless a name lookup asks for them', async () => {
+    const ordinary = blankWorkflowId();
+    const drivers = HOST_DRIVER_CHAIN_IDS.map((c) => hostDriverWorkflowId(c, 'listed'));
+    for (const id of [ordinary, ...drivers]) await recordOwnership('org:mallory', id, { name: `name of ${id}`, nodeCount: 1 });
+    const listed = async (query: string): Promise<Map<string, string>> => {
+      const r = await mallory('GET', `/host/openwop-app/workflows${query}`);
+      expect(r.status, JSON.stringify(r.body)).toBe(200);
+      return new Map((r.body!.workflows as Array<{ workflowId: string; name: string }>).map((w) => [w.workflowId, w.name]));
+    };
+    for (const query of ['', '?includeArchived=true']) {
+      const ids = await listed(query);
+      expect(ids.has(ordinary), `control ${query}`).toBe(true);
+      expect(drivers.filter((id) => ids.has(id)), `drivers listed ${query}`).toEqual([]);
+    }
+    const all = await listed('?includeManaged=true');
+    for (const id of drivers) expect(all.get(id), id).toBe(`name of ${id}`);
   });
 });

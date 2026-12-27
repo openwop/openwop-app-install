@@ -1,9 +1,41 @@
 import { createElement } from 'react';
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import { chromeFor, isAdminPath, featureFor, navItemIsActive, navGroups, WORKSPACE_NAV, ADMIN_NAV_GROUPS, NAV, GROUP_ORDER, FEATURES, HOST_GROUP_ORDER, withFeatureNavGroups, type NavItem } from '../features.js';
 import { featureNavGroups } from '../../features/registry.js';
 import type { FeatureRoute } from '../featureTypes.js';
 import { navLabel } from '../navText.js';
+import { WORKSPACE_SETTINGS } from '../../features/settings-shell/workspaceSettings.js';
+import { WorkspacePanel } from '../../features/settings-shell/WorkspacePanel.js';
+import type { EffectiveAccess } from '../../client/accessClient.js';
+import { NavConfigProvider, useOpenableNav, useResolvedNav } from '../navConfig/NavConfigProvider.js';
+import type { MenuConfigBundle } from '../navConfig/types.js';
+
+const caller = vi.hoisted(() => ({
+  access: { roles: [], scopes: [], basis: 'none' } as EffectiveAccess,
+  resolved: true,
+  failed: false,
+  off: [] as string[],
+  locked: [] as string[],
+  retry: vi.fn(),
+  reload: vi.fn(),
+  menu: { tenant: { items: {}, headers: [] }, user: { items: {}, headers: [] } } as MenuConfigBundle,
+}));
+vi.mock('../navConfig/menuConfigClient.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../navConfig/menuConfigClient.js')>()),
+  getMenuConfig: () => Promise.resolve(caller.menu),
+}));
+vi.mock('../../client/useEffectiveAccess.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../client/useEffectiveAccess.js')>()),
+  useEffectiveAccessState: () => ({ access: caller.access, resolved: caller.resolved, failed: caller.failed, retry: caller.retry }),
+}));
+vi.mock('../../featureToggles/FeatureAccessContext.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../featureToggles/FeatureAccessContext.js')>()),
+  useAllFeatureAccess: () => ({ byId: {}, allowedFeatures: '*', loading: false, resolutionFailed: false, offline: false, reload: caller.reload }),
+  useFeatureVisible: () => (id?: string) => !id || !caller.off.includes(id),
+  useFeatureLocked: () => (id?: string) => !!id && caller.locked.includes(id),
+}));
 
 /**
  * The feature manifest is the single source of truth for routes, the
@@ -139,12 +171,16 @@ describe('nav registry — category + position ordering', () => {
     expect(pinned.indexOf('Inbox')).toBeLessThan(pinned.indexOf('Agents'));
   });
 
-  it('Boards + Knowledge Base live in the admin tier, not the workspace rail (2026-06-17 move)', () => {
+  it('Boards live in the admin tier, not the workspace rail (2026-06-17 move)', () => {
     expect(isAdminPath('/boards')).toBe(true);
-    expect(isAdminPath('/kb')).toBe(true);
-    const ws = labels('Workspace');
-    expect(ws).not.toContain('Boards');
-    expect(ws).not.toContain('Knowledge Base');
+    expect(labels('Workspace')).not.toContain('Boards');
+  });
+
+  it('ADR 1309 D1: the Knowledge Base is a workspace page under its old group label, so an editor opens a citation link', () => {
+    expect(isAdminPath('/kb')).toBe(false);
+    const group = WORKSPACE_NAV.find((g) => g.items.some((item) => item.to === '/kb'));
+    expect(group?.id).toBe('Data & knowledge');
+    expect(ADMIN_NAV_GROUPS.some((g) => g.items.some((item) => item.to === '/kb'))).toBe(false);
   });
 
   it('feature items slot into their declared group (CRM→CRM, Sales/Commerce carved out, Documents→Workspace)', () => {
@@ -202,7 +238,6 @@ describe('admin information architecture', () => {
     expect(groupFor('/models')).toBe('AI & automation');
     expect(groupFor('/audit-log')).toBe('Governance & security');
     expect(groupFor('/access')).toBe('Access & data');
-    expect(groupFor('/kb')).toBe('Data & knowledge');
     expect(groupFor('/billing')).toBe('Billing & commerce');
     expect(groupFor('/metrics')).toBe('Analytics & usage');
     expect(groupFor('/appearance')).toBe('Deployment & customization');
@@ -231,5 +266,111 @@ describe('feature nav groups (ADR 1031 P2)', () => {
   it('splices after the anchor, and skips an unknown anchor or a duplicate label', () => {
     expect(withFeatureNavGroups(['A', 'B'], [{ label: 'X', after: 'A' }])).toEqual(['A', 'X', 'B']);
     expect(withFeatureNavGroups(['A', 'B'], [{ label: 'X', after: 'Nope' }, { label: 'B', after: 'A' }])).toEqual(['A', 'B']);
+  });
+});
+
+/**
+ * ADR 0396, addition 2026-12-22: the workspace-settings index reads this manifest.
+ * Red when: a listed page is not a registered route; the menu/console filter is
+ * skipped (a member is offered admin pages); the console half of it is dropped (an
+ * admin loses `/orgs`, `/connections` and `/campaign-ops`, which have no menu
+ * entry); a page hidden in Menu settings leaves the list; a page locked by plan
+ * links to itself; a failed access read shows a
+ * short list with no notice.
+ */
+describe('workspace settings index (ADR 0396)', () => {
+  const show = (over: Partial<typeof caller> = {}): string[] => {
+    Object.assign(caller, { access: { roles: [], scopes: [], basis: 'member' }, resolved: true, failed: false, off: [], locked: [] }, over);
+    render(createElement(MemoryRouter, null, createElement(WorkspacePanel)));
+    return screen.queryAllByRole('link').map((a) => a.getAttribute('href') ?? '');
+  };
+  const headings = (): (string | null)[] => screen.queryAllByRole('heading', { level: 3 }).map((h) => h.textContent);
+  const superadmin: EffectiveAccess = { roles: [], scopes: [], basis: 'tenant-owner', superadmin: true };
+  const listed = WORKSPACE_SETTINGS.flatMap((s) => s.links.map((l) => l.to));
+  afterEach(cleanup);
+
+  it('every listed page is a registered route, listed once', () => {
+    expect(listed.length).toBeGreaterThan(0);
+    for (const to of listed) expect(featureFor(to)?.path, `${to} is not a route`).toBe(to);
+    expect(new Set(listed).size).toBe(listed.length);
+  });
+
+  it('a superadmin sees all four headings and every page, including the ones with no menu entry', () => {
+    expect(show({ access: superadmin })).toEqual(listed);
+    expect(headings()).toEqual(['People and access', 'Clients and brand', 'Channels and connections', 'Plan, privacy and records']);
+  });
+
+  it('a workspace admin is not offered the superadmin pages', () => {
+    const hrefs = show({ access: { roles: ['admin'], scopes: [], basis: 'member' } });
+    expect(hrefs).toEqual(listed.filter((to) => to !== '/feature-toggles' && to !== '/audit-log'));
+  });
+
+  it('a member sees only the pages they can open', () => {
+    expect(show()).toEqual(['/access/api-keys', '/campaign-ops', '/brand', '/email', '/consent']);
+  });
+
+  it('a page whose feature is off is not listed, and an empty heading goes with it', () => {
+    expect(show({ off: ['email', 'consent'] })).toEqual(['/access/api-keys', '/campaign-ops', '/brand']);
+    expect(headings()).toEqual(['People and access', 'Clients and brand']);
+  });
+
+  it('a page hidden in Menu settings is still listed, and hiding opens nothing', async () => {
+    const hidden = { items: Object.fromEntries(listed.map((to) => [to, { hidden: true }])), headers: [] };
+    const none = { items: {}, headers: [] };
+    const Menu = (): JSX.Element => {
+      const { workspace, admin } = useResolvedNav();
+      return createElement('output', null, [...workspace, ...admin].flatMap((g) => g.items.map((i) => i.to)).join(' '));
+    };
+    const showHidden = async (over: Partial<typeof caller>): Promise<string[]> => {
+      cleanup();
+      Object.assign(caller, { access: { roles: [], scopes: [], basis: 'member' }, resolved: true, failed: false, off: [], locked: [] }, over);
+      render(createElement(MemoryRouter, null, createElement(NavConfigProvider, null, createElement(Menu), createElement(WorkspacePanel))));
+      // The stored menu has loaded once the menu itself no longer offers these pages.
+      await waitFor(() => {
+        const menu = (screen.getByRole('status').textContent ?? '').split(' ');
+        expect(menu.length).toBeGreaterThan(1);
+        expect(menu.filter((to) => listed.includes(to))).toEqual([]);
+      });
+      return screen.queryAllByRole('link').map((a) => a.getAttribute('href') ?? '');
+    };
+    for (const menu of [{ tenant: hidden, user: none }, { tenant: none, user: hidden }]) {
+      expect(await showHidden({ access: superadmin, menu })).toEqual(listed);
+      expect(await showHidden({ menu, off: ['email'] })).toEqual(['/access/api-keys', '/campaign-ops', '/brand', '/consent']);
+    }
+  });
+
+  it('a page locked by plan shows its lock and links to the store, not to the page', () => {
+    const hrefs = show({ locked: ['email'] });
+    expect(hrefs).not.toContain('/email');
+    expect(screen.getByRole('link', { name: /Not in your plan/ }).getAttribute('href')).toBe('/marketplace/bundles?feature=email');
+  });
+
+  it('a console locked by plan hides none of the entries it replaces, in the menu and in what can be opened', () => {
+    const replaced = ['/campaign-ops', '/campaign-playbooks'];
+    const offered = (useNav: typeof useOpenableNav, locked: string[]): string[] => {
+      cleanup();
+      Object.assign(caller, { access: superadmin, resolved: true, failed: false, off: [], locked });
+      const Probe = (): JSX.Element => {
+        const { workspace, admin } = useNav();
+        return createElement('output', null, [...workspace, ...admin].flatMap((g) => g.items.map((i) => i.to)).join(' '));
+      };
+      render(createElement(Probe));
+      return (screen.getByRole('status').textContent ?? '').split(' ').filter((to) => replaced.includes(to)).sort();
+    };
+    for (const useNav of [useResolvedNav, useOpenableNav]) {
+      expect(offered(useNav, []), `${useNav.name}: the open console replaces them`).toEqual([]);
+      expect(offered(useNav, ['campaigns']), `${useNav.name}: the locked console does not`).toEqual(replaced);
+    }
+  });
+
+  it('waits for the access read, and says so when it failed', () => {
+    expect(show({ resolved: false })).toEqual([]);
+    expect(screen.getByText('Loading…')).toBeTruthy();
+    cleanup();
+    show({ failed: true, access: { roles: [], scopes: [], basis: 'none' } });
+    expect(screen.getByText(/some pages may be missing/)).toBeTruthy();
+    caller.retry.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+    expect(caller.retry).toHaveBeenCalledTimes(1);
   });
 });

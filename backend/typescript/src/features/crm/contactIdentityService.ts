@@ -91,7 +91,9 @@ const identIndex = new DurableCollection<IdentIndexRow>(
   (r) => r.tenantId,
 );
 declareCollection('cdp:contact-ident', { // ADR 1169 P2
-  owner: 'crm', description: 'The index from one normalized contact identifier (email, phone, loyalty, device, cookie or external id) to its contact id, per client (none for a not-assigned contact)', tenantKey: 'indexed', pii: ['key', 'value', 'contactId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a derived index kept in step with its contact; a stale key is deleted on reindex and an erasure deletes the rows' },
+  owner: 'crm', description: 'The index from one normalized contact identifier (email, phone, loyalty, device, cookie or external id) to its contact id, per client (none for a not-assigned contact)', tenantKey: 'indexed', pii: ['key', 'value', 'contactId'], erasure: 'eraser', eraser: 'eraseCrmSubject', retention: { kind: 'permanent', reason: 'a derived index kept in step with its contact; a stale key is deleted on reindex and an erasure deletes the rows' },
+  // ADR 1222 D9 — `deleteContact` removes the contact's identifier rows (`unindexContact`).
+  references: [{ field: 'contactId', target: 'crm:contact', onDelete: 'cascade' }],
 });
 
 function indexKey(tenantId: string, type: string, normValue: string, orgId?: string): string {

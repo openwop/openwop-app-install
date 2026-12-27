@@ -1,6 +1,6 @@
 # ADR 1223 — A real fence for the tenant operation lock: the write and the generation check in one transaction
 
-Status: Accepted (2026-12-10). P1–P4 implemented; P5 open.
+Status: implemented (2026-12-25). P1–P5 implemented; the P4 file stays in the opt-in lane until Postgres is on every gate machine (ADR 1200).
 Date: 2026-12-03
 Plan tasks: CON-1 (inventory, recorded here), CON-2, CON-3 (Data A+ plan, WS6)
 
@@ -304,6 +304,7 @@ Branch `feat/adr1223-lock-fencing`. Evidence measured on this Mac: SQLite
 | P2 | `1e8779c5d` | `writeKv`, the one write helper in `hostExtPersistence.ts` (every `kv*` write in the file, index markers included); lease `fenced`/`open`, closed in `finally`; D5 stamps; `tenant_op_lock_fenced` log, `openwop.tenant_op_lock.fenced` (`lock_family` only), `tenantOpFenceStats()`; `OPENWOP_TENANT_OP_FENCE=off`; `tenant_op_lock_fence_unsupported` fallback | `adr1173-lock-fencing.test.ts` case 5 **flipped**; `adr1223-lock-fence.test.ts` (8): current generation writes, stale refused + counted, write after release not fenced, unfenced lock writes, flag off, no-`kvFenced` fallback, D5 stamps, the ratchet | helper ignoring the lease: case 5 and "stale … refused" red; dropping `open = false`: "write after release" red |
 | P3 | `17e861327` | `underMergeLock` passes `{ fenced: true, tenantId }` | `lockFenceMergeCases.ts` via `adr1223-merge-fence.test.ts` (SQLite) and the P4 file (real Postgres): tombstone refused → 409 `merge_lock_lost`, source live, re-run completes; the Context cycle does not form; 100-relink write count | dropping `{ fenced: true }`: all three red; the cycle case receives `B.mergedInto = S` with `S.mergedInto = B` |
 | P4 | `5c83f7e81` | `adr1223-lock-fence-two-process-postgres-live.test.ts` + `support/lockFenceProcess.ts` | opt-in lane: **6 passed, 0 skipped** (the lane fails a skip) | `OPENWOP_TENANT_OP_FENCE=off` in A: case 1 red ("expected 'wrote' to be 'refused'"); no `FOR SHARE`: case 3 red, **142 of 200** rounds had a write land after the bump returned. Each 1 failed / 5 passed |
+| P5 | (this PR) | `lockFenceCheck()` in `features/data-health/service.ts` reads `tenantOpFenceStats()`: `lock-fence/none` (ok), `lock-fence/refused` (info, with the count and an action naming `merge_lock_lost`). Page cases and five strings in en, es, fr, pt-BR | `adr1167-data-health` F1 (ok before; the ADR 1173 case 5 pause under `{ fenced: true }`, then info with `refused: 1`); `dataHealthPage` both codes rendered localized; `adr1242-alert-coverage` check count 31 → 32 | the check hard-coded to 0 refusals: F1 red |
 
 Also run green on the same head: backend `tsc`; 30 targeted vitest files
 (600 passed); the pg-live lane over the seven kv/tenant-tx/RLS files (7/7).
@@ -377,8 +378,7 @@ Also run green on the same head: backend `tsc`; 30 targeted vitest files
 
 ### What is left
 
-- **P5**, the Data Health `lock-fence` check (four locales). The per-process
-  count it reads exists (`tenantOpFenceStats()`).
+- ~~P5~~ done 2026-12-25.
 - The P4 file is opt-in until Postgres is on every gate machine (ADR 1200).
 
 ## Evaluation matrix

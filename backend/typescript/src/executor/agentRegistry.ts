@@ -339,6 +339,9 @@ export function getAgentRegistry() {
   };
 }
 
-export function setAgentPackResolver(fn: AgentPackResolver): void {
+/** `null` uninstalls it (a fresh process's state): the warm test pool does that
+ *  between files, so a resolver bound to an earlier file's closed storage is not
+ *  called by a later file that boots nothing (test/setup/warmRegistries.ts). */
+export function setAgentPackResolver(fn: AgentPackResolver | null): void {
   resolver = fn;
 }

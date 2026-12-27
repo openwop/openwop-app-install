@@ -1,7 +1,7 @@
 /**
  * ADR 0867 / KB-2 — the pgvector vector adapter, in the default gate.
  *
- * The live path (`pgvector-live.test.ts`) runs only under `npm run ci:full`, so
+ * The live path (`pgvector-postgres-live.test.ts`) runs only under `npm run ci:full`, so
  * this file PINS THE LIVE SQL as exact literals — the tenant predicate above all.
  * The fake runner below filters by its params and never reads the SQL, so the
  * orchestration cases cannot see a dropped `WHERE tenant = …`; only the literal

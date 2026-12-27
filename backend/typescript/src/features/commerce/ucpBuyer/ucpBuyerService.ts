@@ -107,7 +107,7 @@ export interface UcpPurchase {
 
 const purchases = new DurableCollection<UcpPurchase>('commerce:ucp-purchase', (p) => p.purchaseId, undefined, (p) => p.tenantId);
 declareCollection('commerce:ucp-purchase', { // ADR 1169 P2
-  owner: 'commerce', description: 'An outbound UCP agent purchase: merchant, AP2 intent, cart and payment mandates, approval, merchant order id, confirmed total, status and the creating user', tenantKey: 'indexed', pii: ['createdBy', 'intentMandate'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'an org spend record kept for the spend cap and disputes; erasure and the confidential-pii retention window redact the person but keep the row' },
+  owner: 'commerce', description: 'An outbound UCP agent purchase: merchant, AP2 intent, cart and payment mandates, approval, merchant order id, confirmed total, status and the creating user', tenantKey: 'indexed', pii: ['createdBy', 'intentMandate'], erasure: 'eraser', eraser: 'eraseSubjectUcpPurchases', retention: { kind: 'permanent', reason: 'an org spend record kept for the spend cap and disputes; erasure and the confidential-pii retention window redact the person but keep the row' },
 });
 
 // ── R2 UCP-P2-M4 — lifecycle for a store nobody could erase ──────────────────

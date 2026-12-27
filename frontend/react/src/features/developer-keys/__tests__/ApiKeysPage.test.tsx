@@ -44,6 +44,9 @@ vi.mock('../apiKeysClient.js', async (orig) => ({
   publicApiBaseUrl: vi.fn(() => 'https://app.example/api'),
 }));
 
+const session = vi.hoisted(() => ({ workspaceOnly: false }));
+vi.mock('../../../client/useWorkspaceOnlySession.js', () => ({ useWorkspaceOnlySession: () => session.workspaceOnly }));
+
 import { ApiKeysPage } from '../ApiKeysPage.js';
 import { decideCliLogin, getCliLoginRequest } from '../apiKeysClient.js';
 import { config } from '../../../client/config.js';
@@ -73,6 +76,7 @@ beforeEach(() => {
   confirmed.value = true;
   confirmed.asked = 0;
   canManage.value = false;
+  session.workspaceOnly = false;
   mList.mockImplementation(async () => []);
   mCreate.mockImplementation(async (name: string, scopes: string[]) => ({ token: 'owk_secret_once', key: key({ keyId: 'dk:new', name, scopes }) }));
   mRevoke.mockImplementation(async () => undefined);
@@ -85,6 +89,22 @@ describe('ApiKeysPage', () => {
     renderPage();
     expect(await screen.findByText('Sign in to create an API key')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Sign in' })).toBeTruthy();
+  });
+
+  it('a session from the workspace\'s own sign-on (ADR-1345) is told why, offered no way to make a key, and can still revoke', async () => {
+    mList.mockImplementation(async () => [key()]);
+    const { unmount } = renderPage();
+    expect(await screen.findByRole('button', { name: 'Create key' }), 'control: an ordinary session').toBeTruthy();
+    expect(screen.getByRole('button', { name: /^Rotate/ })).toBeTruthy();
+    expect(screen.getByText('Sign in the OpenWOP CLI')).toBeTruthy();
+    unmount();
+    session.workspaceOnly = true;
+    renderPage();
+    expect(await screen.findByText(/signed in through this workspace.s own sign-on.*Ask an owner or admin who signs in directly/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Create key' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Rotate/ })).toBeNull();
+    expect(screen.queryByText('Sign in the OpenWOP CLI')).toBeNull();
+    expect(screen.getByRole('button', { name: /^Revoke/ })).toBeTruthy();
   });
 
   it('a network failure reads as a failure with a retry', async () => {

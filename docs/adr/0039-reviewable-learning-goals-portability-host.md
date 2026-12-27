@@ -120,6 +120,19 @@ production tenant, not a gated-off gap. Architect-reviewed, now real:
   assertions, idempotent re-import, per-item isolation
   (`test/portability.test.ts`, 10 total).
 
+> **CORRECTED 2026-12-23: an agent profile is created by import, never replaced.** The agent
+> kind was an upsert, so a re-import rewrote an existing profile. It now skips an agent that
+> already has one, as roster and schedule do, and the item says its settings were kept.
+> The bundle also carries `permissions`, `requiredConnections` and `withinPolicyActions`, checked
+> on import by the profile route's own validator (`host/agentProfileInput.ts`); a refused value
+> fails the item. Fields a bundle leaves out are listed by name in `payload.notExported`, and the
+> import result repeats them. `PROFILE_FIELD_RULES` (`host/agentProfileService.ts`) decides every
+> field for both the rebuild and the bundle, and a new `AgentProfile` field does not compile
+> without a row. A profile lands on the roster member its roster item created or matched, and
+> takes that member's autonomy level; with no such member the item fails. Applying an import needs
+> `workspace:write` as well as `packs:publish`, because a custom role can hold the second alone.
+> Payload content only; no wire change.
+
 > **CORRECTED 2026-10-19 (ADR 0938).** Three claims in this ADR were false for RFC 0096 and are
 > retired there: `apply` never installed anything (it returned `installed:<kind>:<id>:<sha>`, a hash of
 > the stored bytes, and set `applied`); the `approval-gate` mode minted an approval nothing released;

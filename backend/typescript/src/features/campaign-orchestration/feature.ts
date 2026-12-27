@@ -26,7 +26,7 @@ import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 import { exportCampaignOrchestrationData } from './dataExport.js';
 import { onCampaignDeleted } from '../../host/campaignLifecycle.js';
 import { registerCampaignAutonomyStamp, autonomyTogglesOn } from './autonomyStamp.js';
-import { getCampaign, listCampaigns } from './campaignService.js';
+import { getCampaign, listCampaigns, PLAN_LIMIT_ACTIVE_CAMPAIGNS } from './campaignService.js';
 import { stopOf } from './types.js';
 import {
   DIGEST_CHAIN_ID, registerAutonomySpendEligibility, setApprovalResumeDeps, setAutonomyCampaignStatusResolver, setAutonomyToggleResolver,
@@ -43,12 +43,18 @@ import { pauseLateLaunch, pauseTenantCampaignAds } from './campaignPause.js';
 import { registerAccountDeletionHook } from '../../host/accountDeletion.js';
 import { registerLateLaunchPauser } from '../../host/adsAdapter.js';
 import { campaignOrchestrationDemo } from './demoSeeders.js';
+import { onSearchBriefTerminal, SEARCH_ARTICLE_WORKFLOWS, setSearchArticleDeps } from './searchArticle.js';
+import { onAnyRunTerminal } from '../../executor/runLifecycle.js';
 
 export const campaignOrchestrationFeature: BackendFeature = {
   id: 'campaign-orchestration',
   demo: campaignOrchestrationDemo, // ADR 1241 S4 — this feature's example-data seeders
   // ADR 0852 D1 — a campaign's board, chat and team ledger live on its linked project.
   dependsOn: ['projects'],
+  // ADR 1347 D9 — the SEO chains a campaign's "Write a search article" starts. Given
+  // no owning feature on purpose: a workspace's own copies of them are not Campaign
+  // Studio's to gate (the routes are).
+  chainBackedWorkflows: SEARCH_ARTICLE_WORKFLOWS,
   registerRoutes: (deps) => {
     registerFeatureDataExporter('campaign-orchestration', exportCampaignOrchestrationData); // ADR 0820 §7 — read-only export, served after a plan lapse
     // ADR 0820 §7 / G6 — this feature OWNS its chain-backed workflows (registered
@@ -56,6 +62,9 @@ export const campaignOrchestrationFeature: BackendFeature = {
     registerWorkflowsFeature([campaignOrchestrationParallel].map((w) => w.workflowId), 'campaign-orchestration');
     // ADR 1246 D8 — the workflow surface's `startChannel` starts runs (it carries no deps).
     setChannelRunDeps({ storage: deps.storage, hostSuite: deps.hostSuite });
+    // ADR 1347 D9 — a finished search brief starts its draft (as its starter).
+    setSearchArticleDeps({ storage: deps.storage, hostSuite: deps.hostSuite });
+    onAnyRunTerminal('campaign-search-article', (runId, status) => onSearchBriefTerminal(runId, status).catch(() => undefined));
     registerCampaignStudioRoutes(deps);
     // ADR 0945 × 0942 — the publish gate's "did a person approve this asset at this verdict?"
     registerCreativeReviewApproval(isCreativeReviewApproved);
@@ -150,6 +159,7 @@ export const campaignOrchestrationFeature: BackendFeature = {
   // The writes a run makes on a campaign need the bar their routes set; reads
   // stay at membership. Rows named by id are scoped inside the surface.
   surface: { id: 'campaign-orchestration', build: buildCampaignStudioSurface, orgPolicy: { methodScopes: { finalizeFromBrief: 'workspace:write', attachAssets: 'workspace:write' } } },
+  hostContributions: { enforcedPlanLimitKeys: [PLAN_LIMIT_ACTIVE_CAMPAIGNS] }, // ADR-1346 D1
   requiredPacks: [
     'feature.campaign-orchestration.nodes',
     'vendor.openwop-app.campaign-orchestration.agents',
@@ -160,7 +170,7 @@ export const campaignOrchestrationFeature: BackendFeature = {
     // its orchestration engine. Display label only; the id is unchanged.
     label: 'Campaign Studio — orchestration',
     description:
-      'The composable campaign workflow that ties Campaign Studio together — from a confirmed brief, generate the messaging kernel, fan out the five channels, check cross-asset consistency, and finalize a marketing campaign. Driven through the one chat by the Campaign Strategist. The channels are drafted in parallel.',
+      'The composable campaign workflow that ties Campaign Studio together — from a confirmed brief, generate the messaging kernel, fan out the six channels, check cross-asset consistency, and finalize a marketing campaign. Driven through the one chat by the Campaign Strategist. The channels are drafted in parallel.',
     category: 'Marketing',
     status: 'off',
     bucketUnit: 'tenant',
@@ -168,7 +178,7 @@ export const campaignOrchestrationFeature: BackendFeature = {
   },
   // ADR 0200 Phase 1 — SOFT deps (advisory, never a lock). Corrected by ADR 1020
   // D4: these were described as "toggle-decoupled", and the channels are NOT — the
-  // five channel children are feature-gated on `campaign-channels`, so with it off
+  // channel children are feature-gated on `campaign-channels`, so with it off
   // every child was refused after the user approved the kernel. The Strategist's
   // run tool now refuses up front, naming the feature. Kept soft rather than
   // `dependsOn`: a disable-lock would not stop enabling orchestration with channels

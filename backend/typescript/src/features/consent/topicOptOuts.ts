@@ -31,7 +31,7 @@ const key = (tenantId: string, orgId: string, subjectKey: string, topicId: strin
   JSON.stringify([tenantId, orgId, subjectKey, topicId]);
 const optOuts = new DurableCollection<TopicOptOut>('consent:topic-optout', (r) => key(r.tenantId, r.orgId, r.subjectKey, r.topicId), undefined, (r) => r.tenantId);
 declareCollection('consent:topic-optout', { // ADR 1169 P2
-  owner: 'consent', description: 'The opt-out of one subject from one email topic in one client org', tenantKey: 'indexed', pii: ['subjectKey'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the subject opts back in, is erased, or the topic is deleted' }, references: [{ field: 'topicId', target: 'email:topic', onDelete: 'cascade' }],
+  owner: 'consent', description: 'The opt-out of one subject from one email topic in one client org', tenantKey: 'indexed', pii: ['subjectKey'], erasure: 'eraser', eraser: 'eraseTopicOptOuts', retention: { kind: 'permanent', reason: 'kept until the subject opts back in, is erased, or the topic is deleted' }, references: [{ field: 'topicId', target: 'email:topic', onDelete: 'cascade' }],
 });
 declarePiiFields('consent.topic-optout', ['subjectKey'], { maskGloballyByFieldName: false });
 

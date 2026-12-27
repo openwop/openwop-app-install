@@ -172,7 +172,7 @@ export interface SubjectErasureResult {
      *  name on its own line, never folded into `failedFeatures`. */
     missing?: string[];
     /** PLT-12 — one line per store. Absent from a host older than this field. */
-    stores?: Array<{ store: string; outcome: 'erased' | 'nothing-found' | 'ran' | 'failed' | 'timed-out' | 'never-registered' | 'not-in-build'; rowsTouched?: number }>;
+    stores?: Array<{ store: string; outcome: 'erased' | 'nothing-found' | 'ran' | 'failed' | 'timed-out' | 'never-registered' | 'not-in-build'; rowsTouched?: number; keptOutside?: 'stripe'; needsOperator?: 'stripe' }>;
   };
 }
 

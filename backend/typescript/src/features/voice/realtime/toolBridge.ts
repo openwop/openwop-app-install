@@ -5,8 +5,8 @@
  * voice-initiated action is gated exactly like a typed one: the agent's tool allowlist, then
  * the composition-aware Capability Firewall (ADR 0135), then the SAME `executeTool` the chat
  * agent loop uses. The realtime model can only request a call; it cannot bypass host policy.
- * Firewall parity with the chat loop is WITNESSED, not assumed: `test/safe-mode-egress-
- * gate-implied.test.ts` §D2 (ADR 0724) drives both hook shapes over the same names. (ADR 0724
+ * Firewall parity with the chat loop is WITNESSED, not assumed:
+ * `test/safe-mode-egress-gate-implied.test.ts` §D2 (ADR 0724) drives both hook shapes over the same names. (ADR 0724
  * found this sentence had no witness and the egress-class flag was missing here — and that the
  * class gate guards an EMPTY population in every lane; the NAME set is what asks today.)
  *

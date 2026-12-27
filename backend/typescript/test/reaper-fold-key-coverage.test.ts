@@ -5,7 +5,7 @@
  * tenant content field):
  *  - GEN-1d: `purgeTenantRows` was a content-matched scan of the PRIMARY keyspace,
  *    so a `hostextidx:` marker whose primary row was already gone leaked on delete.
- *  - GEN-1c: `run_budget` (SQL, `bucket` PK, no `tenant_id` column) was skipped by
+ *  - GEN-1c: `run_budget` (SQL, `bucket` PK; its `tenant_id` came later, ADR 1185) was skipped by
  *    introspection in BOTH the fold and teardown → strands.
  *  - GEN-6: `codeexec:budget`/`imagegen:budget` carried the tenant only in the KEY
  *    (no content `tenantId`), so the content-matched purge never found them.

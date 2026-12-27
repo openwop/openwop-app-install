@@ -43,10 +43,13 @@ import { legacyPrincipalOf } from '../features/users/usersService.js';
 import { createLogger } from '../observability/logger.js';
 import { registerSubjectEraser } from './subjectErasure.js';
 import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
+import { agentStorageId } from '../executor/agentIdAliases.js';
 import { ERASED, subjectKeyForms } from './subjectErasureRedaction.js';
-import { registerIssuerRemovedHandler } from './delegatedSubject.js';
+import { isDelegatedSubject, registerIssuerRemovedHandler } from './delegatedSubject.js';
+import { pausesWithCauser } from './scheduledJobFireGates.js';
 import { membershipDefinesPresence } from './accessControlService.js';
-import { isSessionAuthorityRegistered, resolveSessionSubject } from './sessionAuthority.js';
+import { isSessionAuthorityRegistered, resolveSessionSubject, resolveSessionSubjectByPersonalTenant } from './sessionAuthority.js';
+import { canonicalReviewerUserId } from './approverResolution.js';
 
 const log = createLogger('schedulingService');
 
@@ -141,6 +144,11 @@ export interface ScheduledJob {
   /** Whether the schedule is active. A disabled schedule keeps its row but its
    *  triggers are inert (mirrors the roster `enabled` posture). */
   enabled: boolean;
+  /** Who turned the job off, while it is off. `person`: someone paused it. `feature`:
+   *  its feature did, to match its own row, so it is not a person's pause. ABSENT on a
+   *  job that is off: written before this field, or by a lane that does not say; it is
+   *  read as a person's pause, because that reading never restarts anything. */
+  pausedBy?: 'person' | 'feature';
   /** Free-form attribution carried onto a schedule-fired run's metadata. */
   metadata?: Record<string, unknown>;
   /** Run-level `configurable` for fired runs — e.g. `connections: ['google']`,
@@ -348,7 +356,10 @@ async function bumpJobsGeneration(): Promise<void> {
 
 const jobs = new DurableCollection<ScheduledJob>('scheduler:job', (j) => j.jobId);
 declareCollection('scheduler:job', { // ADR 1169 P2
-  owner: 'host', description: 'One scheduled job of a tenant: cron or interval, the workflow it fires, its owning roster member, user or subject, enabled state, fire bookkeeping, metadata (including who it acts as), configurable and per-fire inputs', tenantKey: 'field', pii: ['ownerUserId', 'ownerSubject', 'metadata', 'inputs'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the job, its roster member or its owning project is deleted' }, references: [{ field: 'rosterId', target: 'roster', onDelete: 'cascade' }, { field: 'ownerSubject.id', target: 'projects:project', onDelete: 'cascade' }, { field: 'ownerSubject.id', target: 'roster', onDelete: 'keep' }, { field: 'workflowId', target: 'wfreg', onDelete: 'keep' }],
+  owner: 'host', description: 'One scheduled job of a tenant: cron or interval, the workflow it fires, its owning roster member, user or subject, enabled state, fire bookkeeping, metadata (including who it acts as), configurable and per-fire inputs', tenantKey: 'field', pii: ['ownerUserId', 'ownerSubject', 'metadata', 'inputs'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the job, its roster member or its owning project is deleted' }, references: [{ field: 'rosterId', target: 'roster', onDelete: 'cascade' }, { field: 'ownerSubject.id', target: 'projects:project', onDelete: 'cascade', when: { field: 'ownerSubject.kind', in: ['project'] } }, { field: 'ownerSubject.id', target: 'roster', onDelete: 'keep', when: { field: 'ownerSubject.kind', in: ['agent'] } }, { field: 'workflowId', target: 'wfreg', onDelete: 'refuse' }],
+  // ADR 1222 D9 — `refuse`, not `keep`: deleteTenantWorkflow refuses (`workflow_scheduled`)
+  // while a job names the workflow (RI-9), so a delete path that skips that guard
+  // shows as `refuse-violated` instead of passing as a kept reference.
 });
 
 // Every successful write through THIS store also advances the job-set token
@@ -409,8 +420,10 @@ export interface ScheduleHorizonError {
    *  cross-tenant existence oracle). `invalid_cron` / `invalid_timezone` /
    *  `schedule_horizon_exceeded` (ADR 0787 D6): an ENABLED job whose cadence can
    *  never fire is refused at write instead of stored inert. `write_contention`
-   *  (D2): the upsert lost its compare-and-swap on every retry. */
-  code: 'schedule_horizon_exceeded' | 'jobid_conflict' | 'invalid_cron' | 'invalid_timezone' | 'write_contention';
+   *  (D2): the upsert lost its compare-and-swap on every retry. `owner_changed`:
+   *  the job no longer has the owner the caller was checked against.
+   *  `agent_mismatch`: it names another agent than the roster member it keeps. */
+  code: 'schedule_horizon_exceeded' | 'jobid_conflict' | 'invalid_cron' | 'invalid_timezone' | 'write_contention' | 'owner_changed' | 'agent_mismatch';
   message: string;
 }
 
@@ -473,12 +486,19 @@ function jobActors(job: ScheduledJob): string[] {
   return out;
 }
 
-/** Does `job` act as `subject`, in any of the forms a store spells it
+/** ADR 0908 D2 — the people a job STOPS with: its actors and, for a feature that says so,
+ *  the person who caused it. That person is not an actor: nothing is granted from here. */
+function jobPeople(job: ScheduledJob): string[] {
+  const causer = job.metadata?.orgScopeSubject;
+  return typeof causer === 'string' && pausesWithCauser(job) ? [...jobActors(job), causer] : jobActors(job);
+}
+
+/** Does `job` stop with `subject`, in any of the forms a store spells it
  *  (`user:<id>` or the raw id — the `eraseSubjectSchedules` matching)? Exact
  *  string forms only: never an alias across issuers. */
 function jobActsAs(job: ScheduledJob, subject: string): boolean {
   const { forms } = subjectKeyForms(subject);
-  return jobActors(job).some((a) => forms.has(a));
+  return jobPeople(job).some((a) => forms.has(a));
 }
 
 /**
@@ -492,7 +512,7 @@ function jobActsAs(job: ScheduledJob, subject: string): boolean {
  */
 export async function jobActorIsInactive(job: ScheduledJob): Promise<boolean> {
   if (!isSessionAuthorityRegistered()) return false;
-  for (const actor of new Set(jobActors(job).filter((a) => a.startsWith('user:')))) {
+  for (const actor of new Set(jobPeople(job).filter((a) => a.startsWith('user:')))) {
     try {
       const state = await resolveSessionSubject(actor);
       if (state !== null && state.status !== 'active') return true;
@@ -501,6 +521,41 @@ export async function jobActorIsInactive(job: ScheduledJob): Promise<boolean> {
     }
   }
   return false;
+}
+
+/**
+ * ADR 0787 D3 (2026-12-23) — the personal workspace a fired run belongs to: the one
+ * the job recorded, else (a job saved before jobs recorded it) worked out from the
+ * people stored on the job. Only when the job lives in a person's own workspace and
+ * EVERY person it names is that workspace's one canonical user, by a keyed read of the
+ * durable account (never the tenant's shape alone: a personal workspace can hold other
+ * members and other user rows). Otherwise nothing, and the run is judged by membership:
+ *  - a key is a delegation, not a person, and its issuer is never read here;
+ *  - a job owned by a project or another shared subject is nobody's own: its editors
+ *    choose what it runs without becoming its actor;
+ *  - an unreadable or inactive account proves nothing.
+ */
+export async function jobPersonalTenant(job: ScheduledJob): Promise<string | undefined> {
+  if (typeof job.metadata?.personalTenant === 'string') return job.metadata.personalTenant;
+  if (!job.tenantId.startsWith('user:')) return undefined;
+  const ownerKind = scheduleSubject(job)?.kind;
+  if (ownerKind !== undefined && ownerKind !== 'user' && ownerKind !== 'agent') return undefined;
+  if (typeof job.metadata?.actingUserId !== 'string' || !isSessionAuthorityRegistered()) return undefined;
+  if (jobActors(job).some((a) => isDelegatedSubject(a))) return undefined; // no account read for a key
+  try {
+    // No subject: only the workspace's own canonical pointer may answer. Without a
+    // pointer the read falls back to the row of the subject it is given, and passing
+    // the job's actor would let any account in this workspace vouch for itself.
+    const home = await resolveSessionSubjectByPersonalTenant(job.tenantId, '');
+    if (home?.status !== 'active') return undefined;
+    for (const person of new Set(jobActors(job))) {
+      if ((await canonicalReviewerUserId(job.tenantId, person)) !== home.userId) return undefined;
+    }
+    return job.tenantId;
+  } catch (err) {
+    log.warn('schedule owner unreadable — firing without a personal workspace', { jobId: job.jobId, error: err instanceof Error ? err.message : String(err) });
+    return undefined;
+  }
 }
 
 /** ADR 0787 D6 — an enabled job's cadence was refused at write. */
@@ -603,6 +658,13 @@ function advancedRow(job: ScheduledJob, tick: number, slot: number | undefined, 
   return job;
 }
 
+/** Is this job off because a person turned it off? Not when the host did (a member
+ *  who left, an erased account or a lapsed plan has its own way back), nor when its
+ *  feature says it did. An unmarked job counts as a person's: see `pausedBy`. */
+export function pausedByPerson(job: ScheduledJob): boolean {
+  return !job.enabled && job.pausedBy !== 'feature' && job.planPause === undefined && !isPausedForRemovedMember(job) && !isErasedJob(job);
+}
+
 /** Register (or replace) a scheduled job. Rejects a first fire beyond
  *  `maxFutureHorizon` with `schedule_horizon_exceeded`, and (ADR 0787 D6) an
  *  ENABLED job whose cadence can never fire. A disabled job stays permissive —
@@ -619,6 +681,15 @@ export async function registerJob(
     ownerSubject?: Subject;
     agentId?: string;
     enabled?: boolean;
+    /** The caller is saving settings, not turning the schedule on: a job a person
+     *  paused stays paused while its cadence and time zone are the same. */
+    keepPause?: boolean;
+    /** Who turned it off, when `enabled` is false. */
+    pausedBy?: 'person' | 'feature';
+    /** A request to replace whatever holds this id, checked against this owner
+     *  (`null` = none, or no such job). Refused when the owner is another by the time
+     *  it writes. An omitted time zone keeps the stored one. */
+    replaces?: { owner: Subject | null };
     metadata?: Record<string, unknown>;
     configurable?: Record<string, unknown>;
     inputs?: Record<string, unknown>;
@@ -636,10 +707,6 @@ export async function registerJob(
       },
     };
   }
-  if (input.enabled !== false) {
-    const refusal = validateCadence(input.cronExpr, input.timezone, nowMs);
-    if (refusal) return { ok: false, error: refusal };
-  }
   // ADR 0309 D1 — ONE-SHOT completion of the shape this file already
   // anticipated ("Undefined when … one-shot/spent"): the EXPLICIT `'once'`
   // sentinel takes its single fire time from `firstFireAtMs`; the advance's
@@ -647,14 +714,13 @@ export async function registerJob(
   // for the Schedules tab + cancel). Grade-pass fix GC-R2: the sentinel is
   // OPT-IN — a typo'd cadence must not become a surprise one-shot (and since
   // ADR 0787 D6 an enabled typo is refused outright).
-  const nextFireAt = computeNextFire(input.cronExpr, nowMs, input.timezone)
-    ?? (input.cronExpr === ONE_SHOT_CRON ? input.firstFireAtMs ?? null : null);
-  const job: ScheduledJob = {
+  const build = (timezone: string | undefined, nextFireAt: number | null): ScheduledJob => ({
     jobId: input.jobId,
     tenantId: input.tenantId,
     cronExpr: input.cronExpr,
     lastFiredTick: null,
     enabled: input.enabled ?? true,
+    ...(input.enabled === false && input.pausedBy !== undefined ? { pausedBy: input.pausedBy } : {}),
     ...(input.workflowId !== undefined ? { workflowId: input.workflowId } : {}),
     ...(input.rosterId !== undefined ? { rosterId: input.rosterId } : {}),
     ...(input.ownerUserId !== undefined ? { ownerUserId: input.ownerUserId } : {}),
@@ -664,10 +730,10 @@ export async function registerJob(
     ...(input.configurable !== undefined ? { configurable: input.configurable } : {}),
     ...(input.inputs !== undefined ? { inputs: input.inputs } : {}),
     ...(input.featureId !== undefined ? { featureId: input.featureId } : {}),
-    ...(input.timezone !== undefined ? { timezone: input.timezone } : {}),
+    ...(timezone !== undefined ? { timezone } : {}),
     ...(nextFireAt !== null ? { nextFireAt } : {}),
     createdAt: new Date(nowMs).toISOString(),
-  };
+  });
   for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
     // ADR 0379 P2 — cross-tenant overwrite guard: the store is jobId-keyed and
     // the public route accepts EXPLICIT jobIds, so without this a caller could
@@ -677,6 +743,16 @@ export async function registerJob(
     if (prior && prior.tenantId !== input.tenantId) {
       return { ok: false, error: { code: 'jobid_conflict', message: 'jobId is not available.' } };
     }
+    if (input.replaces && !sameSubject(prior ? scheduleSubject(prior) : null, input.replaces.owner)) {
+      return { ok: false, error: { code: 'owner_changed', message: 'This schedule changed owner while it was being saved. Reload it and try again.' } };
+    }
+    const timezone = input.timezone ?? (input.replaces ? prior?.timezone : undefined);
+    if (input.enabled !== false) {
+      const refusal = validateCadence(input.cronExpr, timezone, nowMs);
+      if (refusal) return { ok: false, error: refusal };
+    }
+    const job = build(timezone, computeNextFire(input.cronExpr, nowMs, timezone)
+      ?? (input.cronExpr === ONE_SHOT_CRON ? input.firstFireAtMs ?? null : null));
     // ADR 0787 D6 — a SPENT one-shot is not re-fired for the SAME slot. A retried
     // tool call re-registers the same deterministic id with the same fire time;
     // re-arming it fired the follow-up twice. A LATER fire time is a genuine
@@ -695,8 +771,33 @@ export async function registerJob(
     // workspace, as that same actor. The pause survives unless the new row acts
     // as someone else entirely.
     let next = job;
-    if (prior && isPausedForRemovedMember(prior) && jobActors(prior).some((a) => jobActsAs(job, a))) {
-      next = { ...job, enabled: false, metadata: { ...(job.metadata ?? {}), disabledReason: ACTING_MEMBER_REMOVED } };
+    // A replace that names no owner keeps the project (or board) the job belongs
+    // to. Dropping it moved a private project's schedule out from under the
+    // project's own access check, so the whole workspace could read it.
+    if (prior?.ownerSubject && prior.ownerSubject.kind !== 'user' && input.ownerSubject === undefined) {
+      next = { ...next, ownerSubject: prior.ownerSubject };
+    }
+    // The agent stays whoever owns the job: without it the job skips that agent's
+    // pause, never list and approvals.
+    if (prior && !input.rosterId && !input.agentId && prior.agentId !== undefined) next = { ...next, agentId: prior.agentId };
+    // The same for the roster member or the person it belongs to. An erased person
+    // owns nothing: a replace is how such a job is created again.
+    if (prior && input.ownerSubject === undefined && input.rosterId === undefined && input.ownerUserId === undefined) {
+      if (prior.rosterId !== undefined) {
+        // One member's rules must not cover a run by another agent.
+        if (input.agentId && prior.agentId !== undefined && agentStorageId(input.agentId) !== agentStorageId(prior.agentId)) {
+          return { ok: false, error: { code: 'agent_mismatch', message: 'This schedule belongs to another agent. Drop `agentId` to keep that agent, or create a new schedule.' } };
+        }
+        next = { ...next, rosterId: prior.rosterId };
+      }
+      if (prior.ownerUserId !== undefined && prior.ownerUserId !== ERASED) next = { ...next, ownerUserId: prior.ownerUserId };
+      if (prior.ownerSubject?.kind === 'user' && prior.ownerSubject.id !== ERASED) next = { ...next, ownerSubject: prior.ownerSubject };
+    }
+    if (prior && input.keepPause && pausedByPerson(prior) && prior.cronExpr === input.cronExpr && prior.timezone === timezone) {
+      next = { ...next, enabled: false, ...(prior.pausedBy !== undefined ? { pausedBy: prior.pausedBy } : {}) };
+    }
+    if (prior && isPausedForRemovedMember(prior) && jobPeople(prior).some((a) => jobActsAs(next, a))) {
+      next = { ...next, enabled: false, metadata: { ...(job.metadata ?? {}), disabledReason: ACTING_MEMBER_REMOVED } };
     }
     // ADR 0787 D2 — swap against exactly the row this call judged, so a daemon
     // advance landing in between is re-read rather than half-overwritten.
@@ -731,6 +832,10 @@ export function scheduleSubject(job: ScheduledJob): Subject | null {
   return null;
 }
 
+export function sameSubject(a: Subject | null, b: Subject | null): boolean {
+  return a === null || b === null ? a === b : a.kind === b.kind && a.id === b.id;
+}
+
 /** ADR 0045 Phase 2 — list a SUBJECT's jobs (the canonical owner query that
  *  unifies the per-agent + per-user paths). Tenant-scoped. */
 export async function listJobsForSubject(tenantId: string, subject: Subject): Promise<ScheduledJob[]> {
@@ -752,6 +857,8 @@ export async function listJobsByUser(tenantId: string, ownerUserId: string): Pro
   return listJobsForSubject(tenantId, { kind: 'user', id: ownerUserId });
 }
 
+export const PERSONAL_JOB_PREFIX = 'job-personal-';
+
 /** ADR 0025 — the deterministic id for a user-owned schedule, keyed on its
  *  defining content (tenant + owner + workflow + cadence). Lets the profile
  *  "Schedules" create be idempotent: a double-submit collapses to ONE row rather
@@ -760,7 +867,7 @@ export async function listJobsByUser(tenantId: string, ownerUserId: string): Pro
  *  Mirrors the personal-board `personalBoardId` scheme. */
 export function personalScheduleId(tenantId: string, ownerUserId: string, workflowId: string | undefined, cronExpr: string): string {
   const key = createHash('sha256').update(`${tenantId}:${ownerUserId}:${workflowId ?? ''}:${cronExpr}`).digest('hex').slice(0, 24);
-  return `job-personal-${key}`;
+  return `${PERSONAL_JOB_PREFIX}${key}`;
 }
 
 /** Fetch a single job by id, or null when none is registered. */
@@ -799,6 +906,8 @@ export async function setJobEnabled(jobId: string, enabled: boolean): Promise<Sc
  *  before calling (ADR 0787 D3). */
 export interface ScheduledJobPatch {
   enabled?: boolean;
+  /** Who is turning it off, with `enabled: false`. */
+  pausedBy?: 'person' | 'feature';
   cronExpr?: string;
   workflowId?: string;
   metadata?: Record<string, unknown>;
@@ -808,7 +917,13 @@ export interface ScheduledJobPatch {
   mergeMetadata?: Record<string, unknown>;
   /** ADR 0787 D3 — re-stamp who the job acts as (a retarget by the route). */
   actingUserId?: string;
-  timezone?: string;
+  /** The new actor's own personal workspace, read only with `actingUserId`. A new
+   *  actor without one clears the stored value: it described the previous actor. */
+  personalTenant?: string;
+  /** `null` removes the stored zone. */
+  timezone?: string | null;
+  /** Replaces the inputs each fire seeds the run with. */
+  inputs?: Record<string, unknown>;
 }
 
 /** A computed patch is re-derived from the current row on every CAS retry.
@@ -829,21 +944,37 @@ export async function updateJob(
     if (patch.mergeMetadata !== undefined) job.metadata = { ...(job.metadata ?? {}), ...patch.mergeMetadata };
     // `metadata` REPLACES, so it lands BEFORE the server-stamped actor, never over it.
     if (patch.metadata !== undefined) job.metadata = patch.metadata;
-    if (patch.actingUserId !== undefined) job.metadata = { ...(job.metadata ?? {}), actingUserId: patch.actingUserId };
+    if (patch.actingUserId !== undefined) {
+      const { personalTenant: _previousActors, ...rest } = job.metadata ?? {};
+      job.metadata = { ...rest, actingUserId: patch.actingUserId, ...(patch.personalTenant !== undefined ? { personalTenant: patch.personalTenant } : {}) };
+    }
+    // A new workflow chosen without naming who chose it (the project door) is not known
+    // to be the stored person's choice, so their own-workspace stamp does not carry over.
+    // From here "no stamp" means either "saved before stamps" or "cleared on purpose", and
+    // `jobPersonalTenant` cannot tell them apart. It stays safe because the only door that
+    // clears one here edits a project-owned job, which that function never answers for.
+    if (patch.actingUserId === undefined && patch.workflowId !== undefined && patch.workflowId !== job.workflowId && job.metadata?.personalTenant !== undefined) {
+      const { personalTenant: _chosenByAnother, ...rest } = job.metadata;
+      job.metadata = rest;
+    }
     const enabling = patch.enabled === true && !job.enabled;
     // By VALUE (`SCTCD-4`): the panels send `cronExpr` on every edit, and treating
     // "present" as "changed" recomputed `nextFireAt` past a DUE slot on a label
     // edit — which the D1 fence then refused to fire, silently.
     const cadenceChanged = (patch.cronExpr !== undefined && patch.cronExpr !== job.cronExpr)
-      || (patch.timezone !== undefined && patch.timezone !== job.timezone);
+      || (patch.timezone !== undefined && (patch.timezone ?? undefined) !== job.timezone);
     if (patch.enabled !== undefined) job.enabled = patch.enabled;
+    if (job.enabled) delete job.pausedBy;
+    else if (patch.enabled === false && patch.pausedBy !== undefined) job.pausedBy = patch.pausedBy;
     // ADR 0820 §7 — a person's explicit enable/disable wins over the lapse
     // auto-pause: re-enabling fires again (and re-pauses if the plan still
     // refuses); disabling must not be undone by the resume sweep.
     if (patch.enabled !== undefined) delete job.planPause;
     if (patch.cronExpr !== undefined) job.cronExpr = patch.cronExpr;
     if (patch.workflowId !== undefined) job.workflowId = patch.workflowId;
-    if (patch.timezone !== undefined) job.timezone = patch.timezone;
+    if (patch.timezone === null) delete job.timezone;
+    else if (patch.timezone !== undefined) job.timezone = patch.timezone;
+    if (patch.inputs !== undefined) job.inputs = patch.inputs;
     if (enabling && isErasedJob(job)) throw new JobErasedError(jobId);
     // ADR 0815 D4 — a job the member-removed cascade paused still names the
     // ex-member. Re-arming it must RE-OWN it (the enabler becomes every actor

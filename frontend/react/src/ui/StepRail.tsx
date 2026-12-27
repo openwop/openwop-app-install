@@ -3,11 +3,12 @@
  *
  * It is a `<nav>` holding an ordered list, not a tablist: the steps are places
  * with their own addresses, so the current one is marked `aria-current="step"`
- * and a keyboard user moves through them as links. Each step shows its state as
- * a labelled chip with a glyph, never as colour alone (DESIGN.md §5.3, §11).
+ * and a keyboard user moves through them as links. Each step shows its state in
+ * words with a glyph, never as colour alone (DESIGN.md §5.3, §11).
  *
- * The caller owns the words (labels and state labels) and the state→tone map is
- * fixed here, so every rail in the app reads the same way.
+ * The caller owns the words (labels and state labels). The state's glyph is fixed
+ * here and its tone in the stylesheet (`data-state`), so every rail in the app
+ * reads the same way.
  */
 import { Link } from 'react-router-dom';
 import { CheckIcon, CircleIcon, ClockIcon, HelpCircleIcon, AlertIcon } from './icons/index.js';
@@ -32,14 +33,6 @@ export interface StepRailProps {
   currentId?: string;
 }
 
-const TONE: Record<StepRailState, string> = {
-  'not-started': 'chip--muted',
-  'in-progress': 'chip--accent',
-  'needs-you': 'chip--warning',
-  done: 'chip--success',
-  unknown: 'chip--muted',
-};
-
 function Glyph({ state }: { state: StepRailState }): JSX.Element {
   if (state === 'done') return <CheckIcon size={12} aria-hidden />;
   if (state === 'needs-you') return <AlertIcon size={12} aria-hidden />;
@@ -56,8 +49,9 @@ export function StepRail({ label, items, currentId }: StepRailProps): JSX.Elemen
           <li key={item.id} className="step-rail__item">
             <Link to={item.to} className="step-rail__link" data-state={item.state}
               {...(item.id === currentId ? { 'aria-current': 'step' as const } : {})}>
-              <span className="step-rail__name"><span className="step-rail__index" aria-hidden>{i + 1}</span>{item.label}</span>
-              <span className={`chip ${TONE[item.state]}`}><Glyph state={item.state} />{item.stateLabel}</span>
+              <span className="step-rail__index" aria-hidden>{i + 1}</span>
+              <span className="step-rail__name">{item.label}</span>
+              <span className="step-rail__state"><Glyph state={item.state} />{item.stateLabel}</span>
             </Link>
           </li>
         ))}

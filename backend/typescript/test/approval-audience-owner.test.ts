@@ -52,7 +52,7 @@ describe('ADR 0672 D1 — the audience table is complete and correct', () => {
 
   it('leg 2: the nine branches carry the audiences reviewProjection already enforced', () => {
     // Branch 9 — the rule this ADR started from.
-    expect(APPROVAL_AUDIENCE['content-publish']).toEqual({ orgScope: 'host:members:manage' });
+    expect(APPROVAL_AUDIENCE['content-publish']).toEqual({ orgScope: 'host:content:publish' });
     expect(APPROVAL_AUDIENCE['strategy-activation']).toEqual({ orgScope: 'host:members:manage' });
     // Branches 2-4 — field sales, each its OWN scope (a single shared scope would widen three).
     expect(APPROVAL_AUDIENCE['dealer-registration']).toEqual({ orgScope: 'host:dealers:manage' });

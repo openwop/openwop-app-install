@@ -87,6 +87,11 @@ describe('classifyDispatchError — AiProviderError codes', () => {
     expect(r.userMessage).toMatch(/temporarily unavailable/i);
   });
 
+  it.each(['managed_request_refused', 'managed_not_offered'])('%s → its own sentence, no retry', (code) => {
+    expect(classifyDispatchError(new AiProviderError(code as AiProviderErrorCode, 'Try a shorter message.')))
+      .toEqual({ category: 'config', action: 'reconfigure', userMessage: 'Try a shorter message.' });
+  });
+
   // Both 429 shapes. The provider may have asked for an hour (ADR 1238 D7 returns
   // such a 429 at once), and that figure does not reach the classifier, so it must
   // not promise "a few seconds" or hand an automated caller a 2 s backoff.

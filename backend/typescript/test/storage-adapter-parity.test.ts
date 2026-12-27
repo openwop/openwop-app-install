@@ -85,6 +85,8 @@ const { pgMemAdapters } = vi.hoisted(() => {
   // pg-mem has no `strpos`, which real Postgres ships; the tenant fold's bounded read
   // uses it (ADR 0003 4c correction, 2026-11-03). Same semantics: 1-based, 0 = absent.
   db.public.registerFunction({ name: 'strpos', args: [DataType.text, DataType.text], returns: DataType.integer, implementation: (s: string, sub: string) => s.indexOf(sub) + 1 });
+  // pg-mem has no octet_length; Postgres counts UTF-8 bytes, so this does too.
+  db.public.registerFunction({ name: 'octet_length', args: [DataType.text], returns: DataType.integer, implementation: (s: string) => Buffer.byteLength(s, 'utf8') });
   return { pgMemAdapters: db.adapters.createPg() };
 });
 vi.mock('pg', () => ({ default: pgMemAdapters, ...pgMemAdapters }));
@@ -957,6 +959,10 @@ describe('Storage parity: PG_MEM_INCOMPAT skip-set integrity guard', () => {
 /** Contract cases pg-mem cannot run; each one's pg-mem half reports SKIPPED. The
  *  real-Postgres leg runs every one of them. Keys are case titles. */
 const CONTRACT_PG_MEM_INCOMPAT: ReadonlyMap<string, string> = new Map([
+  ['routing rules: a rule with neither a workflow nor an agent is refused, on insert and on update (MSG-2)', 'pg-mem cannot parse `ADD CONSTRAINT … NOT VALID`, so mig 66 skips it there; SQLite and the real-Postgres lane run it'],
+  ['declared host_ext_kv indexes: build, list valid, build again is a no-op, drop; a foreign name is refused', 'pg-mem has no pg_index catalog and no CREATE INDEX CONCURRENTLY (ADR 1220 D3: the reconciler reports unsupported there); SQLite and real Postgres run it'],
+  ['cleanRunChildOrphans never counts or deletes a live run\'s rows, with or without holds (ADR 1222 P7c)', 'pg-mem silently matches nothing for `= ANY($1)` and cannot parse `count(*) FILTER`; SQLite and real Postgres run it'],
+  ['media bytes: put, whole read, ranged read, replace and delete, each under its own tenant', 'pg-mem does not round-trip a bytea parameter byte for byte; the real-Postgres lane runs it (ADR 1219 P4)'],
   ['retention candidates by cap: archived then read past the overflow, never unread (ADR 0566)', 'pg-mem cannot parse `IS NOT DISTINCT FROM` (the NULL-recipient group join); the real-Postgres lane runs it'],
   ['managed usage: sum over alsoLike buckets, bucket listing, erasure with alsoLike', 'pg-mem cannot parse `LIKE … ESCAPE` (the literal-prefix match)'],
   ['managed usage: an escaped LIKE wildcard in alsoLike matches only literally', 'pg-mem cannot parse `LIKE … ESCAPE` (the literal-prefix match)'],
@@ -974,6 +980,7 @@ const CONTRACT_PG_MEM_INCOMPAT: ReadonlyMap<string, string> = new Map([
   ['invocation log: put → get by attempt, latest, cache key, run effects', 'pg-mem does not see the migrated unique index the ON CONFLICT names'],
   ['run effects: one keyed row per native call, the locator excluded', 'pg-mem does not see the migrated unique index the ON CONFLICT names'],
   ['invocation claim: one winner, takeover only when stale and unresolved, release', 'pg-mem `INSERT … ON CONFLICT DO UPDATE … WHERE` admits a held claim'],
+  ['messaging upserts: an id of another tenant is not saved over, and the owner still can', 'pg-mem ignores the `WHERE` of `INSERT … ON CONFLICT DO UPDATE … WHERE`; SQLite and real Postgres run it'],
   ['workspace files: CAS put, owner-scoped get/list/delete', 'pg-mem cannot parse `LIKE … ESCAPE` (the literal-prefix match)'],
   ['chat messages: append, page, count, get, edit, search, tenant-scoped delete', 'pg-mem has no hashtext() (the per-key advisory lock)'],
   ['chat DSAR: list by author, redact to tombstones, other authors and tenants kept', 'pg-mem has no hashtext() (the per-key advisory lock)'],
@@ -983,6 +990,7 @@ const CONTRACT_PG_MEM_INCOMPAT: ReadonlyMap<string, string> = new Map([
   ['kvCompareAndSwap / kvCompareAndDelete: text and version guards', 'pg-mem `INSERT … ON CONFLICT DO NOTHING` inserts over an existing key'],
   ['kvFenced: a matching fence inserts if absent, once', 'pg-mem `INSERT … ON CONFLICT DO NOTHING` inserts over an existing key (same as the unfenced CAS case)'],
   ['kvCountOlderThan counts by last write time under the prefix', 'pg-mem cannot parse `LIKE … ESCAPE` (the literal-prefix match)'],
+  ['kvExpiredPage / kvCountExpired: one selection, holds excluded, untenanted kept, keyset by (expires_at, key)', 'pg-mem returns no rows for `ns = $1 AND expires_at < $2 AND <the hold term>`, though each term alone matches, and with no held tenant too (measured 2026-12-22); SQLite and real Postgres run it'],
   ['kvNamespaceStats groups by the longest registered prefix', 'pg-mem cannot parse the grouped `unnest(ARRAY[…])` statement'],
   ['stamp backfill: unstamped page, stamp batch, count drops to zero', 'pg-mem cannot parse the keyset page (`ORDER BY k USING ~<~`)'],
   ['JSON copy backfill (Postgres only): list, count over cap, fill, count', 'pg-mem cannot parse the size-capped page (`null::bigint` CASE)'],

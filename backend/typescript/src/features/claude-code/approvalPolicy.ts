@@ -17,7 +17,8 @@ export function registerClaudeCodeApprovalPolicy(): void {
   // ADR 0785 D7 — only the device's human decides, and never a key. The
   // PendingApproval claim route checks no scope, so absent this a device key (or
   // any identified co-tenant) could approve Claude Code's own prompt.
-  registerApprovalEligibility('claude-code-permission', async (_tenantId, decidedBy, approval) => {
+  registerApprovalEligibility('claude-code-permission', async (_tenantId, decider, approval) => {
+    const decidedBy = decider?.ref;
     const owner = approval.policy?.approverRefs?.[0];
     if (!decidedBy || decidedBy.startsWith('apikey:') || !owner || decidedBy !== owner) {
       throw new OpenwopError('forbidden', 'Only the person who paired this Claude Code device can answer its permission prompts.', 403, {});

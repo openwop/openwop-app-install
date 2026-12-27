@@ -4,7 +4,8 @@
  * per-subscription delivery counts, recent attempts with backoff state, and
  * trigger-subscription pause/resume. The two write affordances (manual retry,
  * pause/resume) are superadmin-gated server-side — the buttons surface the
- * backend's 404/403 honestly when the caller lacks the power.
+ * backend's 404/403 honestly when the caller lacks the power. A webhook nobody is
+ * recorded for can be kept or deleted by an admin of the open workspace (ADR 0755).
  */
 import { Button } from '../../ui/Button.js';
 import { useCallback, useEffect, useMemo, useState } from 'react';
@@ -14,8 +15,8 @@ import { toast } from '../../ui/toast.js';
 import { confirm } from '../../ui/confirm.js';
 import { listOrgs } from '../../client/accessClient.js';
 import {
-  getWebhookSummary, retryDelivery, setTriggerSubscriptionState,
-  type WebhookSummary, type OpsDelivery,
+  deleteWebhook, getWebhookSummary, keepWebhook, retryDelivery, setTriggerSubscriptionState,
+  type OpsWebhookRow, type WebhookSummary, type OpsDelivery,
 } from '../../client/operationsClient.js';
 import { AdminPageHeader } from '../../chrome/AdminPageHeader.js';
 
@@ -98,6 +99,29 @@ export function OperationsWebhooksPage(): JSX.Element {
       await load();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : t('stateChangeFailed'));
+    } finally { setBusy(false); }
+  };
+
+  const onKeep = async (w: OpsWebhookRow): Promise<void> => {
+    setBusy(true);
+    try {
+      await keepWebhook(w.subscriptionId);
+      toast.success(t('webhookKept'));
+      await load();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : t('webhookKeepFailed'));
+    } finally { setBusy(false); }
+  };
+
+  const onDelete = async (w: OpsWebhookRow): Promise<void> => {
+    if (!(await confirm({ title: t('webhookDeleteConfirmTitle'), body: t('webhookDeleteConfirmBody', { url: w.url }), confirmLabel: t('webhookDelete'), danger: true }))) return;
+    setBusy(true);
+    try {
+      await deleteWebhook(w.tenantId, w.subscriptionId);
+      toast.success(t('webhookDeleted'));
+      await load();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : t('webhookDeleteFailed'));
     } finally { setBusy(false); }
   };
 
@@ -188,6 +212,14 @@ export function OperationsWebhooksPage(): JSX.Element {
                   <strong>{w.url}</strong>
                   {summary.crossTenant ? <span className="chip chip--muted">{w.tenantId}</span> : null}
                 </header>
+                {w.unknownRegistrant ? <Notice variant="warning">{t('webhookUnknownRegistrant')}</Notice> : null}
+                {w.unknownRegistrant && w.canReview ? (
+                  <span className="action-bar">
+                    <Button variant="secondary" size="sm" disabled={busy} onClick={() => void onKeep(w)}>{t('webhookKeep')}</Button>
+                    <Button variant="danger" size="sm" disabled={busy} onClick={() => void onDelete(w)}>{t('webhookDelete')}</Button>
+                  </span>
+                ) : null}
+                {w.formerRegistrant ? <p className="u-label-sm u-text-muted">{t('webhookFormerRegistrant')}</p> : null}
                 <p>
                   <span className="chip chip--warning">{t('pendingCount', { n: w.counts.pending })}</span>{' '}
                   <span className="chip chip--danger">{t('deadCount', { n: w.counts.dead })}</span>{' '}

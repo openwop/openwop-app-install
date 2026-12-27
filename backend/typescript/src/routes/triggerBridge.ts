@@ -43,6 +43,7 @@ import { requireProtocolScope } from '../host/protocolAuthorization.js';
 import { signStandardWebhooks } from '../host/webhookSignature.js';
 import { fromWireRunId, toWireRunId } from '../host/v2Ids.js';
 import { looksProjected, unprojectBoundId } from '../host/boundIdProjection.js';
+import { refuseLastingAccess } from '../host/recentAuth.js';
 import { createLogger } from '../observability/logger.js';
 import { withTenantScope } from '../storage/eventEraAdapter.js';
 import { assertWorkflowClientAccess } from '../host/workflowClientAccess.js';
@@ -175,6 +176,7 @@ export function registerTriggerBridgeRoutes(app: Express, deps?: Deps): void {
   app.post('/trigger-subscriptions', async (req, res, next) => {
     try {
       await requireProtocolScope(req, 'webhooks:manage');
+      refuseLastingAccess(req, 'create a trigger'); // ADR-1345
       if (!triggerIngestionEnabled() || !deps) {
         throw unadvertisedError(req, TRIGGER_INGESTION_OFF);
       }

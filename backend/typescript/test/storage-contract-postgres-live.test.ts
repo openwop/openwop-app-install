@@ -12,8 +12,11 @@
  * anything skips. Without a DSN (the default `npm run ci` gate) the whole file
  * skips with a notice. By hand:
  *   OPENWOP_PG_TEST_DSN=postgres://… node node_modules/vitest/vitest.mjs run test/storage-contract-postgres-live.test.ts
- * Every id the cases write is unique per run, so a shared database is safe; the
- * rows are left behind.
+ * Every id the cases write is unique per run, so the list can re-run, in any
+ * order, on a database it has used before (the rows are left behind). It is NOT
+ * safe beside a concurrent writer to the same database: some cases read or drain
+ * host-wide (the countPrunableEngineRows delta, the expired-secret and
+ * terminal-run drains). The lane gives each file its own scratch database (C-4).
  */
 import { afterAll, beforeAll, describe } from 'vitest';
 import { openPostgresStorage } from '../src/storage/postgres/index.js';

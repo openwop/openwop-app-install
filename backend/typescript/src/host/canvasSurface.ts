@@ -16,7 +16,7 @@
 import { getOrg, listOrgs, resolveEffectiveAccess, runOrgScopeSubject } from './accessControlService.js';
 import { appendAudit, AUDIT_KIND_GOVERNANCE_DECISION } from './auditChainService.js';
 import { resolveSubjectOrg } from './subjectOrgScope.js';
-import { hasWorkflowScope } from './workflowWriteAuthority.js';
+import { runPersonHasWorkflowScope } from './workflowWriteAuthority.js';
 import { canvasTypeValidator, isPrivilegedCanvasType, resolveCanvasTypeAccess } from './canvasTypeOwnership.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { chargedAdmission, insertRunWithStartContext } from './runInsert.js';
@@ -115,7 +115,7 @@ const canvases = new DurableCollection<Canvas>(
   (c) => ({ canvasId: c.canvasId, canvasTypeId: c.canvasTypeId, ...(c.name ? { name: c.name } : {}), ...(c.projectId ? { projectId: c.projectId } : {}), ownerSubject: c.ownerSubject ?? null, orgId: c.orgId ?? null, version: c.version, updatedAt: c.updatedAt }),
 );
 declareCollection('canvas', { // ADR 1169 P2
-  owner: 'host', description: 'A canvas of any canvas type: type, name, project, owning subject, org, the full canvas state, version and metadata (including the producing user)', tenantKey: 'indexed', pii: ['ownerSubject', 'metadata'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until deleted; app-builder canvases have their own retention purger' }, references: [{ field: 'ownerSubject.id', target: 'projects:project', onDelete: 'cascade' }, { field: 'ownerSubject.id', target: 'roster', onDelete: 'keep' }],
+  owner: 'host', description: 'A canvas of any canvas type: type, name, project, owning subject, org, the full canvas state, version and metadata (including the producing user)', tenantKey: 'indexed', pii: ['ownerSubject', 'metadata'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until deleted; app-builder canvases have their own retention purger' }, references: [{ field: 'ownerSubject.id', target: 'projects:project', onDelete: 'cascade', when: { field: 'ownerSubject.kind', in: ['project'] } }, { field: 'ownerSubject.id', target: 'roster', onDelete: 'keep', when: { field: 'ownerSubject.kind', in: ['agent'] } }],
 });
 
 // ── version history (ADR 0305 Phase E — the CMS ADR 0206 PageVersion pattern) ──
@@ -996,7 +996,8 @@ const runCanvasRefusal = (code: string, message: string, extra: Record<string, u
  *   4. the role floor: the run's person (actor, else causing member) holds
  *      `workspace:read|write` in the tenant (ADR 0837's floor; no person ⇒ no
  *      check, as for every feature surface), `forbidden_scope`. It is ADR
- *      0822's `hasWorkflowScope`, the in-run twin of the HTTP door, so a
+ *      0822's `hasWorkflowScope` (through `runPersonHasWorkflowScope`, which
+ *      also knows a child run's personal workspace), the in-run twin of the HTTP door, so a
  *      configured operator key's run is the tenant's own principal here too;
  *   5. a subject-owned canvas needs a person who may read it
  *      (`canvasReadAllowed`, shared with the editor + chat tools) — refused as
@@ -1021,7 +1022,7 @@ export async function assertCanvasRunAccess(
   const person = runOrgScopeSubject(scope);
   if (person) {
     const needed = need === 'write' ? 'workspace:write' : 'workspace:read';
-    if (!(await hasWorkflowScope({ tenantId: scope.tenantId, actingUserId: person, ...(scope.personalTenant ? { personalTenant: scope.personalTenant } : {}) }, needed))) {
+    if (!(await runPersonHasWorkflowScope(scope, needed))) {
       throw new OpenwopError('forbidden_scope', `Missing required scope: ${needed}`, 403, { requiredScope: needed });
     }
   }

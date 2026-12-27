@@ -60,6 +60,8 @@ export function ColorField({
   hexAriaLabel,
   /** Offer the `none` swatch (SVG fills; text colors usually shouldn't). */
   allowNone = true,
+  disabled = false,
+  offered,
 }: {
   id: string;
   value: string;
@@ -67,9 +69,13 @@ export function ColorField({
   /** Accessible name for the free-text input (the field label names the group). */
   hexAriaLabel: string;
   allowNone?: boolean;
+  disabled?: boolean;
+  /** The colours to offer in place of this app's own, for a colour that is not the app's. */
+  offered?: ReadonlyArray<{ value: string; label: string }>;
 }): JSX.Element {
   const { t } = useTranslation('ui');
-  const swatches = useThemeSwatches();
+  const own = useThemeSwatches();
+  const swatches = offered ?? own.map((s) => ({ value: s.value, label: t(s.labelKey) }));
   const [, bump] = useState(0);
   const pick = (v: string | undefined): void => {
     if (v) remember(v);
@@ -84,19 +90,21 @@ export function ColorField({
       <div className="ui-color-field__swatches" role="group" aria-label={t('colorSwatches')}>
         {swatches.map((s) => (
           <button
-            key={s.labelKey}
+            key={`${s.label}-${s.value}`}
             type="button"
+            disabled={disabled}
             className={`ui-color-field__swatch${norm(value) === norm(s.value) ? ' is-active' : ''}`}
             style={{ background: s.value }}
             onClick={() => pick(s.value)}
-            title={t(s.labelKey)}
-            aria-label={t(s.labelKey)}
+            title={s.label}
+            aria-label={s.label}
             aria-pressed={norm(value) === norm(s.value)}
           />
         ))}
         {allowNone ? (
           <button
             type="button"
+            disabled={disabled}
             className={`ui-color-field__swatch ui-color-field__swatch--none${norm(value) === 'none' ? ' is-active' : ''}`}
             onClick={() => pick('none')}
             title={t('colorNone')}
@@ -108,6 +116,7 @@ export function ColorField({
           <button
             key={`r-${r}`}
             type="button"
+            disabled={disabled}
             className={`ui-color-field__swatch${norm(value) === norm(r) ? ' is-active' : ''}`}
             style={{ background: r }}
             onClick={() => pick(r)}
@@ -121,6 +130,7 @@ export function ColorField({
         <input
           id={id}
           type="color"
+          disabled={disabled}
           className="cv-editor__color"
           // A non-hex current value (token color, 'none') previews as the
           // resolved accent — the text input remains the source of truth.
@@ -129,6 +139,7 @@ export function ColorField({
         />
         <input
           type="text"
+          disabled={disabled}
           className="cv-editor__input"
           aria-label={hexAriaLabel}
           value={value}
@@ -139,6 +150,7 @@ export function ColorField({
         {dropper ? (
           <Button
             variant="quiet" size="sm"
+            disabled={disabled}
             aria-label={t('colorPickFromScreen')}
             title={t('colorPickFromScreen')}
             onClick={() => {

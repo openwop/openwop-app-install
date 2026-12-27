@@ -26,8 +26,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import { FormsRequestError, type FormDef, type Submission } from '../formsClient.js';
+import { FormsRequestError, type FormDef, type FormDisplay, type Submission } from '../formsClient.js';
 import { whenProblem } from '../FieldWhenEditor.js';
+import { displayProblem } from '../FormDisplaysEditor.js';
 import { endingLinkOk, endingProblem, endingsForSave, followRename } from '../FormEndingsEditor.js';
 
 /**
@@ -45,10 +46,20 @@ const client = vi.hoisted(() => ({
   setFormStatus: vi.fn<FC['setFormStatus']>(), listIntakeLists: vi.fn<FC['listIntakeLists']>(),
   listSubmissionsPage: vi.fn<FC['listSubmissionsPage']>(), listSubmissions: vi.fn<FC['listSubmissions']>(),
   deleteSubmission: vi.fn<FC['deleteSubmission']>(), releaseSubmission: vi.fn<FC['releaseSubmission']>(),
-  retrySubmissionContact: vi.fn<FC['retrySubmissionContact']>(),
+  retrySubmissionContact: vi.fn<FC['retrySubmissionContact']>(), listDisplayPages: vi.fn<FC['listDisplayPages']>(),
   listFormTemplates: vi.fn<FC['listFormTemplates']>(), createFormFromTemplate: vi.fn<FC['createFormFromTemplate']>(),
+  listContactFieldOptions: vi.fn<FC['listContactFieldOptions']>(),
+  getAlertEmailStatus: vi.fn<FC['getAlertEmailStatus']>(),
 }));
 vi.mock('../formsClient.js', async (orig) => ({ ...(await orig<FC>()), ...client }));
+const access = vi.hoisted(() => ({ listMembers: vi.fn<(typeof import('../../../client/accessClient.js'))['listMembers']>() }));
+vi.mock('../../../client/accessClient.js', async (orig) => ({ ...(await orig<typeof import('../../../client/accessClient.js')>()), ...access }));
+const chain = vi.hoisted(() => ({
+  instantiateChain: vi.fn<(typeof import('../../../builder/persistence/backendStore.js'))['instantiateChain']>(),
+  createHostEventBinding: vi.fn<(typeof import('../../../client/hostEventBindingsClient.js'))['createHostEventBinding']>(),
+}));
+vi.mock('../../../builder/persistence/backendStore.js', async (orig) => ({ ...(await orig<typeof import('../../../builder/persistence/backendStore.js')>()), instantiateChain: chain.instantiateChain }));
+vi.mock('../../../client/hostEventBindingsClient.js', async (orig) => ({ ...(await orig<typeof import('../../../client/hostEventBindingsClient.js')>()), createHostEventBinding: chain.createHostEventBinding }));
 const ui = vi.hoisted(() => ({ confirm: vi.fn<(typeof import('../../../ui/confirm.js'))['confirm']>() }));
 const toasts = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }));
 import { makeFeatureAccess } from '../../../featureToggles/__testing__/makeFeatureAccess.js';
@@ -68,8 +79,8 @@ const form = (over: Partial<FormDef> = {}): FormDef => ({
 });
 const sub = (over: Partial<Submission> = {}): Submission => ({ submissionId: 's1', formId: 'f1', values: { name: 'Ada' }, createdAt: '2026-01-03T00:00:00.000Z', ...over });
 
-const renderDetail = () => render(
-  <MemoryRouter initialEntries={['/forms/f1?org=o1']}>
+const renderDetail = (tab?: 'analysis' | 'submissions') => render(
+  <MemoryRouter initialEntries={[tab ? `/forms/f1?org=o1&tab=${tab}` : '/forms/f1?org=o1']}>
     <Routes><Route path="/forms/:formId" element={<FormDetailPage />} /></Routes>
   </MemoryRouter>);
 
@@ -80,6 +91,10 @@ beforeEach(() => {
   client.listOrgs.mockResolvedValue([{ orgId: 'o1', name: 'Personal workspace' }]);
   client.getForm.mockResolvedValue(form());
   client.listIntakeLists.mockResolvedValue([]);
+  client.listContactFieldOptions.mockResolvedValue([]);
+  client.getAlertEmailStatus.mockResolvedValue([]);
+  access.listMembers.mockResolvedValue([]);
+  client.listDisplayPages.mockResolvedValue([{ pageId: 'p1', title: 'Home' }, { pageId: 'p2', title: 'Pricing' }]);
   client.listSubmissionsPage.mockResolvedValue({ submissions: [], nextCursor: null, flaggedCount: 0, droppedCount: 0 });
 });
 
@@ -88,7 +103,7 @@ describe('ADR 0330 correction 2026-12-15 — a lead that did not reach CRM', () 
 
   it('says it is being retried, and offers no button, while an automatic try is planned', async () => {
     client.listSubmissionsPage.mockResolvedValue(page({ sinkRetry: { attempts: 2, nextAt: '2026-01-03T00:05:00.000Z' } }));
-    renderDetail();
+    renderDetail('submissions');
     expect((await screen.findByText('Not in CRM yet, retrying')).className).toContain('chip--warning');
     expect(screen.getByText(/tried again automatically/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Add to CRM again' })).toBeNull();
@@ -98,7 +113,7 @@ describe('ADR 0330 correction 2026-12-15 — a lead that did not reach CRM', () 
     client.listSubmissionsPage.mockResolvedValue(page({}));
     client.retrySubmissionContact.mockResolvedValueOnce({ delivered: false, submission: sub({ error: 'contact_create_failed', sinkRetry: { attempts: 7 } }) });
     client.retrySubmissionContact.mockResolvedValueOnce({ delivered: true, submission: sub({ contactId: 'crm:1' }) });
-    renderDetail();
+    renderDetail('submissions');
     fireEvent.click(await screen.findByRole('button', { name: 'Add to CRM again' }));
     await waitFor(() => expect(toasts.error).toHaveBeenCalledWith(expect.stringMatching(/still couldn’t be added/)));
     expect(client.retrySubmissionContact).toHaveBeenCalledWith('o1', 'f1', 's1');
@@ -110,7 +125,7 @@ describe('ADR 0330 correction 2026-12-15 — a lead that did not reach CRM', () 
 
   it('never offers it for a failure that cannot pass, or for an erased person', async () => {
     client.listSubmissionsPage.mockResolvedValue({ submissions: [sub({ error: 'no_contact_fields' }), sub({ submissionId: 's2', error: 'contact_create_failed', erasedAt: '2026-01-04T00:00:00.000Z' })], nextCursor: null, flaggedCount: 0, droppedCount: 0 });
-    renderDetail();
+    renderDetail('submissions');
     await screen.findByText('no contact fields');
     expect(screen.queryByRole('button', { name: 'Add to CRM again' })).toBeNull();
   });
@@ -120,7 +135,7 @@ describe('ADR 0850 D3/D5 — held rows', () => {
   it('Release delivers the row, replaces it in place, and moves the held count', async () => {
     client.listSubmissionsPage.mockResolvedValue({ submissions: [sub({ flagged: 'honeypot', values: { name: 'Real Person' } })], nextCursor: null, flaggedCount: 1, droppedCount: 0 });
     client.releaseSubmission.mockResolvedValue({ released: true, submission: sub({ values: { name: 'Real Person' }, contactId: 'crm:1', releasedAt: '2026-01-04T00:00:00.000Z' }) });
-    renderDetail();
+    renderDetail('submissions');
     const release = await screen.findByRole('button', { name: /^release$/i });
     const discard = screen.getByRole('button', { name: /^discard$/i });
     // The server's held count, before…
@@ -140,7 +155,7 @@ describe('ADR 0850 D3/D5 — held rows', () => {
     client.listSubmissionsPage.mockResolvedValue({ submissions: [sub({ flagged: 'honeypot' })], nextCursor: null, flaggedCount: 1, droppedCount: 0 });
     let settle: (v: Awaited<ReturnType<FC['releaseSubmission']>>) => void = () => undefined;
     client.releaseSubmission.mockReturnValue(new Promise((r) => { settle = r; }));
-    renderDetail();
+    renderDetail('submissions');
     const release = await screen.findByRole('button', { name: /^release$/i });
     fireEvent.click(release);
     await waitFor(() => expect(client.releaseSubmission).toHaveBeenCalledTimes(1));
@@ -156,7 +171,7 @@ describe('ADR 0850 D3/D5 — held rows', () => {
   it('an erased row is named as erased, not as a generic failure', async () => {
     client.listSubmissionsPage.mockResolvedValue({ submissions: [sub({ flagged: 'guard' })], nextCursor: null, flaggedCount: 1, droppedCount: 0 });
     client.releaseSubmission.mockRejectedValueOnce(new FormsRequestError('releaseSubmission', 409, 'erased', 'submission_erased'));
-    renderDetail();
+    renderDetail('submissions');
     fireEvent.click(await screen.findByRole('button', { name: /^release$/i }));
     await waitFor(() => expect(toasts.error).toHaveBeenCalledWith(expect.stringMatching(/erased on request/i)));
   });
@@ -164,7 +179,7 @@ describe('ADR 0850 D3/D5 — held rows', () => {
   it('a 409 that is a contended row is NOT reported as an erasure (FRM2CD-5)', async () => {
     client.listSubmissionsPage.mockResolvedValue({ submissions: [sub({ flagged: 'guard' })], nextCursor: null, flaggedCount: 1, droppedCount: 0 });
     client.releaseSubmission.mockRejectedValueOnce(new FormsRequestError('releaseSubmission', 409, 'kept changing', 'contended'));
-    renderDetail();
+    renderDetail('submissions');
     fireEvent.click(await screen.findByRole('button', { name: /^release$/i }));
     await waitFor(() => expect(toasts.error).toHaveBeenCalled());
     expect(toasts.error).not.toHaveBeenCalledWith(expect.stringMatching(/erased on request/i));
@@ -172,7 +187,7 @@ describe('ADR 0850 D3/D5 — held rows', () => {
 
   it('a burst-held row names its reason', async () => {
     client.listSubmissionsPage.mockResolvedValue({ submissions: [sub({ flagged: 'burst' })], nextCursor: null, flaggedCount: 1, droppedCount: 0 });
-    renderDetail();
+    renderDetail('submissions');
     const chip = await screen.findByText(/^Held$/, { selector: '.chip' });
     expect(chip.getAttribute('title')).toMatch(/burst/i);
   });
@@ -182,7 +197,7 @@ describe('issue 5960 — a clean row has its own Delete', () => {
   it('confirms that it cannot be undone, deletes, and removes the row', async () => {
     client.listSubmissionsPage.mockResolvedValue({ submissions: [sub({ values: { name: 'Test Entry' } })], nextCursor: null, flaggedCount: 0, droppedCount: 0 });
     client.deleteSubmission.mockResolvedValue(undefined);
-    renderDetail();
+    renderDetail('submissions');
     const del = await screen.findByRole('button', { name: /^delete submission$/i });
     // A clean row is not in the quarantine: no Release, no Discard.
     expect(screen.queryByRole('button', { name: /^release$/i })).toBeNull();
@@ -200,7 +215,7 @@ describe('issue 5960 — a clean row has its own Delete', () => {
   it('a declined confirm deletes nothing', async () => {
     client.listSubmissionsPage.mockResolvedValue({ submissions: [sub()], nextCursor: null, flaggedCount: 0, droppedCount: 0 });
     ui.confirm.mockResolvedValue(false);
-    renderDetail();
+    renderDetail('submissions');
     fireEvent.click(await screen.findByRole('button', { name: /^delete submission$/i }));
     await waitFor(() => expect(ui.confirm).toHaveBeenCalled());
     expect(client.deleteSubmission).not.toHaveBeenCalled();
@@ -209,7 +224,7 @@ describe('issue 5960 — a clean row has its own Delete', () => {
   it('a legal hold is named, and the row stays', async () => {
     client.listSubmissionsPage.mockResolvedValue({ submissions: [sub({ values: { name: 'Real Lead' } })], nextCursor: null, flaggedCount: 0, droppedCount: 0 });
     client.deleteSubmission.mockRejectedValueOnce(new FormsRequestError('deleteSubmission', 409, 'legal hold', 'legal_hold'));
-    renderDetail();
+    renderDetail('submissions');
     fireEvent.click(await screen.findByRole('button', { name: /^delete submission$/i }));
     // The page's own copy, not the server detail echoed by the generic failure toast.
     await waitFor(() => expect(toasts.error).toHaveBeenCalledWith(expect.stringMatching(/so its submissions can’t be deleted/)));
@@ -218,7 +233,7 @@ describe('issue 5960 — a clean row has its own Delete', () => {
 
   it('a held row keeps Release and Discard, and gets no second Delete', async () => {
     client.listSubmissionsPage.mockResolvedValue({ submissions: [sub({ flagged: 'honeypot' })], nextCursor: null, flaggedCount: 1, droppedCount: 0 });
-    renderDetail();
+    renderDetail('submissions');
     await screen.findByRole('button', { name: /^discard$/i });
     expect(screen.queryByRole('button', { name: /^delete submission$/i })).toBeNull();
   });
@@ -234,6 +249,110 @@ describe('ADR 0850 D1 — the support-ticket opt-in (user decision: per form, de
     fireEvent.click(screen.getByRole('button', { name: /^save/i }));
     await waitFor(() => expect(client.updateForm).toHaveBeenCalled());
     expect(client.updateForm.mock.calls[0]![2]).toMatchObject({ createTicket: true });
+  });
+});
+
+// ADR 0330 addition A1 (FRM-11) — who a form tells, and the email copy.
+describe('ADR 0330 A1 — the people a form tells', () => {
+  it('lists signed-in members, keeps a removed one visible, and saves the list and the email choice', async () => {
+    const member = (subject: string | undefined, displayName: string) => ({ memberId: `m-${displayName}`, orgId: 'o1', tenantId: 't', ...(subject ? { subject } : {}), displayName, roles: ['viewer'], teamIds: [], createdAt: '', updatedAt: '' });
+    access.listMembers.mockResolvedValue([member('u:ann', 'Ann'), member(undefined, 'Invited'), member('u:bo', 'Bo')]);
+    client.getForm.mockResolvedValue(form({ alertOnSubmission: true, alertUserIds: ['u:gone'] }));
+    client.updateForm.mockResolvedValue(form());
+    renderDetail();
+    expect(await screen.findByRole('checkbox', { name: 'Ann' })).toBeTruthy();
+    expect(screen.queryByRole('checkbox', { name: 'Invited' })).toBeNull(); // never signed in: cannot be told
+    expect((screen.getByRole('checkbox', { name: 'u:gone (no longer a member)' }) as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Bo' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'u:gone (no longer a member)' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Also send an email' }));
+    fireEvent.click(screen.getByRole('button', { name: /^save/i }));
+    await waitFor(() => expect(client.updateForm).toHaveBeenCalled());
+    expect(client.updateForm.mock.calls[0]![2]).toMatchObject({ alertUserIds: ['u:bo'], alertEmail: true });
+    expect(client.getAlertEmailStatus).not.toHaveBeenCalled(); // the saved form had no email copy
+  });
+
+  it('says so when it cannot tell whose email copy will be sent', async () => {
+    client.getForm.mockResolvedValue(form({ alertOnSubmission: true, alertUserIds: ['u:ann'], alertEmail: true }));
+    access.listMembers.mockResolvedValue([]);
+    client.getAlertEmailStatus.mockRejectedValue(new Error('down'));
+    renderDetail();
+    expect(await screen.findByText(/could not check who has email notifications/)).toBeTruthy();
+  });
+
+  it('names the people whose email copy will not be sent', async () => {
+    access.listMembers.mockResolvedValue([{ memberId: 'm-ann', orgId: 'o1', tenantId: 't', subject: 'u:ann', displayName: 'Ann', roles: ['viewer'], teamIds: [], createdAt: '', updatedAt: '' }]);
+    client.getForm.mockResolvedValue(form({ alertOnSubmission: true, alertUserIds: ['u:ann', 'u:cy'], alertEmail: true }));
+    client.getAlertEmailStatus.mockResolvedValue([{ userId: 'u:ann', emailOn: false }, { userId: 'u:cy', emailOn: true }]);
+    renderDetail();
+    expect(await screen.findByText('No email will reach Ann: their email notifications are off. They still get the in-app notice.')).toBeTruthy();
+  });
+});
+
+// ADR 0330 addition A3 (FRM-11) — new responses posted to a Slack channel.
+describe('ADR 0330 A3 — post new responses to Slack', () => {
+  it('makes the chain copy with this form and channel, binds it to the response event, and says where to manage it', async () => {
+    client.getForm.mockResolvedValue(form());
+    chain.instantiateChain.mockResolvedValue({ workflowId: 'wf-slack', nodeCount: 6 });
+    chain.createHostEventBinding.mockResolvedValue({ bindingId: 'b1', eventType: 'host.forms.submission.created', workflowId: 'wf-slack', enabled: true } as Awaited<ReturnType<typeof chain.createHostEventBinding>>);
+    renderDetail();
+    fireEvent.change(await screen.findByLabelText('Post new responses to a Slack channel'), { target: { value: ' #leads ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Set up' }));
+    expect(await screen.findByText(/New responses will post to #leads\./)).toBeTruthy();
+    expect(chain.instantiateChain).toHaveBeenCalledWith('forms-intake.notify-chat', { formId: form().formId, channel: '#leads' }, expect.any(String));
+    expect(chain.createHostEventBinding).toHaveBeenCalledWith({ eventType: 'host.forms.submission.created', workflowId: 'wf-slack' });
+    expect(screen.getByRole('link', { name: 'Pause or remove it under Event bindings' }).getAttribute('href')).toBe('/event-bindings');
+  });
+
+  it('says so when it cannot be set up, and binds nothing', async () => {
+    client.getForm.mockResolvedValue(form());
+    chain.instantiateChain.mockRejectedValue(new Error('forbidden_scope'));
+    chain.createHostEventBinding.mockClear();
+    renderDetail();
+    fireEvent.change(await screen.findByLabelText('Post new responses to a Slack channel'), { target: { value: '#leads' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Set up' }));
+    expect(await screen.findByText(/It could not be set up\./)).toBeTruthy();
+    expect(chain.createHostEventBinding).not.toHaveBeenCalled();
+  });
+});
+
+// ADR 1323 D5 (FRM-05) — which answer fills what on a new contact.
+describe('ADR 1323 D5 — the contact map', () => {
+  it('a failed contact-field read says so, and never calls a saved field deleted', async () => {
+    client.getForm.mockResolvedValue(form({ createToContact: true, contactMap: [{ field: 'name', to: 'custom:tier' }] }));
+    client.listContactFieldOptions.mockRejectedValue(new Error('down'));
+    renderDetail();
+    expect(await screen.findByText(/contact fields could not be loaded/)).toBeTruthy();
+    expect(screen.queryByText(/deleted contact field/)).toBeNull();
+    expect(within(screen.getByTestId('contact-map-row')).getByRole('option', { name: 'tier' })).toBeTruthy();
+  });
+
+  it('offers only targets a question can fill, sends the map once it changed, and never otherwise', async () => {
+    client.getForm.mockResolvedValue(form({ fields: [
+      { key: 'name', label: 'Name', type: 'text', required: true },
+      { key: 'mobile', label: 'Mobile', type: 'tel', required: false },
+      { key: 'plan', label: 'Plan', type: 'select', options: ['a', 'b'], required: false },
+    ] }));
+    client.listContactFieldOptions.mockResolvedValue([{ key: 'tier', label: 'Tier', type: 'enum' }, { key: 'note', label: 'Note', type: 'string' }]);
+    client.updateForm.mockResolvedValue(form());
+    renderDetail();
+    expect(await screen.findByText(/No rows: a new contact gets the first email question/)).toBeTruthy();
+    // An unrelated save does not send the map (a contact field deleted since must not block it).
+    fireEvent.change(screen.getByDisplayValue('Contact Us'), { target: { value: 'Contact us now' } });
+    fireEvent.click(screen.getByRole('button', { name: /^save/i }));
+    await waitFor(() => expect(client.updateForm).toHaveBeenCalledTimes(1));
+    expect(client.updateForm.mock.calls[0]![2]).not.toHaveProperty('contactMap');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add a row' }));
+    fireEvent.change(screen.getByRole('combobox', { name: 'Question for row 1' }), { target: { value: 'mobile' } });
+    const target = screen.getByRole('combobox', { name: 'Contact field for row 1' });
+    await waitFor(() => expect(within(target).queryByRole('option', { name: 'Note' })).toBeTruthy());
+    // A phone question can be a phone or a text field, never a name, an email or a choice.
+    expect(within(target).getAllByRole('option').map((o) => o.textContent)).toEqual(['Choose a contact field', 'Phone', 'Note']);
+    fireEvent.change(target, { target: { value: 'phone' } });
+    fireEvent.click(screen.getByRole('button', { name: /^save/i }));
+    await waitFor(() => expect(client.updateForm).toHaveBeenCalledTimes(2));
+    expect(client.updateForm.mock.calls[1]![2]).toMatchObject({ contactMap: [{ field: 'mobile', to: 'phone' }] });
   });
 });
 
@@ -455,6 +574,16 @@ describe('FRM-03 — endings chosen by answer', () => {
 });
 
 describe('FRM-11 — notify the creator of each new response (per form, default off)', () => {
+  it('opens on Build; Submissions holds the inbox and Analysis the stopping points, and the tab lives in the address', async () => {
+    renderDetail();
+    expect(await screen.findByRole('heading', { name: /edit form/i })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Submissions' })).toBeNull();
+    expect(screen.getByRole('tab', { name: 'Build' }).getAttribute('aria-selected')).toBe('true');
+    fireEvent.click(screen.getByRole('tab', { name: 'Submissions' }));
+    expect(await screen.findByRole('heading', { name: 'Submissions' })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: /edit form/i })).toBeNull();
+  });
+
   it('1. starts unticked, explains itself once ticked, and saves `alertOnSubmission: true`', async () => {
     client.updateForm.mockResolvedValue(form({ alertOnSubmission: true }));
     renderDetail();
@@ -481,3 +610,133 @@ describe('FRM-11 — notify the creator of each new response (per form, default 
   });
 });
 
+
+describe('ADR 1323 D1 — a field that changes kind loses the settings its new kind cannot carry', () => {
+  it('to hidden: not required, no condition, help, sensitivity, error text or radio look; its link parameter is saved', async () => {
+    client.getForm.mockResolvedValue(form({ fields: [
+      { key: 'name', label: 'Name', type: 'text', required: true },
+      { key: 'size', label: 'Size', type: 'select', required: true, options: ['S', 'M'], display: 'radio', description: 'Pick one', sensitivity: 'health', errorMessage: 'Choose a size.', when: { type: 'truthy', left: 'fields.name' } },
+      { key: 'tier', label: 'Tier', type: 'select', required: false, options: ['A'], display: 'radio' },
+    ] }));
+    client.updateForm.mockImplementation(async (_o, _f, patch) => form(patch as Partial<FormDef>));
+    renderDetail();
+    const kinds = await screen.findAllByRole('combobox', { name: 'Field type' });
+    fireEvent.change(kinds[1]!, { target: { value: 'hidden' } });
+    fireEvent.change(kinds[2]!, { target: { value: 'text' } });
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Link parameter for “Size”' }), { target: { value: 'utm_term' } });
+    fireEvent.click(screen.getByRole('button', { name: /^save/i }));
+    await waitFor(() => expect(client.updateForm).toHaveBeenCalled());
+    const [, size, tier] = client.updateForm.mock.calls[0]![2].fields!;
+    expect(size).toMatchObject({ key: 'size', type: 'hidden', required: false, hidden: { param: 'utm_term' } });
+    for (const gone of ['when', 'description', 'sensitivity', 'errorMessage', 'display']) expect(size).not.toHaveProperty(gone);
+    expect(tier).toMatchObject({ key: 'tier', type: 'text' });
+    expect(tier).not.toHaveProperty('display');
+  });
+});
+
+describe('ADR 1323 D2 — consent words on a checkbox', () => {
+  it('edits the words, shows their version, drops them when the field stops being a checkbox, and shows each response\'s evidence', async () => {
+    client.getForm.mockResolvedValue(form({ fields: [
+      { key: 'name', label: 'Name', type: 'text', required: true },
+      { key: 'news', label: 'Email me news', type: 'checkbox', required: false, consent: { text: 'Old words.', version: 2, textHash: 'h' } },
+      { key: 'terms', label: 'Terms', type: 'checkbox', required: false, consent: { text: 'Terms words.', version: 1, textHash: 'k' } },
+    ] }));
+    client.listSubmissionsPage.mockResolvedValue({ submissions: [sub({ values: { name: 'Ada', news: true }, consents: [{ field: 'news', version: 2, given: true, at: '2026-01-03T00:00:00.000Z' }] })], nextCursor: null, flaggedCount: 0, droppedCount: 0 });
+    client.updateForm.mockImplementation(async (_o, _f, patch) => form(patch as Partial<FormDef>));
+    renderDetail();
+    const words = await screen.findByRole('textbox', { name: 'Consent wording for “Email me news”' });
+    expect(screen.getAllByText(/^Version 2\./).length).toBe(1);
+    fireEvent.change(words, { target: { value: 'New words.' } });
+    fireEvent.change(screen.getAllByRole('combobox', { name: 'Field type' })[2]!, { target: { value: 'text' } });
+    // The evidence is on the Submissions tab; the unsaved edit survives the switch.
+    fireEvent.click(screen.getByRole('tab', { name: 'Submissions' }));
+    expect(await screen.findByText('Consent: Email me news')).toBeTruthy();
+    expect(screen.getByText('Given (version 2)')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /^save/i }));
+    await waitFor(() => expect(client.updateForm).toHaveBeenCalled());
+    const [, news, terms] = (client.updateForm.mock.calls[0]![2] as unknown as { fields: Array<Record<string, unknown>> }).fields;
+    expect((news!.consent as { text: string }).text).toBe('New words.');
+    expect(terms).toMatchObject({ key: 'terms', type: 'text' });
+    expect(terms).not.toHaveProperty('consent');
+  });
+});
+
+// FRM-10 (ADR-1324 P1) — "Where it shows". Red when: a new display starts switched on;
+// an incomplete one can be saved; a live form starts opening over pages unasked; a
+// failed page read looks like "no pages".
+describe('FRM-10 — where a form shows', () => {
+  const shows = (over: Partial<FormDisplay> = {}): FormDisplay => ({ displayId: 'd1', enabled: true, as: 'popup', pages: { all: true }, trigger: { kind: 'delay', seconds: 15 }, audience: 'everyone', everyDays: 30, ...over });
+  const editor = async (): Promise<ReturnType<typeof within>> => within(await screen.findByTestId('form-displays'));
+  const saveButton = (): HTMLButtonElement => screen.getByRole('button', { name: /^save/i }) as HTMLButtonElement;
+
+  it('names each problem a save would be refused for', () => {
+    expect(displayProblem(shows())).toBeNull();
+    expect(displayProblem(shows({ pages: { pageIds: [] } }))).toBe('pages');
+    expect(displayProblem(shows({ enabled: false, pages: { pageIds: [] } })), 'off: nothing opens').toBeNull();
+    expect(displayProblem(shows({ trigger: { kind: 'delay', seconds: 4 } }))).toBe('seconds');
+    expect(displayProblem(shows({ trigger: { kind: 'scroll', percent: Number.NaN } }))).toBe('percent');
+    expect(displayProblem(shows({ trigger: { kind: 'button', label: ' ' } }))).toBe('label');
+    expect(displayProblem(shows({ everyDays: 366 }))).toBe('everyDays');
+  });
+
+  it('adds a display switched off, and will not save it switched on until it names a page', async () => {
+    client.updateForm.mockImplementation(async (_o, _f, patch) => form({ ...(patch.displays ? { displays: patch.displays } : {}) }));
+    renderDetail();
+    const ed = await editor();
+    fireEvent.click(ed.getByRole('button', { name: 'Add a display' }));
+    expect((ed.getByRole('checkbox', { name: 'On' }) as HTMLInputElement).checked).toBe(false);
+    fireEvent.change(ed.getByLabelText('On which pages'), { target: { value: 'some' } });
+    expect(ed.getByText(/off because it names no page/)).toBeTruthy();
+    expect(saveButton().disabled).toBe(false);
+    fireEvent.click(ed.getByRole('checkbox', { name: 'On' }));
+    expect(ed.getByTestId('form-display-problem').textContent).toBe('Choose at least one page.');
+    expect(saveButton().disabled).toBe(true);
+    fireEvent.click(await ed.findByRole('checkbox', { name: 'Pricing' }));
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(client.updateForm).toHaveBeenCalled());
+    expect(client.updateForm.mock.calls[0]?.[2].displays).toMatchObject([{ enabled: true, as: 'popup', pages: { pageIds: ['p2'] } }]);
+    expect(ui.confirm, 'a draft form opens nowhere, so nothing is asked').not.toHaveBeenCalled();
+  });
+
+  it('a published form names the pages before it starts opening over them; No saves nothing', async () => {
+    client.getForm.mockResolvedValue(form({ status: 'published', displays: [shows({ enabled: false, pages: { pageIds: ['p1'] } })] }));
+    ui.confirm.mockResolvedValue(false);
+    renderDetail();
+    const ed = await editor();
+    await ed.findByRole('checkbox', { name: 'Home' });
+    fireEvent.click(ed.getByRole('checkbox', { name: 'On' }));
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(ui.confirm).toHaveBeenCalledWith(expect.objectContaining({ body: 'It will open over: Home.' })));
+    expect(client.updateForm).not.toHaveBeenCalled();
+  });
+
+  it('a display whose last page was deleted is shown switched off after a save, and does not block the next', async () => {
+    client.getForm.mockResolvedValue(form({ displays: [shows({ pages: { pageIds: ['gone'] } })] }));
+    client.updateForm.mockResolvedValue(form({ displays: [shows({ enabled: false, everyDays: 7, pages: { pageIds: [] } })] }));
+    renderDetail();
+    const ed = await editor();
+    fireEvent.change(ed.getByLabelText(/^Days before/), { target: { value: '7' } });
+    fireEvent.click(saveButton());
+    expect(await ed.findByText(/off because it names no page/)).toBeTruthy();
+    expect((ed.getByRole('checkbox', { name: 'On' }) as HTMLInputElement).checked).toBe(false);
+    expect(saveButton().disabled).toBe(false);
+  });
+
+  it('choosing a button leaves no hidden problem behind from the days box', async () => {
+    client.getForm.mockResolvedValue(form({ displays: [shows()] }));
+    renderDetail();
+    const ed = await editor();
+    fireEvent.change(ed.getByLabelText(/^Days before/), { target: { value: '' } });
+    expect(ed.getByTestId('form-display-problem')).toBeTruthy();
+    fireEvent.change(ed.getByLabelText('Open it'), { target: { value: 'button' } });
+    expect(ed.queryByTestId('form-display-problem')).toBeNull();
+    expect(saveButton().disabled).toBe(false);
+  });
+
+  it('a failed page read says so', async () => {
+    client.listDisplayPages.mockRejectedValue(new Error('down'));
+    client.getForm.mockResolvedValue(form({ displays: [shows({ pages: { pageIds: ['p1'] } })] }));
+    renderDetail();
+    expect(await (await editor()).findByText(/could not be loaded/)).toBeTruthy();
+  });
+});

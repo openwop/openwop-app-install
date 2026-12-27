@@ -26,6 +26,8 @@ import type { Storage } from '../src/storage/storage.js';
 import type { InterruptRecord, NotificationRecord } from '../src/types.js';
 import { emitInterruptNotification } from '../src/notifications/notify.js';
 import { __setRunUserReaderForTest, runUserReader } from '../src/host/runClientAccess.js';
+import { createDelegation } from '../src/host/approvalDelegations.js';
+import { sweepApprovalSla } from '../src/host/approvalSla.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 
@@ -113,6 +115,23 @@ async function request(tenantId: string, runId: string, approverRefs: string[]):
 const asked = (rows: NotificationRecord[]) => rows.filter((r) => r.interruptId !== undefined);
 const notices = (rows: NotificationRecord[]) => rows.filter((r) => r.type === 'openwop-app.workflow.approver-unreadable');
 
+/** Open an autonomy gate on `runId`, let its escalation deadline pass, and return who was told. */
+async function escalated(tenantId: string, runId: string, data: { approverRefs: string[]; escalateTo?: { roleRefs: string[] } }): Promise<Array<string | undefined>> {
+  const interruptId = `int-1140-esc-${seq++}`;
+  const createdAt = new Date();
+  await storage.insertInterrupt({
+    interruptId, runId, nodeId: 'gate', kind: 'approval', token: `tok-${interruptId}`, createdAt: createdAt.toISOString(),
+    data: { approverRefs: data.approverRefs, prompt: 'Approve the brief', autonomy: { sla: { escalateAfterMs: 60_000 }, ...(data.escalateTo ? { escalateTo: data.escalateTo } : {}) } },
+  });
+  await sweepApprovalSla(new Date(createdAt.getTime() + 61_000));
+  const all = await storage.listNotifications({ tenantId, limit: 500 });
+  return all.filter((r) => r.type === 'approval.sla-escalated' && r.metadata?.approvalId === `interrupt:${interruptId}`).map((r) => r.recipientUserId);
+}
+const delegate = (tenantId: string, fromSubject: string, toSubject: string) => createDelegation({
+  tenantId, fromSubject, toSubject, createdBy: fromSubject,
+  startsAt: new Date(Date.now() - 3_600_000).toISOString(), endsAt: new Date(Date.now() + 3_600_000).toISOString(),
+});
+
 describe('ADR 1140 — a run\'s request reaches only people who can open the run', () => {
   it('asks the approver in the run\'s client, not the one in another client, and tells the operators once', async () => {
     const a = await agency();
@@ -158,6 +177,33 @@ describe('ADR 1140 — a run\'s request reaches only people who can open the run
     const rows = await request(a.ws, r.id, [a.ownerId]);
     expect(asked(rows).map((x) => x.recipientUserId)).toEqual([a.ownerId]);
     expect(notices(rows)).toHaveLength(0);
+  });
+
+  it('an escalation reaches the approver\'s delegate in the run\'s client, not the one in another client', async () => {
+    const a = await agency();
+    const inA = await a.join(a.orgA);
+    const coverA = await a.join(a.orgA);
+    const coverB = await a.join(a.orgB);
+    await delegate(a.ws, inA.userId, coverA.userId);
+    await delegate(a.ws, inA.userId, coverB.userId);
+    const stamped = await a.run(a.orgA);
+    expect(await escalated(a.ws, stamped.id, { approverRefs: [inA.userId] })).toEqual([coverA.userId]);
+    // A run for no client still tells both.
+    const plain = await a.run();
+    expect((await escalated(a.ws, plain.id, { approverRefs: [inA.userId] })).sort()).toEqual([coverA.userId, coverB.userId].sort());
+  });
+
+  it('when no delegate or escalation role can open the run, the operators are told', async () => {
+    const a = await agency();
+    const inA = await a.join(a.orgA);
+    const inB = await a.join(a.orgB);
+    await delegate(a.ws, inA.userId, inB.userId);
+    const r = await a.run(a.orgA);
+    expect(await escalated(a.ws, r.id, { approverRefs: [inA.userId] })).toEqual([a.ownerId]);
+    // Escalation roles resolve in the run's approver org; one that is not the run's client is cut too.
+    const row = await storage.getRun(r.id);
+    await storage.updateRun(r.id, { metadata: { ...(row?.metadata ?? {}), approverOrgId: a.orgB } });
+    expect(await escalated(a.ws, r.id, { approverRefs: [inA.userId], escalateTo: { roleRefs: ['viewer'] } })).toEqual([a.ownerId]);
   });
 
   it('a check that throws for one approver drops only that one: the other is asked and the operators are told', async () => {

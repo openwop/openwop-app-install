@@ -15,10 +15,15 @@
 import Ajv2020 from 'ajv/dist/2020.js';
 import { type ValidateFunction } from 'ajv';
 import { createLogger } from '../observability/logger.js';
+import { noteTestWipe } from './testWipes.js';
 
 const log = createLogger('host.artifactTypes');
 // 2020-12 dialect — the artifact schemas declare `$schema: …/2020-12/schema`.
-const ajv = new Ajv2020({ allErrors: true, strict: false });
+// One Ajv per compiled type: an Ajv instance keeps every `$id` it has seen, so a shared
+// one refused a type registered again (a second boot in one process) or a second type with
+// the same `$id`: "schema with key or id … already exists", and the run failed on it.
+const compileSchema = (schema: Record<string, unknown>): ValidateFunction =>
+  new Ajv2020({ allErrors: true, strict: false }).compile(schema);
 
 export interface ArtifactType {
   /** Stable id, e.g. `doc.sow`. */
@@ -118,7 +123,7 @@ export function validateArtifact(artifactTypeId: string, payload: unknown): Arti
   const t = registry.get(resolvedId);
   if (!t) return { registered: false, valid: true };
   let v = validators.get(resolvedId);
-  if (!v) { v = ajv.compile(t.schema); validators.set(resolvedId, v); }
+  if (!v) { v = compileSchema(t.schema); validators.set(resolvedId, v); }
   const valid = v(payload) === true;
   return {
     registered: true,
@@ -165,6 +170,9 @@ export function seedHostArtifactTypes(): void {
 
 /** Test-only: drop all registered types. */
 export function __resetArtifactTypes(): void {
+  const saved = new Map(registry);
+  // Validators are a cache rebuilt on demand; registerArtifactType drops a stale one.
+  noteTestWipe('artifactTypes', () => { for (const [k, v] of saved) if (!registry.has(k)) { registry.set(k, v); validators.delete(k); } });
   registry.clear();
   validators.clear();
 }

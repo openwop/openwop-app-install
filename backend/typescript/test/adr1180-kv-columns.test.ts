@@ -9,7 +9,7 @@
  * `adr1180-kv-columns-postgres-live.test.ts`.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -18,6 +18,9 @@ import { applyMigrations, MIGRATIONS } from '../src/storage/sqlite/schema.js';
 import type { Storage } from '../src/storage/storage.js';
 import { DurableCollection, initHostExtPersistence, setNamespaceRetentionWindow } from '../src/host/hostExtPersistence.js';
 import { legacyDbAtVersion } from './_legacyDbFixture.js';
+import { hostExtIndexDropDdl, hostExtIndexName, postgresHostExtIndexDdl, sqliteHostExtIndexDdl } from '../src/storage/hostExtIndexDdl.js';
+import { reconcileHostExtIndexes } from '../src/host/hostExtIndexes.js';
+import { declareCollection, type CollectionDeclaration } from '../src/host/dataCatalog.js';
 import { defineKvColumnsSpec, type RawKvRow } from './_adr1180KvColumnsSpec.js';
 
 const MIG = 56; // sqlite step that adds the columns (postgres mig 54)
@@ -94,7 +97,7 @@ describe(`ADR 1180 P2 — sqlite migration ${MIG}`, () => {
   it('adds the columns and indexes to a table that predates them; old rows read NULL / version 0', () => {
     // A REAL database at the previous version, with this step's artifacts removed.
     const db = legacyDbAtVersion(MIG - 1);
-    db.exec(`DROP INDEX host_ext_kv_ns_tenant; DROP INDEX host_ext_kv_expires_at;`);
+    db.exec(`DROP INDEX host_ext_kv_ns_tenant; DROP INDEX host_ext_kv_expires_at; DROP INDEX IF EXISTS host_ext_kv_ns_expires;`); // the last is mig 64 (ADR 1221 P2), later than this step
     for (const c of ['ns', 'tenant_id', 'version', 'expires_at']) db.exec(`ALTER TABLE host_ext_kv DROP COLUMN ${c};`);
     expect(cols(db).map((c) => c.name)).toEqual(['k', 'v', 'updated_at']);
     db.prepare(`INSERT INTO host_ext_kv (k, v, updated_at) VALUES ('old', '1', '2026-01-01')`).run();
@@ -123,5 +126,235 @@ describe(`ADR 1180 P2 — sqlite migration ${MIG}`, () => {
     expect(() => applyMigrations(db)).not.toThrow();
     expect(cols(db)).toEqual(before);
     db.close();
+  });
+});
+
+/**
+ * ADR 1220 D6 / P5 (DOC-11, the gate half): every `host_ext_kv` read shape the
+ * SQLite adapter runs is planned on a 20,000-row table. A shape must SEARCH its
+ * named index and never SCAN the table. A shape that does scan is on the
+ * shrink-only KV_KNOWN_SCANS list. Each shape's SQL is pinned to the adapter
+ * source, and the number of `FROM host_ext_kv` sites is pinned, so a new query
+ * cannot arrive without being classified here. Dropping an index turns its
+ * shapes red. The Postgres buffers half is P6.
+ */
+describe('ADR 1220 P5 — SQLite host_ext_kv read-shape plans', () => {
+  const PK = 'sqlite_autoindex_host_ext_kv_1';
+  const NS_EXPIRES = 'host_ext_kv_ns_expires';
+  const ROWS = 20_000;
+  interface Shape { name: string; sql: string; params: unknown[]; pin: string[]; index?: string }
+  const KV_READ_SHAPES: Shape[] = [
+    { name: 'kvGet', index: PK, sql: `SELECT v, version FROM host_ext_kv WHERE k = ?`, params: ['hostext:ns1:t1:1'], pin: ['SELECT v, version FROM host_ext_kv WHERE k = ?'] },
+    { name: 'kvListPage', index: PK, sql: `SELECT k, v FROM host_ext_kv WHERE k >= ? AND k > ? AND k < ? ORDER BY k LIMIT ?`, params: ['hostext:ns1:', '', 'hostext:ns1;', 100], pin: ['SELECT k, v FROM host_ext_kv WHERE k >= ? AND k > ? AND k < ? ORDER BY k LIMIT ?'] },
+    // ADR 1220 P10: the agreement gauge, the first SQLite reader of the (ns, tenant_id) index.
+    { name: 'kvTenantCounts', index: 'host_ext_kv_ns_tenant', sql: `SELECT tenant_id, count(*) AS n FROM host_ext_kv WHERE ns = ? GROUP BY tenant_id`, params: ['ns1'], pin: ['SELECT tenant_id, count(*) AS n FROM host_ext_kv WHERE ns = ? GROUP BY tenant_id'] },
+    { name: 'kvCount', index: PK, sql: `SELECT count(*) AS n FROM host_ext_kv WHERE k >= ? AND k < ?`, params: ['hostext:ns1:', 'hostext:ns1;'], pin: ['SELECT count(*) AS n FROM host_ext_kv WHERE k >= ? AND k < ?`'] },
+    { name: 'kvCountOlderThan', index: PK, sql: `SELECT count(*) AS n FROM host_ext_kv WHERE k >= ? AND k < ? AND updated_at < ?`, params: ['hostext:ns1:', 'hostext:ns1;', '2030-01-01'], pin: ['SELECT count(*) AS n FROM host_ext_kv WHERE k >= ? AND k < ? AND updated_at < ?'] },
+    { name: 'kvScanContaining', index: PK, sql: `SELECT k, v FROM (SELECT k, v FROM host_ext_kv WHERE k >= ? AND k < ? ORDER BY k LIMIT ?) WHERE v LIKE ? ORDER BY k LIMIT ?`, params: ['hostext:ns1:', 'hostext:ns1;', 1000, '%x%', 10], pin: ['SELECT k, v FROM (SELECT k, v FROM host_ext_kv WHERE ${range} ORDER BY k LIMIT ?)', "range = upper === null ? 'k >= ?' : 'k >= ? AND k < ?'"] },
+    { name: 'kvListUnstamped', index: PK, sql: `SELECT k FROM host_ext_kv WHERE (ns IS NULL OR (tenant_id IS NULL AND ns IN (SELECT value FROM json_each(?)))) AND k > ? ORDER BY k LIMIT ?`, params: ['["ns1"]', '', 100], pin: ['FROM host_ext_kv WHERE ${where} AND k > ? ORDER BY k LIMIT ?', '`(ns IS NULL OR ${tenantMissing})`'] },
+    // The planner serves `ns IS NULL` from the (ns, expires_at) index, not the key range.
+    { name: 'kvCountUnstamped', index: NS_EXPIRES, sql: `SELECT count(*) AS n FROM host_ext_kv WHERE ns IS NULL AND k >= 'hostext:' AND k < 'hostext;'`, params: [], pin: ["SELECT count(*) AS n FROM host_ext_kv WHERE ns IS NULL AND k >= 'hostext:' AND k < 'hostext;'"] },
+    { name: 'surfaceRowStats', index: PK, sql: `SELECT substr(k, 10) AS rest FROM host_ext_kv WHERE k >= 'hostsurf:' AND k < 'hostsurf;'`, params: [], pin: ["SELECT substr(k, 10) AS rest FROM host_ext_kv WHERE k >= 'hostsurf:' AND k < 'hostsurf;'"] },
+    { name: 'kvExpiredPage', index: NS_EXPIRES, sql: `SELECT k, tenant_id, updated_at, expires_at, version FROM host_ext_kv WHERE ns = ? AND expires_at IS NOT NULL AND expires_at < ? AND (tenant_id IS NULL OR tenant_id NOT IN (SELECT value FROM json_each(?))) ORDER BY expires_at, k LIMIT ?`, params: ['ns1', '2030-01-01', '[]', 100], pin: ['ns = ? AND expires_at IS NOT NULL AND expires_at < ?', 'ORDER BY expires_at, k LIMIT ?'] },
+    { name: 'kvCountExpired', index: NS_EXPIRES, sql: `SELECT count(*) AS n FROM host_ext_kv WHERE ns = ? AND expires_at IS NOT NULL AND expires_at < ? AND (tenant_id IS NULL OR tenant_id NOT IN (SELECT value FROM json_each(?)))`, params: ['ns1', '2030-01-01', '[]'], pin: ['SELECT count(*) AS n FROM host_ext_kv WHERE ${sqliteKvExpiredWhere(q.untenanted)}'] },
+    { name: 'kvListExpiryUnstamped', index: NS_EXPIRES, sql: `SELECT k FROM host_ext_kv WHERE ns IN (SELECT value FROM json_each(?)) AND expires_at IS NULL AND k > ? ORDER BY k LIMIT ?`, params: ['["ns1"]', '', 100], pin: ['WHERE ns IN (SELECT value FROM json_each(?)) AND expires_at IS NULL AND k > ? ORDER BY k LIMIT ?'] },
+    { name: 'kvCountExpiryUnstamped', index: NS_EXPIRES, sql: `SELECT count(*) AS n FROM host_ext_kv WHERE ns IN (SELECT value FROM json_each(?)) AND expires_at IS NULL`, params: ['["ns1"]'], pin: ['SELECT count(*) AS n FROM host_ext_kv WHERE ns IN (SELECT value FROM json_each(?)) AND expires_at IS NULL'] },
+    { name: 'kvClearExpiryBatch', index: NS_EXPIRES, sql: `SELECT k FROM host_ext_kv WHERE ns = ? AND expires_at IS NOT NULL ORDER BY k LIMIT ?`, params: ['ns1', 100], pin: ['SELECT k FROM host_ext_kv WHERE ns = ? AND expires_at IS NOT NULL ORDER BY k LIMIT ?'] },
+    // kvList left the known scans when it moved to a byte range, case-sensitive like Postgres (ADR 1220 P5 follow-up).
+    { name: 'kvList', index: PK, sql: `SELECT k, v, version FROM host_ext_kv WHERE k >= ? AND k < ? ORDER BY k`, params: ['hostext:ns1:', 'hostext:ns1;'], pin: ['SELECT k, v, version FROM host_ext_kv WHERE k >= ? AND k < ? ORDER BY k'] },
+    { name: 'kvList (open-ended prefix)', index: PK, sql: `SELECT k, v, version FROM host_ext_kv WHERE k >= ? ORDER BY k`, params: ['hostext:ns1:'], pin: ['SELECT k, v, version FROM host_ext_kv WHERE k >= ? ORDER BY k'] },
+  ];
+  /** Shrink-only (D6 "known over budget, pinned"). A shape leaves this list when
+   *  it stops scanning, and the test says so; nothing may join it. */
+  const KV_KNOWN_SCANS: Shape[] = [
+    { name: 'kvListContaining', sql: `SELECT k, v FROM host_ext_kv WHERE k LIKE ? AND v LIKE ? ORDER BY k`, params: ['hostext:ns1:%', '%x%'], pin: ['SELECT k, v FROM host_ext_kv WHERE k LIKE ?'] },
+    // The value scan: a tenant's activity across every collection.
+    { name: 'hostExtTenantActivity', sql: `SELECT v, updated_at AS updatedAt FROM host_ext_kv WHERE k LIKE 'hostext:%' AND v LIKE ? ORDER BY updated_at DESC LIMIT ?`, params: ['%t1%', 100], pin: ["WHERE k LIKE 'hostext:%' AND v LIKE ?"] },
+    // The tenant fold reads every row that names the tenant (key or value).
+    { name: 'reassignTenant', sql: `SELECT k, v, ns, tenant_id, expires_at FROM host_ext_kv WHERE k NOT LIKE 'hostext:access-orgs:%' AND (instr(k, ?) > 0 OR instr(v, ?) > 0)`, params: ['t1', 't1'], pin: ['AND (instr(k, ?) > 0 OR instr(v, ?) > 0)'] },
+    // The storage report groups the whole table by design.
+    { name: 'kvPrefixStats', sql: `SELECT substr(k, 1, 12) AS g, count(*) AS n FROM host_ext_kv GROUP BY 1`, params: [], pin: ['FROM host_ext_kv GROUP BY 1'] },
+  ];
+  /** Indexes no SQLite read shape names yet, and why they exist. */
+  const UNUSED_ON_SQLITE: Record<string, string> = {
+    host_ext_kv_expires_at: 'the Postgres cross-namespace expiry read; SQLite reads expiry per namespace',
+  };
+  /** Every `FROM host_ext_kv` in the adapter: the shapes above plus point writes
+   *  and deletes by key. A new site: classify it above, then update this count. */
+  const FROM_SITES = 34; // + kvList as two range reads (open-ended and bounded), + kvClearExpiryBatch, + kvTenantCounts (ADR 1220 P10)
+
+  const norm = (s: string) => s.replace(/\s+/g, ' ');
+  let dir = '';
+  let db: Database.Database;
+  const plan = (sh: Shape) =>
+    (db.prepare(`EXPLAIN QUERY PLAN ${sh.sql}`).all(...sh.params) as Array<{ detail: string }>).map((r) => r.detail).join(' | ');
+  const searches = (p: string, index: string) => new RegExp(`SEARCH host_ext_kv USING (COVERING )?INDEX ${index} `).test(p);
+
+  beforeAll(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'adr1220-p5-'));
+    const path = join(dir, 'kv.db');
+    const s = await openStorage(`sqlite://${path}`);
+    await s.close?.();
+    db = new Database(path);
+    const ins = db.prepare(`INSERT INTO host_ext_kv (k, v, updated_at, ns, tenant_id, expires_at, version) VALUES (?, ?, ?, ?, ?, ?, 1)`);
+    db.transaction(() => {
+      for (let i = 0; i < ROWS; i++) {
+        const ns = `ns${i % 50}`;
+        const at = new Date(1e12 + i * 1000).toISOString();
+        ins.run(`hostext:${ns}:t${i % 200}:${i}`, `{"tenantId":"t${i % 200}","n":${i}}`, at, ns, `t${i % 200}`, i % 3 === 0 ? at : null);
+      }
+    })();
+    db.exec('ANALYZE');
+  });
+  afterAll(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.each(KV_READ_SHAPES.map((s) => [s.name, s] as const))('%s searches its index and never scans the table', (_n, sh) => {
+    const p = plan(sh);
+    expect(p).not.toMatch(/SCAN host_ext_kv/);
+    expect(searches(p, sh.index!), p).toBe(true);
+  });
+
+  it.each(KV_KNOWN_SCANS.map((s) => [s.name, s] as const))('%s is a known scan (shrink-only: move it to the shapes once it stops scanning)', (_n, sh) => {
+    expect(plan(sh)).toMatch(/SCAN host_ext_kv/);
+  });
+
+  it('pins each shape to the adapter source, and every FROM host_ext_kv site is classified', () => {
+    const src = norm(readFileSync(new URL('../src/storage/sqlite/index.ts', import.meta.url), 'utf8'));
+    for (const sh of [...KV_READ_SHAPES, ...KV_KNOWN_SCANS]) {
+      for (const frag of sh.pin) expect(src.includes(norm(frag)), `${sh.name}: "${frag}" is no longer in the adapter`).toBe(true);
+    }
+    expect(src.match(/FROM host_ext_kv/g)?.length).toBe(FROM_SITES);
+    const all = (db.prepare(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'host_ext_kv'`).all() as Array<{ name: string }>).map((r) => r.name);
+    const used = new Set(KV_READ_SHAPES.map((s) => s.index!));
+    expect(all.filter((n) => !used.has(n)).sort()).toEqual(Object.keys(UNUSED_ON_SQLITE).sort());
+  });
+
+  it('dropping an index turns the shapes that name it red', () => {
+    const named = KV_READ_SHAPES.filter((s) => s.index === NS_EXPIRES);
+    expect(named.length).toBeGreaterThan(0);
+    const ddl = (db.prepare(`SELECT sql FROM sqlite_master WHERE name = ?`).get(NS_EXPIRES) as { sql: string }).sql;
+    db.exec(`DROP INDEX ${NS_EXPIRES}`);
+    try {
+      for (const sh of named) expect(searches(plan(sh), NS_EXPIRES), sh.name).toBe(false);
+    } finally {
+      db.exec(ddl);
+    }
+    for (const sh of named) expect(searches(plan(sh), NS_EXPIRES), sh.name).toBe(true);
+  });
+});
+
+/**
+ * ADR 1220 D3 (DOC-6), P7a — declared feature-store indexes: the SQLite plan,
+ * the reconciler and the import-time refusals. The shared build/list/drop case
+ * runs on SQLite and real Postgres in `test/support/storageContractCases.ts`.
+ * Red when: a literal-namespace query stops using the declared partial index;
+ * the reconciler leaves an INVALID index in place, builds a refused one, or
+ * drops an undeclared index in the release that first saw it; a malformed or
+ * forbidden declaration is accepted.
+ */
+describe('ADR 1220 D3 (P7a) — declared host_ext_kv indexes', () => {
+  const spec = { ns: 'idx:deal', name: 'by_status', fields: ['status'], order: 'createdAt', hostGlobal: false };
+  const idxDecl = (over: Partial<CollectionDeclaration> = {}): CollectionDeclaration => ({
+    owner: 'test', description: 'a test store', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed',
+    retention: { kind: 'operational', days: 30 }, indexes: [{ name: 'by_status', fields: ['status'], order: 'createdAt' }], ...over,
+  });
+  let dir = '';
+  let db: Database.Database;
+  let storage: Storage;
+  beforeAll(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'adr1220-p7a-'));
+    const path = join(dir, 'kv.db');
+    storage = await openStorage(`sqlite://${path}`);
+    db = new Database(path);
+    const ins = db.prepare(`INSERT INTO host_ext_kv (k, v, updated_at, ns, tenant_id, version) VALUES (?, ?, ?, ?, ?, 1)`);
+    db.transaction(() => {
+      for (let i = 0; i < 6000; i++) {
+        const ns = i % 3 === 0 ? 'idx:deal' : `other${i % 7}`;
+        ins.run(`hostext:${ns}:${i}`, JSON.stringify({ tenantId: `t${i % 40}`, status: ['open', 'won', 'lost'][i % 3 === 0 ? (i / 3) % 3 : 0], createdAt: new Date(1e12 + i).toISOString() }), new Date(1e12).toISOString(), ns, `t${i % 40}`);
+      }
+    })();
+  });
+  afterAll(async () => {
+    db.close();
+    await storage.close?.();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('a query naming the namespace as a literal SEARCHes the declared partial index; with the namespace bound, it cannot', () => {
+    db.exec(sqliteHostExtIndexDdl(spec));
+    db.exec('ANALYZE');
+    const name = hostExtIndexName(spec);
+    const expr = `(CASE WHEN json_valid(v) THEN json_extract(v, '$.status') END)`;
+    const planOf = (sql: string, ...p: unknown[]) => (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...p) as Array<{ detail: string }>).map((r) => r.detail).join(' | ');
+    // SQLite's planner prefers host_ext_kv_ns_tenant on its own, so P8's reader
+    // names the index (INDEXED BY). What this proves is that the partial index
+    // CAN serve a literal-namespace query, and cannot serve a bound one: SQLite
+    // refuses an INDEXED BY it cannot use ("no query solution").
+    try {
+      const literal = planOf(`SELECT k FROM host_ext_kv INDEXED BY ${name} WHERE ns = 'idx:deal' AND tenant_id = ? AND ${expr} = ? ORDER BY k LIMIT 50`, 't3', 'won');
+      expect(literal).toMatch(new RegExp(`SEARCH host_ext_kv USING (COVERING )?INDEX ${name} \\(tenant_id=\\?`));
+      expect(() => planOf(`SELECT k FROM host_ext_kv INDEXED BY ${name} WHERE ns = ? AND tenant_id = ? AND ${expr} = ? ORDER BY k LIMIT 50`, 'idx:deal', 't3', 'won')).toThrow(/no query solution/);
+    } finally {
+      db.exec(hostExtIndexDropDdl('sqlite', name));
+    }
+  });
+
+  it('the name is a hash of namespace, name and shape: a changed shape is a new index; only hek_i_ names are ever dropped', () => {
+    expect(hostExtIndexName(spec)).toMatch(/^hek_i_[0-9a-f]{8}$/);
+    expect(hostExtIndexName({ ...spec, fields: ['status', 'ownerId'] })).not.toBe(hostExtIndexName(spec));
+    expect(hostExtIndexName({ ...spec, hostGlobal: true })).not.toBe(hostExtIndexName(spec));
+    expect(() => hostExtIndexDropDdl('postgres', 'host_ext_kv_ns_expires')).toThrow(/refusing to drop/);
+    expect(() => hostExtIndexName({ ...spec, fields: ["status') OR 1=1 --"] })).toThrow(/not a field path/);
+    expect(postgresHostExtIndexDdl(spec)).toBe(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${hostExtIndexName(spec)} ON host_ext_kv (tenant_id, (v_json #>> '{status}'), (v_json #>> '{createdAt}'), k text_pattern_ops) WHERE ns = 'idx:deal'`);
+  });
+
+  it('the reconciler builds, keeps, rebuilds an INVALID index, refuses an untenanted one, and drops an undeclared index only a release later', async () => {
+    const entries = [
+      { namespace: 'idx:deal', declaration: idxDecl() },
+      { namespace: 'idx:loose', declaration: idxDecl({ tenantKey: 'field' }) },
+    ];
+    const invalid = new Set<string>();
+    const s: Storage = {
+      ...storage,
+      async listHostExtIndexes() { return (await storage.listHostExtIndexes!()).map((i) => ({ name: i.name, valid: !invalid.has(i.name) })); },
+      async buildHostExtIndex(sp) { invalid.delete(hostExtIndexName(sp)); await storage.buildHostExtIndex!(sp); },
+    };
+    const tenantIndexed = (ns: string) => ns === 'idx:deal';
+    const deal = hostExtIndexName(spec);
+    const first = await reconcileHostExtIndexes(s, { entries, tenantIndexed, appVersion: '1.0.0' });
+    expect(first.built).toEqual([deal]);
+    expect(first.state!.indexes[deal]).toMatchObject({ status: 'ready' });
+    expect(Object.values(first.state!.indexes).find((e) => e.ns === 'idx:loose')).toMatchObject({ status: 'refused' });
+    expect((await storage.listHostExtIndexes!()).map((i) => i.name)).toEqual([deal]);
+    // Present and valid: nothing to do.
+    expect(await reconcileHostExtIndexes(s, { entries, tenantIndexed, appVersion: '1.0.0' })).toMatchObject({ built: [], rebuilt: [], dropped: [] });
+    // A failed concurrent build left it INVALID: dropped and built again.
+    invalid.add(deal);
+    expect((await reconcileHostExtIndexes(s, { entries, tenantIndexed, appVersion: '1.0.0' })).rebuilt).toEqual([deal]);
+    // The declaration goes away: kept for the release that first sees it undeclared, dropped in the next.
+    const kept = await reconcileHostExtIndexes(s, { entries: [], tenantIndexed, appVersion: '1.1.0' });
+    expect(kept.dropped).toEqual([]);
+    expect(kept.state!.undeclared[deal]).toMatchObject({ firstSeenVersion: '1.1.0' });
+    expect((await reconcileHostExtIndexes(s, { entries: [], tenantIndexed, appVersion: '1.2.0', env: { OPENWOP_HOSTEXT_INDEXES: 'build-only' } })).dropped).toEqual([]);
+    expect((await reconcileHostExtIndexes(s, { entries: [], tenantIndexed, appVersion: '1.2.0' })).dropped).toEqual([deal]);
+    expect(await storage.listHostExtIndexes!()).toEqual([]);
+    expect(await reconcileHostExtIndexes(s, { entries, tenantIndexed, env: { OPENWOP_HOSTEXT_INDEXES: 'off' } })).toMatchObject({ ran: false, reason: 'off' });
+  });
+
+  it('a malformed or forbidden index declaration is refused at import', () => {
+    const bad: Array<[string, Partial<CollectionDeclaration>, RegExp]> = [
+      ['p7a:a', { indexes: [{ name: 'Bad-Name', fields: ['x'] }] }, /not an index name/],
+      ['p7a:b', { indexes: [{ name: 'x', fields: [] }] }, /1 to 3 equality fields/],
+      ['p7a:c', { indexes: [{ name: 'x', fields: ['a.b.c.d'] }] }, /depth 3 or less/],
+      ['p7a:d', { indexes: [1, 2, 3, 4].map((n) => ({ name: `i${n}`, fields: ['x'] })) }, /at most 3/],
+      ['p7a:e', { indexes: [{ name: 'x', fields: ['a'] }, { name: 'x', fields: ['b'] }] }, /declared twice/],
+      ['p7a:f', { tenantKey: 'id-prefix' }, /id-prefix collection/],
+      ['media:bytes', {}, /value-cap-exempt/],
+      ['workflow:revision', {}, /never read/],
+    ];
+    for (const [ns, over, why] of bad) expect(() => declareCollection(ns, idxDecl(over)), ns).toThrow(why);
   });
 });

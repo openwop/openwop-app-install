@@ -52,7 +52,7 @@ export function buildCampaignIntelSurface(scope: BundleScope): FeatureSurface {
     // ADR 0357 P1/P2 — deterministic goal planning + anomalies for nodes/agents.
     planBudget: async (args) => {
       const { listRecords } = await import('../campaign-connectors/performanceService.js');
-      const { planBudget } = await import('./budgetPlanner.js');
+      const { planBudget, parseBudgetLimits } = await import('./budgetPlanner.js');
       // Mirror the route's positive-finite guard: NaN/zero/negative goals must
       // not reach the money math (node args are as untrusted as HTTP bodies).
       const n = (v: unknown, field: string): number => {
@@ -68,6 +68,7 @@ export function buildCampaignIntelSurface(scope: BundleScope): FeatureSurface {
         targetConversions: n(args.targetConversions, 'targetConversions'),
         horizonDays: n(args.horizonDays ?? 90, 'horizonDays'),
         ...(Array.isArray(args.platforms) ? { platforms: (args.platforms as unknown[]).filter((x): x is string => typeof x === 'string') } : {}),
+        ...((): { limits?: NonNullable<ReturnType<typeof parseBudgetLimits>> } => { const limits = parseBudgetLimits(args.limits); return limits ? { limits } : {}; })(),
       });
       return { plan };
     },

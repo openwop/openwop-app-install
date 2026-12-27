@@ -64,39 +64,91 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   return Promise.race([p, deadline]).finally(() => { if (timer) clearTimeout(timer); });
 }
 
-export type ResyncOutcome = 'unchanged' | 'changed' | 'kept' | 'off' | 'unknown-surface';
+/** `kept`: the surface could not be read, and nothing was written. `unfinished`: the call
+ *  stopped part-way, so the row may still list what the surface no longer shows. */
+export type ResyncOutcome = 'unchanged' | 'changed' | 'kept' | 'unfinished' | 'off' | 'unknown-surface';
+
+/** More passes than two or three updates of one grantor at once can need. */
+const MAX_PASSES = 8;
 
 /**
  * Bring one grantor's grants in line with what it makes public now.
  * Crash-safe ordering: the row first records the UNION of old and new, then the
  * grants and revokes run, then the row records the new set. A crash part-way
  * leaves the union recorded, so the next resync still revokes what it must.
+ *
+ * Two of these can run at once for one grantor (two hooks, or a hook and the
+ * reconcile), and either can hold an answer that is out of date by the time it writes.
+ * So both row writes are compare-and-swap, and after any write the provider is asked
+ * again: a pass ends the call only when the newest answer and the row agree. What this
+ * call granted or revoked itself is carried along, because the row alone does not show
+ * it once another call has moved the row.
  */
 export async function resyncPublicAssetGrantor(surface: string, tenantId: string, id: string): Promise<ResyncOutcome> {
   if (assetAccessMode() === 'off') return 'off';
   const provider = providers.get(surface);
   if (!provider) return 'unknown-surface';
   const key = `${surface}:${id}`;
-  let next: string[];
+  const granted = new Set<string>(); // by this call, and not revoked by it since
+  const revoked = new Set<string>(); // by this call, and not granted by it since
+  let wrote = false;
+  /**
+   * Stopping early: every grant of this call must be in a row that stays. A grant the row
+   * does not list is taken back. A row that does list one is swapped for itself, because
+   * another call may have revoked the token already and be about to delete that row: the swap
+   * moves its version, so the delete fails and that call's next pass revokes again.
+   */
+  const settle = async (): Promise<void> => {
+    const takenBack = new Set<string>();
+    for (let attempt = 0; attempt < MAX_PASSES && granted.size + takenBack.size > 0; attempt += 1) {
+      const row = await grantors.get(key);
+      const listed = row?.tenantId === tenantId ? row.tokens : [];
+      const missing = [...granted].filter((t) => !listed.includes(t));
+      for (const t of missing) { await revokePublicAsset(tenantId, t, key); granted.delete(t); takenBack.add(t); }
+      // Listed after all: the call that listed it may have granted it before it was taken back.
+      const back = [...takenBack].filter((t) => listed.includes(t));
+      for (const t of back) { granted.add(t); takenBack.delete(t); await grantPublicAsset(tenantId, t, key); }
+      if (missing.length > 0) continue; // read the row again: it may have moved meanwhile
+      if (granted.size === 0 || (row && await grantors.compareAndSwap(row, row))) return;
+    }
+    for (const t of granted) await revokePublicAsset(tenantId, t, key);
+  };
   try {
-    next = [...new Set(await withTimeout(provider.tokensFor(tenantId, id), PROVIDER_TIMEOUT_MS))].sort();
+    for (let pass = 0; pass < MAX_PASSES; pass += 1) {
+      let next: string[];
+      try {
+        next = [...new Set(await withTimeout(provider.tokensFor(tenantId, id), PROVIDER_TIMEOUT_MS))].sort();
+      } catch (err) {
+        log.warn('asset_grant_provider_failed', { surface, tenantId, error: err instanceof Error ? err.message : String(err) });
+        await settle();
+        return wrote ? 'unfinished' : 'kept';
+      }
+      const cur = await grantors.get(key);
+      if (cur && cur.tenantId !== tenantId) { // a grantor belongs to one tenant
+        await settle();
+        return wrote ? 'unfinished' : 'unchanged';
+      }
+      const prev = cur?.tokens ?? [];
+      const add = next.filter((t) => !prev.includes(t) || revoked.has(t));
+      const remove = [...new Set([...prev, ...granted])].filter((t) => !next.includes(t));
+      if (add.length === 0 && remove.length === 0) return wrote ? 'changed' : 'unchanged';
+      const union: GrantorRow = { grantor: key, surface, id, tenantId, tokens: [...new Set([...prev, ...remove, ...next])].sort() };
+      if (!(await grantors.compareAndSwap(cur, union))) continue;
+      wrote = true;
+      // Noted before the call: a grant that throws may have been written.
+      for (const t of add) { granted.add(t); revoked.delete(t); await grantPublicAsset(tenantId, t, key); }
+      for (const t of remove) { await revokePublicAsset(tenantId, t, key); revoked.add(t); granted.delete(t); }
+      // Lost: another call moved the row meanwhile. The next pass works from what it left.
+      if (next.length === 0) await grantors.compareAndDelete(union);
+      else await grantors.compareAndSwap(union, { ...union, tokens: next });
+    }
+    log.warn('asset_grant_resync_contended', { surface, tenantId });
+    await settle();
+    return 'unfinished';
   } catch (err) {
-    log.warn('asset_grant_provider_failed', { surface, tenantId, error: err instanceof Error ? err.message : String(err) });
-    return 'kept';
+    await settle().catch((e: unknown) => log.warn('asset_grant_settle_failed', { surface, tenantId, error: e instanceof Error ? e.message : String(e) }));
+    throw err;
   }
-  const cur = await grantors.get(key);
-  if (cur && cur.tenantId !== tenantId) return 'unchanged'; // a grantor belongs to one tenant
-  const prev = cur?.tokens ?? [];
-  const add = next.filter((t) => !prev.includes(t));
-  const remove = prev.filter((t) => !next.includes(t));
-  if (add.length === 0 && remove.length === 0) return 'unchanged';
-  const union = [...new Set([...prev, ...next])].sort();
-  await grantors.put({ grantor: key, surface, id, tenantId, tokens: union });
-  for (const t of add) await grantPublicAsset(tenantId, t, key);
-  for (const t of remove) await revokePublicAsset(tenantId, t, key);
-  if (next.length === 0) await grantors.delete(key);
-  else await grantors.put({ grantor: key, surface, id, tenantId, tokens: next });
-  return 'changed';
 }
 
 /** Whether grants are kept at all (the switch is not `off`): a write path checks this
@@ -133,12 +185,12 @@ async function rowSliceSize(): Promise<number> {
   return Math.min(500, Math.max(20, Math.ceil(total / TICKS_PER_HOUR)));
 }
 
-export interface ReconcileReport { rows: number; backfilled: number; changed: number; kept: number; ms: number; ownerRows?: number }
+export interface ReconcileReport { rows: number; backfilled: number; changed: number; kept: number; unfinished: number; ms: number; ownerRows?: number }
 
 /** One reconcile slice. Exported for tests; the daemon runs it under a lease. */
 export async function reconcilePublicAssetGrantsOnce(): Promise<ReconcileReport> {
   const started = Date.now();
-  const report: ReconcileReport = { rows: 0, backfilled: 0, changed: 0, kept: 0, ms: 0 };
+  const report: ReconcileReport = { rows: 0, backfilled: 0, changed: 0, kept: 0, unfinished: 0, ms: 0 };
   if (assetAccessMode() === 'off' && assetScopeMode() === 'off') return report;
   if (assetAccessMode() !== 'off') await reconcileGrantsSlice(report);
   // 4. ADR 1211 D6 — one bounded step of the owner backfill, on its own cursor, only
@@ -157,7 +209,7 @@ export async function reconcilePublicAssetGrantsOnce(): Promise<ReconcileReport>
 /** Steps 1–3: the grant rows, the providers' backfills, and the P1c index. */
 async function reconcileGrantsSlice(report: ReconcileReport): Promise<void> {
   const storage = hostExtStorage();
-  const tally = (o: ResyncOutcome): void => { if (o === 'changed') report.changed += 1; else if (o === 'kept') report.kept += 1; };
+  const tally = (o: ResyncOutcome): void => { if (o === 'changed') report.changed += 1; else if (o === 'kept') report.kept += 1; else if (o === 'unfinished') report.unfinished += 1; };
 
   // 1. Revisit recorded grantors: the revocation safety net.
   const limit = await rowSliceSize();

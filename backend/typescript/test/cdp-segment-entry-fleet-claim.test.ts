@@ -20,10 +20,11 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+// A member is a contact id, or `id@org` for a contact assigned to that org.
 let members: string[] = [];
 const resolveSegmentMembers = vi.fn(async () => {
   await new Promise((r) => setTimeout(r, 5));
-  return members.map((contactId) => ({ contactId }));
+  return members.map((m) => { const [contactId, orgId] = m.split('@'); return orgId ? { contactId, orgId } : { contactId }; });
 });
 vi.mock('../src/features/crm/segmentsService.js', async (orig) => ({
   ...(await orig<typeof import('../src/features/crm/segmentsService.js')>()),
@@ -86,6 +87,19 @@ describe('W35-CDP-CLAIM-1 — two instances, one slot', () => {
     // The next slot is a new lease.
     const n = await sweepSegmentEntries(storage, T0 + 3 * SLOT_MS);
     expect(n).toBe(1);
+    expect(emitted.map((e) => (e.payload as { contactId: string }).contactId)).toEqual(['c3']);
+  });
+});
+
+// ADR 1256 P4 — `crm.segment.entered` carries no org, so it binds only a journey with no
+// client: the workspace's own lane. A contact assigned to a client entering the segment
+// must not fire it (that journey would enrol another client's contact).
+describe('ADR 1256 P4 — the workspace lane never fires for a client contact', () => {
+  it("a client's contact entering a watched segment is not an entrant", async () => {
+    members = ['c1'];
+    await sweepSegmentEntries(storage, T0 + 10 * SLOT_MS); // seed
+    members = ['c1', 'c2@org-client-b', 'c3'];
+    expect(await sweepSegmentEntries(storage, T0 + 11 * SLOT_MS)).toBe(1);
     expect(emitted.map((e) => (e.payload as { contactId: string }).contactId)).toEqual(['c3']);
   });
 });

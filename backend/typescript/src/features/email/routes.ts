@@ -11,7 +11,7 @@ import { cancelSchedule, clientDefaultZone, getSchedule, holdSchedule, recordTes
 import express, { type Request, type Response } from 'express';
 import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
-import { authorizeOrgScope, requireString, optionalString } from '../featureRoute.js';
+import { authorizeOrgScope, requireFeatureEnabled, requireString, optionalString } from '../featureRoute.js';
 import { getSenderHealth, resumeSender, warmupRemaining } from '../crm/senderHealth.js';
 import { VENDOR_ROOT } from '../../middleware/protocolVersion.js';
 import { checkEntitlement } from '../../host/entitlementSeam.js';
@@ -32,11 +32,13 @@ import {
   listTopics, createTopic, updateTopic, deleteTopic, MAX_TOPICS_PER_ORG,
   listCampaigns, getCampaign, createCampaign, deleteCampaign, listSends, listUnconfirmedPeople, sendCampaign, sendTestEmail, campaignAudienceDetail,
   getEmailSettings, setEmailSender,
+  setCampaignTest,
 } from './emailService.js';
 import { recordClick, recordOpen, recordUnsubscribe, unsubscribeClientOf, resolveUnsubscribeToken, siblingPreferencesToken, resolvePreferencesToken, engagementStats, listEngagement } from './engagementService.js';
 import { renderMarkdownPreview } from './safeMarkdown.js';
 import { diffText } from '../../host/textDiff.js';
 import { resolveEligibleApprovers } from '../../host/approverResolution.js';
+import { refuseLastingAccess } from '../../host/recentAuth.js';
 import { submitForReview, withdrawReview } from './sendApproval.js';
 import { setTopicOptOut, listTopicOptOuts, deleteTopicOptOutsForTopic } from '../consent/topicOptOuts.js';
 
@@ -54,7 +56,9 @@ function parseExpectedVersion(bodyValue: unknown, ifMatch: string | undefined): 
 }
 import { publicPageBundle, resolvePublicLocale, type PublicPageT, type PublicPageKey } from './publicPageStrings.js';
 import { setWebhookConfig, listWebhookConfigs, removeWebhookConfig, ingestBounceWebhook, isBounceProvider } from './bounceWebhooks.js';
-import { emailSendProviders } from '../../host/emailAdapter.js';
+import { emailSendProviders, resolveEmailProvider } from '../../host/emailAdapter.js';
+import { claimDomainRefresh, readDomainAuth, DMARC_START, PROVIDER_GUIDE } from './domainAuth.js';
+import { checkSenderDomain } from './senderAuth.js';
 import { resolveConnectionCredential } from '../connections/connectionsService.js';
 import { makeBrokeredCampaignProvider } from './brokeredProvider.js';
 import { createLogger } from '../../observability/logger.js';
@@ -220,7 +224,7 @@ export function registerEmailRoutes(deps: RouteDeps): void {
   //    complaints. The verification secret is KMS-enveloped and never returned. ──
   app.get(`${ORG}/webhook-configs`, async (req, res, next) => {
     try {
-      const { orgId, tenantId } = await authz(req, 'workspace:read');
+      const { orgId, tenantId } = await authz(req, 'webhooks:manage'); // the list names each ingest address
       const configs = await listWebhookConfigs(tenantId, orgId);
       // Never leak the secret; return the ingest URL the operator points the provider at.
       res.json({ configs: configs.map((c) => ({ webhookId: c.webhookId, provider: c.provider, enabled: c.enabled, ingestPath: `${VENDOR_ROOT}/public-email/events/${c.webhookId}`, updatedAt: c.updatedAt })) });
@@ -229,6 +233,7 @@ export function registerEmailRoutes(deps: RouteDeps): void {
   app.post(`${ORG}/webhook-configs`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await authz(req, 'webhooks:manage'); // ADR 0848 D3
+      refuseLastingAccess(req, 'connect a bounce webhook'); // ADR-1345: also replaces a secret
       const body = (req.body ?? {}) as Record<string, unknown>;
       const provider = typeof body.provider === 'string' ? body.provider : '';
       if (!isBounceProvider(provider)) throw new OpenwopError('validation_error', 'provider must be sendgrid, postmark or ses.', 400, { field: 'provider' });
@@ -278,6 +283,35 @@ export function registerEmailRoutes(deps: RouteDeps): void {
         routing: { transactional: firstConnected('transactional'), marketing: firstConnected('marketing') },
         defaultProvider: process.env.OPENWOP_EMAIL_DEFAULT_PROVIDER ?? null,
         senderAddress: settings?.senderAddress ?? null,
+      });
+    } catch (err) { next(err); }
+  });
+
+  // ── ADR 0955 D12 (P7, LIF-07) — the sending-domain guide's read ──
+  // The sender domain's SPF and DMARC (`checkSenderDomain`, the send guard's own read) and the
+  // DKIM and return-path records from the provider the marketing lane would use. `unknown` is
+  // its own state, never a pass. `?refresh=1` skips the one-hour cache (6 a minute per org).
+  // The app never changes DNS.
+  app.get(`${ORG}/domain-auth`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await authz(req, 'workspace:read');
+      const settings = await getEmailSettings(tenantId, orgId);
+      const sender = settings?.senderAddress?.trim() ?? '';
+      const domain = sender.includes('@') ? sender.slice(sender.lastIndexOf('@') + 1).toLowerCase() : '';
+      if (!domain) { res.json({ domain: null }); return; }
+      const provider = await resolveEmailProvider({ tenantId, actingUserId: user.userId, orgId, purpose: 'marketing' });
+      const refresh = req.query.refresh === '1';
+      if (refresh) claimDomainRefresh({ tenantId, orgId });
+      const auth = provider ? await readDomainAuth({ tenantId, orgId, actingUserId: user.userId }, provider, domain, { refresh }) : null;
+      const dns = await checkSenderDomain(domain, Date.now(), refresh);
+      res.json({
+        domain,
+        provider,
+        spf: dns.unverifiable ? 'unknown' : dns.missing.includes('spf') ? 'missing' : 'present',
+        dmarc: dns.unverifiable ? 'unknown' : dns.missing.includes('dmarc') ? 'missing' : 'present',
+        dmarcStart: DMARC_START,
+        auth,
+        guide: provider ? PROVIDER_GUIDE[provider] ?? null : null,
       });
     } catch (err) { next(err); }
   });
@@ -481,6 +515,18 @@ export function registerEmailRoutes(deps: RouteDeps): void {
       const { user, orgId, tenantId } = await authz(req, 'workspace:write');
       const { campaign, approval } = await submitForReview(tenantId, orgId, req.params.campaignId, user.userId);
       res.json({ campaign, approvalId: approval.approvalId });
+    } catch (err) { next(err); }
+  });
+  // ADR 0955 D9 (P3b-1a) — set (`{ test }`) or clear (`{ test: null }`) a draft campaign's subject,
+  // content or send-time test. Needs Experiments ON: the test is an ADR 0949
+  // experiment. A campaign with a test cannot send until P3b-1b ships the split.
+  app.put(`${ORG}/campaigns/:campaignId/test`, async (req, res, next) => {
+    try {
+      const { orgId, tenantId } = await authz(req, 'workspace:write');
+      await requireFeatureEnabled(req, 'experiments', 'Experiments');
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      if (!('test' in body)) throw new OpenwopError('validation_error', 'Send { test: {…} } to set a test, or { test: null } to remove it.', 400, { field: 'test' });
+      res.json({ campaign: await setCampaignTest(tenantId, orgId, req.params.campaignId, body.test) });
     } catch (err) { next(err); }
   });
   app.post(`${ORG}/campaigns/:campaignId/withdraw-review`, async (req, res, next) => {

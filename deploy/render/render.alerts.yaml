@@ -1,0 +1,43 @@
+# The alert notifier for the Render pack: a SECOND Blueprint (ADR 1242 D6 / P7).
+# OFF unless you create it: render.yaml does not include it, so the main
+# Blueprint never provisions it. It costs money: a starter background worker and
+# a 1 GB disk. Check Render's current prices before you create it.
+#
+# Create it in the dashboard as a new Blueprint from this repo, with the
+# Blueprint file path set to deploy/render/render.alerts.yaml. Then set the three
+# secret values it asks for (sync: false).
+#
+# The backend service needs the same token and the delivery form (README "Alerts"):
+#   OPENWOP_ALERTS_TOKEN=<token>   OPENWOP_ALERT_DELIVERY=notifier
+#
+# Why a worker and not a cron job: the notifier must remember what it already
+# posted. A cron job has no persistent disk on Render (per Render's docs; not
+# verified here), so each run would re-post every firing alert and could never
+# post a recovery. A worker runs the loop and keeps /state on its disk.
+
+services:
+  - type: worker
+    name: openwop-alert-notify
+    runtime: docker
+    dockerfilePath: ./deploy/notifier/Dockerfile
+    dockerContext: .
+    plan: starter
+    disk:
+      name: alertstate
+      mountPath: /state
+      sizeGB: 1
+    envVars:
+      # The backend's public URL (https://openwop-backend.onrender.com).
+      - key: OPENWOP_ALERTS_URL
+        sync: false
+      # The same value as the backend's OPENWOP_ALERTS_TOKEN.
+      - key: OPENWOP_ALERTS_TOKEN
+        sync: false
+      - key: OPENWOP_ALERT_WEBHOOK_URL
+        sync: false
+      - key: NOTIFY_INTERVAL_S
+        value: '900'
+      - key: OPENWOP_ALERT_STATE_FILE
+        value: /state/alert-notify-state.json
+      - key: OPENWOP_ALERT_SILENCES
+        value: /state/silences.json

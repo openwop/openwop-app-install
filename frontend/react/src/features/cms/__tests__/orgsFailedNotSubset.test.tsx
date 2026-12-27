@@ -37,6 +37,7 @@ vi.mock('../cmsClient.js', async (orig) => ({
   // Once an org is selected the page makes its per-org reads. They are not this
   // file's claim; unmocked they were live network calls (the file's old ADR 0661
   // allowlist entry). Answered with the "nothing configured" shapes.
+  getDesignPolicy: async () => ({ designersOnly: false, lockStructure: false, mayDesign: true, mayManage: true }),
   getLanguageSettings: vi.fn(async () => ({ baseLocale: 'en', supportedLocales: [], autoTranslateOnPublish: false })),
   listSharedSections: vi.fn(async () => []),
   listLocaleGrants: vi.fn(async () => []),

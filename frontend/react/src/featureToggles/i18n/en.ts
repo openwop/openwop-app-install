@@ -116,4 +116,8 @@ export const messages = {
   historyChange: "{{from}} → {{to}}",
   historyBy: "by {{who}}",
   staleReloaded: "Someone else changed “{{label}}” since you opened it. It now shows their version — re-apply your change if it is still needed.",
+
+  // FeatureGate — a locked part of a page
+  lockedLine: "Not in your plan: {{names}}.",
+  lockedLineAskAdmin: "Ask a workspace admin about it.",
 } as const;

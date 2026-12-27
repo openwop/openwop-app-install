@@ -84,7 +84,7 @@ const ROLES: Role[] = [
     never: ['campaign-channels.generate', 'email.save-draft'].map(T) },
   { pack: 'vendor.openwop-app.campaign-intel.agents', agentId: 'vendor.openwop-app.campaign-intel.agents.intelligence-analyst', suite: 'evals/intelligence-analyst.json',
     // ADR 0952 P4: + caps (read) and propose-reallocation (opens ONE approval; never applies).
-    allow: ['campaign-intel.budget-optimize', 'campaign-intel.forecast', 'campaign-intel.plan-budget', 'campaign-intel.pacing', 'campaign-intel.attribution', 'campaign-intel.caps', 'campaign-intel.propose-reallocation'].map(T),
+    allow: ['campaign-intel.budget-optimize', 'campaign-intel.forecast', 'campaign-intel.plan-budget', 'campaign-intel.compare-splits', 'campaign-intel.pacing', 'campaign-intel.attribution', 'campaign-intel.caps', 'campaign-intel.propose-reallocation'].map(T),
     never: ['campaign-orchestration.run'].map(T) },
 ];
 

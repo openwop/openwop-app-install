@@ -144,10 +144,9 @@ export interface A2aTaskRecord {
    * the AUTHENTICATED principal at creation and never from the request's
    * `tenant` hint. Every later read re-authorizes against this binding.
    *
-   * OPTIONAL for one reason only: records written before P2 have none, and the
-   * 0.3 read path keeps serving them (see {@link readableBy}). The 1.0 read
-   * path does not — an unbound record is unreadable at 1.0 rather than readable
-   * by everyone, so the back-compat arm cannot quietly become the live one.
+   * OPTIONAL for one reason only: records written before P2 have none. Such a
+   * record answers "not found" to every caller except the wildcard operator on
+   * the 0.3 methods (see {@link readableBy}).
    */
   tenantId?: string;
   /**
@@ -185,21 +184,23 @@ export async function listA2aTasksForSubjectExport(tenantId: string, forms: Read
     .map((t) => ({ taskId: t.taskId, runId: t.runId, state: t.state, principalId: t.principalId, ...(t.protocolVersion ? { protocolVersion: t.protocolVersion } : {}) }));
 }
 
+/** How a read is authorized — see {@link readableBy}. */
+export type A2aReadMode = 'strict' | 'operator';
+
 /**
  * §E — may `tenantId` read this record?
  *
- * `strict` is the 1.0 rule: the record MUST carry a tenant binding and it MUST
- * match. `legacy` is the 0.3 rule, which additionally admits a record with NO
- * binding — the pre-P2 rows, which were never tenant-scoped and whose ids are
- * derived (`a2a:<agentId>`) rather than run ids.
+ * `strict` is the rule for every caller: the record MUST carry a tenant binding
+ * and it MUST match. `operator` is for the wildcard operator key on the 0.3
+ * methods (`A2aCaller.operator`), and additionally admits a record with NO
+ * binding (the pre-P2 rows, whose ids are derived, `a2a:<agentId>`). It does not
+ * admit another tenant's bound record. ADR 0552 P2 correction, 2026-12-23.
  *
- * Both arms are exercised by `a2a-tenant-binding.test.ts`. Naming the arm at
- * the call site is the point: a single permissive resolver that quietly serves
- * the legacy arm forever is how a migration never finishes.
+ * Both arms are exercised by `a2a-tenant-binding.test.ts`.
  */
-export function readableBy(rec: A2aTaskRecord, tenantId: string, mode: 'strict' | 'legacy'): boolean {
+export function readableBy(rec: A2aTaskRecord, tenantId: string, mode: A2aReadMode): boolean {
   if (rec.tenantId !== undefined) return rec.tenantId === tenantId;
-  return mode === 'legacy';
+  return mode === 'operator';
 }
 
 /**
@@ -295,7 +296,7 @@ export function isTerminalTaskState(state: A2aTaskState): boolean {
  * loud instead of minting a `…:undefined:…` slice), and the pre-P2 A2A task
  * rows carry no tenant. Returning a sentinel puts them in a slice no tenant id
  * can name, so the backfill succeeds and `listA2aTasksForTenant` never returns
- * them to anyone — the unbound rows stay readable by id under the `legacy` arm
+ * them to anyone — the unbound rows stay readable by id under the `operator` arm
  * of {@link readableBy}, and invisible to enumeration.
  */
 const UNBOUND_TENANT_SLICE = '~a2a-unbound';
@@ -334,7 +335,7 @@ export async function getA2aTask(taskId: string): Promise<A2aTaskRecord | null> 
 export async function getA2aTaskFor(
   taskId: string,
   tenantId: string,
-  mode: 'strict' | 'legacy',
+  mode: A2aReadMode,
 ): Promise<A2aTaskRecord | null> {
   const rec = await tasks.get(taskId);
   if (!rec) return null;

@@ -327,10 +327,10 @@ describe('logo strip: columns layout `logos` (ADR 1243 D6)', () => {
     expect(() => v('columns', { layout: 'logos', columns: [mark(1), { title: 'No picture' }] })).toThrow(/logos strip needs an imageToken/);
     expect(() => v('columns', { layout: 'logos', columns: [{ imageToken: 'tok' }] })).toThrow(/alt is required/);
   });
-  it('the prerender and markdown list the marks by alt text', () => {
+  it('the prerender shows the marks as pictures; markdown lists their alt text', () => {
     const section = { sectionId: 's', type: 'columns' as const, data: { heading: 'Trusted by', layout: 'logos', columns: [mark(1, { href: 'https://brand.example.com/' }), mark(2)] } };
     const html = sectionHtml(section, { assetBase: 'https://app.example.test' })!;
-    expect(html).toContain('<ul><li><a href="https://brand.example.com/" rel="noopener noreferrer">Brand 1</a></li><li>Brand 2</li></ul>');
+    expect(html).toContain('<ul><li><a href="https://brand.example.com/" rel="noopener noreferrer"><img src="https://app.example.test/host/openwop-app/assets/tok1" alt="Brand 1" loading="lazy"></a></li><li><img src="https://app.example.test/host/openwop-app/assets/tok2" alt="Brand 2" loading="lazy"></li></ul>');
     expect(sectionMarkdown(section, 'https://app.example.test')).toContain('- Brand 1\n- Brand 2');
   });
 });

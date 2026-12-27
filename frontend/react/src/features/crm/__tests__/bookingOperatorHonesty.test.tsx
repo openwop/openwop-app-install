@@ -80,10 +80,31 @@ describe('CC-SP-11 — the edit affordance', () => {
     expect(screen.getByDisplayValue('Intro call')).toBeTruthy(); // prefilled (edit mode)
     fireEvent.click(screen.getByRole('button', { name: /cancel/i }));
     expect(updateBookingLink).not.toHaveBeenCalled();
+    // The form closes back to the list, which leads (the Campaign Studio board).
+    expect(screen.queryByRole('button', { name: /create/i })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'New booking page' }));
     expect(screen.getByRole('button', { name: /create/i })).toBeTruthy();
     // …and the form is CLEARED, not merely relabelled: the edited link's title
     // is gone from the input.
     expect(screen.queryByDisplayValue('Intro call')).toBeNull();
+  });
+});
+
+describe('Bookings board — the booking pages lead', () => {
+  // Red when: the form shows over existing pages, "New booking page" does not open it,
+  // or a published page has no visitor link (or an unpublished one does).
+  it('hides the form behind New booking page and links each published page to what visitors see', async () => {
+    listBookingLinks.mockResolvedValue([link('l1', 'Intro call'), link('l2', 'Site visit', { status: 'draft' })]);
+    render(<BookingTab orgId="org:1" />);
+    await screen.findByText('Intro call');
+    expect(screen.queryByLabelText('Meeting name')).toBeNull();
+    const seeAs = screen.getAllByRole('link', { name: 'See what visitors see' });
+    expect(seeAs).toHaveLength(1);
+    expect(seeAs[0]!.getAttribute('href')).toBe('/book/slug-l1');
+    fireEvent.click(screen.getByRole('button', { name: 'New booking page' }));
+    expect(screen.getByLabelText('Meeting name')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /cancel/i }));
+    expect(screen.queryByLabelText('Meeting name')).toBeNull();
   });
 });
 

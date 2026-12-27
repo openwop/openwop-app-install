@@ -29,7 +29,7 @@
  * is not re-read inside it (case 6, 8); the unlock leaves the `finally` (case 5);
  * the app-migration timeout stops failing open (case 10).
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { newDb } from 'pg-mem';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -513,10 +513,42 @@ describe('the ADR 1008 case on the REAL migrations (pg-mem)', () => {
       expect(await tableExists(client)).toBe(true);
       const second = await applyMigrations(client, undefined, { contractGrant: 61 });
       expect(second.applied[0]).toBe(61);
-      expect(await version(client)).toBe(LATEST_SCHEMA_VERSION);
+      // Grant 61 runs up to the next contract (pg 66, MSG-2's CHECK) and stops before it.
+      expect(second.deferred).toEqual({ version: 66, expands: 59 });
+      expect(await version(client)).toBe(65);
       expect(await tableExists(client)).toBe(false);
+      const third = await applyMigrations(client, undefined, { contractGrant: 66 });
+      expect(third.applied[0]).toBe(66);
+      expect(await version(client)).toBe(LATEST_SCHEMA_VERSION);
     } finally {
       await end();
+    }
+  });
+});
+
+describe('a boot stopped below the contract still registers webhooks', () => {
+  it('grant 60: the adapter writes the row without the creator column it does not have yet', async () => {
+    const saved = process.env.OPENWOP_PG_CONTRACT_GRANT;
+    const adapters = newDb().adapters.createPg();
+    vi.resetModules();
+    vi.doMock('pg', () => ({ default: adapters, ...adapters }));
+    process.env.OPENWOP_PG_CONTRACT_GRANT = '60';
+    let storage: Storage | undefined;
+    try {
+      const { openPostgresStorage } = await import('../src/storage/postgres/index.js');
+      storage = await openPostgresStorage('postgres://test/below-contract');
+      await storage.insertWebhook({ subscriptionId: 'wh-60', tenantId: 't-60', url: 'https://x.test/h', events: ['*'], secret: 's', createdAt: '2026-12-23T00:00:00.000Z', createdBy: 'user:someone' });
+      const row = await storage.getWebhook('wh-60');
+      expect(row?.url).toBe('https://x.test/h');
+      expect(row).not.toHaveProperty('createdBy');
+      expect(await storage.setWebhookCreator('t-60', 'wh-60', null, 'user:someone')).toBe(false);
+      // No notice is sent that an admin could not answer yet.
+      expect(await storage.listTenantsWithUnknownWebhookCreators()).toEqual([]);
+    } finally {
+      await storage?.close();
+      if (saved === undefined) delete process.env.OPENWOP_PG_CONTRACT_GRANT; else process.env.OPENWOP_PG_CONTRACT_GRANT = saved;
+      vi.doUnmock('pg');
+      vi.resetModules();
     }
   });
 });
@@ -542,6 +574,8 @@ describe('one list of contracts: the runner map equals the declarations the guar
   it('the scripts predict the version the runner reaches', () => {
     expect(scriptGrant.pgReached(SCHEMA_SRC, 60)).toEqual({ reached: 60, deferred: 61, latest: LATEST_SCHEMA_VERSION });
     expect(scriptGrant.pgReached(SCHEMA_SRC, 'all').reached).toBe(LATEST_SCHEMA_VERSION);
-    expect(scriptGrant.pgReached(SCHEMA_SRC, 60, 61).reached).toBe(LATEST_SCHEMA_VERSION);
+    // Past 61, grant 60 still stops before the next contract (pg 66); grant 66 reaches the head.
+    expect(scriptGrant.pgReached(SCHEMA_SRC, 60, 61)).toEqual({ reached: 65, deferred: 66, latest: LATEST_SCHEMA_VERSION });
+    expect(scriptGrant.pgReached(SCHEMA_SRC, 66, 61).reached).toBe(LATEST_SCHEMA_VERSION);
   });
 });

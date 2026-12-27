@@ -90,11 +90,15 @@ wait_for() { # url, name, tries
 echo "== e2e-routes: build backend =="
 ( cd "$ROOT/backend/typescript" && npm run build >/dev/null )
 
+# The pages address is never dialled. It gives every organization a site of its own,
+# without which the CMS "Your site" flow in ce12-smokes.spec.ts skips itself.
 echo "== e2e-routes: boot backend on :$BE_PORT (test seams + DEV_OPEN, memory DSN) =="
 OPENWOP_TEST_AUTH_ENABLED=true \
 OPENWOP_FEATURE_TOGGLES_DEV_OPEN=true \
 OPENWOP_STORAGE_DSN=memory:// \
 OPENWOP_SESSION_SECRET=dev-session-secret-at-least-32-characters-long \
+OPENWOP_PAGES_HOST=pages.example.net \
+OPENWOP_PAGES_HOST_REPORT=mailto:abuse@example.net \
 PORT="$BE_PORT" \
   node "$ROOT/backend/typescript/lib/index.js" >/tmp/owp-e2e-backend.log 2>&1 &
 BE_PID=$!

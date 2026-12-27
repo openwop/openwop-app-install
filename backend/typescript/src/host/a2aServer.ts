@@ -29,7 +29,6 @@ import { isA2aDispatchable } from './a2aCard.js';
 import { A2aPushCredentialInvalidError, pushAuthorizationFrom } from './a2aPushCredential.js';
 import { classifyA2aOutcome, recordA2aRequest } from '../observability/metricSeams.js';
 import {
-  getA2aTask,
   getA2aTaskFor,
   upsertA2aTask,
   setA2aTaskPushConfig,
@@ -37,6 +36,7 @@ import {
   taskStatusUpdateEvent,
   isTerminalTaskState,
   A2aPushUrlDeniedError,
+  type A2aReadMode,
   type A2aTaskRecord,
   type A2aTaskState,
   type A2aInterruptKind,
@@ -78,18 +78,20 @@ export interface A2aServerOptions {
    * The 0.3 profile predates any tenant binding on the task record, and its
    * task ids are derived (`a2a:<agentId>`) rather than run ids, so records
    * written before P2 have none. Stamping it going forward means a task opened
-   * at 0.3 today is scoped like a 1.0 one; the READ side stays lenient for the
-   * unbound rows only (`readableBy(..., 'legacy')`), so no existing peer loses
-   * access to a task it already holds.
+   * at 0.3 today is scoped like a 1.0 one. A row with none is read only for the
+   * wildcard operator ({@link operator}).
    */
   tenantId?: string;
+  /** The caller is the wildcard operator key (`A2aCaller.operator`), the one
+   *  caller that may read and resume a record with no tenant binding. */
+  operator?: boolean;
   /** ADR 1045 D1 — the authenticated peer principal, stamped on every record
    *  this codec writes (attribution; never projected onto the wire). */
   principalId?: string;
 }
 
 /**
- * ADR 1045 D4 — the task id a `message/send` with no `params.id` opens.
+ * ADR 1045 D4 — the task id a `message/send` that names no task opens.
  *
  * It used to be `a2a:<agentId>` for EVERY tenant, so tenant B's send overwrote
  * tenant A's task and carried A's push config forward: B's transitions were
@@ -118,6 +120,15 @@ function messageText(message: unknown): string {
 /** Read `params.id` (the A2A `Task.id`) for tasks/* methods. */
 function taskIdOf(params: Record<string, unknown> | undefined): string | undefined {
   return typeof params?.id === 'string' ? params.id : undefined;
+}
+
+/** The task a `message/send` names: `message.taskId`, where A2A 0.3 puts it
+ *  (`a2a-integration.md` §4), or `params.id`, which this host took before. An
+ *  empty `message.taskId` names nothing, as on the 1.0 interface. */
+function sendTaskIdsOf(params: Record<string, unknown> | undefined): { inMessage?: string; inParams?: string } {
+  const inMessage = (params?.message as { taskId?: unknown } | null | undefined)?.taskId;
+  const inParams = taskIdOf(params);
+  return { ...(typeof inMessage === 'string' && inMessage ? { inMessage } : {}), ...(inParams !== undefined ? { inParams } : {}) };
 }
 
 /** Whether a manifest agent is registered (so a durable Task is opened only for
@@ -196,6 +207,7 @@ async function dispatchA2aRequest(
     return rpcError(req?.id ?? 0, -32600, 'invalid request');
   }
   const durable = opts.durableTasks === true;
+  const readMode: A2aReadMode = opts.operator === true ? 'operator' : 'strict';
 
   switch (req.method) {
     case 'agent/getCard':
@@ -212,7 +224,11 @@ async function dispatchA2aRequest(
         typeof req.params?.contextId === 'string'
           ? req.params.contextId
           : undefined;
-      const suppliedTaskId = taskIdOf(req.params);
+      const { inMessage, inParams } = sendTaskIdsOf(req.params);
+      if (inMessage !== undefined && inParams !== undefined && inMessage !== inParams) {
+        return rpcError(req.id, -32602, 'params.message.taskId and params.id name different tasks');
+      }
+      const suppliedTaskId = inMessage ?? inParams;
       const taskId = suppliedTaskId ?? derivedA2aTaskId(agentId, opts.tenantId);
       // Carry forward any existing record's contextId + push-config across a
       // resume re-send into the same task id (read once, reused on each upsert).
@@ -220,20 +236,30 @@ async function dispatchA2aRequest(
       // holds is neither resumed nor carried from (its push config would send
       // this tenant's transitions to that tenant's URL). A peer-supplied id
       // held elsewhere answers exactly as a missing task does (§E).
-      const existing = !durable
-        ? null
-        : opts.tenantId
-          ? await getA2aTaskFor(taskId, opts.tenantId, 'legacy')
-          : await getA2aTask(taskId);
-      if (durable && opts.tenantId && !existing && (await getA2aTask(taskId))) {
+      const existing = durable ? await getA2aTaskFor(taskId, opts.tenantId ?? 'default', readMode) : null;
+      // A supplied id only ever names a task the caller can read; it never opens
+      // one (`a2a-integration.md` §D.2: unknown, purged and unreadable tasks all
+      // answer TaskNotFoundError). The derived id is this tenant's own: if a
+      // record of another tenant sits under it, it is replaced below and nothing
+      // is carried from it.
+      if (durable && suppliedTaskId !== undefined && !existing) {
         return rpcError(req.id, -32001, `task not found: ${taskId}`);
       }
+      // A record with a tenant and not marked 0.3 was not opened by this lane: a
+      // workflow run stands behind it (1.0 `SendMessage`, `tasks/start`). There is no
+      // input path into that run, and what follows would write this turn's outcome
+      // over the run's. Refused as the 1.0 interface refuses it (§D.2).
+      if (existing?.tenantId !== undefined && existing.protocolVersion !== '0.3') {
+        return rpcError(req.id, -32004, 'this host has no A2A input path into a running task');
+      }
+      // Nothing is carried from a record with no tenant into a tenant's: whose
+      // context and push target those were is not recorded.
+      const carried = opts.tenantId && existing?.tenantId === undefined ? null : existing;
       const carry = {
-        ...(contextId ? { contextId } : existing?.contextId ? { contextId: existing.contextId } : {}),
-        ...(existing?.pushConfig ? { pushConfig: existing.pushConfig } : {}),
+        ...(contextId ? { contextId } : carried?.contextId ? { contextId: carried.contextId } : {}),
+        ...(carried?.pushConfig ? { pushConfig: carried.pushConfig } : {}),
         // ADR 0552 P2 — bind the tenant of record on every record this codec
-        // writes, including a resume into an unbound pre-P2 task (which is how
-        // the legacy rows finish migrating without a migration).
+        // writes, including the operator's resume into an unbound pre-P2 task.
         ...(opts.tenantId ? { tenantId: opts.tenantId, protocolVersion: '0.3' } : {}),
         ...(opts.principalId ? { principalId: opts.principalId } : {}),
       };
@@ -313,9 +339,8 @@ async function dispatchA2aRequest(
       const taskId = taskIdOf(req.params);
       if (!taskId) return rpcError(req.id, -32602, 'params.id is required');
       // §E — a task bound to another tenant answers exactly as a missing one
-      // does. `legacy` additionally admits the pre-P2 unbound rows this codec's
-      // own peers created.
-      const rec = await getA2aTaskFor(taskId, opts.tenantId ?? 'default', 'legacy');
+      // does, and so does a row with no binding, except for the operator.
+      const rec = await getA2aTaskFor(taskId, opts.tenantId ?? 'default', readMode);
       if (!rec) return rpcError(req.id, -32001, `task not found: ${taskId}`);
       return ok(req.id, projectTaskRecordToA2aTask(rec));
     }
@@ -326,7 +351,7 @@ async function dispatchA2aRequest(
       }
       const taskId = taskIdOf(req.params);
       if (!taskId) return rpcError(req.id, -32602, 'params.id is required');
-      const rec = await getA2aTaskFor(taskId, opts.tenantId ?? 'default', 'legacy');
+      const rec = await getA2aTaskFor(taskId, opts.tenantId ?? 'default', readMode);
       if (!rec) return rpcError(req.id, -32001, `task not found: ${taskId}`);
       // Read-only re-attachment (RFC 0100 §3): re-deliver the current state as a
       // `TaskStatusUpdateEvent` from the current state forward, WITHOUT
@@ -350,7 +375,7 @@ async function dispatchA2aRequest(
       if (!url) return rpcError(req.id, -32602, 'params.pushNotificationConfig.url is required');
       // §E — authorize the task before touching the push store, so a config
       // cannot be attached to (or used to probe for) another tenant's task.
-      if (!(await getA2aTaskFor(taskId, opts.tenantId ?? 'default', 'legacy'))) {
+      if (!(await getA2aTaskFor(taskId, opts.tenantId ?? 'default', readMode))) {
         return rpcError(req.id, -32001, `task not found: ${taskId}`);
       }
       try {

@@ -90,7 +90,7 @@ export interface EmbeddedConversationProps {
   stopSignal?: number;
   /** ADR 1040 D4 — `kind` is any REGISTERED focus kind (`canvas`, or a
    *  feature's `<featureId>.<entity>`); the server refuses an unregistered one. */
-  focus?: { kind: string; id: string; label: ReactNode };
+  focus?: { kind: string; id: string; part?: string; label: ReactNode };
   /** ADR 1040 D1 — save this conversation like any chat (listed, reopenable)
    *  instead of keeping it ephemeral. Default false. */
   persist?: boolean;
@@ -163,17 +163,23 @@ function EmbeddedSession({
   // "this …" ONLY after the server accepted (it verified the caller may read the
   // entity); until then, or on refusal, the honest workspace-wide label stays.
   // Re-binds when the session is reset (new id) or the entity changes.
-  const [focusAccepted, setFocusAccepted] = useState(false);
+  const [acceptedFor, setAcceptedFor] = useState<string | null>(null);
   const focusKind = focus?.kind;
   const focusId = focus?.id;
+  // ADR 1368 D2 — the part of the entity the person chose. It moves often, so a new part
+  // re-binds without taking the accepted label away.
+  const focusPart = focus?.part;
+  const focusKey = `${session.id} ${focusKind ?? ''} ${focusId ?? ''}`;
+  // A turn waits for the latest bind, or its tools would read the previous part.
+  const binding = useRef<Promise<unknown>>(Promise.resolve());
   useEffect(() => {
-    setFocusAccepted(false);
     if (!focusKind || !focusId) return undefined;
     let live = true;
-    void setConversationFocus(session.id, { kind: focusKind, id: focusId }).then((ok) => { if (live) setFocusAccepted(ok); });
+    binding.current = setConversationFocus(session.id, { kind: focusKind, id: focusId, ...(focusPart ? { part: focusPart } : {}) })
+      .then((ok) => { if (live) setAcceptedFor(ok ? focusKey : null); });
     return () => { live = false; };
-  }, [session.id, focusKind, focusId]);
-  const shownLabel = focus && focusAccepted ? focus.label : contextLabel;
+  }, [session.id, focusKind, focusId, focusPart, focusKey]);
+  const shownLabel = focus && acceptedFor === focusKey ? focus.label : contextLabel;
   const agentScoped = useScopeToAgent(activeAgents, agentEntries, agentId);
   // The exit from that wait: the catalog has loaded and this agent is NOT in it
   // (disabled or uninstalled). Send anyway rather than hold the prompt forever.
@@ -234,6 +240,7 @@ function EmbeddedSession({
       if (!verdict.ok) { setGateError(verdict.reason); return; }
     }
     setGateError(null);
+    await binding.current;
     await sendClarification(askId, data, answers);
   }, [beforeSend, sendClarification, session.id, session.conversationRunId]);
 
@@ -243,6 +250,7 @@ function EmbeddedSession({
       if (!verdict.ok) { setGateError(verdict.reason); return; }
     }
     setGateError(null);
+    await binding.current;
     await runCoreSubmit(text, attachments, {
       config, send, reset, cancel, runWorkflowMention, activeAgents, agentEntries,
       emitSystem: () => { /* embed has no system-message surface */ },

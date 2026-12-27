@@ -214,7 +214,7 @@ describe('CB-SP-1 — the delete confirm discloses the finalized-campaign orphan
   }
 
   it('discloses when a finalized campaign exists', async () => {
-    findCampaignForBrief.mockResolvedValue({ id: 'camp-1', name: 'Big Campaign' });
+    findCampaignForBrief.mockResolvedValue({ id: 'camp-1', name: 'Big Campaign', finalized: true });
     const dialog = await openDeleteDialog();
     expect(within(dialog).getByText(/Big Campaign/)).toBeTruthy();
     expect((dialog.textContent ?? '')).toMatch(/never be re-finalized/);
@@ -280,14 +280,14 @@ describe('ADR 1020 D8 — a kernel waiting for approval, and a stale one, are ex
     expect(link.getAttribute('href')).toBe('/runs/run-77');
     // "the page says so": the waiting notice itself, not only its link.
     expect(screen.getByText(/is waiting for your approval/i)).toBeTruthy();
-    expect(screen.queryByText(/No messaging kernel yet/i)).toBeNull();
+    expect(screen.queryByText(/No core message yet/i)).toBeNull();
   });
 
   it('polarity: nothing pending → the usual "no kernel yet" prompt, no notice', async () => {
     await openDetail();
     await act(async () => {});
     expect(screen.queryByRole('link', { name: /review it/i })).toBeNull();
-    expect(screen.getByText(/No messaging kernel yet/i)).toBeTruthy();
+    expect(screen.getByText(/No core message yet/i)).toBeTruthy();
   });
 
   it('a stale kernel says what it means for generation', async () => {

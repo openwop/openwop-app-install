@@ -29,6 +29,7 @@ import { createLogger } from '../observability/logger.js';
 import { readPgVectorStats } from './vector/pgVectorVector.js';
 import { registeredHostExtPrefixes } from './hostExtPersistence.js';
 import { collectionDeclaration, declaredCollectionNamespaces } from './dataCatalog.js';
+import { countAlertLogEvent } from '../observability/alertSignalWindow.js';
 
 const log = createLogger('host.storageGrowthGauge');
 
@@ -78,6 +79,8 @@ async function runHourlyGauge(storage: Storage, now: number): Promise<boolean> {
       const stats = await storage.surfaceRowStats(surfaceRowTrigger());
       const ms = Date.now() - started;
       for (const s of stats) {
+        // ADR 1242 P4 — data.storage.tenant-over-trigger counts the lines with a tenant over the trigger.
+        if (s.tenantsAtOrOver > 0) countAlertLogEvent('surface_rows_gauge');
         log.info('surface_rows_gauge', {
           family: s.family, tenants: s.tenants, maxTenantRows: s.maxTenantRows,
           totalRows: s.totalRows, tenantsAtOrOverTrigger: s.tenantsAtOrOver,

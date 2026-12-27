@@ -63,7 +63,7 @@ trade-offs are.
 
 The research becomes a **product requirements document**, authored through a
 panel of **expert personas** rather than a single author. In this repo that is
-the `/prd` skill, which runs a five-architect pass — Spec, Schema, Security,
+the `/protocol-prd` skill, which runs a five-architect pass — Spec, Schema, Security,
 Conformance, and Compatibility — over a template and lands a numbered RFC. Each
 persona stresses the proposal from its own angle, so the spec that survives has
 already been argued with from five directions before anyone writes code.

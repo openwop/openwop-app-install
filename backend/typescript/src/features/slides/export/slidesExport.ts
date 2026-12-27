@@ -7,13 +7,15 @@
  *
  * Image policy (ADR 0328 §5, SSRF-free): bytes are embedded ONLY for
  * host-served media assets (resolved internally via `resolveMediaAsset` —
- * zero network); any other `imageUrl` renders as a visible, layout-preserving
- * "linked image" placeholder carrying the URL as text.
+ * zero network) that the person exporting may read (ADR 1211 D4); any other
+ * `imageUrl` renders as a visible, layout-preserving "linked image"
+ * placeholder carrying the URL as text.
  */
 import PptxGenJS from 'pptxgenjs';
 import PDFDocument from 'pdfkit';
 import { OpenwopError } from '../../../types.js';
 import { resolveMediaAsset, storeMediaAsset, type MediaOwner } from '../../../host/inMemorySurfaces.js';
+import { ownerOfExport, type AssetOwnerFields } from '../../../host/assetAccess.js';
 import { getAppBrand } from '../../../host/systemBrand.js';
 import { SLIDE_GEOMETRY, themeOf, brandPalette, assetTokenFromUrl, type SlideLayoutId, type NormalizedBox, type SlideThemePalette } from './slideGeometry.js';
 
@@ -67,22 +69,31 @@ const layoutOf = (s: DeckSlide): SlideLayoutId =>
     : 'title-bullets';
 
 type EmbeddableImage = { data: Buffer; contentType: string } | null;
-/** Per-export resolve cache (GC-SL-4): the pre-flight estimate resolves each
- *  unique token ONCE; the renderers reuse the same entries — no double I/O. */
-type ImageCache = Map<string, EmbeddableImage>;
+/** A slide's image URL → bytes to embed, or null for the placeholder. */
+type ImageLoader = (url: unknown) => Promise<EmbeddableImage>;
+/** A renderer given no loader embeds nothing: bytes need a reader to check. */
+const NO_IMAGES: ImageLoader = async () => null;
+/** Who owns this file, if the person exporting may have its bytes; else `null` (`ownerIfCopyable`). */
+export type MayEmbed = (token: string, entry: NonNullable<Awaited<ReturnType<typeof resolveMediaAsset>>>) => Promise<AssetOwnerFields | null>;
 
-/** Resolve an image to embeddable bytes (host assets only) or null. */
-async function resolveEmbeddableImage(url: unknown, cache?: ImageCache): Promise<EmbeddableImage> {
-  const token = assetTokenFromUrl(url);
-  if (!token) return null;
-  const hit = cache?.get(token);
-  if (hit !== undefined) return hit;
-  const entry = await resolveMediaAsset(token);
-  const resolved: EmbeddableImage = entry && /^image\/(png|jpeg|gif|webp)$/.test(entry.contentType)
-    ? { data: Buffer.from(entry.contentBase64, 'base64'), contentType: entry.contentType }
-    : null;
-  cache?.set(token, resolved);
-  return resolved;
+/** The export's loader (host assets only). A slide's URL is text its author typed, so the
+ *  token in it can name ANY file on the host: `mayEmbed` decides, and a refusal looks like an
+ *  unknown token. Each unique token resolves ONCE per export (GC-SL-4): the pre-flight
+ *  estimate reads it and the renderer reuses the answer. `embedded` collects their owners. */
+function imageLoader(mayEmbed: MayEmbed, embedded: AssetOwnerFields[]): ImageLoader {
+  const cache = new Map<string, EmbeddableImage>();
+  return async (url) => {
+    const token = assetTokenFromUrl(url);
+    if (!token) return null;
+    const hit = cache.get(token);
+    if (hit !== undefined) return hit;
+    const entry = await resolveMediaAsset(token);
+    const owner = entry && /^image\/(png|jpeg|gif|webp)$/.test(entry.contentType) ? await mayEmbed(token, entry) : null;
+    const resolved: EmbeddableImage = entry && owner ? { data: Buffer.from(entry.contentBase64, 'base64'), contentType: entry.contentType } : null;
+    if (owner) embedded.push(owner);
+    cache.set(token, resolved);
+    return resolved;
+  };
 }
 
 /** GC-SL-4 (grade pass 2026-07-10) — pre-flight size estimate, BEFORE the
@@ -90,17 +101,17 @@ async function resolveEmbeddableImage(url: unknown, cache?: ImageCache): Promise
  *  export size (slide text is schema-capped), so the estimate = the sum of
  *  every unique embeddable image's bytes + a per-slide overhead allowance.
  *  Rejecting here spends only row reads (which the render would spend
- *  anyway — the cache carries them forward). The post-render check remains
+ *  anyway — the loader carries them forward). The post-render check remains
  *  the authoritative belt. */
 const PER_SLIDE_OVERHEAD_BYTES = 64 * 1024;
-async function estimateExportBytes(deck: Deck, cache: ImageCache): Promise<number> {
+async function estimateExportBytes(deck: Deck, loadImage: ImageLoader): Promise<number> {
   const slides = Array.isArray(deck.slides) ? deck.slides : [];
   let imageBytes = 0;
   // Count per REFERENCE (the renderers embed one copy per addImage call, so a
   // deck referencing one asset 50 times produces ~50 embedded copies); the
-  // cache still makes each unique token a single row read.
+  // loader still makes each unique token a single row read.
   const tally = async (url: unknown): Promise<void> => {
-    const img = await resolveEmbeddableImage(url, cache);
+    const img = await loadImage(url);
     if (img) imageBytes += img.data.byteLength;
   };
   for (const s of slides) {
@@ -119,7 +130,7 @@ const PPTX_H = 5.625;
 const inch = (b: NormalizedBox): { x: number; y: number; w: number; h: number } =>
   ({ x: b.x * PPTX_W, y: b.y * PPTX_H, w: b.w * PPTX_W, h: b.h * PPTX_H });
 
-export async function renderDeckToPptx(deck: Deck, palette?: SlideThemePalette, cache?: ImageCache): Promise<Buffer> {
+export async function renderDeckToPptx(deck: Deck, palette?: SlideThemePalette, loadImage: ImageLoader = NO_IMAGES): Promise<Buffer> {
   const theme = palette ?? themeOf(deck.theme);
   const pptx = new PptxGenJS();
   pptx.defineLayout({ name: 'WIDE', width: PPTX_W, height: PPTX_H });
@@ -145,7 +156,7 @@ export async function renderDeckToPptx(deck: Deck, palette?: SlideThemePalette, 
         if (y > PPTX_H * 0.92) break; // overflow: clip honestly
         if (item.kind === 'gap') { y += 0.2; continue; }
         if (item.kind === 'image') {
-          const img = await resolveEmbeddableImage(item.src, cache);
+          const img = await loadImage(item.src);
           const h = 1.6;
           if (img) slide.addImage({ data: `data:${img.contentType};base64,${img.data.toString('base64')}`, x, y, w, h });
           else if (typeof item.src === 'string' && item.src) slide.addText(`Linked image:\n${item.src.slice(0, 160)}`, { x, y, w, h, fontSize: 11, color: theme.muted, align: 'center', valign: 'middle', fontFace, line: { color: theme.muted, width: 1, dashType: 'dash' } });
@@ -199,7 +210,7 @@ export async function renderDeckToPptx(deck: Deck, palette?: SlideThemePalette, 
       });
     }
     if (g.image) {
-      const img = await resolveEmbeddableImage(s.imageUrl, cache);
+      const img = await loadImage(s.imageUrl);
       if (img) {
         slide.addImage({ data: `data:${img.contentType};base64,${img.data.toString('base64')}`, ...inch(g.image) });
       } else if (str(s.imageUrl)) {
@@ -225,7 +236,7 @@ const pts = (b: NormalizedBox): { x: number; y: number; w: number; h: number } =
   ({ x: b.x * PDF_W, y: b.y * PDF_H, w: b.w * PDF_W, h: b.h * PDF_H });
 const hex = (c: string): string => `#${c}`;
 
-export async function renderDeckToPdf(deck: Deck, palette?: SlideThemePalette, cache?: ImageCache): Promise<Buffer> {
+export async function renderDeckToPdf(deck: Deck, palette?: SlideThemePalette, loadImage: ImageLoader = NO_IMAGES): Promise<Buffer> {
   const theme = palette ?? themeOf(deck.theme);
   const font = theme.font === 'times' ? 'Times-Roman' : 'Helvetica';
   const fontBold = theme.font === 'times' ? 'Times-Bold' : 'Helvetica-Bold';
@@ -252,7 +263,7 @@ export async function renderDeckToPdf(deck: Deck, palette?: SlideThemePalette, c
         if (y > PDF_H - 50) break;
         if (item.kind === 'gap') { y += 18; continue; }
         if (item.kind === 'image') {
-          const img = await resolveEmbeddableImage(item.src, cache);
+          const img = await loadImage(item.src);
           const h = 150;
           if (img && /^image\/(png|jpeg)$/.test(img.contentType)) { try { doc.image(img.data, x, y, { fit: [w, h], align: 'center' }); } catch { drawImagePlaceholder(doc, { x, y, w, h }, String(item.src ?? ''), theme.muted, font); } }
           else if (typeof item.src === 'string' && item.src) drawImagePlaceholder(doc, { x, y, w, h }, item.src, theme.muted, font);
@@ -300,7 +311,7 @@ export async function renderDeckToPdf(deck: Deck, palette?: SlideThemePalette, c
     }
     if (g.image) {
       const b = pts(g.image);
-      const img = await resolveEmbeddableImage(s.imageUrl, cache);
+      const img = await loadImage(s.imageUrl);
       if (img && /^image\/(png|jpeg)$/.test(img.contentType)) {
         try {
           doc.image(img.data, b.x, b.y, { fit: [b.w, b.h], align: 'center', valign: 'center' });
@@ -349,21 +360,25 @@ async function effectivePalette(deck: Deck): Promise<SlideThemePalette> {
   }
 }
 
-/** ADR 1211 D4 — `owner` is the source canvas's org and project (`mediaOwnerOf`). */
-export async function exportSlides(tenantId: string, state: unknown, format: SlidesExportFormat, owner: MediaOwner): Promise<SlidesExportResult> {
+/** ADR 1211 D4 — `source` is the canvas's org and project (`mediaOwnerOf`), and the file's
+ *  too unless an image in it is from a private project (`ownerOfExport`);
+ *  `mayEmbed` is asked about every image before its bytes enter the file. */
+export async function exportSlides(tenantId: string, state: unknown, format: SlidesExportFormat, source: MediaOwner, mayEmbed: MayEmbed): Promise<SlidesExportResult> {
   const deck = (state ?? {}) as Deck;
   if (!Array.isArray(deck.slides) || deck.slides.length === 0) {
     throw new OpenwopError('validation_error', 'This canvas is not an exportable deck (needs at least one slide).', 422);
   }
   const palette = await effectivePalette(deck);
   // GC-SL-4 — reject an over-cap deck BEFORE the render commits CPU + the
-  // full output buffer; the resolve cache carries the image reads forward.
-  const imageCache: ImageCache = new Map();
-  const estimated = await estimateExportBytes(deck, imageCache);
+  // full output buffer; the loader carries the image reads forward.
+  const embedded: AssetOwnerFields[] = [];
+  const loadImage = imageLoader(mayEmbed, embedded);
+  const estimated = await estimateExportBytes(deck, loadImage);
   if (estimated > MAX_EXPORT_BYTES) {
     throw new OpenwopError('validation_error', `Export would exceed the ${Math.floor(MAX_EXPORT_BYTES / (1024 * 1024))} MiB cap (estimated ${Math.ceil(estimated / (1024 * 1024))} MiB of embedded media).`, 413);
   }
-  const buffer = format === 'pptx' ? await renderDeckToPptx(deck, palette, imageCache) : await renderDeckToPdf(deck, palette, imageCache);
+  const owner = await ownerOfExport(tenantId, source, embedded); // the estimate has loaded every image
+  const buffer = format === 'pptx' ? await renderDeckToPptx(deck, palette, loadImage) : await renderDeckToPdf(deck, palette, loadImage);
   if (buffer.byteLength > MAX_EXPORT_BYTES) {
     throw new OpenwopError('validation_error', `Export exceeds the ${Math.floor(MAX_EXPORT_BYTES / (1024 * 1024))} MiB cap.`, 413);
   }

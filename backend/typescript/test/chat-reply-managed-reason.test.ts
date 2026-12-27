@@ -22,14 +22,18 @@
  * provider key, which `resolveProviderKey` reads from the host secret store —
  * the asserted message ("Free tier …") shows which refusal was reached.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
 import { createApp } from '../src/index.js';
 import { projectBoundId } from '../src/host/boundIdProjection.js';
 import { managedTierReason } from '../src/host/conversationExchange.js';
 import { AiProviderError } from '../src/aiProviders/aiProvidersHost.js';
-import { ManagedProviderError } from '../src/providers/managedProvider.js';
+import { ManagedProviderError, _clearManagedCacheForTests, bootstrapManagedProvider, configureManagedProvider } from '../src/providers/managedProvider.js';
+import { getAgentRegistry } from '../src/executor/agentRegistry.js';
+import { resetCachedMasterKey } from '../src/byok/encryption.js';
+import type { Storage } from '../src/storage/storage.js';
 
 describe('managedTierReason (unit)', () => {
   it('reads the managed code from details.managedCode, never the folded err.code', () => {
@@ -40,6 +44,11 @@ describe('managedTierReason (unit)', () => {
   it('also reads a RAW ManagedProviderError (what the chat reply path actually throws)', () => {
     expect(managedTierReason(new ManagedProviderError('sign_in_required', 'Sign in to use the free tier.'))).toBe('sign_in_required');
   });
+  it('is undefined for a refused request and for a tier not offered here: the message says what to do, and it is no outage', () => {
+    expect(managedTierReason(new ManagedProviderError('managed_request_refused', 'x', { reason: 'attachment' }))).toBeUndefined();
+    expect(managedTierReason(new ManagedProviderError('managed_not_offered', 'x'))).toBeUndefined();
+    expect(managedTierReason(new ManagedProviderError('managed_unavailable', 'x', { reason: 'timeout' }))).toBe('managed_unavailable');
+  });
   it('is undefined for anything else', () => {
     expect(managedTierReason(new AiProviderError('provider_rate_limited', 'minimax 429'))).toBeUndefined();
     expect(managedTierReason(Object.assign(new Error('x'), { code: 'sign_in_required' }))).toBeUndefined();
@@ -49,6 +58,7 @@ describe('managedTierReason (unit)', () => {
 
 let server: http.Server;
 let base = '';
+let storage: Storage;
 const saved = { cookies: process.env.OPENWOP_AUTH_DISABLE_COOKIES, signin: process.env.OPENWOP_MANAGED_ANON_SIGNIN_REQUIRED };
 
 beforeAll(async () => {
@@ -56,6 +66,7 @@ beforeAll(async () => {
   process.env.OPENWOP_SESSION_SECRET = 'test-session-secret-at-least-32-characters-long';
   delete process.env.OPENWOP_AUTH_DISABLE_COOKIES;
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
+  storage = app.locals.storage as Storage;
   server = await new Promise<http.Server>((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }, 120_000);
@@ -67,7 +78,7 @@ afterAll(async () => {
 
 /** The SPA's anonymous chat turn (see anon-chat-owner-resolve.test.ts); returns the turn's status + body. */
 interface TurnError { error?: string; message?: string; details?: { reason?: string } }
-async function anonTurn(): Promise<{ status: number; body: TurnError }> {
+async function anonTurn(to?: string): Promise<{ status: number; body: TurnError; runId: string }> {
   const me = await fetch(`${base}/host/openwop-app/users/me`);
   const cookie = (me.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
   const v2 = { cookie, 'OpenWOP-Version': '2', 'content-type': 'application/json', accept: 'application/json' };
@@ -82,8 +93,8 @@ async function anonTurn(): Promise<{ status: number; body: TurnError }> {
     if ((Array.isArray(b) ? b : (b.interrupts ?? [])).some((x) => x.nodeId === 'gate')) break;
     await new Promise((r) => setTimeout(r, 50));
   }
-  const res = await fetch(`${base}/runs/${projectBoundId(bound)}/interrupts/gate`, { method: 'POST', headers: v2, body: JSON.stringify({ resumeValue: { operation: 'exchange', turn: { content: 'hello' } } }) });
-  return { status: res.status, body: (await res.json()) as TurnError };
+  const res = await fetch(`${base}/runs/${projectBoundId(bound)}/interrupts/gate`, { method: 'POST', headers: v2, body: JSON.stringify({ resumeValue: { operation: 'exchange', turn: { content: 'hello', ...(to ? { to } : {}) } } }) });
+  return { status: res.status, body: (await res.json()) as TurnError, runId: bare };
 }
 
 describe('the chat turn carries the managed refusal as details.reason (HTTP, real managed path)', () => {
@@ -103,5 +114,125 @@ describe('the chat turn carries the managed refusal as details.reason (HTTP, rea
     expect(r.status).toBe(502);
     expect(r.body.error).toBe('internal_error');
     expect(r.body.message).toContain('Free tier');
+  });
+
+  it('its provider answers 503 → the reply and the run event name only the free tier', async () => {
+    vi.stubEnv('OPENWOP_MANAGED_ANON_SIGNIN_REQUIRED', 'false');
+    vi.stubEnv('OPENWOP_BYOK_ENCRYPTION_KEY', 'a'.repeat(64));
+    vi.stubEnv('MINIMAX_API_KEY', 'sk-reason');
+    vi.stubEnv('OPENWOP_PROVIDER_429_RETRY_MS', '1');
+    resetCachedMasterKey();
+    _clearManagedCacheForTests();
+    await bootstrapManagedProvider();
+    const real = globalThis.fetch;
+    let upstream = 0;
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input).startsWith(base)) return real(input, init);
+      upstream++;
+      return new Response('MiniMax-M3 is overloaded', { status: 503 });
+    });
+    const named = /minimax|overloaded/i;
+    try {
+      const reply = await anonTurn();
+      expect(reply.body.message, JSON.stringify(reply.body)).toContain('The free tier could not answer right now.');
+      expect(reply.body.details?.reason).toBe('managed_unavailable');
+      expect(JSON.stringify(reply.body)).not.toMatch(named);
+      expect(upstream, 'the provider was really called').toBeGreaterThan(0);
+
+      vi.stubEnv('OPENWOP_CONVERSATION_EXCHANGE_ASYNC', 'true');
+      const { runId } = await anonTurn();
+      const failed = await vi.waitFor(async () => {
+        const ev = (await storage.listEvents(runId)).find((e) => e.type === 'openwop-app.ai.message-error');
+        expect(ev).toBeDefined();
+        return ev;
+      }, { timeout: 5000, interval: 25 });
+      expect(failed?.payload).toMatchObject({ reason: 'managed_unavailable', message: expect.stringContaining('The free tier could not answer right now.') });
+      expect(JSON.stringify(failed)).not.toMatch(named);
+    } finally {
+      spy.mockRestore();
+      vi.unstubAllEnvs();
+      resetCachedMasterKey();
+      _clearManagedCacheForTests();
+    }
+  });
+
+  describe.each([
+    ['plain reply', undefined, 'Conversation reply failed: '],
+    ['tool loop', 'test.managed-reason-answerer', 'Agent tool turn failed: '],
+  ] as const)('%s', (_lane, to, prefix) => {
+    const real = globalThis.fetch; // before any spy: one test sends two turns
+    let upstream = 0;
+    /** The failure as the run event the chat's card is drawn from. */
+    const failedTurn = async (status: number): Promise<Record<string, unknown>> => {
+      upstream = 0;
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        if (String(input).startsWith(base)) return real(input, init);
+        upstream++;
+        return new Response('MiniMax-M3 says no', { status });
+      });
+      const { runId } = await anonTurn(to);
+      return vi.waitFor(async () => {
+        const ev = (await storage.listEvents(runId)).find((e) => e.type === 'openwop-app.ai.message-error');
+        expect(ev).toBeDefined();
+        return ev!.payload as Record<string, unknown>;
+      }, { timeout: 5000, interval: 25 });
+    };
+
+    beforeEach(async () => {
+      getAgentRegistry().register({
+        agentId: 'test.managed-reason-answerer', persona: 'Answerer', modelClass: 'chat',
+        systemPrompt: 'You answer.', toolAllowlist: [], packName: 'core.openwop.test', packVersion: '0',
+      });
+      vi.stubEnv('OPENWOP_CONVERSATION_EXCHANGE_ASYNC', 'true');
+      vi.stubEnv('OPENWOP_MANAGED_ANON_SIGNIN_REQUIRED', 'false');
+      vi.stubEnv('OPENWOP_BYOK_ENCRYPTION_KEY', 'a'.repeat(64));
+      vi.stubEnv('MINIMAX_API_KEY', 'sk-reason');
+      vi.stubEnv('OPENWOP_PROVIDER_429_RETRY_MS', '1');
+      resetCachedMasterKey();
+      _clearManagedCacheForTests();
+      await bootstrapManagedProvider();
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      resetCachedMasterKey();
+      _clearManagedCacheForTests();
+    });
+
+    it('a refused request says its own sentence, with no outage reason', async () => {
+      const failed = await failedTurn(400);
+      expect(failed.message).toContain(`${prefix}The free tier could not take this request. Try a shorter message, or add your own API key.`);
+      expect(failed).not.toHaveProperty('reason');
+      expect(upstream, 'sent once').toBe(1);
+    });
+
+    it('a free tier not configured here says so, with no outage reason', async () => {
+      configureManagedProvider({ storage: undefined as never, dataDir: tmpdir() });
+      try {
+        const failed = await failedTurn(200);
+        expect(failed.message).toBe(`${prefix}Free tier not configured on this server.`);
+        expect(failed).not.toHaveProperty('reason');
+        expect(upstream).toBe(0);
+      } finally {
+        configureManagedProvider({ storage, dataDir: tmpdir() });
+      }
+    });
+
+    it('a call refused before it was made is not listed as called; one that was made is named in the text, on the tool lane', async () => {
+      vi.stubEnv('OPENWOP_MANAGED_ANON_SIGNIN_REQUIRED', 'true');
+      const refused = await failedTurn(503);
+      expect(refused).toMatchObject({ reason: 'sign_in_required', message: `${prefix}Sign in to use the free tier.` });
+      expect(refused).not.toHaveProperty('modelsCalled');
+      expect(upstream).toBe(0);
+
+      vi.stubEnv('OPENWOP_MANAGED_ANON_SIGNIN_REQUIRED', 'false');
+      const made = await failedTurn(503);
+      expect(made.reason).toBe('managed_unavailable');
+      // The tool lane's text names the tier. Neither lane lists it as a model called:
+      // its model is not exposed.
+      expect(made.message).toBe(`${prefix}The free tier could not answer right now. Try again in a minute, or add your own API key.${to ? ' (openwop-free/openwop-free)' : ''}`);
+      expect(made).not.toHaveProperty('modelsCalled');
+      expect(upstream).toBeGreaterThan(0);
+    });
   });
 });

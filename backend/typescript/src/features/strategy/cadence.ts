@@ -59,7 +59,7 @@ export interface StrategyCadenceConfig {
 
 const configs = new DurableCollection<StrategyCadenceConfig>('strategy:cadence', (c) => c.tenantId);
 declareCollection('strategy:cadence', { // ADR 1169 P2
-  owner: 'strategy', description: 'The strategy cadence settings of a tenant: the weekly check-in, metric sync and board pack schedules and the user who owns them', tenantKey: 'id-prefix', pii: ['ownerUserId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per tenant, overwritten in place' },
+  owner: 'strategy', description: 'The strategy cadence settings of a tenant: the weekly check-in, metric sync and board pack schedules and the user who owns them', tenantKey: 'id-prefix', pii: ['ownerUserId'], erasure: 'eraser', eraser: 'eraseSubjectStrategy', retention: { kind: 'permanent', reason: 'one row per tenant, overwritten in place' },
 });
 
 const CHAINS = {
@@ -70,7 +70,9 @@ const CHAINS = {
 type CadenceKey = keyof typeof CHAINS;
 
 const tenantSlug = (tenantId: string): string => createHash('sha256').update(tenantId).digest('hex').slice(0, 10);
-const jobIdFor = (tenantId: string, key: CadenceKey): string => `strategy-cadence:${key}:${tenantSlug(tenantId)}`;
+/** Reserved in `feature.ts`: only this file mints ids under it. */
+export const CADENCE_JOB_PREFIX = 'strategy-cadence:';
+const jobIdFor = (tenantId: string, key: CadenceKey): string => `${CADENCE_JOB_PREFIX}${key}:${tenantSlug(tenantId)}`;
 const workflowIdFor = (tenantId: string, key: CadenceKey): string => cadenceWorkflowId(tenantId, CHAINS[key]);
 
 export async function getCadenceConfig(tenantId: string): Promise<StrategyCadenceConfig | null> {
@@ -237,12 +239,12 @@ export async function applyCadenceConfig(input: {
       );
     }
     // The ONE way `registerJob` can refuse a cadence write, hoisted into phase 1
-    // so the write phase has no reachable refusal left. `jobIdFor` derives the
-    // id from `sha256(tenantId)[0..10]`, so this needs a 40-bit tenant-slug
-    // collision — rare, and the reason to catch it here rather than shrug:
-    // `deleteJob` below is jobId-keyed, so on a collision a DISABLE would have
-    // reached into the colliding tenant's job. (`schedule_horizon_exceeded`,
-    // the other refusal, needs a `firstFireAtMs` this lane never sends.)
+    // so the write phase has no reachable refusal left: the id already belongs to
+    // another tenant. The scheduler route reserves the prefix, so this needs a
+    // 40-bit collision of `sha256(tenantId)[0..10]` or a row older than the
+    // reservation. The retire loop below compares the tenant too, because
+    // `deleteJob` is keyed by jobId alone. (`schedule_horizon_exceeded`, the other
+    // refusal, needs a `firstFireAtMs` this lane never sends.)
     const prior = await getJob(jobId);
     if (prior && prior.tenantId !== config.tenantId) {
       throw new OpenwopError('conflict', `The cadence schedule id for '${key}' is not available on this host.`, 409, { field: key });
@@ -255,7 +257,8 @@ export async function applyCadenceConfig(input: {
   await configs.put(config);
 
   for (const jobId of retire) {
-    await deleteJob(jobId).catch(() => undefined);
+    const job = await getJob(jobId).catch(() => null);
+    if (job?.tenantId === config.tenantId) await deleteJob(jobId).catch(() => undefined);
   }
 
   for (const step of plan) {
@@ -290,6 +293,7 @@ export async function applyCadenceConfig(input: {
       workflowId: step.workflowId,
       ownerUserId: config.ownerUserId,
       enabled: true,
+      keepPause: true, // saving one cadence must not restart another that was paused in Schedules
       // ADR 0676 D3 — gate the FIRE, not just the route. `requireFeatureEnabled` runs only
       // on GET/PUT /strategy/cadence, so before this a tenant could disable `strategy` and
       // the cadence would keep running its chains — billing a BYOK LLM call per entry. The

@@ -189,3 +189,32 @@ it('announces current completion failure after its own successful switch loads t
   expect(document.body.textContent).not.toContain('auth_change_dispatch_failed');
   expect(currentAnnouncements().assertive).not.toContain(marker);
 });
+
+/**
+ * M3 live check (2026-12-23): the sidebar showed "Personal works" with the select's
+ * drawn arrow over the text (an arrow painted inside the select, moved by an
+ * adopter's select rule). The name and the caret are now their own boxes beside
+ * the select, which lies invisibly over them, and the full name is on hover.
+ * Breaks if the caret goes back inside the select or the full name is dropped.
+ */
+it('draws the active name and its caret as separate boxes, with the full name as the title', async () => {
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async (input) => {
+    if (String(input).endsWith('/me/workspaces')) return json(listing('B'));
+    throw new Error(`unexpected_controlled_transport ${String(input)}`);
+  }));
+  const view = render(<MemoryRouter><WorkspaceSwitcher /></MemoryRouter>);
+  const control = await within(view.container).findByRole('combobox');
+  await waitFor(() => expect((control as HTMLSelectElement).value).toBe('B'));
+  const picker = control.parentElement;
+  expect(picker).toHaveProperty('className', 'app-workspace-picker');
+  expect(picker?.getAttribute('title')).toBe('Workspace B');
+  expect(control.getAttribute('title')).toBe('Workspace B');
+  const name = picker?.querySelector('.app-workspace-name');
+  const caret = picker?.querySelector('.app-workspace-picker-caret');
+  expect(name?.textContent).toBe('Workspace B');
+  expect(name?.getAttribute('aria-hidden')).toBe('true');
+  // The caret follows the name as a sibling, never inside the select.
+  expect(caret?.previousElementSibling).toBe(name);
+  expect(caret?.querySelector('svg')).not.toBeNull();
+  expect(control.contains(caret ?? null)).toBe(false);
+});

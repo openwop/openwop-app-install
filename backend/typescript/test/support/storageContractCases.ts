@@ -29,6 +29,7 @@ import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import type { Storage } from '../../src/storage/storage.js';
 import type { StoragePortName } from '../../src/storage/ports.js';
+import { hostExtIndexName } from '../../src/storage/hostExtIndexDdl.js';
 import { PARENT_TENANT_TABLES } from '../../src/storage/auditTenant.js';
 import type { RunRecord, UserAgentRecord } from '../../src/types.js';
 import type { RelayChannel } from '../../src/messaging/types.js';
@@ -248,6 +249,31 @@ const runs: PortCases = [
     expect(page2.map((r) => r.runId)).toEqual([`${t}-2`, `${t}-1`]);
     expect(await s.listRuns({ tenantId: `${t}-none` })).toEqual([]);
   }],
+  ['listRunsCompletedBetween: every tenant, [from, to), newest first, keyset `before` page (ADR 1226 P5a)', async (s) => {
+    if (!s.listRunsCompletedBetween) return;
+    // A window no other case writes in: a random minute of 2011.
+    const base = Date.UTC(2011, 0, 1) + Math.floor(Math.random() * 500_000) * 60_000;
+    const at = (sec: number) => new Date(base + sec * 1000).toISOString();
+    const t = `c-rcb-${uid()}`;
+    // Two tenants, completed at +1..+4 s; one row before, one at the upper bound, one not terminal.
+    await s.insertRun(mkRun(`${t}-1`, { tenantId: `${t}-a`, status: 'completed', completedAt: at(1) }));
+    await s.insertRun(mkRun(`${t}-2`, { tenantId: `${t}-b`, status: 'failed', completedAt: at(2) }));
+    await s.insertRun(mkRun(`${t}-3`, { tenantId: `${t}-a`, status: 'cancelled', completedAt: at(3) }));
+    await s.insertRun(mkRun(`${t}-4`, { tenantId: `${t}-b`, status: 'completed', completedAt: at(3) }));
+    await s.insertRun(mkRun(`${t}-early`, { tenantId: `${t}-a`, status: 'completed', completedAt: at(-1) }));
+    await s.insertRun(mkRun(`${t}-edge`, { tenantId: `${t}-a`, status: 'completed', completedAt: at(10) }));
+    await s.insertRun(mkRun(`${t}-open`, { tenantId: `${t}-a`, status: 'running' }));
+    const q = { fromIso: at(0), toIso: at(10) };
+    const all = await s.listRunsCompletedBetween({ ...q, limit: 10 });
+    // Ties on completed_at break by run id, descending.
+    expect(all.map((r) => r.runId)).toEqual([`${t}-4`, `${t}-3`, `${t}-2`, `${t}-1`]);
+    expect(all.map((r) => r.tenantId)).toEqual([`${t}-b`, `${t}-a`, `${t}-b`, `${t}-a`]);
+    const p1 = await s.listRunsCompletedBetween({ ...q, limit: 1 });
+    const p2 = await s.listRunsCompletedBetween({ ...q, limit: 2, before: { completedAt: p1[0]!.completedAt!, runId: p1[0]!.runId } });
+    expect(p2.map((r) => r.runId)).toEqual([`${t}-3`, `${t}-2`]);
+    const p3 = await s.listRunsCompletedBetween({ ...q, limit: 2, before: { completedAt: p2[1]!.completedAt!, runId: p2[1]!.runId } });
+    expect(p3.map((r) => r.runId)).toEqual([`${t}-1`]);
+  }],
   ['hasRunForWorkflow probes by workflow and status', async (s) => {
     const wf = `wf.c-has-${uid()}`;
     expect(await s.hasRunForWorkflow(wf)).toBe(false);
@@ -383,6 +409,13 @@ const kv: PortCases = [
     expect(page2.map((r) => r.key)).toEqual([`${p}b`, `${p}c`]);
     expect(await s.kvListPage!(p, { after: `${p}c`, limit: 2 })).toEqual([]);
     expect(page2[1]!.value).toBe('{"x":"c"}');
+    // Case-sensitive on every adapter: a key under the upper-cased prefix is not
+    // listed (SQLite's LIKE matched it until ADR 1220 P5's follow-up). kvList
+    // promises no order (only kvListPage does), and Postgres's plain ORDER BY k
+    // follows the database collation, so compare the set, sorted here.
+    await s.kvSet(`${p.toUpperCase()}a`, '{}');
+    expect((await s.kvList(p)).map((r) => r.key).sort()).toEqual([`${p}B`, `${p}a`, `${p}b`, `${p}c`]);
+    expect(await s.kvCount!(p)).toBe(4);
   }],
   ['kvListContaining / kvScanContaining: literal needle, limit, scan cap, tenant + exclude', async (s) => {
     const p = `c-kvn:${uid()}:`;
@@ -493,11 +526,136 @@ const kv: PortCases = [
     expect(await s.kvGet(k)).toBeNull();
     expect(await s.kvGet(absent.key)).toBeNull();
   }],
+  ['kvTenantCounts groups one collection by its tenant_id stamp (ADR 1220 P10)', async (s) => {
+    const ns = `c-ktc-${uid()}`;
+    await s.kvSet(`hostext:${ns}:a`, '{}', { ns, tenantId: 't1' });
+    await s.kvSet(`hostext:${ns}:b`, '{}', { ns, tenantId: 't1' });
+    await s.kvSet(`hostext:${ns}:c`, '{}', { ns, tenantId: 't2' });
+    await s.kvSet(`hostext:${ns}:d`, '{}', { ns });
+    await s.kvSet(`hostext:${ns}-other:e`, '{}', { ns: `${ns}-other`, tenantId: 't1' });
+    const got = [...await s.kvTenantCounts!(ns)].sort((a, b) => String(a.tenantId).localeCompare(String(b.tenantId)));
+    expect(got).toEqual([{ tenantId: null, n: 1 }, { tenantId: 't1', n: 2 }, { tenantId: 't2', n: 1 }]);
+    expect(await s.kvTenantCounts!(`${ns}-none`)).toEqual([]);
+  }],
   ['kvCountOlderThan counts by last write time under the prefix', async (s) => {
     const p = `c-kvo:${uid()}:`;
     await s.kvSet(`${p}a`, '1'); await s.kvSet(`${p}b`, '2');
     expect(await s.kvCountOlderThan!(p, '2999-01-01T00:00:00.000Z')).toBe(2);
     expect(await s.kvCountOlderThan!(p, '2000-01-01T00:00:00.000Z')).toBe(0);
+  }],
+  ['declared host_ext_kv indexes: build, list valid, build again is a no-op, drop; a foreign name is refused', async (s) => {
+    // ADR 1220 D3 (P7a). Only `hek_i_` + 8 hex names are listed or dropped.
+    const spec = { ns: `c-idx${uid().replace(/[^a-z0-9]/gi, '').slice(0, 12).toLowerCase()}`, name: 'by_status', fields: ['status', 'owner.id'], order: 'createdAt', hostGlobal: false };
+    const name = hostExtIndexName(spec);
+    try {
+      await s.buildHostExtIndex!(spec);
+      expect((await s.listHostExtIndexes!()).filter((i) => i.name === name)).toEqual([{ name, valid: true }]);
+      await s.buildHostExtIndex!(spec);
+      expect((await s.listHostExtIndexes!()).filter((i) => i.name === name)).toHaveLength(1);
+      await expect(s.dropHostExtIndex!('host_ext_kv_ns_expires')).rejects.toThrow(/refusing to drop/);
+    } finally {
+      await s.dropHostExtIndex!(name);
+    }
+    expect((await s.listHostExtIndexes!()).some((i) => i.name === name)).toBe(false);
+  }],
+  ['kvExpiredPage / kvCountExpired: one selection, holds excluded, untenanted kept, keyset by (expires_at, key)', async (s) => {
+    // ADR 1221 P2 / D4. The page and the count share one SQL fragment, so a held
+    // tenant's expired row is in neither, and a row with no tenant is in both.
+    const ns = `c-kxp${uid()}`;
+    const k = (id: string) => `hostext:${ns}:${id}`;
+    const old1 = '2001-01-01T00:00:00.000Z';
+    await s.kvSet(k('a'), '1', { ns, tenantId: 'tA', expiresAt: old1 });
+    await s.kvSet(k('g'), '1', { ns, tenantId: 'tA', expiresAt: old1 });          // ties with a: ordered by key
+    await s.kvSet(k('b'), '1', { ns, tenantId: 'tH', expiresAt: '2001-01-02T00:00:00.000Z' }); // held
+    await s.kvSet(k('c'), '1', { ns, expiresAt: '2001-01-03T00:00:00.000Z' });     // no tenant: kept in the selection
+    await s.kvSet(k('d'), '1', { ns, tenantId: 'tA', expiresAt: '2999-01-01T00:00:00.000Z' }); // not expired
+    await s.kvSet(k('e'), '1', { ns, tenantId: 'tA' });                              // no expiry
+    await s.kvSet(`hostext:${ns}x:z`, '1', { ns: `${ns}x`, tenantId: 'tA', expiresAt: old1 }); // another collection
+    const q = { ns, beforeIso: '2020-01-01T00:00:00.000Z', excludeTenants: ['tH'] };
+    expect(await s.kvCountExpired!(q)).toBe(3);
+    expect(await s.kvCountExpired!({ ...q, excludeTenants: [] })).toBe(4);
+    // `untenanted: 'only'` narrows both to the rows D4 has the caller resolve.
+    expect(await s.kvCountExpired!({ ...q, untenanted: 'only' })).toBe(1);
+    expect((await s.kvExpiredPage!({ ...q, untenanted: 'only', limit: 5 })).map((r) => r.key)).toEqual([k('c')]);
+    const p1 = await s.kvExpiredPage!({ ...q, limit: 2 });
+    expect(p1.map((r) => r.key)).toEqual([k('a'), k('g')]);
+    expect(p1[0]).toMatchObject({ tenantId: 'tA', expiresAt: old1 });
+    expect(typeof p1[0]?.updatedAt).toBe('string');
+    // ADR 1221 P3 — the version the page read, which the sweep's delete compares.
+    let v: number | undefined;
+    await s.kvGet(k('a'), (x) => { v = x; });
+    expect(p1[0]?.version).toBe(v);
+    const last = p1[1]!;
+    const p2 = await s.kvExpiredPage!({ ...q, limit: 2, after: { expiresAt: last.expiresAt, key: last.key } });
+    expect(p2.map((r) => [r.key, r.tenantId])).toEqual([[k('c'), null]]);
+    expect(await s.kvExpiredPage!({ ...q, limit: 2, after: { expiresAt: p2[0]!.expiresAt, key: p2[0]!.key } })).toEqual([]);
+  }],
+  ['kvListExpiryUnstamped / kvStampExpiryBatch / kvCountExpiryUnstamped: NULL expiry only, keyset by key, stamped only while unchanged', async (s) => {
+    // ADR 1220 P4a. The conversion lists rows with no expiry in the named
+    // namespaces, then stamps each only while it is still NULL and unchanged.
+    const ns = `c-kxs${uid()}`;
+    const other = `${ns}x`;
+    const k = (id: string) => `hostext:${ns}:${id}`;
+    await s.kvSet(k('a'), JSON.stringify({ id: 'a' }), { ns });
+    await s.kvSet(k('b'), JSON.stringify({ id: 'b', big: 'x'.repeat(200) }), { ns });
+    await s.kvSet(k('c'), JSON.stringify({ id: 'c' }), { ns });
+    await s.kvSet(k('d'), '1', { ns, expiresAt: '2999-01-01T00:00:00.000Z' }); // already stamped
+    await s.kvSet(`hostext:${other}:z`, '1', { ns: other });                    // not named
+    expect(await s.kvCountExpiryUnstamped!([ns])).toBe(3);
+    expect(await s.kvCountExpiryUnstamped!([ns, other])).toBe(4);
+    const p1 = await s.kvListExpiryUnstamped!({ namespaces: [ns], withValue: [ns], maxBytes: 100, limit: 2 });
+    expect(p1.map((r) => r.key)).toEqual([k('a'), k('b')]);
+    expect(p1[0]).toMatchObject({ ns, value: JSON.stringify({ id: 'a' }) });
+    expect(typeof p1[0]!.version).toBe('number');
+    expect(typeof p1[0]!.updatedAt).toBe('string');
+    // Over the byte cap: flagged, value not read.
+    expect(p1[1]).toMatchObject({ oversize: true });
+    expect(p1[1]!.value).toBeUndefined();
+    const p2 = await s.kvListExpiryUnstamped!({ namespaces: [ns], limit: 5, after: p1[1]!.key });
+    expect(p2.map((r) => r.key)).toEqual([k('c')]);
+    expect(p2[0]!.value).toBeUndefined(); // not in withValue
+    // A row rewritten after the read is not stamped on the stale reading.
+    const [a, b] = p1 as [typeof p1[0], typeof p1[0]];
+    await s.kvSet(k('b'), JSON.stringify({ id: 'b', again: true }), { ns });
+    const when = '2030-01-01T00:00:00.000Z';
+    expect(await s.kvStampExpiryBatch!([
+      { key: a!.key, expiresAt: when, expect: { version: a!.version, updatedAt: a!.updatedAt } },
+      { key: b!.key, expiresAt: when, expect: { version: b!.version, updatedAt: b!.updatedAt } },
+    ])).toBe(1);
+    expect(await s.kvCountExpiryUnstamped!([ns])).toBe(2);
+    expect(await s.kvGet(k('a'))).toBe(JSON.stringify({ id: 'a' })); // the value is untouched
+    // A second stamp of the same row is a no-op: it is no longer NULL.
+    expect(await s.kvStampExpiryBatch!([{ key: a!.key, expiresAt: '2040-01-01T00:00:00.000Z', expect: { version: a!.version, updatedAt: a!.updatedAt } }])).toBe(0);
+    expect(await s.kvStampExpiryBatch!([])).toBe(0);
+  }],
+  ['kvClearExpiryBatch: clears expires_at in one namespace, in batches; v, version and updated_at untouched', async (s) => {
+    // ADR 1220 P4b. The restamp job clears a namespace's stamps when its window
+    // changed; the stamp conversion then stamps them again.
+    const ns = `c-kxc${uid()}`;
+    const other = `${ns}x`;
+    const k = (id: string) => `hostext:${ns}:${id}`;
+    const when = '2030-01-01T00:00:00.000Z';
+    // Written unstamped and stamped by the conversion's own method, so the
+    // version and updated_at read here are the ones a clear must keep.
+    for (const id of ['a', 'b', 'c']) await s.kvSet(k(id), JSON.stringify({ id }), { ns });
+    await s.kvSet(k('d'), '1', { ns });                                   // left unstamped
+    await s.kvSet(`hostext:${other}:z`, '1', { ns: other, expiresAt: when }); // another namespace
+    const before = await s.kvListExpiryUnstamped!({ namespaces: [ns], limit: 10 });
+    expect(before.map((r) => r.key)).toEqual([k('a'), k('b'), k('c'), k('d')]);
+    expect(await s.kvStampExpiryBatch!(before.slice(0, 3).map((r) => ({ key: r.key, expiresAt: when, expect: { version: r.version, updatedAt: r.updatedAt } })))).toBe(3);
+    expect(await s.kvCountExpiryUnstamped!([ns])).toBe(1);
+    expect(await s.kvClearExpiryBatch!({ ns, limit: 2 })).toBe(2);
+    expect(await s.kvCountExpiryUnstamped!([ns])).toBe(3);
+    expect(await s.kvClearExpiryBatch!({ ns, limit: 2 })).toBe(1);
+    expect(await s.kvClearExpiryBatch!({ ns, limit: 2 })).toBe(0);
+    expect(await s.kvCountExpiryUnstamped!([ns])).toBe(4);
+    expect(await s.kvCountExpiryUnstamped!([other])).toBe(0);          // untouched
+    expect(await s.kvGet(k('a'))).toBe(JSON.stringify({ id: 'a' }));
+    // Not a write: version and updated_at are what the stamp guard reads.
+    const after = await s.kvListExpiryUnstamped!({ namespaces: [ns], limit: 10 });
+    const a0 = before[0]!;
+    const a1 = after.find((r) => r.key === k('a'))!;
+    expect([a1.version, Date.parse(a1.updatedAt)]).toEqual([a0.version, Date.parse(a0.updatedAt)]);
   }],
   ['kvNamespaceStats groups by the longest registered prefix', async (s, kind) => {
     const p = `hostext:c-kvs${uid()}:`;
@@ -671,6 +829,49 @@ const messaging: PortCases = [
     expect(await s.listMessagingIdentities(`${t}-x`)).toEqual([]);
     expect(await s.deleteMessagingIdentity(iid)).toBe(true);
     expect(await s.deleteMessagingIdentity(iid)).toBe(false);
+  }],
+  ['routing rules: a rule with neither a workflow nor an agent is refused, on insert and on update (MSG-2)', async (s) => {
+    const t = `c-mt-${uid()}`; const id = uid();
+    const base = { ruleId: id, tenantId: t, pattern: 'hi', priority: 0, createdAt: T0 };
+    await expect(s.upsertMessagingRoutingRule(base)).rejects.toThrow(/messaging_routing_rules_target/);
+    expect(await s.listMessagingRoutingRules(t)).toEqual([]);
+    expect(await s.upsertMessagingRoutingRule({ ...base, agentId: 'agent.x' })).toBe(true);
+    await expect(s.upsertMessagingRoutingRule({ ...base, pattern: 'bye' })).rejects.toThrow(/messaging_routing_rules_target/);
+    expect((await s.listMessagingRoutingRules(t)).map((r) => [r.pattern, r.agentId])).toEqual([['hi', 'agent.x']]);
+  }],
+  ['messaging upserts: an id of another tenant is not saved over, and the owner still can', async (s) => {
+    const t = `c-mo-${uid()}`; const u = `c-mo-${uid()}`; const id = uid();
+    const connector = { connectorId: id, channel: ch, displayName: 'One', enabled: true, createdAt: T0, updatedAt: T0 };
+    expect(await s.upsertMessagingConnector({ ...connector, tenantId: t })).toBe(true);
+    expect(await s.upsertMessagingConnector({ ...connector, tenantId: u, displayName: 'Two', enabled: false })).toBe(false);
+    expect(await s.getMessagingConnector(id)).toMatchObject({ tenantId: t, displayName: 'One', enabled: true });
+    expect(await s.upsertMessagingConnector({ ...connector, tenantId: t, displayName: 'Three' })).toBe(true);
+    expect((await s.getMessagingConnector(id))?.displayName).toBe('Three');
+
+    const session = { sessionKey: id, channel: ch, conversationId: 'cv', peerId: 'p', lastInboundAt: T0, messageCount: 1 };
+    expect(await s.upsertMessagingSession({ ...session, tenantId: t })).toBe(true);
+    expect(await s.upsertMessagingSession({ ...session, tenantId: u, peerId: 'q', messageCount: 9 })).toBe(false);
+    expect(await s.getMessagingSession(id)).toMatchObject({ tenantId: t, peerId: 'p', messageCount: 1 });
+    expect(await s.upsertMessagingSession({ ...session, tenantId: t, messageCount: 2 })).toBe(true);
+
+    const policy = { connectorId: id, dmPolicy: 'pairing' as const, groupPolicy: 'disabled' as const, requireMention: true, updatedAt: T0 };
+    expect(await s.upsertMessagingPolicy({ ...policy, tenantId: t })).toBe(true);
+    expect(await s.upsertMessagingPolicy({ ...policy, tenantId: u, dmPolicy: 'open' })).toBe(false);
+    expect(await s.getMessagingPolicy(id)).toMatchObject({ tenantId: t, dmPolicy: 'pairing' });
+    expect(await s.upsertMessagingPolicy({ ...policy, tenantId: t, dmPolicy: 'allowlist' })).toBe(true);
+
+    const rule = { ruleId: id, pattern: 'one', workflowId: 'wf.x', priority: 5, createdAt: T0 };
+    expect(await s.upsertMessagingRoutingRule({ ...rule, tenantId: t })).toBe(true);
+    expect(await s.upsertMessagingRoutingRule({ ...rule, tenantId: u, pattern: 'two' })).toBe(false);
+    expect((await s.listMessagingRoutingRules(t)).map((r) => r.pattern)).toEqual(['one']);
+    expect(await s.listMessagingRoutingRules(u)).toEqual([]);
+    expect(await s.upsertMessagingRoutingRule({ ...rule, tenantId: t, pattern: 'three' })).toBe(true);
+
+    const identity = { identityId: id, displayName: 'Ada', peers: [{ channel: ch, peerId: 'p1' }], createdAt: T0, updatedAt: T0 };
+    expect(await s.upsertMessagingIdentity({ ...identity, tenantId: t })).toBe(true);
+    expect(await s.upsertMessagingIdentity({ ...identity, tenantId: u, displayName: 'Bob' })).toBe(false);
+    expect(await s.getMessagingIdentity(id)).toMatchObject({ tenantId: t, displayName: 'Ada' });
+    expect(await s.upsertMessagingIdentity({ ...identity, tenantId: t, displayName: 'Cy' })).toBe(true);
   }],
   ['delivery log: filters, and the three delete paths stay inside their tenant', async (s) => {
     const t = `c-dl-${uid()}`; const u = `c-dl-${uid()}`;
@@ -857,6 +1058,24 @@ const dispatch: PortCases = [
     expect(await s.claimRunExecution(`nope-${uid()}`, 'w4', 1, 2)).toBe('missing');
     expect(await s.renewRunDispatchLeaseIfOwner(`nope-${uid()}`, 'w4', 2)).toBe(false);
   }],
+  ['run execution fence: a resume claims only the run it read, once', async (s) => {
+    const r = mkRun(`c-fs-${uid()}`, { status: 'waiting-approval' });
+    await s.insertRun(r);
+    const none = { status: 'waiting-approval' as const };
+    const one = { ...none, schedulerSnapshot: '{"n":1}' };
+    expect(await s.claimRunExecution(r.runId, 'w1', 1_000, 61_000, one), 'it has no snapshot').toBe('held');
+    await s.updateRun(r.runId, { schedulerSnapshot: one.schedulerSnapshot });
+    expect(await s.claimRunExecution(r.runId, 'w1', 1_000, 61_000, none), 'it has one now').toBe('held');
+    expect(await s.claimRunExecution(r.runId, 'w1', 1_000, 61_000, { ...one, status: 'waiting-input' })).toBe('held');
+    expect((await s.getRun(r.runId))?.status, 'a refused claim changes nothing').toBe('waiting-approval');
+    expect(await s.claimRunExecution(r.runId, 'w1', 1_000, 61_000, one)).toBe('claimed');
+    expect(await s.getRun(r.runId)).toMatchObject({ status: 'running', dispatchOwner: 'w1', dispatchLeaseExpiresAt: 61_000 });
+    expect(await s.claimRunExecution(r.runId, 'w2', 2_000, 62_000, one), 'a second resume from the same read').toBe('held');
+    // Without a read to compare, the status stays as it is.
+    await s.updateRun(r.runId, { status: 'waiting-approval' });
+    expect(await s.claimRunExecution(r.runId, 'w3', 3_000, 63_000)).toBe('claimed');
+    expect((await s.getRun(r.runId))?.status).toBe('waiting-approval');
+  }],
   ['claimOrphanedRuns claims stale unleased pending/running runs and leases them', async (s) => {
     const stale = mkRun(`c-orph-${uid()}`, { status: 'running', createdAt: '1999-01-01T00:00:00.000Z' });
     const done = mkRun(`c-orph-${uid()}`, { status: 'completed', createdAt: '1999-01-01T00:00:00.000Z' });
@@ -957,7 +1176,11 @@ const interrupts: PortCases = [
     await s.insertInterrupt(mk('k1', { __resumeKey: 'k1' }));
     await s.resolveInterrupt(`${r.runId}-k1`, { ok: 1 }, T0);
     await s.insertInterrupt(mk('k2', { __resumeKey: 'k2' }));
-    expect((await s.getInterruptByNode(r.runId, 'gate'))?.interruptId).toBeDefined();
+    expect((await s.getInterruptByNode(r.runId, 'gate'))?.interruptId).toBe(`${r.runId}-k2`);
+    // Asked at the same moment: the greater id counts as the newer one.
+    await s.insertInterrupt(mk('k0', { __resumeKey: 'k0' }));
+    expect((await s.getInterruptByNode(r.runId, 'gate'))?.interruptId).toBe(`${r.runId}-k2`);
+    await s.resolveInterrupt(`${r.runId}-k0`, { ok: 0 }, T0);
     expect(await s.getInterruptByNode(r.runId, 'no-node')).toBeNull();
     expect((await s.getResolvedInterruptByKey(r.runId, 'gate', 'k1'))?.interruptId).toBe(`${r.runId}-k1`);
     // k2 is open, not resolved: the served-by-key read does not return it.
@@ -1098,6 +1321,30 @@ const invocations: PortCases = [
 ];
 
 // ───────────────────────────────────────────────────────────── workspace ──
+// ADR 1219 D3 — media bytes for installs with no object store.
+const mediaBytes: PortCases = [
+  ['media bytes: put, whole read, ranged read, replace and delete, each under its own tenant', async (s) => {
+    const t = `mb-${Math.random().toString(36).slice(2, 8)}`;
+    const bytes = Buffer.from(Array.from({ length: 300 }, (_, i) => i % 256));
+    await s.mediaBytesPut!({ tenantId: t, token: 'tok1', content: bytes, createdAt: '2026-12-25T00:00:00.000Z' });
+    expect(Buffer.compare((await s.mediaBytesGet!(t, 'tok1'))!, bytes)).toBe(0);
+    // A range is exactly the bytes asked for, and short at the end.
+    expect(Buffer.compare((await s.mediaBytesGetRange!(t, 'tok1', 0, 10))!, bytes.subarray(0, 10))).toBe(0);
+    expect(Buffer.compare((await s.mediaBytesGetRange!(t, 'tok1', 255, 10))!, bytes.subarray(255, 265))).toBe(0);
+    expect((await s.mediaBytesGetRange!(t, 'tok1', 295, 10))!.length).toBe(5);
+    // Another tenant cannot read, range or delete it.
+    expect(await s.mediaBytesGet!(`${t}-x`, 'tok1')).toBeNull();
+    expect(await s.mediaBytesGetRange!(`${t}-x`, 'tok1', 0, 10)).toBeNull();
+    expect(await s.mediaBytesDelete!(`${t}-x`, 'tok1')).toBe(false);
+    // A second put replaces the bytes.
+    await s.mediaBytesPut!({ tenantId: t, token: 'tok1', content: Buffer.from('new'), createdAt: '2026-12-25T00:00:01.000Z' });
+    expect((await s.mediaBytesGet!(t, 'tok1'))!.toString()).toBe('new');
+    expect(await s.mediaBytesDelete!(t, 'tok1')).toBe(true);
+    expect(await s.mediaBytesGet!(t, 'tok1')).toBeNull();
+    expect(await s.mediaBytesDelete!(t, 'tok1')).toBe(false);
+  }],
+];
+
 const workspace: PortCases = [
   ['workspace files: CAS put, owner-scoped get/list/delete', async (s) => {
     const t = `c-ws-${uid()}`;
@@ -1356,8 +1603,20 @@ const webhooks: PortCases = [
   ['insert → get → rotate twice → retire lapsed → delete; absent is null/false', async (s) => {
     const id = `c-whr-${uid()}`;
     expect(await s.getWebhook(id)).toBeNull();
-    await s.insertWebhook({ subscriptionId: id, tenantId: `t-${id}`, url: 'https://x.test/h', events: ['run.completed', 'run.failed'], secret: 's1', createdAt: T0 });
-    expect(await s.getWebhook(id)).toMatchObject({ url: 'https://x.test/h', events: ['run.completed', 'run.failed'], secret: 's1' });
+    await s.insertWebhook({ subscriptionId: id, tenantId: `t-${id}`, url: 'https://x.test/h', events: ['run.completed', 'run.failed'], secret: 's1', createdAt: T0, createdBy: 'user:registrant' });
+    expect(await s.getWebhook(id)).toMatchObject({ url: 'https://x.test/h', events: ['run.completed', 'run.failed'], secret: 's1', createdBy: 'user:registrant' });
+    // A row that names nobody reads as unknown, never as an empty name.
+    await s.insertWebhook({ subscriptionId: `${id}-old`, tenantId: `t-${id}`, url: 'https://x.test/h', events: ['*'], secret: 's', createdAt: T0 });
+    expect(await s.getWebhook(`${id}-old`)).not.toHaveProperty('createdBy');
+    expect((await s.listTenantsWithUnknownWebhookCreators()).filter((t) => t === `t-${id}`)).toEqual([`t-${id}`]);
+    // The registrant is replaced only in the named tenant, and only from the value the caller saw.
+    expect(await s.setWebhookCreator('t-other', `${id}-old`, null, 'user:admin')).toBe(false);
+    expect(await s.setWebhookCreator(`t-${id}`, `${id}-old`, null, 'user:admin')).toBe(true);
+    expect(await s.setWebhookCreator(`t-${id}`, `${id}-old`, null, 'user:late')).toBe(false);
+    expect(await s.setWebhookCreator(`t-${id}`, id, 'user:other', '[erased]')).toBe(false);
+    expect(await s.setWebhookCreator(`t-${id}`, id, 'user:registrant', '[erased]')).toBe(true);
+    expect([(await s.getWebhook(`${id}-old`))?.createdBy, (await s.getWebhook(id))?.createdBy]).toEqual(['user:admin', '[erased]']);
+    expect(await s.listTenantsWithUnknownWebhookCreators()).not.toContain(`t-${id}`);
     expect(await s.rotateWebhookSecret(id, { secret: 's2', rotatedAt: 10, previousSecretExpiresAt: 50 })).toBe(true);
     expect(await s.rotateWebhookSecret(id, { secret: 's3', rotatedAt: 20, previousSecretExpiresAt: 60 })).toBe(true);
     const got = await s.getWebhook(id);
@@ -1436,6 +1695,27 @@ const analyticsOutbox: PortCases = [
     expect(await s.deleteAnalyticsOutboxForTenant!(t2)).toEqual({ deleted: 1 });
     expect(await s.analyticsOutboxHasTenant!(t2)).toBe(false);
   }],
+  // ADR 1186 D7 / ANA-7a — the subject eraser and its export read: exact
+  // subject_ref match, this tenant only, exported rows included.
+  ['subject list and delete: exact ref, own tenant only, exported rows too', async (s) => {
+    const t = `c-ao-${uid()}`; const t2 = `c-ao-${uid()}`;
+    const row = (tenantId: string, subjectRef: string, n: number) => ({
+      tenantId, subjectRef, eventType: 'contract.event', occurredAt: T0, source: 'behavioral' as const,
+      properties: { n }, dedupeKey: `behavioral:${tenantId}-${n}`,
+    });
+    await s.appendAnalyticsOutbox([row(t, 'user:u1', 1), row(t, 'user:u1', 2), row(t, 'user:u10', 3), row(t, 'run:r1', 4), row(t2, 'user:u1', 5)]);
+    const exported = (await s.listAnalyticsOutboxForSubject!(t, ['user:u1'], 100)).map((r) => r.id);
+    expect(exported).toHaveLength(2);
+    await s.markAnalyticsOutboxExported([exported[0]!], '2001-01-01T00:00:00.000Z');
+    expect(await s.listAnalyticsOutboxForSubject!(t, [], 100)).toEqual([]);
+    expect((await s.listAnalyticsOutboxForSubject!(t, ['user:u1', 'contact:c9'], 1)).length).toBe(1);
+    expect(await s.deleteAnalyticsOutboxForSubject!(t, [])).toEqual({ deleted: 0 });
+    // `user:u1` never matches `user:u10` (no prefix match), nor the other tenant's row.
+    expect(await s.deleteAnalyticsOutboxForSubject!(t, ['user:u1'])).toEqual({ deleted: 2 });
+    expect((await s.listAnalyticsOutboxForSubject!(t, ['user:u10', 'run:r1'], 100)).map((r) => r.subjectRef).sort()).toEqual(['run:r1', 'user:u10']);
+    expect((await s.listAnalyticsOutboxForSubject!(t2, ['user:u1'], 100)).map((r) => r.subjectRef)).toEqual(['user:u1']);
+    await s.deleteAnalyticsOutboxForTenant!(t); await s.deleteAnalyticsOutboxForTenant!(t2);
+  }],
 ];
 
 // ─────────────────────────────────────────────────────────── maintenance ──
@@ -1466,7 +1746,11 @@ const maintenance: PortCases = [
     }
     const missing = await s.countRowsMissingTenant();
     expect(Object.keys(missing)).toContain('audit_log');
-    expect(Object.values(missing).every((n) => n === 0)).toBe(true);
+    // TK-W3-2 — `<table>.unfillable` counts rows no conversion can reach (other
+    // cases leave orphans behind on a shared database); the drained claim is
+    // about the fillable keys, and every table reports its unfillable count.
+    expect(Object.entries(missing).filter(([k]) => !k.endsWith('.unfillable')).every(([, n]) => n === 0)).toBe(true);
+    for (const table of PARENT_TENANT_TABLES) expect(typeof missing[`${table}.unfillable`], table).toBe('number');
     // Idempotent: a second pass over the drained tables updates nothing.
     expect((await s.backfillAuditTenant(null, 100_000)).updated).toBe(0);
     for (const table of PARENT_TENANT_TABLES) expect((await s.backfillParentTenant(table, null, 100_000)).updated, table).toBe(0);
@@ -1482,18 +1766,29 @@ const maintenance: PortCases = [
   ['deleteAllTenantData removes the tenant across tables, other tenants untouched', async (s) => {
     const t = `c-del-${uid()}`; const keep = `c-del-${uid()}`;
     const r = mkRun(`${t}-r`, { tenantId: t });
-    await s.insertRun(r); await s.insertRun(mkRun(`${keep}-r`, { tenantId: keep }));
-    await s.appendEvent({ runId: r.runId, type: 'run.started', payload: {}, timestamp: T0, eventId: `${t}-e` });
-    await s.insertInterrupt({ interruptId: `${t}-i`, runId: r.runId, nodeId: 'n', kind: 'approval', token: `${t}-tok`, data: {}, createdAt: T0 });
-    await s.upsertTenantSecret(t, 'ref', '{}', T0);
-    await s.insertNotification({ notificationId: `${t}-n`, tenantId: t, type: 'system', priority: 'normal', status: 'unread', title: 't', message: 'm', createdAt: T0 });
+    // C-5 — the kept tenant holds the same kinds of row, so a delete that misses
+    // its tenant filter on any one table is caught, not only on runs.
+    const seed = async (tenant: string): Promise<string> => {
+      const run = mkRun(`${tenant}-r`, { tenantId: tenant });
+      await s.insertRun(run);
+      await s.appendEvent({ runId: run.runId, type: 'run.started', payload: {}, timestamp: T0, eventId: `${tenant}-e` });
+      await s.insertInterrupt({ interruptId: `${tenant}-i`, runId: run.runId, nodeId: 'n', kind: 'approval', token: `${tenant}-tok`, data: {}, createdAt: T0 });
+      await s.upsertTenantSecret(tenant, 'ref', '{}', T0);
+      await s.insertNotification({ notificationId: `${tenant}-n`, tenantId: tenant, type: 'system', priority: 'normal', status: 'unread', title: 't', message: 'm', createdAt: T0 });
+      return run.runId;
+    };
+    await seed(t); const keepRun = await seed(keep);
     const c = await s.deleteAllTenantData(t);
     expect([c.runs, c.events, c.interrupts, c.secrets, c.notifications]).toEqual([1, 1, 1, 1, 1]);
     expect(c.tablesCovered).toBeGreaterThan(5);
     expect(await s.getRun(r.runId)).toBeNull();
     expect(await s.listEvents(r.runId)).toEqual([]);
     expect(await s.getTenantSecret(t, 'ref')).toBeNull();
-    expect(await s.getRun(`${keep}-r`)).not.toBeNull();
+    expect(await s.getRun(keepRun)).not.toBeNull();
+    expect((await s.listEvents(keepRun)).map((e) => e.eventId)).toEqual([`${keep}-e`]);
+    expect(await s.getInterrupt(`${keep}-i`)).not.toBeNull();
+    expect(await s.getTenantSecret(keep, 'ref')).toBe('{}');
+    expect(await s.getNotification(`${keep}-n`)).not.toBeNull();
   }],
   ['reassignTenant moves rows and host-ext content, skips access scaffolding, is idempotent', async (s) => {
     const from = `anon-c-${uid()}`; const to = `user-c-${uid()}`;
@@ -1524,6 +1819,20 @@ const maintenance: PortCases = [
     expect(await from(a.runId, 1)).toEqual([{ runId: b.runId, live: true }]);
     expect((await from('', 1)).length).toBe(1);
   }],
+  ['cleanRunChildOrphans never counts or deletes a live run\'s rows, with or without holds (ADR 1222 P7c)', async (s) => {
+    // The orphan half (rows whose run is gone) needs a raw write the adapters
+    // refuse; it is in test/adr1181-orphan-scan.test.ts (P7c). This case runs
+    // the statement's real SQL on each backend, both hold forms.
+    const r = mkRun(`c-clean-${uid()}`);
+    await s.insertRun(r);
+    await s.insertAnnotation({ annotationId: `${r.runId}-1`, runId: r.runId, tenantId: r.tenantId, payload: {}, createdAt: T0 });
+    for (const heldTenants of [[], ['some-held-tenant']]) {
+      expect(await s.cleanRunChildOrphans!('annotations', [r.runId, `${r.runId}-never`], { heldTenants, dryRun: true })).toEqual({ rows: 0, held: 0 });
+      expect(await s.cleanRunChildOrphans!('annotations', [r.runId], { heldTenants, dryRun: false })).toEqual({ rows: 0, held: 0 });
+    }
+    expect((await s.walkRunChildRuns('annotations', r.runId.slice(0, -1), 10)).some((w) => w.runId === r.runId)).toBe(true);
+    await expect(s.cleanRunChildOrphans!('runs' as never, [r.runId], { heldTenants: [], dryRun: true })).rejects.toThrow(/not a run-child table/);
+  }],
   ['pruneTerminalRuns retires old terminal runs with their children; holds and live runs stay', async (s) => {
     const t = `c-pr-${uid()}`; const held = `c-pr-${uid()}`;
     const old = { status: 'completed' as const, createdAt: '1998-01-01T00:00:00.000Z', updatedAt: '1998-01-02T00:00:00.000Z' };
@@ -1543,7 +1852,7 @@ const maintenance: PortCases = [
 ];
 
 export const STORAGE_CONTRACT_CASES: Partial<Record<StoragePortName, PortCases>> = {
-  secrets, meters, runs, dispatch, events, interrupts, idempotency, invocations, workspace,
+  secrets, meters, runs, dispatch, events, interrupts, idempotency, invocations, workspace, mediaBytes,
   chat, notifications, webhooks, kv, messaging, agents, host, pubsub, audit, analyticsOutbox,
   maintenance,
 };

@@ -127,3 +127,16 @@ export function getEventLog() {
     },
   };
 }
+
+/** Every event of `runId`, oldest first — the adapters cap `listEvents` at
+ *  1000/page, so this drains in batches. */
+export async function drainRunEvents(storage: Pick<Storage, 'listEvents'>, runId: string): Promise<EventRecord[]> {
+  const out: EventRecord[] = [];
+  let fromSeq = -1;
+  for (;;) {
+    const batch = await storage.listEvents(runId, { fromSeq, limit: 1000 });
+    for (const e of batch) { if (e.sequence > fromSeq) fromSeq = e.sequence; out.push(e); }
+    if (batch.length < 1000) break;
+  }
+  return out;
+}

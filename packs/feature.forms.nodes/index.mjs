@@ -107,8 +107,27 @@ export async function getSubmission(ctx) {
   };
 }
 
+/** ADR 0330 addition A3 (FRM-11) — the chat line for one new response: the form's
+ *  title and link, never an answer. `route` is 'post' | 'skip' (held, or another form
+ *  than config.formId) | 'refuse' (no such submission, e.g. a manual run). */
+export async function responseNotice(ctx) {
+  const forms = ensureForms(ctx);
+  if (typeof forms.responseNotice !== 'function') {
+    throw Object.assign(new Error('ctx.features.forms.responseNotice is unavailable (host too old)'), { code: 'host_capability_missing', capability: 'host.sample.forms' });
+  }
+  const { orgId, formId, submissionId } = inputs(ctx);
+  const onlyFormId = ctx.config && typeof ctx.config.formId === 'string' ? ctx.config.formId : '';
+  if (!onlyFormId) {
+    throw Object.assign(new Error('response-notice needs config.formId: the form whose responses this posts about'), { code: 'config_invalid' });
+  }
+  const out = await forms.responseNotice({ orgId, formId, submissionId, onlyFormId });
+  const route = out && (out.route === 'post' || out.route === 'skip') ? out.route : 'refuse';
+  return { status: 'success', outputs: { route, text: route === 'post' && typeof out.text === 'string' ? out.text : '' } };
+}
+
 export const nodes = {
   'feature.forms.nodes.list-forms': listForms,
+  'feature.forms.nodes.response-notice': responseNotice,
   'feature.forms.nodes.list-submissions': listSubmissions,
   'feature.forms.nodes.get-submission': getSubmission,
 };

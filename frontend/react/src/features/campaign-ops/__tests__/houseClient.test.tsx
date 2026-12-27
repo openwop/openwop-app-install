@@ -27,6 +27,7 @@ vi.mock('../campaignOpsClient.js', async orig => ({ ...await orig<Record<string,
 }));
 vi.mock('../ClientReportsSection.js', () => ({ ClientReportsSection: () => null }));
 vi.mock('../ClientIntakeSection.js', () => ({ ClientIntakeSection: () => null }));
+vi.mock('../ClientSetupSection.js', () => ({ ClientSetupSection: () => null })); // own cases: operationsPage.test.tsx (ADR 1278)
 vi.mock('../ClientCollabAuditSection.js', () => ({ ClientCollabAuditSection: () => null }));
 vi.mock('../ClientCollaboratorsPanel.js', () => ({ ClientCollaboratorsPanel: () => null }));
 vi.mock('../ClientMemoryPanel.js', () => ({ ClientMemoryPanel: () => null }));
@@ -194,4 +195,22 @@ it('offers no second house client, and nothing to a non-admin', async () => {
   mount();
   await screen.findByRole('combobox', { name: 'Client' });
   expect(screen.queryByRole('button', { name: 'Set up your own business' })).toBeNull();
+});
+
+// ADR-1346: a full plan answers 403, the status of "no access". Red when the server's
+// English is shown, the plan link is missing, or the admin loses their controls.
+it.each(['Add a client', 'Set up your own business'])('%s at the plan limit says so in our words, links to the plan, and keeps the admin controls', async (action) => {
+  const message = 'SERVER ENGLISH';
+  transport.mockResolvedValueOnce(json({ error: 'forbidden', message, details: { reason: 'plan_limit_reached', limitKey: 'clients', limit: 3, count: 3, planPath: '/billing' } }, 403));
+  mount();
+  fireEvent.click(await screen.findByRole('button', { name: action }));
+  if (action === 'Add a client') {
+    fireEvent.change(within(screen.getByRole('dialog')).getByRole('textbox', { name: 'Client name' }), { target: { value: 'Fourth' } });
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Add a client' }));
+  }
+  expect((await screen.findByRole('link', { name: 'See your plan' })).getAttribute('href')).toBe('/billing');
+  expect(screen.getByText('Client limit reached: this workspace uses 3 of the 3 in your plan. Change your plan to add another.')).toBeTruthy();
+  expect(screen.queryByText(message)).toBeNull();
+  expect(screen.getByRole('button', { name: 'Add a client' })).toBeTruthy();
+  expect(h.clients, 'the client list is not re-read as if access was lost').toHaveBeenCalledTimes(1);
 });

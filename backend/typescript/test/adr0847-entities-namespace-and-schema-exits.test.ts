@@ -25,6 +25,7 @@ import { createOrg, createWorkspace, createMember } from '../src/host/accessCont
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { DurableCollection } from '../src/host/hostExtPersistence.js';
+import { createPage } from '../src/features/cms/cmsService.js';
 import { builtinAgentTool } from '../src/host/agentToolProvider.js';
 import { countSubjectDependents, listSubjectDependentKeys } from '../src/host/subjectDependents.js';
 import { addProjectMember, createProject, deleteProject, setProjectVisibility } from '../src/features/projects/projectsService.js';
@@ -43,6 +44,7 @@ let n = 0;
 /** The response fields these legs read (each optional: a refusal carries only `code`). */
 type Body = {
   error?: string; // the error envelope's code (middleware/errorEnvelope.ts)
+  details?: Record<string, unknown>;
   user?: { userId: string };
   types?: Array<{ name: string }>;
   taxonomies?: Array<{ name: string }>;
@@ -371,7 +373,7 @@ describe('D3 / ENT2WF-3 — delivery follows the schema', () => {
     const patched = await admin.call('PATCH', `${BASE}/types/${t}`, { fields: [
       { key: 'title', label: 'Title', type: 'string' },
       { key: 'rank', label: 'Rank', type: 'number' },
-    ] });
+    ], confirm: 1 });
     expect(patched.status, JSON.stringify(patched.body)).toBe(200);
     expect((await admin.call('PATCH', `${BASE}/types/${t}`, { status: 'published' })).status).toBe(200);
     expect((await admin.call('PATCH', `${BASE}/types/${t}`, { publicRead: true })).status).toBe(200);
@@ -413,6 +415,19 @@ describe('D3 / ENT2WF-3 — delivery follows the schema', () => {
     expect((await s.get!({ typeName: t, entityId: 's1' })).entity?.values).toEqual({ title: 'Hello' });
     const tool = JSON.parse((await builtinAgentTool(ENTITIES_QUERY_TOOL_ID)!.run({ typeName: t }, { tenantId: WS, actingUserId: admin.userId })).content) as { entities: Array<{ values: unknown }> };
     expect(tool.entities[0]?.values).toEqual({ title: 'Hello' });
+  });
+
+  // ADR 1367 D4. Red when the warning names a page of an org the caller may not read.
+  it('a field change names the pages the caller may read, and only counts the others', async () => {
+    const t = await freshType();
+    const client = await createOrg({ tenantId: WS, name: 'Another client', createdBy: 'oidc:adr0847-founder' });
+    for (const [orgId, title] of [[WS, 'Our page'], [client.orgId, 'Their page']] as const) {
+      await createPage({ tenantId: WS, orgId, title, slug: `show-${t}`, createdBy: 'x',
+        sections: [{ type: 'entityList', data: { tenantId: WS, typeName: t, titleField: 'title' } }] });
+    }
+    const res = await admin.call('PATCH', `${BASE}/types/${t}`, { fields: [{ key: 'headline', label: 'Headline', type: 'string' }] });
+    expect(res.status).toBe(409);
+    expect(json(res).details).toMatchObject({ records: 1, pages: 2, confirm: 3, pageTitles: ['Our page'] });
   });
 
   it('storage is untouched: re-adding the field brings the value back', async () => {

@@ -13,7 +13,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { openStorage } from '../src/storage/index.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
-import { createDeal, updateDeal, getDeal, getStageHistory } from '../src/features/crm/entities/deals.js';
+import { createDeal, updateDeal, getDeal, getStageHistory, mergeDealCustomFields } from '../src/features/crm/entities/deals.js';
 import { createPipeline } from '../src/features/crm/entities/pipelines.js';
 
 const T = 'tenant-deal-cas';
@@ -81,5 +81,57 @@ describe('ADR 0627 D6 — concurrent stage moves', () => {
     const deal = await createDeal({ tenantId: T, orgId: ORG, title: 'X', createdBy: 'u1', ...ok });
     expect(await updateDeal(T, 'other-org', deal.dealId, { title: 'nope' }, ok, 'u1')).toBeNull();
     expect(await updateDeal(T, ORG, 'deal:missing', { title: 'nope' }, ok, 'u1')).toBeNull();
+  });
+});
+
+/**
+ * `mergeDealCustomFields` — a host feature that owns some of a deal's custom fields writes only its keys, and a key
+ * another writer set is never dropped (CasaVoga's CODE-INTAKE-23: `updateDeal`'s `customFields` replaces the whole
+ * map, so a caller that spread an earlier read wrote that stale map back).
+ *
+ * The witness is concurrency: three merges of different keys started together all land, with the deal's other keys
+ * kept. SABOTAGE: merge into the map read BEFORE the CAS loop instead of the row read inside it, and keys are lost.
+ */
+async function aDeal(customFields: Record<string, string | number | boolean> = {}) {
+  const p = await createPipeline(T, ORG, 'Sales', [{ name: 'New' }]);
+  return createDeal({ tenantId: T, orgId: ORG, title: 'Merge', pipelineId: p.pipelineId, stageId: p.stages[0]!.stageId, createdBy: 'u1', customFields, ...ok });
+}
+
+describe('mergeDealCustomFields', () => {
+  it('writes only the named keys; null removes one; the rest are kept', async () => {
+    const deal = await aDeal({ source: 'referral', band: 'warm', stale: 'x' });
+    const merged = await mergeDealCustomFields(T, ORG, deal.dealId, { band: 'hot', score: 82, stale: null }, 'feature-a');
+    expect(merged?.customFields).toEqual({ source: 'referral', band: 'hot', score: 82 });
+    expect((await getDeal(T, ORG, deal.dealId))?.customFields).toEqual({ source: 'referral', band: 'hot', score: 82 });
+  });
+
+  it('three writers at once: every key lands and none is lost', async () => {
+    const deal = await aDeal({ keep: true });
+    await Promise.all([
+      mergeDealCustomFields(T, ORG, deal.dealId, { a: 1 }, 'writer-a'),
+      mergeDealCustomFields(T, ORG, deal.dealId, { b: 2 }, 'writer-b'),
+      mergeDealCustomFields(T, ORG, deal.dealId, { c: 3 }, 'writer-c'),
+    ]);
+    expect((await getDeal(T, ORG, deal.dealId))?.customFields).toEqual({ keep: true, a: 1, b: 2, c: 3 });
+  });
+
+  it('keeps a key a whole-map update set after the merge was asked for', async () => {
+    const deal = await aDeal({ x: 1 });
+    await Promise.all([
+      updateDeal(T, ORG, deal.dealId, { customFields: { x: 1, fromForm: 'yes' } }, ok, 'person'),
+      mergeDealCustomFields(T, ORG, deal.dealId, { fromFeature: 'yes' }, 'feature'),
+    ]);
+    const cf = (await getDeal(T, ORG, deal.dealId))?.customFields ?? {};
+    expect(cf.fromFeature).toBe('yes');
+    // The form's whole-map write either landed first (the merge kept its key) or second (it replaced the map, as
+    // `updateDeal` documents): the merge itself never drops it.
+    if (!('fromForm' in cf)) expect(Object.keys(cf).sort()).toEqual(['fromFeature', 'x']);
+  });
+
+  it('another org cannot touch the deal, and an empty key is refused', async () => {
+    const deal = await aDeal({ a: 1 });
+    expect(await mergeDealCustomFields(T, 'org-2', deal.dealId, { a: 2 }, 'other')).toBeNull();
+    await expect(mergeDealCustomFields(T, ORG, deal.dealId, { ' ': 1 }, 'x')).rejects.toThrow(/must not be empty/);
+    expect((await getDeal(T, ORG, deal.dealId))?.customFields).toEqual({ a: 1 });
   });
 });

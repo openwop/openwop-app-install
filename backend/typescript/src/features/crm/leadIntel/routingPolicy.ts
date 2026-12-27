@@ -51,7 +51,7 @@ const policies = new DurableCollection<StoredPolicy>(
   'crm:lead-routing', (p) => `${p.tenantId}::${p.orgId}::${p.version}`, undefined, (p) => p.tenantId,
 );
 declareCollection('crm:lead-routing', { // ADR 1169 P2
-  owner: 'crm', description: 'One version of a client lead routing policy: rules with owner pools and named owners, and its author', tenantKey: 'indexed', pii: ['createdBy', 'rules'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'policy versions are kept as history; an erasure removes the subject from rules and authorship' },
+  owner: 'crm', description: 'One version of a client lead routing policy: rules with owner pools and named owners, and its author', tenantKey: 'indexed', pii: ['createdBy', 'rules'], erasure: 'eraser', eraser: 'eraseCrmTaskAssignees', retention: { kind: 'permanent', reason: 'policy versions are kept as history; an erasure removes the subject from rules and authorship' },
 });
 
 const invalid = (field: string, message: string): OpenwopError => new OpenwopError('validation_error', message, 422, { field });

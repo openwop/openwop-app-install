@@ -39,11 +39,12 @@ import { createOrg } from '../src/host/accessControlService.js';
 import { tryDurableStorage } from '../src/host/durable/durableStore.js';
 import { __setHeadlessEmbedderForTest } from '../src/host/headlessAi.js';
 import { processDueSchedules } from '../src/host/scheduleDaemon.js';
-import { getJob, listJobs } from '../src/host/schedulingService.js';
-import { getRegisteredWorkflowAsync } from '../src/host/workflowsRegistry.js';
+import { deleteJob, getJob, listJobs, registerJob } from '../src/host/schedulingService.js';
+import { isFeatureReservedJobId } from '../src/host/scheduledJobFireGates.js';
+import { getRegisteredWorkflowAsync, registerWorkflowDurable } from '../src/host/workflowsRegistry.js';
 import { lifecycleOf } from '../src/host/workflowLifecycle.js';
 import { __runTransientDefGcOnce } from '../src/host/runRetentionSweeper.js';
-import { getOwned, listOwned } from '../src/host/workflowOwnership.js';
+import { getOwned, listOwned, recordOwnership } from '../src/host/workflowOwnership.js';
 import { getChain } from '../src/host/workflowChainPackLoader.js';
 import type { StartRunDeps } from '../src/host/runStarter.js';
 import {
@@ -162,6 +163,9 @@ describe('D1b — the drain completes with NO browser', () => {
     expect(lifecycleOf((await getRegisteredWorkflowAsync(workflowId))!)).toMatchObject({ transient: true, generatedBy: 'kb.reindex' });
     expect((await getOwned(tenantId, workflowId))?.transient).toBe(true);
 
+    // The id is reserved by a fire gate, so the fire below also proves that gate skips nothing.
+    expect(isFeatureReservedJobId(jobId)).toBe(true);
+
     // Fire the slot the way the live daemon does — no HTTP, no browser, no SPA loop.
     const due = (await getJob(jobId))!.nextFireAt!;
     const fired = await processDueSchedules(daemonDeps(), due);
@@ -220,6 +224,18 @@ describe('D1b — the drain completes with NO browser', () => {
     expect((await listJobs(tenantId)).filter((j) => j.jobId.startsWith('kbreindex:'))).toEqual([]);
   });
 
+  it('the teardown removes only this tenant\'s own job', async () => {
+    const { tenantId, orgId, collectionId } = await fixture(1);
+    await startReindex(tenantId, orgId, collectionId, { provider: 'openai' });
+    const jobId = kbReindexJobId(tenantId, orgId, collectionId);
+    await deleteJob(jobId);
+    expect((await registerJob({ jobId, tenantId: 'someone-else', cronExpr: '0 3 * * *' })).ok).toBe(true);
+    await cancelReindex(tenantId, orgId, collectionId, { preAuthorized: true });
+    expect((await getOwned(tenantId, kbReindexWorkflowId(tenantId, orgId, collectionId)))?.archivedAt, 'the teardown ran').toBeTruthy();
+    expect((await getJob(jobId))?.tenantId).toBe('someone-else');
+    await deleteJob(jobId);
+  });
+
   it('a BUDGET-paused job is left enabled and resumes on the next tick — it is not cancelled', async () => {
     process.env.OPENWOP_EMBED_BUDGET_TOKENS_PER_DAY = '1'; // impossibly low ⇒ the first batch pauses
     try {
@@ -248,6 +264,43 @@ describe('D1b — the drain completes with NO browser', () => {
     } finally {
       delete process.env.OPENWOP_EMBED_BUDGET_TOKENS_PER_DAY;
     }
+  });
+});
+
+describe('the driver id belongs to one workspace', () => {
+  const other = (workflowId: string) => ({ workflowId, metadata: { name: 'other' }, nodes: [{ nodeId: 'a', typeId: 'core.noop', config: {} }], edges: [] });
+
+  it('an id another workspace already holds: nothing is registered, and the reindex is interactive-only', async () => {
+    const { tenantId, orgId, collectionId } = await fixture(2);
+    const workflowId = kbReindexWorkflowId(tenantId, orgId, collectionId);
+    await registerWorkflowDurable(other(workflowId));
+    await recordOwnership('kbd-other', workflowId, { name: 'other', nodeCount: 1 });
+
+    const started = await startReindex(tenantId, orgId, collectionId, { provider: 'openai' });
+    expect(started.status).toBe('running');
+    expect(started.driver).toBe('interactive-only');
+    expect(await getOwned(tenantId, workflowId), 'no second ownership row').toBeNull();
+    expect(await getJob(kbReindexJobId(tenantId, orgId, collectionId)), 'no schedule').toBeFalsy();
+
+    // Ending the reindex writes nothing to that id either.
+    await cancelReindex(tenantId, orgId, collectionId, { preAuthorized: true });
+    expect(await getRegisteredWorkflowAsync(workflowId)).toEqual(other(workflowId));
+    expect(await getOwned(tenantId, workflowId)).toBeNull();
+  });
+
+  it('an id two workspaces hold: the scheduled fire starts no run', async () => {
+    const { tenantId, orgId, collectionId } = await fixture(2);
+    await startReindex(tenantId, orgId, collectionId, { provider: 'openai' });
+    const workflowId = kbReindexWorkflowId(tenantId, orgId, collectionId);
+    const jobId = kbReindexJobId(tenantId, orgId, collectionId);
+    await recordOwnership('kbd-other', workflowId, { name: 'other', nodeCount: 1 });
+
+    await processDueSchedules(daemonDeps(), (await getJob(jobId))!.nextFireAt!);
+    const after = await getJob(jobId);
+    expect(after?.lastSkipReason).toBe('workflow-unresolved');
+    expect(after?.lastRunAt).toBeUndefined();
+    expect(await tryDurableStorage()!.hasRunForWorkflow(workflowId)).toBe(false);
+    expect((await getReindexJob(tenantId, orgId, collectionId, { preAuthorized: true }))!.embeddedChunks).toBe(0);
   });
 });
 

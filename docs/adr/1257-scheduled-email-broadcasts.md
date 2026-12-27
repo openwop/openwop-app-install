@@ -1,6 +1,6 @@
 # ADR 1257 — Scheduled email broadcasts
 
-Status: implemented (P1, P2 and P3)
+Status: implemented (P1, P2 and P3); the copywriter's schedule chat tool in review (P4)
 
 Date: 2026-12-19
 
@@ -183,6 +183,15 @@ sends no further batch; people already sent stay sent. Both are audited.
   >   closure). In a build without it, no client has a default zone, and the rules above
   >   still hold.
 
+  > **DECIDED (2026-12-20, the user, relayed by the coordinator):** the two P2 rules above
+  > that were the builder's conservative choice are now the user's decision.
+  > 1. **A phone country with several zones stays "no zone".** +1, +61, +55, +52 and the
+  >    like send at `at`, as for a person with no zone. Guessing one of a country's zones is
+  >    not done.
+  > 2. **The `timezone_unknown` refusal stays.** With no recipient zone and no client
+  >    default zone, a recipient-local schedule is refused, and the person sets the
+  >    client's zone or picks a set time.
+
 > **CORRECTED in P1:** a schedule that is held before its first batch (for
 > example the sender address was removed) can still be cancelled. A refusal
 > before the first batch cancels the schedule outright, with its reason; a
@@ -247,11 +256,34 @@ shows what D2 still needs: approval, a test send, and the postal address.
 > tool for the email copywriter agent. Its pack says it "can never approve or send", and
 > giving it schedule is a product decision (see Open questions).
 
+> **DECIDED (2026-12-20, the user, relayed by the coordinator): YES, the copywriter gets a
+> chat tool to schedule.** Built as P4, `openwop:email.schedule`
+> (`features/email/agentTools.ts`):
+> - **The same surface.** The tool calls `ctx.features.email.schedule` (`buildEmailSurface`),
+>   so every D2 refusal, the P2 rules and the P3 rules hold unchanged: the scheduler is the
+>   acting person, and a turn without one is refused with `acting_user_required` before
+>   anything is scheduled.
+> - **The route's access predicate.** Org resolution and `workspace:write` come from
+>   `resolveActionOrgScope`, the shared toolkit the email routes' `authz` mirrors, plus the
+>   route's entitlement and toggle checks.
+> - **An approval card on every call.** The tool declares `safeModeApproval`, so the chat
+>   lane holds each call for the person (ADR 0834 D4), and the grant is bound to the exact
+>   arguments (FW2-D1). Its `describeApproval` (ADR 1156 D3) shows the campaign and the time
+>   in plain words. As with every baseline ask, a person who has put their own chat in
+>   `bypass` mode has pre-authorized it (ADR 0834 D2); a tenant or platform policy ask is
+>   never bypassed.
+> - **The copywriter only.** It is on `vendor.openwop-app.email.agents`' allowlist (pack
+>   1.2.0) and on no other agent's, and it is not in the ADR 0315 default-on baseline.
+> - **The promise changed, narrowly.** The pack and prompt still say it can never approve
+>   or send now; they now say it can schedule an approved campaign after the person
+>   confirms. The prompt says "scheduled for …", never "sent".
+
 | Phase | What | Gate |
 |---|---|---|
 | P1 | Sub-toggle; test-send record; schedule and cancel routes with every D2 refusal; the index; the sweep for `at`, with stop on provider failure; Email page | review lane (unattended send); sabotage witnesses |
 | P2 | `recipient-local` sends | tests across zones and the DST change |
 | P3 | `ctx.features.email.schedule` for chains and agents, with the same guards | pack tests |
+| P4 | The copywriter's `openwop:email.schedule` chat tool, behind an approval card (user decision 2026-12-20) | sabotage witnesses: approval card removed; a turn with no person |
 
 ## Rollout
 
@@ -264,8 +296,9 @@ case.
 
 - Should a held schedule resume automatically after a set time? This ADR says no.
 - A per-workspace daily ceiling on scheduled volume, on top of warm-up.
-- (P3) Should the email copywriter chat agent get an `openwop:email.schedule` tool? Its
-  pack promises it can never send. P3 ships the run surface and the node only.
+- ~~(P3) Should the email copywriter chat agent get an `openwop:email.schedule` tool? Its
+  pack promises it can never send. P3 ships the run surface and the node only.~~
+  **DECIDED 2026-12-20 (the user): yes, behind an approval card.** Built in P4; see Phases.
 
 ## Implementation record
 
@@ -274,3 +307,4 @@ case.
 | P1 | `email.scheduled-sends` sub-toggle (off); `features/email/scheduledSends.ts` (rows, guards, cancel / stop / resume, the draft-return hook, erasure and export); `scheduledSendSweep.ts` (the minute sweep, `claimOnce` per slot, stop on provider failure); five routes under `…/campaigns/:id/schedule`; the campaign list's `schedule` summary; `CampaignSchedule.tsx` on the Email page in four languages | `test/adr1154-d8-email-send-on-approval.test.ts` (ADR 1257 cases); the five routes in `adr1185-iso10-cross-tenant-routes`; `sendConfirm.test.tsx` (screen cases) |
 | P2 | `recipient-local` schedules: `POST …/schedule` takes `{ kind: "recipient-local", localDate, localTime }`; `zonedWallTimeToInstant` (`host/localClock.ts`: DST gap forward, repeat first); `recipientDueAt` and the `at` / `timezone_unknown` rule (`scheduledSends.ts`); `sendCampaign`'s `recipientTiming` (only the people due; basis and zone stamped on the send log as `localBasis` / `localZone`); the sweep's `runRecipientLocal` with `nextAt` on the due index; the panel's mode, date and time in four languages | `test/adr1154-d8-email-send-on-approval.test.ts` (the `recipient-local` cases: zones, the client default, the spring-forward gap and the fall-back repeat on an injected clock, bad addresses, provider failure); `sendConfirm.test.tsx` (two P2 cases) |
 | P3 | `ctx.features.email.schedule` (`surface.ts`, write floor in `feature.ts`); node `feature.email.nodes.schedule` (pack 1.4.0, side-effect; the side-effect floor and served-set baseline regenerated; pin in `packPins.ts`) | `test/adr1154-d8-email-send-on-approval.test.ts` (P3 cases: no person, another person's test send, toggle off, too soon, another workspace, a viewer, success on the person's connection, converging repeat, recipient-local); `test/email-node-replay.test.ts` (the node is a served side effect and passes its inputs through) |
+| P4 | `openwop:email.schedule` chat tool (`agentTools.ts`: `safeModeApproval`, `describeApproval`, the route's `resolveActionOrgScope`, then the run surface's `schedule`); `vendor.openwop-app.email.agents` 1.2.0 (allowlist, description, prompt); pin in `packPins.ts`; steward manifest regenerated; `LLM-EXCHANGE-AUDIT` row | `test/adr1154-d8-email-send-on-approval.test.ts` (chat tool case: no person, a viewer, the surface's guards, success on the person's connection, converging repeat); `test/adr0905-p2b-agent-submit.test.ts` (allowlisted, not default-on, held by the chat lane's firewall, the card's lines, the prompt); `safe-mode-baseline-census` and `schema-read-exemption-completeness` rows |

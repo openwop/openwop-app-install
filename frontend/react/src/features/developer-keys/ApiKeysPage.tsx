@@ -26,6 +26,7 @@ import { confirm } from '../../ui/confirm.js';
 import { announce } from '../../ui/announce.js';
 import { CopyIcon, KeyIcon, RotateCwIcon, TerminalIcon, TrashIcon } from '../../ui/icons/index.js';
 import { classifyHttpError } from '../../client/classifyHttpError.js';
+import { useWorkspaceOnlySession } from '../../client/useWorkspaceOnlySession.js';
 import { loadErrorMessage } from '../../client/loadErrorMessage.js';
 import { useScopeWriteAccess, writeErrorMessage } from '../../lib/writeAccess.js';
 import { KeyPolicyCard } from './KeyPolicyCard.js';
@@ -65,6 +66,7 @@ export function ApiKeysPage(): JSX.Element {
   const lifetimeId = useId();
   // The policy card is OFFERED to someone who manages the workspace; the server decides.
   const canManagePolicy = useScopeWriteAccess('host:members:manage');
+  const workspaceOnly = useWorkspaceOnlySession();
   const labelRef = useRef<HTMLInputElement>(null);
   const copyKeyRef = useRef<HTMLButtonElement>(null);
   const keysHeadingRef = useRef<HTMLHeadingElement>(null);
@@ -238,8 +240,9 @@ export function ApiKeysPage(): JSX.Element {
         )}
 
         {policy.disabled && <Notice variant="warning">{t('disabledNotice')}</Notice>}
+        {workspaceOnly && !policy.disabled && <Notice variant="info">{t('workspaceOnlyNotice')}</Notice>}
 
-        <form className="mcp-key-form" hidden={policy.disabled === true} noValidate onSubmit={(e) => { e.preventDefault(); void create(); }}>
+        <form className="mcp-key-form" hidden={policy.disabled === true || workspaceOnly} noValidate onSubmit={(e) => { e.preventDefault(); void create(); }}>
           <div className="field">
             <label htmlFor={labelId}>{t('keyLabel')}</label>
             <input
@@ -317,7 +320,7 @@ export function ApiKeysPage(): JSX.Element {
                     {k.rotatedTo && <span className="muted u-fs-12 u-block">{t('replacedNote')}</span>}
                   </div>
                   <div className="u-flex u-gap-2">
-                    {!k.rotatedTo && !policy.disabled && (
+                    {!k.rotatedTo && !policy.disabled && !workspaceOnly && (
                       <Button variant="quiet" size="sm" onClick={() => void rotate(k)} aria-label={t('rotateNamed', { name: k.name })}>
                         <RotateCwIcon size={14} /> {t('rotate')}
                       </Button>
@@ -334,7 +337,7 @@ export function ApiKeysPage(): JSX.Element {
         {anyUnrestricted && <p className="muted u-fs-12">{t('unrestrictedNote')}</p>}
         {someoneElses && <p className="muted u-fs-12">{t('keysAdminNote')}</p>}
       </div>
-      {!policy.disabled && <CliLoginCard onApproved={() => reload(false)} />}
+      {!policy.disabled && !workspaceOnly && <CliLoginCard onApproved={() => reload(false)} />}
       {canManagePolicy && <KeyPolicyCard key={`${policy.disabled === true}-${policy.maxLifetimeDays}`} policy={policy} onChanged={() => reload(false)} />}
     </section>
   );

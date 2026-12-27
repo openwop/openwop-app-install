@@ -79,7 +79,9 @@ export interface EnrollResult {
 
 const enrollments = new DurableCollection<JourneyEnrollment>('campaign-journeys:enrollment', (e) => e.key);
 declareCollection('campaign-journeys:enrollment', { // ADR 1169 P2
-  owner: 'campaign-journeys', description: 'One contact enrollment in a journey or exclusivity group: journey, contact id, client org, run, enroll time, priority and the merged away contact it was copied from', tenantKey: 'id-prefix', pii: ['contactId', 'copiedFromContactId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until an operator resets the enrollment, an unmerge removes a copy, or the contact is erased' },
+  owner: 'campaign-journeys', description: 'One contact enrollment in a journey or exclusivity group: journey, contact id, client org, run, enroll time, priority and the merged away contact it was copied from', tenantKey: 'id-prefix', pii: ['contactId', 'copiedFromContactId'], erasure: 'eraser', eraser: 'eraseJourneyEnrollmentSubject', retention: { kind: 'permanent', reason: 'kept until an operator resets the enrollment, an unmerge removes a copy, or the contact is erased' },
+  // ADR 1222 D9 — a contact delete keeps the enrollment; a merge copies it to the survivor.
+  references: [{ field: 'contactId', target: 'crm:contact', onDelete: 'keep' }],
 });
 
 const keyOf = (tenantId: string, journeyId: string, contactId: string): string => `${tenantId}::${journeyId}::${contactId}`;

@@ -1,6 +1,6 @@
 # ADR 0653 — Entity pattern routes and `entityDetail` slug-binding
 
-Status: **Accepted — PARTIALLY implemented** (verified 2026-09-17, #3753)
+Status: **Accepted — PARTIALLY implemented** (verified 2026-09-17, #3753) · **Addition 2026-12-22: accepted, phases open** (record pages)
 Date: 2026-09-11
 Supersedes: none
 Correction notes filed against: ADR 0407 (the deferral's cause is now addressable)
@@ -288,3 +288,98 @@ This record read `Status: Proposed` while its decision was already merged in **#
 **Evidence.** Landed: decision 8 (vendor prefix derived through `vendorTwin`, `middleware/customDomain.ts:20,39-40,63`) and the EMITTER half of decision 5 (`features/publishing/prerenderService.ts:308-333`).
 
 **NOT implemented, despite commit `2434844e0` being titled "phases B+C".** There is no site-route prefix table — `middleware/customDomain.ts:68-82` is still the hardcoded regex ladder; no bind-time uniqueness/reserved-prefix boot guard (decision 6); `bindSlugField` (decisions 3/4) exists only in ADR prose, in this file and 0407; nothing POPULATES `href`, so the new `ListItem.url` branch is dead at runtime; no `sectionHtml` anchors; Phase D not started. **Everything this ADR is named for — pattern routes and slug binding — remains unbuilt.**
+
+---
+
+## Addition 2026-12-22 — record pages from structured data (PAG-13)
+
+Requirement: PAG-13 (R3), many pages from structured data with uniqueness and quality limits. ADR 0653
+already owns pattern addresses and slug binding (phases B and C, unbuilt), and rejected turning
+records into CMS pages for the third time. This addendum keeps that and adds the template and limits.
+
+---
+
+### Addendum (2026-12-22): record pages for Campaign Studio (PAG-13)
+
+Status of this addendum: Accepted (2026-12-22, user direction: build all planned work).
+
+#### Correction to decision 3
+
+Decision 3 took the slug from "the entity's existing `name` machine key". That key belongs to the
+entity **type** (`host/contentKernel/entitiesService.ts:61` `EntityTypeRecord.name`). A **row**
+(`host/contentKernel/entityRecord.ts:9` `EntityRecord`) has only `entityId` and `values`, so there was
+nothing to bind. The binding now names a text field of the type, `slugField`. Its value is slugified
+when read. This adds no second identity: the field is the author's own data.
+
+#### D9 — One template page, one address per record
+
+```ts
+Page.recordBinding?: {
+  typeName: string; projectId?: string;
+  prefix: string;                 // 'towns' → /towns/<slug>
+  slugField: string;
+  titleField: string;             // page title and <h1>
+  descriptionField?: string;
+  maxPages: number;               // default 200, at most 1000
+};
+```
+
+The template is an ordinary CMS page, with its versions, working copy, checks and approval. Tokens
+`{{record:field}}` are allowed in the same text fields as dynamic text
+(ADR 1319 D2), and one resolver module handles both. A picture field may take a media
+token field. No page row is written per record.
+
+Serving `/<prefix>/<slug>` on a bound host reads the published template, then the record through
+`readPublicEntity` (`features/entities/publicRead.ts:110`), which stays the one judge of visibility.
+A type that is not published and `publicRead`, a draft record or an unknown slug is the uniform 404.
+System types and `neverPublic` types, contacts among them, cannot be bound.
+
+Because the page is rendered from the record, a data change shows at the next render. There is no
+sync job and nothing to go stale beyond the prerender memo, whose key gains the entity id and its
+`updatedAt`. A deleted record is a 404.
+
+#### D10 — Limits that stop thin and copied pages
+
+`evaluateRecordPages(template)` reads up to `maxPages + 1` records and gives each a verdict:
+
+| Rule | Held back when |
+|---|---|
+| Duplicate address | two records give the same slug (both are held) |
+| Missing data | a field used by a token is empty |
+| Thin | under 150 words of visible text, or fewer than 3 distinct record values used |
+| Too alike | the record's own words overlap another accepted record's by more than 80% (five-word shingles), or the text that comes from the record is under 15% of the page |
+| Over the count | beyond `maxPages`, in stable order by slug |
+
+A held-back record is a 404, is not in the sitemap, and is listed with its reason. Verdicts are kept on
+the template page as a bounded summary with the data's fingerprint. A record changed since then is
+judged when its page is next read; if that cannot be done, it is not served. Thresholds can be made
+stricter by an org, never looser.
+
+Accepted pages are in the sitemap at their own addresses with their own canonical, title and
+description. `entityList` items finally get their `href` (decision 5), so the pages are linked.
+
+**Approval.** Publishing the template is the approval, and the review shows how many pages it makes, how
+many are held back and three samples. While the approval gate is on, records added after that review
+are held as "new since the review" until the template is submitted again. With the gate off they are
+served once they pass the limits.
+
+#### Phases (one PR each)
+
+| Phase | Scope and files | Accept when | Tests to extend, and the sabotage |
+|---|---|---|---|
+| B | As written: the prefix table replaces the ladder in `middleware/customDomain.ts`; existing paths pinned first | Every current path maps to the same target | `custom-domains.test.ts`, `custom-domain-form.test.ts`. Claim `p`: boot refuses |
+| C1 | `recordBinding`, tokens, record route and prerender, uniform 404, memo key | One template serves two records; a draft record is 404 | `entities-prerender-d3.test.ts`, `entities-public-read.test.ts`, `adr0384-prerender-routes.test.ts`. Read the row without the gate: red |
+| C2 | Verdicts, limits, sitemap, `href`, canonical | Two near-copies: one or both held; the 201st record is held | `custom-domain-sitemap-robots.test.ts`, `adr0653-listitem-url.test.ts`, `entities-feature.test.ts`. Return "accepted" always: red |
+| C3 | "Make many" on the Pages screen: pick a type or upload a table (the existing entity import), map fields, samples, held-back list | A person sees every held-back page and why before publishing | `CmsPage.test.tsx`. Hide the held-back list: red |
+
+An org-declared prefix cannot be a boot error as decision 6 says for code-declared ones. It is refused
+when saved: reserved prefixes, `towns`-style single segment only, unique per org.
+
+**RFC verdict:** none. **RBAC:** binding a page is a page edit; publishing needs
+`host:members:manage`. **Erasure:** records keep their own eraser; the summary holds entity ids and
+reasons, no values. **Replay:** no run is involved. **Toggle:** the `entities` toggle must be on.
+
+**Overlaps.** `documentRewrite` is also edited by ADR 0948 P6b (funnels) and
+ADR 1315 P2: phase B first.
+
+**Default for account pages (RTE-09):** not this. Pages for named accounts are the routing area's.

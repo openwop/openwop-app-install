@@ -28,7 +28,9 @@ import { runChatToolLoop, TOOL_ROUNDS_EXHAUSTED, type CompiledTool } from '../sr
 import type { AiToolCallResult } from '../src/executor/types.js';
 
 const tool = (name: string): CompiledTool => ({ def: { name, description: name, inputSchema: { type: 'object' } }, validate: () => ({ ok: true }) });
+// ADR 1009 P2b — these fixture tools are the workspace's own (no label of their own), so the untrusted-write hold, which has its own cases (adr1009-approval-trust), does not apply.
 const opts = {
+  toolOrigin: (): 'workspace' => 'workspace',
   provider: 'anthropic', model: 'claude-sonnet-5-5', credentialRef: 'anthropic:anthropic', systemPrompt: 'sp',
   messages: [{ role: 'user' as const, content: 'Regenerate the messaging kernel for brief ec05a8a9.' }],
   tools: [tool('campaign-brief.get-brief'), tool('campaign-brief.validate'), tool('campaign-brief.generate-kernel')],

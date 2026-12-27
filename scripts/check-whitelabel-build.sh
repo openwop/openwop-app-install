@@ -49,6 +49,14 @@ unzip -Z1 "$ZIP" | grep -x 'openwop-demo-app/schemas/v2/ids.schema.json' >/dev/n
   || { echo "[whitelabel-smoke] ✗ the bundle has no schemas/v2/ — the backend cannot boot"; exit 1; }
 echo "[whitelabel-smoke] ✓ schemas/v2/ only (no flat v1 tree)"
 
+# ADR 1217 D7 (WL-13) — every path an operator is told to read (the operator docs,
+# the deploy pack READMEs, the Data Health actions) must ship. Runs even when the
+# build smoke is skipped: it only reads the unpacked docs.
+LINKS="$(mktemp -d)"
+unzip -q "$ZIP" -d "$LINKS"
+node "$ROOT/scripts/check-shipped-links.mjs" "$LINKS/openwop-demo-app" || { rm -rf "$LINKS"; exit 1; }
+rm -rf "$LINKS"
+
 if [ "${OPENWOP_SKIP_WHITELABEL_SMOKE:-0}" = "1" ]; then
   echo "[whitelabel-smoke] build smoke skipped (OPENWOP_SKIP_WHITELABEL_SMOKE=1)"
   exit 0

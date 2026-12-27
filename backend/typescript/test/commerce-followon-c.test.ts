@@ -126,4 +126,13 @@ describe('Group C — typed product custom fields (routes)', () => {
     const up = await owner.patch<Product>(c(orgId, `/products/${encodeURIComponent(p.body.productId)}`), { customFields: { note: 'second' } });
     expect(up.body.customFields).toEqual({ note: 'second' });
   });
+
+  // ADR 1367 D2 — the storefront prints a value as short text, so long text stays with records.
+  it('long text is refused as a product field, and nothing is stored', async () => {
+    const { owner, orgId } = await shopOwner();
+    const bad = await owner.post<ApiError>(c(orgId, '/product-fields'), { key: 'story', label: 'Story', type: 'longText', required: false });
+    expect(bad.status).toBe(400);
+    expect(bad.body.message).toMatch(/`longText` is not supported for product fields/);
+    expect((await owner.get<{ fields: FieldSpec[] }>(c(orgId, '/product-fields'))).body.fields).toEqual([]);
+  });
 });

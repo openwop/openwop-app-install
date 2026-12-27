@@ -24,12 +24,16 @@ G() { git -c user.email=t@t -c user.name=t -c commit.gpgsign=false "$@"; }
 # exports OPENWOP_HEAVY_HELD and friends, and the daemon's prove_via_slot then reads
 # "already inside the slot" and never queues the prove. Clear what the caller's slot
 # leaked, as test-heavy.sh does; rows that need a value set their own.
-for v in $(env | sed -n 's/^\(OPENWOP_HEAVY_[A-Z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+# The same for the train's switches: this test runs INSIDE a gate, so a train started
+# with OPENWOP_TRAIN_ADAPTIVE=off handed that to the daemon under test, and 7 rows went
+# red in a two-hour gate whose code was fine (2026-12-22).
+for v in $(env | sed -nE 's/^(OPENWOP_(HEAVY|TRAIN)_[A-Z0-9_]*)=.*/\1/p'); do unset "$v"; done
 
 echo "▶ train composition (scripts/lib/train-compose.sh)"
 mkdir -p "$T/home/.config/openwop"
 compose() { # compose <pairs> <batch> → TRAIN_PRS
-  ( export HOME="$T/home"; RED_LIST="$T/red.tsv"; DEFER="${DEFER_IN:-}"; . "$ROOT/scripts/lib/train-compose.sh"
+  ( export HOME="$T/home"; RED_LIST="$T/red.tsv"; DEFER="${DEFER_IN:-}"; TRAIN_SOLO="${SOLO_IN:-}"; . "$ROOT/scripts/lib/train-compose.sh"
+    if [ -n "${ADMIT_REFUSE:-}" ]; then train_compose_admit() { [ "$2" != "$ADMIT_REFUSE" ]; }; fi
     train_compose app "$1" "$2"; printf '%s' "$TRAIN_PRS" )
 }
 : > "$T/red.tsv"
@@ -55,6 +59,48 @@ r="$(compose '1:a1 2:b2 3:c3 4:d4 5:e5' 2)"
 rm -f "$T/home/.config/openwop/requests.tsv"
 r="$(compose '' 8)"
 [ -z "$r" ]; check "no PRs: an empty composition" $? "$r"
+
+echo "▶ land alone (2026-12-25: the drain batched release PR #7619 with 7 others, twice)"
+r="$(SOLO_IN='3' compose '1:a1 2:b2 3:c3' 8)"
+[ "$r" = "3" ]; check "a release / land-alone PR is the whole train, and goes first" $? "$r"
+r="$(SOLO_IN='2 3' compose '1:a1 2:b2 3:c3' 8)"
+[ "$r" = "2" ]; check "...the first solo PR in queue order; another solo PR waits for its own train" $? "$r"
+r="$(SOLO_IN='2 3' ADMIT_REFUSE=2 compose '1:a1 2:b2 3:c3' 8)"
+[ "$r" = "3" ]; check "a solo PR the admit hook refuses waits; the next admitted solo PR trains alone" $? "$r"
+r="$(SOLO_IN='9' compose '1:a1 2:b2 3:c3' 8)"
+[ "$r" = "1 2 3" ]; check "a solo PR that is not eligible (red, draft, never-merge) changes nothing" $? "$r"
+printf 'app\t3\tvoid\tx\n' > "$T/home/.config/openwop/requests.tsv"
+r="$(SOLO_IN='3' compose '1:a1 2:b2 3:c3' 8)"
+[ "$r" = "1 2" ]; check "a solo PR VOID on the bus is not selected" $? "$r"
+rm -f "$T/home/.config/openwop/requests.tsv"
+# train_solo_prs: the selection, against a stub gh that applies the real --jq.
+mkdir -p "$T/solobin"
+cat > "$T/solobin/gh" <<GHSTUB
+#!/usr/bin/env bash
+[ -e "$T/gh-fail" ] && exit 1
+q=""; while [ \$# -gt 0 ]; do [ "\$1" = --jq ] && q="\$2"; shift; done
+jq -r "\$q" "$T/solo.json"
+GHSTUB
+chmod +x "$T/solobin/gh"
+cat > "$T/solo.json" <<'SOLOJSON'
+[{"number":1,"isDraft":false,"labels":[],"headRefName":"feat/x","files":[{"path":"src/a.ts"}]},
+ {"number":2,"isDraft":true,"labels":[],"headRefName":"feat/y","files":[{"path":"VERSION"}]},
+ {"number":3,"isDraft":false,"labels":[],"headRefName":"feat/bump","files":[{"path":"VERSION"},{"path":"src/b.ts"}]},
+ {"number":4,"isDraft":false,"labels":[],"headRefName":"docs/notes","files":[{"path":"releases.json"}]},
+ {"number":5,"isDraft":false,"labels":[{"name":"bug"},{"name":"land-alone"}],"headRefName":"fix/z","files":[{"path":"src/c.ts"}]},
+ {"number":6,"isDraft":false,"labels":[],"headRefName":"chore/release-v0.28.0","files":[{"path":"CHANGELOG.md"}]},
+ {"number":7,"isDraft":false,"labels":[],"headRefName":"release-notes-fix","files":[{"path":"docs/VERSION.md"}]}]
+SOLOJSON
+r="$(PATH="$T/solobin:$PATH" bash -c '. "$1/scripts/lib/train-compose.sh"; train_solo_prs owner/repo main' _ "$ROOT")"
+[ "$r" = "3 4 5 6" ]; check "solo = VERSION or releases.json changed, a release branch, or labelled land-alone; never a draft" $? "$r"
+touch "$T/gh-fail"
+PATH="$T/solobin:$PATH" bash -c '. "$1/scripts/lib/train-compose.sh"; train_solo_prs main' _ "$ROOT" >/dev/null 2>&1; rc=$?
+rm -f "$T/gh-fail"
+[ "$rc" != 0 ]; check "...a failed listing fails (the caller must not read it as none)" $? "rc=$rc"
+grep -B4 'train_compose "\$name" "\$pairs" "\$batch"; prs="\$TRAIN_PRS"' "$ROOT/scripts/drain-backlog.sh" | grep -q 'if ! TRAIN_SOLO="\$(train_solo_prs "\$slug" "\$base"'
+check "drain-backlog.sh sets TRAIN_SOLO before composing, and stops on a failed listing" $?
+grep -B3 'plan="\$(speculate_plan "\$name" "\$pairs")"' "$ROOT/scripts/tracegate-daemon.sh" | grep -q 'TRAIN_SOLO="\$(cd "\$MAIN_CHECKOUT" && train_solo_prs main'
+check "the prover sets TRAIN_SOLO the same way before it plans" $?
 grep -q '^\. "\$ROOT/scripts/lib/train-compose.sh"' "$ROOT/scripts/drain-backlog.sh" \
   && grep -q 'train_compose "\$name" "\$pairs" "\$batch"; prs="\$TRAIN_PRS"' "$ROOT/scripts/drain-backlog.sh" \
   && grep -q 'batch="\$(train_batch_for "\$name")"' "$ROOT/scripts/drain-backlog.sh"
@@ -92,7 +138,7 @@ mkdir -p "$T/bin" "$T/drain" "$T/ledger"
 cat > "$T/bin/gh" <<EOF
 #!/usr/bin/env bash
 echo "\$*" >> "$T/gh-calls"
-cat "$T/pairs"
+case "\$*" in *labels*) cat "$T/solo" 2>/dev/null || true ;; *) cat "$T/pairs" ;; esac
 EOF
 chmod +x "$T/bin/gh"
 echo '{"v":1,"size":2,"history":[]}' > "$T/window.json"
@@ -138,6 +184,8 @@ plan="$(daemon 'eval "$(grep -E "^(logpipe|say)\(\)" scripts/tracegate-daemon.sh
 [ "$plan" = "12:$(oid 12) 11:$(oid 11) 13:$(oid 13)" ] && grep -q 'reordered by bus READY' "$T/plan-stderr" && grep -q '#14 is VOID' "$T/plan-stderr"
 check "plan: with the real say and bus READY/VOID rows, the plan holds only batches (log lines go to the log)" $? "$plan"
 rm -f "$T/home/.config/openwop/requests.tsv"
+plan="$(daemon 'TRAIN_SOLO=13; speculate_plan app "$(cat "$T/pairs")"')"
+[ "$plan" = "13:$(oid 13)" ]; check "plan: a solo PR is planned as its own one-PR train, as the drain builds it" $? "$plan"
 
 daemon 'speculate_one'; rc=$?
 want1="$(train_tree 11 12)"

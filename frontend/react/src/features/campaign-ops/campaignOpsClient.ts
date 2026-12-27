@@ -96,9 +96,9 @@ export interface Job {
   finishedAt?: string;
 }
 
-/** A failed call: HTTP status, the server's message, and `details.reason`. */
+/** A failed call: HTTP status, the server's message, `details.reason` and `details`. */
 export class CampaignOpsError extends Error {
-  constructor(message: string, readonly status: number, readonly reason?: string, readonly code?: string) {
+  constructor(message: string, readonly status: number, readonly reason?: string, readonly code?: string, readonly details?: { reason?: string }) {
     super(message);
     this.name = 'CampaignOpsError';
   }
@@ -112,15 +112,15 @@ const enc = encodeURIComponent;
 export async function asJson<T>(res: Response): Promise<T> {
   if (!res.ok) {
     let message = '';
-    let reason: string | undefined;
+    let details: { reason?: string } | undefined;
     let code: string | undefined;
     try {
       const body = (await res.json()) as { error?: string; message?: string; details?: { reason?: string } };
       message = body?.message ?? '';
-      reason = body?.details?.reason;
+      details = body?.details;
       code = body?.error;
     } catch { /* non-JSON body */ }
-    throw new CampaignOpsError(message, res.status, reason, code);
+    throw new CampaignOpsError(message, res.status, details?.reason, code, details);
   }
   return (await res.json()) as T;
 }
@@ -310,4 +310,31 @@ export async function setClientMemorySources(orgId: string, collectionIds: strin
 export async function purgeClientMemory(orgId: string): Promise<ClientMemoryPurgeReport> {
   const res = await sendRaw('DELETE', `${base}/clients/${enc(orgId)}/memory`);
   return ((await res.json()) as { report: ClientMemoryPurgeReport }).report;
+}
+
+/** ADR 1278 (PLT-01) — the client's guided setup (the backend's `host/clientSetup`). */
+export type ClientSetupArea = 'domain' | 'brand' | 'tracking' | 'sender' | 'integrations';
+export interface ClientSetupItem {
+  area: ClientSetupArea;
+  status: 'ok' | 'warn' | 'missing' | 'off';
+  codes?: string[];
+  facts?: Record<string, string | number>;
+  fixPath?: string;
+}
+export interface ClientSetup {
+  orgId: string;
+  items: ClientSetupItem[];
+  done: number;
+  total: number;
+  next: ClientSetupArea | null;
+  checkedAt: string;
+  live: boolean;
+}
+/** Stored state only; no outside call. */
+export async function getClientSetup(orgId: string): Promise<ClientSetup> {
+  return (await get<{ setup: ClientSetup }>(`/clients/${enc(orgId)}/setup`)).setup;
+}
+/** "Check now": asks DNS and the providers. Spaced 30 s per client (a 429 says so). */
+export async function checkClientSetup(orgId: string): Promise<ClientSetup> {
+  return (await send<{ setup: ClientSetup }>('POST', `${base}/clients/${enc(orgId)}/setup/check`, {})).setup;
 }

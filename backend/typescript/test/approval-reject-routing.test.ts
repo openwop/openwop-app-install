@@ -40,6 +40,7 @@ import { registerWorkflow as registerHostWorkflow } from '../src/host/workflowsR
 import { __awaitRunResumeChainForTests, resolveAndResume } from '../src/routes/interrupts.js';
 import type { EventRecord, RunRecord } from '../src/types.js';
 import { installRejectedGateRouter } from './support/rejectedGateRouter.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 const storage = await openStorage('memory://');
 setEventLogBackend(storage);
@@ -90,7 +91,7 @@ async function rejectVia(path: Path, rule: Rule): Promise<{ run: RunRecord; even
   if (path === 'single') {
     await resolveAndResume(storage, hostSuite, open!.interruptId, { action: 'reject' }, { capabilityToken: true });
   } else if (path === 'quorum') {
-    await resolveAndResume(storage, hostSuite, open!.interruptId, { action: 'reject' }, { subjectRef: 'user:alice' });
+    await resolveAndResume(storage, hostSuite, open!.interruptId, { action: 'reject' }, { decider: actor('user:alice') });
   } else {
     // `core.approvalGate` carries no per-gate timeout into its interrupt data,
     // so the gate expires on the host default (the RFC 0093 ladder's 2nd rung).

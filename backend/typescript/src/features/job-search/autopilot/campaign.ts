@@ -67,7 +67,7 @@ export const parkedQuestions = new DurableCollection<ParkedQuestion>(
   (p) => p.tenantId,
 );
 declareCollection('job-search:parked-question', { // ADR 1169 P2
-  owner: 'job-search', description: 'One application question the agent could not answer for a person, with the listings waiting on it', tenantKey: 'indexed', pii: ['subjectId', 'questionText', 'blockedListings'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'deleted when the person answers the question or is erased' },
+  owner: 'job-search', description: 'One application question the agent could not answer for a person, with the listings waiting on it', tenantKey: 'indexed', pii: ['subjectId', 'questionText', 'blockedListings'], erasure: 'eraser', eraser: 'eraseSubjectParked', retention: { kind: 'permanent', reason: 'deleted when the person answers the question or is erased' },
 });
 
 // The question TEXT can carry an employer's phrasing about the applicant; the

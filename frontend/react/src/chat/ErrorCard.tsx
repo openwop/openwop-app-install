@@ -62,6 +62,9 @@ function classify(error: ErrorEnvelope): KnownError {
 
 export function ErrorCard({ error, onReconfigure, onRetry }: Props): JSX.Element {
   const k = classify(error);
+  // Not repeated when the detail already carries the failure's own text, which names them.
+  const called = error.modelsCalled ?? [];
+  const showCalled = called.length > 0 && !called.every((m) => k.detail?.includes(m));
   // DESIGN.md §3 rule 3 / §4.6 — a neutral surface with the failure named by an
   // icon + a danger-tinted TITLE, plain words below, the fix as a real button,
   // and the wire code behind "Technical details" (kept for support, not shown
@@ -74,6 +77,13 @@ export function ErrorCard({ error, onReconfigure, onRetry }: Props): JSX.Element
         <span>{k.title}</span>
       </div>
       {k.detail && <div className="errcard-detail">{k.detail}</div>}
+      {showCalled && (
+        <div className="errcard-detail">
+          {called.length > 1
+            ? i18n.t('chat:errModelsCalled', { models: called.join(', ') })
+            : i18n.t('chat:errModelCalled', { model: called[0] })}
+        </div>
+      )}
       <div className="errcard-foot">
         {k.action?.kind === 'reconfigure-byok' && onReconfigure && (
           <Button variant="secondary" size="sm" onClick={onReconfigure}>

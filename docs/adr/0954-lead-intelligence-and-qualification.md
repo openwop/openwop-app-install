@@ -1,6 +1,6 @@
 # ADR 0954 — Lead intelligence and qualification
 
-Status: Accepted (P0–P3 implemented; P3 merged d62dd21e5, deployment pending approved flow1.2.0 pin; P4a recovered and focused checks green, canonical merge gate pending; P4b open; P5 waits on ADR0955 inbound SMS)
+Status: Accepted (P0–P3 implemented; P3 merged d62dd21e5, deployment pending approved flow1.2.0 pin; P4a recovered and focused checks green, canonical merge gate pending; P4b open; P5 waits on ADR0955 inbound SMS) · **Addition 2026-12-22: accepted, phases open** (lead screens decay arrival)
 
 Date: 2026-10-19. Program: Campaign Studio (ADRs 0941–0962), Tier 2 — channels.
 Net-new feature planned with `/feature-refinement`; not a MyndHyve port.
@@ -1091,3 +1091,146 @@ false. Its answer values are bounded text, matching durable statement storage;
 a numeric answer is expressed as text. This removes an unrepresentable Gemini
 string/number union without growing the free-form-schema allowance or adding
 a result-compaction exemption. Canonical audit failures are retained.
+
+---
+
+## Addition 2026-12-22 — lead screens, decay, more signals and grading on arrival
+
+> Append the text below to `docs/adr/0954-*.md`, after its last section. ADR 0954 owns
+> scoring and routing; this adds phases P6 to P9 and settles P5.
+
+### Addition 2026-12-22 — phases P6 to P9 (Campaign Studio CRM-04, CRM-08)
+
+Status of this addition: Accepted (2026-12-22, user direction: build all planned work).
+Requirements: CRM-04 (R2), CRM-08 (R2).
+
+#### What exists, checked on `f3d6e28813`
+
+| Seam | Where |
+|---|---|
+| Model versions, validation, activation | `features/crm/leadIntel/model.ts`, `modelStore.ts:101` and `:131` |
+| Signals: funnel views and completions, paid orders, propensity, `qualifier.*` | `leadIntel/signals.ts:22`, `readSignals` |
+| Binding a contact to a client as a lead | `leadStore.ts:176` `bindLead`; `POST` on the leads base route calls `claimContactForClient` first |
+| Lead list, routing policy, SLA settings, routing record | `leadIntel/routes.ts` |
+| Starting the route chain | `leadIntel/routeRun.ts:27` `startRouteLeadRun` |
+| Notices | `leadIntel/routing.ts:308`, `speedToLead.ts:358`, both linking to `/campaign-studio?client=…&lead=…` |
+
+What is missing: no frontend file reads any of these routes, and nothing in the frontend reads the
+`lead` parameter, so the notice link opens a page that ignores it. Signals have no age. A form lead is
+never bound or graded unless a person or a workflow does it.
+
+#### D10 — Screens live in the CRM, beside the contact
+
+**Correction to matrix row 10**, which put a Leads tab in the Campaign Studio hub. The contact page
+(ADR 1332 D1) is where a lead's facts are, so:
+
+- `/crm?tab=leads`: the queue for one client. Band, score, owner, status, time to the first-touch
+  target. Filters for unassigned and overdue.
+- The contact page has a grade card: band, score, each signal's contribution, criteria met, the model
+  version, the routing record and "Grade again".
+- `/crm/lead-settings?client=<orgId>`: the model editor, routing rules and response targets.
+- Notices link to `/crm/contacts/<contactId>?client=<orgId>`. The old link redirects there, so notices
+  already sent keep working.
+
+The model editor writes a new version and activates it as two steps. Before activation it shows how
+many current leads would change band, from `POST …/leads/models/preview`: evaluates at most 200 leads
+with the draft, writes nothing, and says when it is a sample.
+
+#### D11 — Time decay is part of the model
+
+`signals[].halfLifeDays?: number` (1 to 365). Absent means no decay, so v0 and every saved version
+keep the same score and `contentHash`. With it, each event counts `0.5 ^ (ageDays / halfLifeDays)`,
+summed, then capped and weighted as now. The evaluation instant is an input: a grade run uses its
+recorded start instant, so a replay or fork gives the same score. `computedAt` is shown, because a
+decayed score is only true at its instant. `readSignals` returns event times for a decayed signal,
+under the existing cap and `truncated` flag.
+
+A grade does not fall by itself. The `crm-ops.grade-lead` chain is run daily by the existing scheduler
+(`host/schedulingService.ts` `registerJob`), one job per client, only when the active model has a
+half-life, at most 500 leads per run, oldest `computedAt` first.
+
+#### D12 — Four more signals
+
+| Signal | Owner read |
+|---|---|
+| `page.view` | `eventsForVisitors` over linked sessions |
+| `form.submission` | submissions carrying the `contactId`, through the segment ADR's reader seam |
+| `email.click` | the per-contact engagement index the journeys use |
+| `booking.made` | `entities/bookings.ts` |
+
+`email.open` is not offered: mail privacy features inflate it (ADR 0949 took the same position). Fit
+comes from qualification criteria, plus `contact.<field>` and `account.<field>` criteria evaluated by
+the segment rule evaluator, so there is one matcher. Page and click signals exist only where analytics
+consent let the event be stored; the card says "no tracked visits", not 0 interest.
+
+#### D13 — A new form lead is bound, graded and routed once
+
+The `crm-contact` forms sink already creates or finds the contact in the form's own org. When the org
+is a Campaign Studio client and `crm.lead-intelligence` is on, the sink also calls `bindLead` with
+source `form` for a contact that belongs to that client. A contact that belongs to another client or
+is not assigned is **not** claimed: an anonymous form is not authority to move a person.
+
+Then it asks for a route run through `routeLeadStarter`, only if the client's routing policy has
+`onArrival: true` (default false; the settings screen offers it). The ask is keyed by
+`(tenantId, orgId, contactId, routingEpoch)`, so a repeated form does not start a second round. An
+existing bound lead is re-graded, not re-routed, and at most once in 10 minutes. The sink never fails
+the visitor's submission; a failed ask is retried by the forms sink retry that exists.
+
+A client can start at most 200 arrival runs per hour. Above it, leads stay in the queue as
+`unassigned` and an admin gets one notice. A bot flood must not become a run flood.
+
+#### D14 — Response targets create a task
+
+When a lead is assigned, routing creates one CRM task for the owner, due at the first-touch deadline,
+keyed by the routing epoch. A re-route closes the old owner's task. This uses `entities/tasks.ts`.
+
+#### P5 — SMS qualification stays closed
+
+Inbound texts become support tickets first (ADR 1335). An AI
+qualifier that texts people needs an approval rule for automatic replies, which no one has decided.
+Default: a person answers, and may record criteria from the contact page through the existing
+assessment route. P5 is reconsidered after that ships; it does not block CRM-04 or CRM-08.
+
+#### Authorization, erasure, replay
+
+- Reads: `authorizeLeadClient(req, 'workspace:read')`. Settings: the existing `authorizeModelEditor`.
+- No new store, toggle, agent tool or approval kind. `onArrival` is a field of `LeadRoutingPolicy`.
+- Erasure is unchanged: `closeLeadBinding`, `eraseLeadAttribution`. The task is erased with CRM tasks.
+- `lead.grade-adjust` keeps its ADR 0942 gate. A person's grade change is never automatic.
+- No message is sent to a lead by anything here. Notices go to staff.
+
+#### RFC verdict
+
+None. Host-extension routes, a feature chain and host records.
+
+#### Alternatives
+
+- **A stored decayed score updated every hour.** Rejected: a write per lead per hour and no fixed instant to replay.
+- **A form host event starting the route chain.** The event has no contact today and starts per binding;
+  the sink already knows the contact and the result of creating it.
+
+#### Phases (one PR each)
+
+| Phase | Scope and files | Acceptance | Tests to extend, and the sabotage |
+|---|---|---|---|
+| P6 | D10 queue, grade card, link fix, redirect. New FE `LeadsTab.tsx`, `leadClient.ts`, `ContactDetailPage.tsx`; `routing.ts`, `speedToLead.ts` | A person opens the notice and lands on that lead for that client; the queue shows overdue first | `adr0954-p3-speed-to-lead.test.ts`, FE `CrmPage.test.tsx`. Restore the old link: the link case goes red |
+| P7 | D10 settings, preview route, D14 task. `leadIntel/routes.ts`, `routing.ts`, new FE `LeadSettingsPage.tsx` | A model edit previews band changes, saves and activates; rules and targets save; assignment makes one task | `adr0954-p0-lead-model.test.ts`, `adr0954-p2-lead-routing.test.ts`. Make preview write a grade: the "writes nothing" case goes red |
+| P8 | D11, D12. `model.ts`, `signals.ts`, `grading.ts`, crm-ops chain | A 30-day half-life halves a 30-day-old view; v0 is byte-identical; a fork gives the same score | `adr0954-p0-lead-model.test.ts`, `adr0954-p1-lead-grade.test.ts`. Read the clock in the evaluator: the fork case goes red |
+| P9 | D13. `formsSubmissionSink.ts`, `routingPolicy.ts` | A form lead is bound, graded and assigned once; another client's contact is left alone; the cap holds | `forms-contact-lead-source.test.ts`, `adr0954-p2-lead-routing.test.ts`, `forms-lead-retry.test.ts`. Remove the owning-client check: the cross-client case goes red |
+
+P6 needs the contact page (P1 of its ADR). P8's `contact.*` criteria need segment P5; without it, ship P8 with
+signals only. P9 passes the `submissionId` into the route ask, which the ADR 0330 addition P-A2 (rules by form and answer) needs; P-A2
+and the team pages in ADR 1337 P5 edit `routing.ts` after P6 and P7.
+
+#### Open questions, with the default taken
+
+1. Should arrival routing be on by default? **No**: it creates work for people. The settings page suggests it.
+2. Which half-life does the editor suggest? **30 days for page views and clicks, 90 for forms and
+   bookings, none for orders.**
+
+### Added to P6 (2026-12-22): a routed lead and the contact's owner
+
+Routing keeps its owner on the lead profile only, so the contact page can show someone else. When routing assigns a lead whose
+contact has **no owner**, it sets the contact's owner to the same person, with a history entry. It never replaces an owner a
+person chose. The lead's owner and the contact's owner can differ: when a later round gives the lead to someone else, the
+contact keeps the owner it has. This is the default until the owner answers question 7 in `docs/research/campaign-studio-questions.md`.

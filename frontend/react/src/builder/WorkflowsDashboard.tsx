@@ -264,6 +264,7 @@ export function WorkflowsDashboard() {
   // modal's Confirm does the instantiate; params land as the workflow's
   // run-input defaults — never frozen into config.
   const [preflightChain, setPreflightChain] = useState<ChainTemplate | null>(null);
+  const [preflightOrgId, setPreflightOrgId] = useState<string | undefined>(undefined);
   const [preflightBusy, setPreflightBusy] = useState(false);
   const [preflightError, setPreflightError] = useState<string | null>(null);
 
@@ -279,11 +280,14 @@ export function WorkflowsDashboard() {
     setPreflightChain(chain);
     const next = new URLSearchParams(searchParams);
     next.delete('template');
+    setPreflightOrgId(next.get('orgId') ?? undefined);
+    next.delete('orgId');
     setSearchParams(next, { replace: true });
   }, [chains, chainsLoading, preflightChain, requestedTemplate, searchParams, setSearchParams]);
 
   function onUseChain(chain: ChainTemplate) {
     setPreflightError(null);
+    setPreflightOrgId(undefined);
     setPreflightChain(chain);
   }
 
@@ -747,6 +751,7 @@ export function WorkflowsDashboard() {
           chain={preflightChain}
           busy={preflightBusy}
           error={preflightError}
+          {...(preflightOrgId ? { initialOrgId: preflightOrgId } : {})}
           onConfirm={(params, clientOrgId) => { void onPreflightConfirm(params, clientOrgId); }}
           onClose={() => setPreflightChain(null)}
         />

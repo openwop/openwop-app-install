@@ -122,15 +122,44 @@ export function isSharedWorkflowId(workflowId: string): boolean {
 }
 
 /**
+ * Chains the host instantiates by itself, one workflow per record it drives: a
+ * knowledge-collection rebuild, a mailbox sync, a folder sync. The id is
+ * `<chainId>:<record key>`, so it is derived, never chosen. The features mint it
+ * with `hostDriverWorkflowId`, so the mint and the rule below share one list.
+ */
+export const HOST_DRIVER_CHAIN_IDS = ['kb.reindex', 'crm-ops.gmail-sync', 'knowledge-sync.run'] as const;
+export type HostDriverChainId = (typeof HOST_DRIVER_CHAIN_IDS)[number];
+export function hostDriverWorkflowId(chainId: HostDriverChainId, key: string): string {
+  return `${chainId}:${key}`;
+}
+/** Only the host writes one of these definitions, whoever holds its ownership row. */
+export function isHostDriverWorkflowId(workflowId: string): boolean {
+  return HOST_DRIVER_CHAIN_IDS.some((chainId) => workflowId.startsWith(`${chainId}:`));
+}
+
+/**
+ * Ids derived from ONE workspace or one of its records: the host drivers above,
+ * and the `sub` and `cadence` origins (their hash contains the tenant id). Such an
+ * id has one rightful owner, so two ownership rows on it are a fault to refuse,
+ * never a share (`isWorkflowForeignTo`).
+ */
+export function isSingleOwnerWorkflowId(workflowId: string): boolean {
+  const origin = workflowIdOrigin(workflowId);
+  return origin === 'sub' || origin === 'cadence' || isHostDriverWorkflowId(workflowId);
+}
+
+/**
  * Origins only the SERVER mints. `sub` and `cadence` are deterministic from the
  * tenant id, and `seed` from the chain id, so a tenant that could CREATE one
  * through a route could register it before its rightful owner does (the pre-squat
  * ADR 0789 closed for `wf.seed.*`). `copy` and `fork` are random, but a client has
  * no business choosing one. A tenant route may still SAVE such an id it already
- * owns — it may never be the first writer.
+ * owns — it may never be the first writer. Host-driver ids are stricter: no
+ * tenant route writes one at all (`isHostDriverWorkflowId`).
  */
 const SERVER_MINTED: readonly WorkflowIdOrigin[] = ['seed', 'copy', 'fork', 'sub', 'cadence'];
 export function isServerMintedWorkflowId(workflowId: string): boolean {
+  if (isHostDriverWorkflowId(workflowId)) return true;
   const origin = workflowIdOrigin(workflowId);
   return origin !== null && SERVER_MINTED.includes(origin);
 }

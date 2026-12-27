@@ -30,6 +30,7 @@ import { startWorkflowRun, type StartRunDeps } from '../src/host/runStarter.js';
 import { dispatchSubWorkflow, setSubWorkflowDispatcher } from '../src/executor/subWorkflowDispatcher.js';
 import { createKanbanSurface } from '../src/host/kanbanSurface.js';
 import { createBoard, getWorkItem } from '../src/host/kanbanService.js';
+import { createMember } from '../src/host/accessControlService.js';
 import { registerFeatureSurface, buildFeatureSurfaces } from '../src/host/featureSurfaces.js';
 import { registerToggleDefault } from '../src/host/featureToggles/registry.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
@@ -71,6 +72,15 @@ describe('stamping', () => {
     expect((await meta(stamped)).actingUserId, 'the causing member is not the actor').toBeUndefined();
   });
 
+  it('who started the run is stamped only by the host, and only beside a person (ADR 1211 D5.1)', async () => {
+    const deps: StartRunDeps = { storage, hostSuite };
+    const start = async (input: { orgScopeSubject?: string; orgScopeSubjectStartedRun?: true }): Promise<unknown> =>
+      (await meta(await startWorkflowRun(deps, { tenantId: TENANT, workflowId: 'wf.a', metadata: { orgScopeSubjectStartedRun: true }, ...input }))).orgScopeSubjectStartedRun;
+    expect(await start({ orgScopeSubject: 'user:poster' }), 'forged').toBeUndefined();
+    expect(await start({ orgScopeSubjectStartedRun: true })).toBeUndefined();
+    expect(await start({ orgScopeSubject: 'user:clicker', orgScopeSubjectStartedRun: true })).toBe(true);
+  });
+
   const parent = async (runId: string, metadata: Record<string, unknown>): Promise<void> => {
     const now = new Date().toISOString();
     const run: RunRecord = { runId, workflowId: 'wf.parent', tenantId: TENANT, status: 'running', inputs: {}, metadata, configurable: {}, createdAt: now, updatedAt: now };
@@ -91,6 +101,18 @@ describe('stamping', () => {
     expect((await meta(r.childRunId)).orgScopeSubject).toBe('user:poster');
   });
 
+  it('a child counts its person as the starter only when its parent could open their files (ADR 1211 D5.1)', async () => {
+    const child = async (id: string, metadata: Record<string, unknown>): Promise<unknown> => {
+      await parent(id, metadata);
+      const r = await dispatchSubWorkflow({ parentRunId: id, parentTenantId: TENANT, childWorkflowId: 'wf.child', parentNodeId: 'n', waitForCompletion: false, childMetadata: { orgScopeSubjectStartedRun: true } });
+      return (await meta(r.childRunId)).orgScopeSubjectStartedRun;
+    };
+    expect(await child('p-started-actor', { actingUserId: 'user:parent' })).toBe(true);
+    expect(await child('p-started-cause', { orgScopeSubject: 'user:clicker', orgScopeSubjectStartedRun: true })).toBe(true);
+    expect(await child('p-armed', { orgScopeSubject: 'user:armed-it' })).toBeUndefined();
+    expect(await child('p-nobody', { orgScopeSubjectStartedRun: true })).toBeUndefined();
+  });
+
   it('a system parent (no person) yields a system child', async () => {
     await parent('p-system', {});
     const r = await dispatchSubWorkflow({ parentRunId: 'p-system', parentTenantId: TENANT, childWorkflowId: 'wf.child', parentNodeId: 'n', waitForCompletion: false });
@@ -100,6 +122,8 @@ describe('stamping', () => {
   it('a materialized WorkItem records the run person from the scope, not from node args', async () => {
     const board = await createBoard({ tenantId: TENANT, name: 'B' });
     const col = board.columns[0]!.id;
+    // Writing a board takes `workspace:write` (ADR 0774 D5), so the requester is an Editor.
+    await createMember({ tenantId: TENANT, orgId: TENANT, subject: 'user:requester', displayName: 'Requester', roles: ['editor'] });
     const kanban = createKanbanSurface({ tenantId: TENANT, runId: 'r', actingUserId: 'user:requester' });
     const out = await kanban.materializeWorkItems({
       boardId: board.id, scope: { kind: 'canvas.example', externalRef: 'c1' }, source: { kind: 'example.plan', id: 'p1', revision: '1' },
@@ -143,10 +167,15 @@ describe('never a grant', () => {
     // that claim; a reader that GRANTS on the value is the defect ADR 0832 D3 rules out.
     const READERS = new Set([
       'features/campaign-autopilot/scheduledLaunch.ts', // ADR 1246 P2: the member who scheduled a launch is read back to SHOW who did, and at fire time to RE-CHECK (assertRunOrgScope, cause) that they can still launch; never a grant
+      'host/adsAdapter.ts', // ADR 1022: NARROWS only: with no actor, the causing member must hold the client write a person needs to spend on its ad account, and is recorded as a submitterCause, which only REFUSES a self-approval
       'host/accessControlService.ts', // runOrgScopeSubject — the floors' subject
       'host/workflowClientAccess.ts', // ADR 1132 D5: NARROWS only — a run lane's causing member is read as a `cause` (membership only) to filter another client's definitions; never a grant
       'host/featureSurfaces.ts', // the seam floor (via runOrgScopeSubject) and its resolveOne note
       'host/inMemorySurfaces.ts', // BundleScope field
+      // ADR 1256 D2: NARROWS a sub-workflow to the person its own parent run acts for. That run's
+      // `personalTenant` is read back only for the same person, in the same tenant; the cause grants nothing.
+      // A person who started the run by hand from a board card is its person (NARROWS: such a run saw every contact).
+      'host/actingRun.ts',
       'host/agentToolProvider.ts', // forwarded into the tool BundleScope
       'host/conversationToolLoop.ts', // read off the run row, forwarded
       'host/knowledgeSurface.ts', // forwarded as SubjectCaller.orgScopeSubject
@@ -154,13 +183,23 @@ describe('never a grant', () => {
       'host/runDispatch.ts', // reserved key
       'features/goals/goalsService.ts', // ADR 0908 D2 (GL2CD-2): stamped: the minting person of a KEY-armed continuation (host-written job metadata, reserved from clients); narrows the fired run
       'features/goals/access.ts', // doc of the causedBy narrowing subject above
-      'features/goals/surface.ts', // ADR 0908 D6 — the acting principal for the owner check only (narrows); create stamps ownership from the actor alone
+      'features/goals/surface.ts', // ADR 0908 D6 — the acting principal for the owner check, and the job's causing person when a run without an actor arms (narrows); create stamps ownership from the actor alone
       'host/runStarter.ts', // stamped from the explicit parameter
+      'routes/runs.ts', // ADR 1211 D5.1: a fork DROPS `orgScopeSubjectStartedRun` (that person did not start the fork)
+      // ADR 1211 D5.1 — the one reader that is NOT narrowing-only, reviewed: `runFileReader` answers the
+      // person only when the host stamped `orgScopeSubjectStartedRun` (they pressed Run or approved it).
+      // It lets that run read image files they can open themselves; what it makes stays in the project.
+      'features/creative-briefs/surface.ts',
+      'features/accessibility/surface.ts', // ADR 1211 D5.1: `runFileReader` for the image an alt text describes
       'host/hostEventDispatcher.ts', // stamped: trigger author
       'host/workflowComposeTool.ts', // stamped: approver
       'host/kanbanService.ts', // WorkItem.requestedBy doc
       'host/kanbanSurface.ts', // via runOrgScopeSubject
       'host/kanbanWorkItemDelivery.ts', // stamped: Run clicker or requestedBy
+      // `runPersonHasWorkflowScope`: the board and canvas floors ask whether the run's person holds the
+      // scope. A child run's person is also read as the owner of a personal workspace when its own
+      // parent run was stamped so, for the same person; the stamp's grant, never the cause's.
+      'host/workflowWriteAuthority.ts',
       'host/canvasSurface.ts', // stamped: invoking run's person
       'executor/executor.ts', // threaded into the bundle scope
       'executor/subWorkflowDispatcher.ts', // stamped: parent person
@@ -171,7 +210,7 @@ describe('never a grant', () => {
       'features/media/surface.ts', // its own floor, via assertRunScopeOrg
       'features/bi/surface.ts', // ADR 0846 D3: its own floor, via assertRunScopeOrg (runMetric)
       'features/campaign-intel/surface.ts', // ADR 0956 D5: NARROWS only — utmLint floors the run's person on the named client org via assertRunScopeOrg
-      'features/documents/surface.ts', // ADR 0838 D3: NARROWS only — the person must pass canReadDocument; absent ⇒ unchanged
+      'features/documents/surface.ts', // ADR 0838 D3: NARROWS only — the person must pass canReadDocument; absent ⇒ unchanged. ADR 1211 D5.1: `runFileReader` for an export's images
       'features/crm/surface.ts', // ADR 0838 D3: NARROWS only — e-sign document target read-gated for the person; absent ⇒ unchanged
       'features/cms/surface.ts', // ADR 0859 D3/D4: NARROWS only — a causing member is recorded as a submitterCause, which only REFUSES a self-approval; never notified
       'features/email/surface.ts', // ADR 0905 recovery: cause only refuses self-approval; no actor or notification grant
@@ -180,11 +219,11 @@ describe('never a grant', () => {
       'features/brand/surface.ts', // ADR 0891 D1: NARROWS only — the org-less listBrands keeps only the orgs the person may read (runOrgScopeFilter, cause lane by membership); absent ⇒ tenant-trusted, unchanged
       'features/campaign-brief/surface.ts', // NARROWS only — a row named by id must sit in an org the person may read (runOrgScopeFilter on the row's org, cause lane by membership); the org-less lists keep only those orgs; absent ⇒ tenant-trusted, unchanged
 
-      'features/campaign-orchestration/surface.ts', // NARROWS only — getCampaign/attachAssets/finalizeFromBrief scope the ROW's org for the person (runOrgScopeFilter, cause lane by membership); the org-less listCampaigns keeps only those orgs; absent ⇒ tenant-trusted, unchanged
+      'features/campaign-orchestration/surface.ts', // NARROWS only — getCampaign/attachAssets/finalizeFromBrief scope the ROW's org for the person (runOrgScopeFilter, cause lane by membership); the org-less listCampaigns keeps only those orgs; absent ⇒ tenant-trusted, unchanged. ADR 1211 D5.1: `runFileReader` for the names of linked files
       'features/service-desk/surface.ts', // ADR 0878 D1: NARROWS only — getTicket/notifyTicketTeam floor the ticket's own org via assertRunScopeOrg
       'features/assistant/surface.ts', // ADR 0878 D6: NARROWS only — an org's pending action is listed only to a person who may decide it; the personal-owner exit is the ACTOR's only
       'features/notebooks/surface.ts', // ADR 1103 D2: NARROWS only — an ACTORLESS run's causing member must itself be able to read the notebook (on top of org-visibility), and a cause never writes (writes need an actor)
-      'features/creative-video/surface.ts', // ADR 1051 D1/D5: NARROWS only — a paid video needs SOME person behind the run (a run with neither actor nor cause is refused), and the causing member is recorded as the job's requester (`createdBy`, so DSAR reaches it); the likeness-consent record is read for the ACTOR only, never the cause (CV83CD-3)
+      'features/creative-video/surface.ts', // ADR 1051 D1/D5: NARROWS only — a paid video needs SOME person behind the run (a run with neither actor nor cause is refused), and the causing member is recorded as the job's requester (`createdBy`, so DSAR reaches it); the likeness-consent record is read for the ACTOR only, never the cause (CV83CD-3). ADR 1211 D5.1: `runFileReader` for the still a video animates
       'features/computer-use/feature.ts', // ADR 0894 D2: NARROWS only — decide/status floor the SESSION's own org via assertRunScopeOrg (404 when refused); decide additionally requires actingUserId === the opener, so a cause never decides
       // ADR 0921 D3 / ADR 0924 D2: NARROWS only — bindRunToClient checks the run's person
       // (actingUserId ?? orgScopeSubject) on the EXACT client org via assertRunOrgScope
@@ -202,6 +241,7 @@ describe('never a grant', () => {
       'features/campaign-journeys/surface.ts',
       'features/campaign-ops/runLauncher.ts', // stamped: the requester (change request) or the approver (execution), via startWorkflowRun's explicit parameter
       'features/entities/namespaceAccess.ts', // ADR 0847 D1: NARROWS only — the run's person must hold the tenant tier + the project namespace; absent ⇒ root tenant-trusted, project refused
+      'features/entities/surface.ts', // ADR 1367 D3: a picture on a record; membership only — their org's files, never a private project's (that asks `runFileReader`)
       // ADR 0879 D7 — the run-lane conversation WRITE gate. Reviewed claim: it NARROWS. A
       // channel append with no person is REFUSED; with the stamped person it is allowed only
       // if THAT person may post there now (role + access + posting policy) — the person's
@@ -222,7 +262,7 @@ describe('never a grant', () => {
       'features/campaign-ops/reports/schedule.ts',
       'host/scheduleDaemon.ts', // forwarded from host-written job metadata onto the run
       'routes/scheduler.ts', // RESERVED job-metadata key — stripped from client metadata
-      'host/schedulingService.ts', // DSAR: an erased creator's stamp is scrubbed
+      'host/schedulingService.ts', // DSAR: an erased creator's stamp is scrubbed. ADR 0908 D2: a goal's job also STOPS with this person; it never grants
       // ADR 0944 D2: NARROWS only — the client memory binding checks the run's person
       // (actor, else the causing member as a cause) on the stamped client org via
       // assertRunScopeOrg; a refusal is the empty sentinel scope, never another scope.
@@ -247,7 +287,7 @@ describe('never a grant', () => {
       for (const e of readdirSync(d)) {
         const p = join(d, e);
         if (statSync(p).isDirectory()) walk(p);
-        else if (p.endsWith('.ts') && /orgScopeSubject|assertRunScopeOrg/i.test(readFileSync(p, 'utf8'))) found.push(p.slice(src.length + 1));
+        else if (p.endsWith('.ts') && /orgScopeSubject|assertRunScopeOrg|runFileReader/i.test(readFileSync(p, 'utf8'))) found.push(p.slice(src.length + 1));
       }
     };
     walk(src);
@@ -260,9 +300,11 @@ describe('never a grant', () => {
   it('the lanes that cannot be driven here stamp the right person (source shape)', () => {
     const read = (f: string): string => readFileSync(join(import.meta.dirname, '../src', f), 'utf8');
     expect(read('host/hostEventDispatcher.ts')).toMatch(/orgScopeSubject: binding\.createdBy/);
+    // ADR 1211 D5.1 — whoever set up a trigger or a schedule did not start its runs.
+    for (const f of ['host/hostEventDispatcher.ts', 'host/scheduleDaemon.ts']) expect(read(f), f).not.toMatch(/orgScopeSubjectStartedRun/);
     expect(read('host/workflowComposeTool.ts')).toMatch(/orgScopeSubject: opts\.decidedByUserId/);
     expect(read('executor/executor.ts')).toMatch(/orgScopeSubject: bundleOrgScopeSubject/);
     expect(read('host/conversationToolLoop.ts')).toMatch(/\{ orgScopeSubject \}/);
-    expect(read('routes/kanban.ts')).toMatch(/deliverReservedWorkItem\(deps, reservation, Date\.now\(\), callerSubject\(req\)\)/);
+    expect(read('routes/kanban.ts')).toMatch(/deliverReservedWorkItem\(deps, reservation, Date\.now\(\), callerSubject\(req\), startedByOwner\)/);
   });
 });

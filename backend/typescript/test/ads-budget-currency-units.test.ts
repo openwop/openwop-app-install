@@ -147,7 +147,7 @@ beforeAll(async () => {
       }
       const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
       res.writeHead(200, { 'content-type': 'application/json' });
-      if (url.endsWith('googleAds:search')) { res.end(JSON.stringify({ results: [{ campaign: { campaignBudget: 'customers/1/campaignBudgets/9' } }] })); return; }
+      if (url.endsWith('googleAds:search')) { res.end(JSON.stringify({ results: [{ campaign: { campaignBudget: 'customers/1/campaignBudgets/9' }, campaignBudget: { amountMicros: '20000000' } }] })); return; }
       if (req.method === 'GET' && url.includes('fields=daily_budget')) { res.end(JSON.stringify({ daily_budget: '1' })); return; }
       writes.push({ path: url, body });
       if (url.endsWith(':mutate')) { res.end(JSON.stringify({ results: [{ resourceName: 'customers/1/campaignBudgets/9' }] })); return; }

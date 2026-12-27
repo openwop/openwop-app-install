@@ -9,11 +9,10 @@
  *     fragmented per-UA by `Vary` so effectively uncached — memoized per
  *     `(orgId, slug, negotiated-locale)`.
  *
- * Posture (documented, matches ADR 0384's cache stance — correct-over-fresh with
- * a short TTL): TTL-only invalidation. A just-published edit becomes visible
- * within `ttlMs` — there is no write-through invalidation hook (the content is
- * published-gated and low-churn; the sitemap/feed/blog are crawler-facing, not
- * a live editor preview). Entry count is LRU-bounded so an unbounded filter/slug/
+ * Posture: callers put the site's change number in the key (ADR 1370,
+ * `host/siteState.ts`), so a publish is visible at the next request on every server
+ * and the TTL is only how long an unchanged page is kept. *Corrected 2026-12-23:*
+ * this said TTL-only invalidation, which left a page stale for up to an hour. Entry count is LRU-bounded so an unbounded filter/slug/
  * locale key space (a hostile client varying query params) can never grow the
  * map without bound. A TTL of 0 disables the cache (every get misses) — the
  * operator kill-switch.
@@ -37,8 +36,9 @@ export class TtlLruCache<V> {
     return slot.value;
   }
 
-  set(key: string, value: V): void {
-    const ttl = this.ttlMs();
+  /** @param maxTtlMs keep this entry for less than the cache's own TTL. */
+  set(key: string, value: V, maxTtlMs = Infinity): void {
+    const ttl = Math.min(this.ttlMs(), maxTtlMs);
     this.map.delete(key);
     this.map.set(key, { value, expiresAt: Date.now() + Math.max(0, ttl) });
     while (this.map.size > this.maxEntries) {

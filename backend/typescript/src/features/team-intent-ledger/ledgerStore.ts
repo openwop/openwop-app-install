@@ -34,11 +34,11 @@ declarePiiFields('team-ledger:deltas', ['author', 'decidedBy', 'why'], { maskGlo
 
 const ledgers = new DurableCollection<TeamLedger>('team-ledger:ledgers', (l) => `${l.tenantId}:project:${l.scope.id}`, undefined, (l) => l.tenantId);
 declareCollection('team-ledger:ledgers', { // ADR 1169 P2
-  owner: 'team-intent-ledger', description: 'The team intent ledger of a project: owner, version, open questions, scope lists, decision documents and tool policy', tenantKey: 'indexed', pii: ['ownerSubject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per project; deleted with the project' }, references: [{ field: 'scope.id', target: 'projects:project', onDelete: 'cascade' }],
+  owner: 'team-intent-ledger', description: 'The team intent ledger of a project: owner, version, open questions, scope lists, decision documents and tool policy', tenantKey: 'indexed', pii: ['ownerSubject'], erasure: 'eraser', eraser: 'eraseTeamLedgerSubject', retention: { kind: 'permanent', reason: 'one row per project; deleted with the project' }, references: [{ field: 'scope.id', target: 'projects:project', onDelete: 'cascade' }],
 });
 const deltas = new DurableCollection<TeamLedgerDelta>('team-ledger:deltas', (d) => d.deltaId, undefined, (d) => d.tenantId);
 declareCollection('team-ledger:deltas', { // ADR 1169 P2
-  owner: 'team-intent-ledger', description: 'One proposed, accepted or rejected change to a team ledger: the patch, why, author, source, base and result versions and state, and who decided', tenantKey: 'indexed', pii: ['author', 'why', 'decidedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the version log of the ledger; deleted with the ledger when its project is deleted' }, references: [{ field: 'ledgerId', target: 'team-ledger:ledgers', onDelete: 'cascade' }],
+  owner: 'team-intent-ledger', description: 'One proposed, accepted or rejected change to a team ledger: the patch, why, author, source, base and result versions and state, and who decided', tenantKey: 'indexed', pii: ['author', 'why', 'decidedBy'], erasure: 'eraser', eraser: 'eraseTeamLedgerSubject', retention: { kind: 'permanent', reason: 'the version log of the ledger; deleted with the ledger when its project is deleted' }, references: [{ field: 'ledgerId', target: 'team-ledger:ledgers', onDelete: 'cascade' }],
 });
 
 /** ADR 0831 D1 (item 4 groundwork) — the version each person last looked at, per
@@ -48,7 +48,7 @@ export interface LedgerSeen { tenantId: string; ledgerId: string; subject: strin
 const seenKey = (tenantId: string, ledgerId: string, subject: string): string => `${tenantId}:${ledgerId}:${subject}`;
 const seen = new DurableCollection<LedgerSeen>('team-ledger:seen', (r) => seenKey(r.tenantId, r.ledgerId, r.subject), undefined, (r) => r.tenantId);
 declareCollection('team-ledger:seen', { // ADR 1169 P2
-  owner: 'team-intent-ledger', description: 'The ledger version one person last marked as seen', tenantKey: 'indexed', pii: ['subject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per person and ledger; deleted with the ledger or when the person is erased' }, references: [{ field: 'ledgerId', target: 'team-ledger:ledgers', onDelete: 'cascade' }],
+  owner: 'team-intent-ledger', description: 'The ledger version one person last marked as seen', tenantKey: 'indexed', pii: ['subject'], erasure: 'eraser', eraser: 'eraseTeamLedgerSubject', retention: { kind: 'permanent', reason: 'one row per person and ledger; deleted with the ledger or when the person is erased' }, references: [{ field: 'ledgerId', target: 'team-ledger:ledgers', onDelete: 'cascade' }],
 });
 
 export const LEDGER_LIMITS = {

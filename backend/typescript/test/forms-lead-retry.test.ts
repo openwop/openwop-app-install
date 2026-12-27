@@ -418,3 +418,18 @@ describe('a lead that was deleted or erased does not come back', () => {
     }
   });
 });
+
+describe('ADR 1323 D1 — a value from the link is never who the lead is', () => {
+  it('a hidden field keyed like a name or company stays on the submission and never reaches the contact', async () => {
+    const form = await publishedForm({ fields: [
+      { key: 'email', label: 'Email', type: 'email', required: true },
+      { key: 'name', label: 'Name', type: 'hidden', required: false, hidden: { param: 'who' } },
+      { key: 'company', label: 'Company', type: 'hidden', required: false, hidden: { value: 'Spring fair' } },
+    ] });
+    const sub = await recordSubmission(form, validateValues(form, { email: 'kim@lead.test', name: 'Mallory Admin' }), {});
+    expect(sub.values).toEqual({ email: 'kim@lead.test', name: 'Mallory Admin', company: 'Spring fair' });
+    const contact = await findContactByEmail(ws, 'kim@lead.test', {});
+    expect(contact?.contactId).toBe(sub.contactId);
+    expect([contact?.name, contact?.company ?? null]).toEqual(['kim@lead.test', null]);
+  });
+});

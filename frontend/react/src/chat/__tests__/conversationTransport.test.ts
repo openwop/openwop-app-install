@@ -17,6 +17,7 @@ type OpenConversation = typeof import('../conversationClient.js').openConversati
 const openConversation = vi.fn<OpenConversation>();
 const listOpenInterrupts = vi.fn<typeof import('../../client/interruptsClient.js').listOpenInterrupts>();
 const getRun = vi.fn<(runId: string) => Promise<RunSnapshot>>();
+const pollEvents = vi.fn<typeof import('../../client/runsClient.js').pollEvents>();
 
 vi.mock('../conversationClient.js', async (importActual) => ({
   ...(await importActual<typeof import('../conversationClient.js')>()),
@@ -30,9 +31,10 @@ vi.mock('../../client/interruptsClient.js', async (importActual) => ({
 vi.mock('../../client/runsClient.js', async (importActual) => ({
   ...(await importActual<typeof import('../../client/runsClient.js')>()),
   getRun: (runId: string) => getRun(runId),
+  pollEvents: (runId: string, after?: number, limit?: number) => pollEvents(runId, after, limit),
 }));
 
-import { seedRunState, turnsToBubbles, openConversationSession, streamDeltaFromEvent, exchangeSettleSignal, exchangeErrorPayload, toolActivityFromEvent, titledFromEvent, recallUsedFromEvent, contextDegradedFromEvent, contextBudgetedFromEvent } from '../conversationTransport.js';
+import { fetchTurns, seedRunState, turnsToBubbles, openConversationSession, streamDeltaFromEvent, exchangeSettleSignal, exchangeErrorPayload, toolActivityFromEvent, titledFromEvent, recallUsedFromEvent, contextDegradedFromEvent, contextBudgetedFromEvent, modelServedFromEvent } from '../conversationTransport.js';
 import type { ConversationTurn } from '../conversationClient.js';
 
 const turn = (p: Partial<ConversationTurn> & Pick<ConversationTurn, 'messageId' | 'role' | 'turnIndex' | 'from'>): ConversationTurn => ({
@@ -184,6 +186,8 @@ describe('exchangeSettleSignal — Phase 3 async settle classification', () => {
   });
   it('extracts the error code + message off the terminal event', () => {
     expect(exchangeErrorPayload({ payload: { code: 'credential_unavailable', message: 'no key' } })).toEqual({ code: 'credential_unavailable', message: 'no key' });
+    expect(exchangeErrorPayload({ payload: { code: 'c', modelsCalled: ['google/a', 7, '', 'google/b'] } })).toEqual({ code: 'c', modelsCalled: ['google/a', 'google/b'] });
+    expect(exchangeErrorPayload({ payload: { code: 'c', modelsCalled: [] } })).toEqual({ code: 'c' });
     expect(exchangeErrorPayload({ payload: {} })).toEqual({});
     expect(exchangeErrorPayload({})).toEqual({});
   });
@@ -231,6 +235,17 @@ describe('contextBudgetedFromEvent — ADR 1003 D5', () => {
   });
 });
 
+describe('modelServedFromEvent — the model the provider reported', () => {
+  const T = 'openwop-app.conversation.model-served';
+  it('returns what was asked for and what the provider named, from a live event only', () => {
+    const payload = { provider: 'google', model: 'a', servedModel: 'b' };
+    expect(modelServedFromEvent({ type: T, sequence: 9, payload }, 3)).toEqual({ requested: 'a', reported: 'b' });
+    expect(modelServedFromEvent({ type: T, sequence: 3, payload }, 3)).toBeNull();
+    expect(modelServedFromEvent({ type: T, sequence: 9, payload: { model: 'a' } }, 3)).toBeNull();
+    expect(modelServedFromEvent({ type: 'openwop-app.conversation.titled', sequence: 9, payload }, 3)).toBeNull();
+  });
+});
+
 describe('titledFromEvent — ADR 0151 auto-title', () => {
   it('returns the title for a fresh openwop-app.conversation.titled event', () => {
     expect(titledFromEvent({ type: 'openwop-app.conversation.titled', sequence: 9, payload: { title: 'Refactor Auth' } }, 3)).toBe('Refactor Auth');
@@ -241,6 +256,40 @@ describe('titledFromEvent — ADR 0151 auto-title', () => {
     expect(titledFromEvent({ type: 'openwop-app.conversation.titled', sequence: 9, payload: { title: '' } }, 3)).toBeNull();
     expect(titledFromEvent({ type: 'openwop-app.conversation.titled', sequence: 9, payload: {} }, 3)).toBeNull();
     expect(titledFromEvent({ type: 'openwop-app.conversation.titled', payload: { title: 'no seq' } }, 3)).toBeNull();
+  });
+});
+
+describe('fetchTurns — reads the log to its end', () => {
+  // The events route returns at most `limit` events a read (1000 at most), and the log's last sequence.
+  type Page = Awaited<ReturnType<typeof pollEvents>>;
+  const page = (from: number, to: number, lastSequence: number): Page => ({
+    runId: 'r', status: 'waiting-input', isTerminal: false, lastSequence,
+    events: Array.from({ length: Math.max(0, to - from + 1) }, (_, i) => ({
+      eventId: `e${from + i}`, runId: 'r', type: 'conversation.exchanged', timestamp: '2026-01-01T00:00:00Z', sequence: from + i, schemaVersion: 3,
+      payload: { turn: { messageId: `m${from + i}`, role: 'agent', turnIndex: from + i, from: 'assistant', content: '', ts: 0 } },
+    })) as Page['events'],
+  });
+  afterEach(() => { pollEvents.mockReset(); });
+
+  it('returns every turn and the last sequence when the log is longer than one page', async () => {
+    pollEvents.mockImplementation(async (_run, after = 0, limit = 100) => page(after + 1, Math.min(after + Math.min(limit, 1000), 2300), 2300));
+    const out = await fetchTurns('r', 0);
+    expect(out.lastSeq).toBe(2300);
+    expect(out.turns).toHaveLength(2300);
+    expect(pollEvents.mock.calls.map(([, after]) => after)).toEqual([0, 1000, 2000]);
+  });
+
+  it('stops when a page brings nothing new, even if the log says there is more', async () => {
+    pollEvents.mockResolvedValueOnce(page(1, 100, 500)).mockResolvedValueOnce(page(1, 0, 500)).mockRejectedValue(new Error('read again'));
+    expect((await fetchTurns('r', 0)).lastSeq).toBe(100);
+    expect(pollEvents).toHaveBeenCalledTimes(2);
+  });
+
+  it('a chat retired during a page starts no further read', async () => {
+    let current = true;
+    pollEvents.mockImplementation(async () => { current = false; return page(1, 100, 230); });
+    await expect(fetchTurns('r', 0, { isCurrent: () => current, own: () => () => {} })).rejects.toThrow('chat_session_work_retired');
+    expect(pollEvents).toHaveBeenCalledTimes(1);
   });
 });
 

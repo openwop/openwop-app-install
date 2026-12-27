@@ -37,6 +37,7 @@ import { OpenwopError } from '../../types.js';
 import { runnableBlueprints, FILLED_BY_GENERATE, FUNNEL_ARCHITECT_AGENT_ID } from './blueprints.js';
 import { generateFunnelFromBlueprint } from './generateService.js';
 import { surfaceDispatchedRun } from '../../host/turnRunDispatch.js';
+import { forwardedPlanExemption } from '../../host/operatorPlanExemption.js';
 
 import { getFunnelStats, projectStepTotals } from './funnelStats.js';
 import { findCompactionMarkerPath, COMPACTION_MARKER_IN_INPUT } from '../../host/toolResultTransform.js';
@@ -99,7 +100,7 @@ async function assertFunnelsOrgAccess(
 export function registerFunnelsAgentTools(deps: StartRunDeps): void {
   // ── Reads — ground before proposing. FAIL EMPTY without an acting user. ────
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: FUNNELS_LIST_TOOL_ID,
@@ -128,7 +129,7 @@ export function registerFunnelsAgentTools(deps: StartRunDeps): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     // ADR 0999 D3.1 (TOC2CD-3) — category (c), read-before-write: `steps` are
     // "the bindings a revision must keep", and `funnels.draft` with `funnelId`
@@ -177,7 +178,7 @@ export function registerFunnelsAgentTools(deps: StartRunDeps): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: FUNNELS_STEP_STATS_TOOL_ID,
@@ -213,7 +214,7 @@ export function registerFunnelsAgentTools(deps: StartRunDeps): void {
 
   // ── Write — DRAFT-ONLY. Create or revise a draft; publish stays human. ─────
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: FUNNELS_DRAFT_TOOL_ID,
@@ -306,7 +307,7 @@ export function registerFunnelsAgentTools(deps: StartRunDeps): void {
 
   // ── ADR 0948 P3a (D5) — blueprints: discover, then generate a DRAFT funnel. ──
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     // The blueprint `parameters` are a schema the model must follow: never compacted.
     schemaCarrying: true,
@@ -339,7 +340,7 @@ export function registerFunnelsAgentTools(deps: StartRunDeps): void {
   });
 
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
     def: {
       name: FUNNELS_GENERATE_TOOL_ID,
@@ -390,6 +391,7 @@ export function registerFunnelsAgentTools(deps: StartRunDeps): void {
           ...(str(input.campaignId) ? { campaignId: str(input.campaignId)! } : {}),
           params,
           ...(scope.conversationId ? { chatSessionId: scope.conversationId } : {}),
+          exemption: forwardedPlanExemption(scope), // ADR 1108 D5
         });
         // Show the started run in the chat, like the other run-starting tools.
         if (out.started) {

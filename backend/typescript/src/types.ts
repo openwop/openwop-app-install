@@ -190,6 +190,11 @@ export interface WebhookSubscriptionRecord {
    *  in the local/demo posture (legacy rows pass through on read). */
   secret: string;
   createdAt: string;
+  /** The RBAC subject that registered it (`callerSubject`). ABSENT MEANS UNKNOWN:
+   *  every row written before the column existed. Such a subscription keeps
+   *  delivering and the operations page asks an admin to review it. `[erased]` once
+   *  that person's data was erased: it keeps delivering too. */
+  createdBy?: string;
   /**
    * The protocol major this subscriber speaks, stamped from the negotiated
    * contract at REGISTRATION and fixed for the subscription's lifetime
@@ -949,7 +954,12 @@ export type OpenwopErrorCode =
   // ADR 0828 phase 3 — CMS AI section rewrite produced unusable model output
   // after its one bounded repair (502), the translate rule applied to rewrite.
   | 'rewrite_invalid'
+  // ADR 1291 (BRD-02) — a brand rules import whose model reply stayed unreadable
+  // after its one bounded repair (502), the rewrite rule applied to the import.
+  | 'brand_import_invalid'
   | 'unpublish_window_expired'
+  // ADR-1320 D3 — an imported page the model could not arrange after one repair (502).
+  | 'page_import_invalid'
   // Webhook codes per spec/v1/webhooks.md
   | 'webhook_url_rejected'
   // RFC 0201 §D.14 — an opted-in registration whose endpoint did not echo the

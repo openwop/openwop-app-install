@@ -14,7 +14,8 @@
 # So this waits only for:
 #   1. a local per-target lock, so two deploys from THIS machine to one server
 #      never overlap even when the release bus is unreachable; and
-#   2. the ADR 0991 D9 per-target release-bus lease (bounded, fail-open), so a
+#   2. the ADR 0991 D9 per-target release-bus lease (bounded; fail-CLOSED here,
+#      as an unattended deploy, since 2026-12-22), so a
 #      deploy from another machine to the same server goes first.
 # Then, and only then, it fetches, moves the repo's deploy worktree to its
 # release branch tip, re-reads the live commit, and does nothing if that tip is
@@ -35,6 +36,10 @@
 #   OPENWOP_DEPLOY_VIA_HEAVY_SLOT=1  the old behaviour: wait in the heavy slot
 #                                    (the off switch for ADR 1232 D1)
 set -uo pipefail
+# Unattended: the bus acquire (here and in the deploy.sh this starts) fails CLOSED.
+# An unreadable bus or a same-target wait at its bound returns 75, read below as
+# "gave up waiting", instead of deploying beside another machine (2026-12-21/22).
+export OPENWOP_DEPLOY_UNATTENDED=1
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CFG="${OPENWOP_CFG_DIR:-$HOME/.config/openwop}"
 name="${1:?name}"; dir="${2:?repo dir}"
@@ -135,7 +140,7 @@ run_queued() {
     no_end_event() { return 0; }
     # Chains onto the lock-release trap above. Waits only for a live release on
     # one of these targets; bounded by OPENWOP_DEPLOY_QUEUE_MAX_MIN and fail-open.
-    release_bus_acquire_hold "$BUS_ID" deploy no_end_event --targets "$targets" --expected-min 45 --ttl-min 105
+    release_bus_acquire_hold "$BUS_ID" deploy no_end_event --targets "$targets" --expected-min 45 --ttl-min 105 || return $?
   fi
   decide_and_deploy; rc=$?
   return "$rc"

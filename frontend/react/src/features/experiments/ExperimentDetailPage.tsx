@@ -28,7 +28,7 @@ import {
   ExperimentsRequestError, deleteExperiment, feasibilityEstimate, getExperiment, getGates, getResults, lockPlan, measuredTraffic, powerCalc, reallocate, transition, updateExperiment,
   type DecideResults, type Experiment, type ExperimentRationale, type Feasibility, type MeasuredTraffic, type OptimizeConfig, type OptimizeResults, type PlanInput,
 } from './experimentsClient.js';
-import { armOutcome, isLoss, relativeLift } from './resultReading.js';
+import { armOutcome, isLoss, relativeLift, winnerFigures } from './resultReading.js';
 import { ExperimentStatusChip } from './ExperimentStatusChip.js';
 import { OptimizeConfigForm, OptimizeResultsPanel } from './OptimizePanel.js';
 import { GoalField } from './GoalField.js';
@@ -235,6 +235,62 @@ export function ExperimentDetailPage(): JSX.Element {
     </label>
   );
 
+  // The board leads a finished test with its answer; a running or draft test keeps
+  // its plan first and its numbers last.
+  const finished = (['stopped', 'concluded', 'promoting', 'promoted', 'rolled_back'] as const).some((s) => s === exp.status);
+  const figures = results ? winnerFigures(results) : null;
+  const resultsCard = results ? (
+        <div className="surface-card u-p-4 u-grid u-gap-2">
+          <span className="action-bar">
+            <h2 className="u-m-0">{t('resultsTitle')}</h2>
+            <Button variant="quiet" disabled={busy} onClick={() => void load()}>{t('refreshResults')}</Button>
+          </span>
+          {/* EXP-06 — the plan or the split was changed after it was locked, outside
+              this screen. The verdict below was computed against the changed plan. */}
+          {results.planIntegrity === 'changed' ? <div data-testid="plan-changed"><Notice variant="error">{t('planChangedNotice')}</Notice></div> : null}
+          {results.verdict.kind === 'srm_halt' ? <Notice variant="warning">{t('srmHaltNotice')}</Notice> : null}
+          {results.coverage.status === 'partial' ? <Notice variant="warning">{t('coverageNotice')}</Notice> : null}
+          <p className="u-m-0"><strong>{t('verdictLabel')}</strong> {verdictText}</p>
+          {figures ? (
+            <p className="u-m-0" data-testid="verdict-figures">
+              {figures.range
+                ? t('verdictFiguresRange', { rate: pct(figures.rate), control: pct(figures.controlRate), lo: pts(figures.range[0]), hi: pts(figures.range[1]) })
+                : t('verdictFigures', { rate: pct(figures.rate), control: pct(figures.controlRate) })}
+            </p>
+          ) : null}
+          <p className="u-label-sm muted u-m-0">
+            {t('gatesLine', { days: fmt.number(results.gates.daysElapsed), minDays: fmt.number(results.gates.minDays), smallest: fmt.number(results.gates.smallestArm), minSample: fmt.number(results.gates.minSamplePerArm) })}
+          </p>
+          <table className="data-table">
+            <caption>{t('captionResults')}</caption>
+            <thead><tr>
+              <th scope="col">{t('colArm')}</th><th scope="col">{t('colVisitors')}</th><th scope="col">{t('colConversions')}</th>
+              <th scope="col">{t('colRate')}</th><th scope="col">{t('colLift')}</th><th scope="col">{t('colRelative')}</th><th scope="col">{t('colRange')}</th>
+              {results.verdict.kind === 'winner' ? <th scope="col">{t('colOutcome')}</th> : null}
+            </tr></thead>
+            <tbody>{results.arms.map((a, i) => (
+              <tr key={a.key}>
+                <td>{a.key}{i === 0 ? ` (${t('control')})` : ''}</td>
+                <td>{fmt.number(a.units)}</td>
+                <td>{fmt.number(a.conversions)}</td>
+                <td>{pct(a.rate)}</td>
+                <td>{a.delta !== undefined ? t('liftPts', { v: pts(a.delta) }) : '—'}</td>
+                <td>{(() => { const lift = relativeLift(a, results.arms[0]); return lift === null ? '—' : rel(lift); })()}</td>
+                <td>{a.confidenceSequence && Number.isFinite(a.confidenceSequence[0]) ? t('rangePts', { lo: pts(a.confidenceSequence[0]), hi: pts(a.confidenceSequence[1]) }) : '—'}</td>
+                {results.verdict.kind === 'winner' ? <td>{(() => {
+                  const outcome = armOutcome(results, i);
+                  if (outcome === 'winner') return <span className="chip chip--success">{t('outcomeWinner')}</span>;
+                  return outcome === 'lost' ? <span className="chip chip--danger">{t('outcomeLost')}</span> : '—';
+                })()}</td> : null}
+              </tr>
+            ))}</tbody>
+          </table>
+          <p className="u-label-sm muted u-m-0">{t('rangeHelp', { level: fmt.percent(1 - (exp.plan?.alpha ?? 0.05)) })}</p>
+          <p className="u-label-sm muted u-m-0">{t('relativeHelp')}</p>
+          <p className="u-label-sm muted u-m-0">{t('computedAt', { when: fmt.dateTime(results.computedAt) })}</p>
+        </div>
+  ) : null;
+
   return (
     <section className="u-grid u-gap-4">
       {back}
@@ -245,6 +301,8 @@ export function ExperimentDetailPage(): JSX.Element {
       </div>
 
       {exp.legacy ? <Notice variant="info">{t('legacyNotice')}</Notice> : null}
+
+      {finished ? resultsCard : null}
 
       <div className="surface-card u-p-4 u-grid u-gap-2">
         <h2 className="u-m-0">{t('armsTitle')}</h2>
@@ -357,50 +415,7 @@ export function ExperimentDetailPage(): JSX.Element {
         </div>
       ) : null}
       {isOptimize ? <OptimizeResultsPanel experiment={exp} results={optimizeResults} busy={busy} onReallocate={() => void reallocateNow()} onRefresh={() => void load()} /> : null}
-      {results ? (
-        <div className="surface-card u-p-4 u-grid u-gap-2">
-          <span className="action-bar">
-            <h2 className="u-m-0">{t('resultsTitle')}</h2>
-            <Button variant="quiet" disabled={busy} onClick={() => void load()}>{t('refreshResults')}</Button>
-          </span>
-          {/* EXP-06 — the plan or the split was changed after it was locked, outside
-              this screen. The verdict below was computed against the changed plan. */}
-          {results.planIntegrity === 'changed' ? <div data-testid="plan-changed"><Notice variant="error">{t('planChangedNotice')}</Notice></div> : null}
-          {results.verdict.kind === 'srm_halt' ? <Notice variant="warning">{t('srmHaltNotice')}</Notice> : null}
-          {results.coverage.status === 'partial' ? <Notice variant="warning">{t('coverageNotice')}</Notice> : null}
-          <p className="u-m-0"><strong>{t('verdictLabel')}</strong> {verdictText}</p>
-          <p className="u-label-sm muted u-m-0">
-            {t('gatesLine', { days: fmt.number(results.gates.daysElapsed), minDays: fmt.number(results.gates.minDays), smallest: fmt.number(results.gates.smallestArm), minSample: fmt.number(results.gates.minSamplePerArm) })}
-          </p>
-          <table className="data-table">
-            <caption>{t('captionResults')}</caption>
-            <thead><tr>
-              <th scope="col">{t('colArm')}</th><th scope="col">{t('colVisitors')}</th><th scope="col">{t('colConversions')}</th>
-              <th scope="col">{t('colRate')}</th><th scope="col">{t('colLift')}</th><th scope="col">{t('colRelative')}</th><th scope="col">{t('colRange')}</th>
-              {results.verdict.kind === 'winner' ? <th scope="col">{t('colOutcome')}</th> : null}
-            </tr></thead>
-            <tbody>{results.arms.map((a, i) => (
-              <tr key={a.key}>
-                <td>{a.key}{i === 0 ? ` (${t('control')})` : ''}</td>
-                <td>{fmt.number(a.units)}</td>
-                <td>{fmt.number(a.conversions)}</td>
-                <td>{pct(a.rate)}</td>
-                <td>{a.delta !== undefined ? t('liftPts', { v: pts(a.delta) }) : '—'}</td>
-                <td>{(() => { const lift = relativeLift(a, results.arms[0]); return lift === null ? '—' : rel(lift); })()}</td>
-                <td>{a.confidenceSequence && Number.isFinite(a.confidenceSequence[0]) ? t('rangePts', { lo: pts(a.confidenceSequence[0]), hi: pts(a.confidenceSequence[1]) }) : '—'}</td>
-                {results.verdict.kind === 'winner' ? <td>{(() => {
-                  const outcome = armOutcome(results, i);
-                  if (outcome === 'winner') return <span className="chip chip--success">{t('outcomeWinner')}</span>;
-                  return outcome === 'lost' ? <span className="chip chip--danger">{t('outcomeLost')}</span> : '—';
-                })()}</td> : null}
-              </tr>
-            ))}</tbody>
-          </table>
-          <p className="u-label-sm muted u-m-0">{t('rangeHelp', { level: fmt.percent(1 - (exp.plan?.alpha ?? 0.05)) })}</p>
-          <p className="u-label-sm muted u-m-0">{t('relativeHelp')}</p>
-          <p className="u-label-sm muted u-m-0">{t('computedAt', { when: fmt.dateTime(results.computedAt) })}</p>
-        </div>
-      ) : null}
+      {!finished ? resultsCard : null}
     </section>
   );
 }

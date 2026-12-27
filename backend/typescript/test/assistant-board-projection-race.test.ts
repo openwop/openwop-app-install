@@ -30,7 +30,8 @@ import {
   updateCommitment,
   upsertCommitmentBySource,
 } from '../src/features/assistant/assistantService.js';
-import { createBoard, listCards } from '../src/host/kanbanService.js';
+import { createBoard, createCard, listCards } from '../src/host/kanbanService.js';
+import { buildHostSurfaceBundle } from '../src/host/inMemorySurfaces.js';
 import { DurableCollection } from '../src/host/hostExtPersistence.js';
 
 const TENANT = 'default';
@@ -139,6 +140,34 @@ describe('grade-code Blocker — a projection never writes onto ANOTHER tenant\'
     expect(out).toBeNull();
     expect(await listCards(foreign.id)).toHaveLength(0);
     expect((await getCommitment(TENANT, commitment.commitmentId))?.kanbanCardId).toBeUndefined();
+  });
+
+  it('a link to a card on another tenant\'s board reads as a card that is gone', async () => {
+    const foreign = await createBoard({ tenantId: 'org:someone-else', name: 'Their board' });
+    const theirs = await createCard({ boardId: foreign.id, columnId: 'todo', title: 'Their card' });
+    const { commitment } = await upsertCommitmentBySource(TENANT, { owner: { kind: 'self' }, description: 'Mine', source: source('xt-link') });
+    await updateCommitment(TENANT, commitment.commitmentId, { kanbanCardId: theirs.id });
+    const out = await projectCommitmentToBoard(TENANT, commitment.commitmentId);
+    expect(out).toMatchObject({ card: null, created: false, status: 'dismissed' });
+    expect((await getCommitment(TENANT, commitment.commitmentId))?.driftsFromSource).toBeUndefined();
+  });
+
+  it('set-commitment-card links only a card on the tenant\'s own board', async () => {
+    const foreign = await createBoard({ tenantId: 'org:someone-else', name: 'Their board' });
+    const theirs = await createCard({ boardId: foreign.id, columnId: 'todo', title: 'Their card' });
+    const own = await createBoard({ tenantId: TENANT, name: 'Mine' });
+    const mine = await createCard({ boardId: own.id, columnId: 'todo', title: 'My card' });
+    const { commitment } = await upsertCommitmentBySource(TENANT, { owner: { kind: 'self' }, description: 'Link me', source: source('xt-set') });
+    const { commitmentId } = commitment;
+    const surface = buildHostSurfaceBundle({ tenantId: TENANT, runId: 'r-set-card' }).features.assistant!;
+
+    // A card on another board and a card that does not exist get the same answer.
+    for (const kanbanCardId of [theirs.id, 'no-such-card']) {
+      await expect(surface.setCommitmentCard!({ commitmentId, kanbanCardId })).rejects.toMatchObject({ code: 'not_found', httpStatus: 404, details: { commitmentId } });
+    }
+    expect((await getCommitment(TENANT, commitmentId))?.kanbanCardId).toBeUndefined();
+    await surface.setCommitmentCard!({ commitmentId, kanbanCardId: mine.id });
+    expect((await getCommitment(TENANT, commitmentId))?.kanbanCardId).toBe(mine.id);
   });
 
   it('the tenant\'s own board still works (negative control)', async () => {

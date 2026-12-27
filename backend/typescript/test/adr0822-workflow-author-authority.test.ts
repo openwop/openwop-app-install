@@ -299,6 +299,18 @@ describe('ADR 0822 D3 — owned random origins stay editable; owned deterministi
     const out = await persistAs(EDITOR_SUBJECT, noop(id));
     expect(out.body.reason).toBe('deterministic_workflow_id');
   });
+
+  it('an OWNED host-driver id is refused too', async () => {
+    const { recordOwnership } = await import('../src/host/workflowOwnership.js');
+    const { registerWorkflowDurable } = await import('../src/host/workflowsRegistry.js');
+    const id = 'knowledge-sync.run:adr0822';
+    await registerWorkflowDurable(noop(id));
+    await recordOwnership(TENANT, id, { nodeCount: 1 });
+    const out = await persistAs(EDITOR_SUBJECT, { ...noop(id), metadata: { name: 'renamed' } });
+    expect(out.isError).toBe(true);
+    expect(out.body.reason).toBe('server_minted_workflow_id');
+    expect((await getRegisteredWorkflowAsync(id))?.metadata?.name).not.toBe('renamed');
+  });
 });
 
 describe('ADR 0822 D4 — persist says what an overwrite changed', () => {

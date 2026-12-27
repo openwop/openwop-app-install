@@ -36,6 +36,7 @@ vi.mock('../campaignOpsClient.js', async orig => ({ ...await orig<Record<string,
 }));
 vi.mock('../ClientReportsSection.js', () => ({ ClientReportsSection: () => null }));
 vi.mock('../ClientIntakeSection.js', () => ({ ClientIntakeSection: () => null }));
+vi.mock('../ClientSetupSection.js', () => ({ ClientSetupSection: () => null })); // own cases: operationsPage.test.tsx (ADR 1278)
 vi.mock('../ClientCollabAuditSection.js', () => ({ ClientCollabAuditSection: () => null }));
 vi.mock('../ClientCollaboratorsPanel.js', () => ({ ClientCollaboratorsPanel: () => null }));
 vi.mock('../ClientMemoryPanel.js', () => ({ ClientMemoryPanel: () => null }));

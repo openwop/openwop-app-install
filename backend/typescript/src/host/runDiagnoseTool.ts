@@ -7,7 +7,8 @@
  * loop). Read-only; never mutates.
  *
  * Access: the `loadReadableRun` posture without the HTTP request — the run
- * must belong to the caller's tenant, and (ADR 0308 discipline) a READ that
+ * must belong to the caller's tenant and be one the acting user may open (its client,
+ * ADR 1121; its private project, ADR 1133), and (ADR 0308 discipline) a READ that
  * grounds a human conversation FAILS EMPTY without an acting user (system
  * runs get no diagnosis channel to leak through). Output re-passes the
  * free-text redaction even though event payloads are already
@@ -24,6 +25,7 @@ import { toolEmpty, toolOk } from './agentToolKit.js';
 import { getRegisteredWorkflowAsync } from './workflowsRegistry.js';
 import { sanitizeFreeTextDeep } from '../byok/textRedaction.js';
 import { isChannelIngressRun } from './channelConversationGuard.js';
+import { runUserReader } from './runClientAccess.js';
 
 export const RUN_DIAGNOSE_TOOL_ID = 'openwop:runs.diagnose';
 
@@ -41,8 +43,9 @@ export function registerRunDiagnoseTool(deps: { storage: Storage }): void {
     // UNTRUSTED despite being a host DIAGNOSTIC: the result embeds the failed node's
     // error text and its PREDECESSORS' OUTPUTS verbatim. A predecessor can be
     // http.fetch, web research, or a form read, so those bytes are attacker-choosable.
-    // Host-computed framing does not launder an embedded payload.
-    contentTrust: 'untrusted',
+    // Host-computed framing does not launder an embedded payload. For the same
+    // reason it is OUTSIDE content (ADR 1009 P2): the embedded outputs can be web text.
+    contentTrust: 'untrusted', contentOrigin: 'outside',
     effect: 'read',
     def: {
       name: RUN_DIAGNOSE_TOOL_ID,
@@ -71,7 +74,7 @@ export function registerRunDiagnoseTool(deps: { storage: Storage }): void {
       // ADR 1042 (review round 3) — a channel conversation's run holds outsiders' words
       // in its events; its failure context is not a grounding source for any turn.
       // Same indistinguishable empty as an invisible run.
-      if (!run || run.tenantId !== scope.tenantId || isChannelIngressRun(run)) {
+      if (!run || run.tenantId !== scope.tenantId || isChannelIngressRun(run) || !(await runUserReader(run)(scope.actingUserId))) {
         return toolEmpty({ note: 'No such run is visible to you.' });
       }
       if (run.status !== 'failed') {

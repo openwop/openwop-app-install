@@ -32,6 +32,7 @@ import { withdrawReview } from '../src/features/email/sendApproval.js';
 import type { Storage } from '../src/storage/storage.js';
 import type { RunRecord } from '../src/types.js';
 import { envKeyPrincipalId } from '../src/middleware/envKeyPrincipal.js';
+import { actor } from './helpers/deciderIdentity.js';
 
 const TOKEN = 'dev-token';
 const TENANT = 'default';
@@ -107,12 +108,12 @@ describe('ADR 0905 D5 — submit-for-review through the real executor', () => {
       expect(repinned?.submitterCauses).toEqual([DEV_SUBJECT, other]);
       const decide = getEmailSendApprovalHandler();
       if (!review || !decide) throw new Error('review handler missing');
-      await expect(decide(TENANT, review.approvalId, 'approved', { decidedByUserId: DEV_SUBJECT, expectedContentHash: review.emailSend?.reviewHash }))
+      await expect(decide(TENANT, review.approvalId, 'approved', { decider: actor(DEV_SUBJECT), expectedContentHash: review.emailSend?.reviewHash }))
         .rejects.toMatchObject({ httpStatus: 403, details: { reason: 'separation-of-duties' } });
       expect((await rowsFor(cmp.campaignId))[0]?.status).toBe('pending');
-      await expect(decide(TENANT, review.approvalId, 'approved', { decidedByUserId: other, expectedContentHash: repinned?.emailSend?.reviewHash }))
+      await expect(decide(TENANT, review.approvalId, 'approved', { decider: actor(other), expectedContentHash: repinned?.emailSend?.reviewHash }))
         .rejects.toMatchObject({ httpStatus: 403, details: { reason: 'separation-of-duties' } });
-      expect(await decide(TENANT, review.approvalId, 'approved', { decidedByUserId: reviewer, expectedContentHash: repinned?.emailSend?.reviewHash })).toMatchObject({ changed: true });
+      expect(await decide(TENANT, review.approvalId, 'approved', { decider: actor(reviewer), expectedContentHash: repinned?.emailSend?.reviewHash })).toMatchObject({ changed: true });
       expect((await getCampaign(TENANT, orgId, cmp.campaignId))?.status).toBe('approved');
       await eraseApprovalSubject(TENANT, DEV_SUBJECT);
       expect((await rowsFor(cmp.campaignId))[0]?.submitterCauses).toEqual([ERASED_SUBJECT_SENTINEL, other]);

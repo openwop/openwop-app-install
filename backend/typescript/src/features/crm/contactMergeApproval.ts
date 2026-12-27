@@ -14,9 +14,14 @@ import {
   getApproval,
   resolveApproval,
   reopenApproval,
+  registerApprovalEligibility,
   registerContactMergeApprovalHandler,
   type PendingApproval,
 } from '../../host/approvalService.js';
+import type { DeciderIdentity } from '../../host/approvalIdentity.js';
+import { delegationOf, isConfiguredOperatorIssuerFor, isDelegatedSubject } from '../../host/delegatedSubject.js';
+import { canWriteContact, contactViewer } from './contactVisibility.js';
+import { getContact } from './contactsService.js';
 import { mergeContacts } from './crmMergeService.js';
 import { createLogger } from '../../observability/logger.js';
 
@@ -49,7 +54,28 @@ async function decideContactMerge(
   return { approval: flip.approval, changed: flip.changed };
 }
 
+/** ADR 0068 correction (2026-12-23) — deciding a merge changes both contacts, so it
+ *  needs write on both, as proposing one does (`writableContact`, ADR 1256 D2). A key
+ *  sees what its issuer sees. A contact that is gone has nothing to check, so the row
+ *  can still be rejected; `mergeContacts` refuses to approve it. */
+async function assertMergeWritable(tenantId: string, decider: DeciderIdentity | undefined, approval: PendingApproval): Promise<void> {
+  const forbidden = (): OpenwopError => new OpenwopError('forbidden_scope', 'Missing required scope: workspace:write', 403, { requiredScope: 'workspace:write' });
+  if (!decider) throw forbidden();
+  if (isConfiguredOperatorIssuerFor(decider.ref, tenantId)) return; // the workspace's own configured key
+  const issuer = isDelegatedSubject(decider.ref) ? (await delegationOf(decider.ref))?.issuer : undefined;
+  if (isDelegatedSubject(decider.ref) && !issuer) throw forbidden();
+  const viewer = await contactViewer(tenantId, issuer ?? [...decider.grantIds]);
+  for (const id of [approval.survivorContactId, approval.sourceContactId]) {
+    const contact = id ? await getContact(id) : null;
+    if (contact && contact.tenantId === tenantId && !canWriteContact(viewer, contact)) throw forbidden();
+  }
+}
+
 /** Register the CRM approval handlers at boot (called from the CRM feature). */
 export function registerCrmApprovalHandlers(): void {
+  registerApprovalEligibility('contact-merge', async (tenantId, decider, approval, opts) => {
+    if (opts?.isOperator || opts?.isPersonalOwner) return;
+    await assertMergeWritable(tenantId, decider, approval);
+  });
   registerContactMergeApprovalHandler(decideContactMerge);
 }

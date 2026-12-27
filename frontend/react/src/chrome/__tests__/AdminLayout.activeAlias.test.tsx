@@ -2,7 +2,7 @@
  * <AdminLayout> rail state. (1) ADR 0139 `activeFor` aliases: a direct URL a hub
  * represents (`/model-router` under the Models hub) marks the visible hub link
  * `aria-current="page"` — otherwise the rail shows no current destination.
- * (2) DSA-026 (ADR 0510 Phase 7): ≤860px the rail is a labeled accordion whose
+ * (2) DSA-026 (ADR 0510 Phase 7): under 840px (ADR 1350) the rail is a labeled accordion whose
  * sections start collapsed and open on demand, even when the desktop icon-strip
  * preference was saved — inheriting it would render every item headerless.
  */
@@ -59,7 +59,7 @@ describe('AdminLayout active aliases', () => {
   it('uses a labeled accordion on mobile even when the desktop rail was collapsed', () => {
     localStorage.setItem('openwop.admin.railCollapsed', '1');
     vi.stubGlobal('matchMedia', (query: string) => ({
-      matches: query === '(max-width: 860px)',
+      matches: query === '(max-width: 839px)', // ADR 1350 D1: disclosure under 840
       media: query,
       addEventListener: vi.fn(),
       removeEventListener: vi.fn(),

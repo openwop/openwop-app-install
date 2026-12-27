@@ -276,10 +276,13 @@ export async function insertRunWithStartContext(
   // running, forking and exporting it silently. Stamped once, like the revision
   // pin above: a fork keeps its parent's record verbatim. Only node modules
   // already loaded are compared (a pack node resolves lazily; an unloaded one is
-  // unknown here, not a mismatch).
+  // unknown here, not a mismatch). A pin names the NODE's version, never its pack's.
   if (ctx.definition && (run.metadata as Record<string, unknown> | undefined)?.nodePinMismatches === undefined) {
     const registry = getNodeRegistry();
-    const mismatches = pinMismatches(definitionNodePins(ctx.definition), (typeId) => registry.get(typeId)?.version);
+    const mismatches = pinMismatches(definitionNodePins(ctx.definition), (typeId) => {
+      const installed = registry.get(typeId);
+      return installed?.nodeVersion ?? installed?.version;
+    });
     if (mismatches.length > 0) {
       run.metadata = { ...(run.metadata ?? {}), nodePinMismatches: mismatches };
       log.warn('run_node_pin_mismatch', { runId: run.runId, workflowId: run.workflowId, mismatches });

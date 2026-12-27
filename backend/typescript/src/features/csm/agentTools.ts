@@ -88,7 +88,7 @@ async function gateRead(scope: BundleScope, empty: Record<string, unknown>): Pro
 
 export function registerCsmAgentTools(): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: CSM_HEALTH_READ_TOOL_ID,
@@ -122,7 +122,7 @@ export function registerCsmAgentTools(): void {
   // ADR 0882 D8 — the renewal window, for "what renews this quarter?". Same
   // predicate, same fail-empty, same adapter as the nodes and the route.
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: CSM_RENEWALS_DUE_TOOL_ID,

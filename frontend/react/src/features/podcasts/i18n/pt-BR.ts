@@ -257,6 +257,7 @@ export const messages = {
   confirmUnpublishShowBody: 'O feed deixa de ser servido. Apps e diretórios de podcast inscritos nele vão mostrá-lo como indisponível.',
   failure_podcast_run_not_claimed: "Esta execução não era a geração atual do episódio (foi iniciada fora do Studio, substituída por uma nova tentativa ou derivada de uma execução antiga), então não alterou nada.",
   failure_podcast_episode_published: "O episódio está publicado, então uma geração nunca substitui o áudio público. Despublique-o e gere novamente.",
+  failure_podcast_audio_projects: "O áudio deste episódio vem de dois projetos privados diferentes, ou de um ao qual você não pode adicionar arquivos, então não pode ser unido em um só arquivo. Use o áudio de um único projeto.",
   refusal_notebook_unavailable: "O caderno deste episódio foi excluído, então ele não pode ser gerado novamente. Você ainda pode ouvi-lo, publicá-lo ou excluí-lo.",
   notebookGoneNoRegenerate: "O caderno dele foi excluído, então não pode ser gerado novamente.",
   noSpeakerProfilesReadOnly: "Ainda não há perfis de elenco.",

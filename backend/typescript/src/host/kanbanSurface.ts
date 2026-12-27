@@ -22,11 +22,15 @@ import { createHash } from 'node:crypto';
 import { createLogger } from '../observability/logger.js';
 import type { BundleScope } from './inMemorySurfaces.js';
 import { runOrgScopeSubject } from './accessControlService.js';
+import { isConfiguredOperatorIssuerFor } from './delegatedSubject.js';
+import { levelSatisfies, resolveSubjectAccess } from './subjectAccess.js';
+import { runPersonHasWorkflowScope } from './workflowWriteAuthority.js';
+import { OpenwopError } from '../types.js';
 import {
-  createBoard, getBoard, listCards, getCard, createCard, updateCardFields, moveCard,
+  boardSubject, createBoard, getBoard, listCards, getCard, createCard, updateCardFields, moveCard,
   isTerminalColumn, notifyBoardChanged, setCardLastRun,
   applyBoardCommand, completeKanbanOperation, reserveKanbanOperation,
-  type KanbanCard, type MaterializeKanbanWorkItemsCommand, type MaterializeKanbanWorkItemsResult,
+  type KanbanBoard, type KanbanCard, type MaterializeKanbanWorkItemsCommand, type MaterializeKanbanWorkItemsResult,
 } from './kanbanService.js';
 import { emitAssignmentNotification, withdrawAssignmentNotification } from './kanbanAssignmentNotify.js';
 import { dispatchConfiguredKanbanTrigger } from './kanbanTriggerDelivery.js';
@@ -83,6 +87,9 @@ export interface KanbanSurface {
   moveTask(taskId: string, toColumn: string): Promise<{ taskId: string; toColumn: string; triggeredRunId?: string }>;
 }
 
+const boardNotFound = (boardId: string): Error => Object.assign(new Error(`board ${boardId} not found`), { code: 'kanban_board_not_found' });
+const taskNotFound = (taskId: string): Error => Object.assign(new Error(`task ${taskId} not found`), { code: 'kanban_task_not_found' });
+
 export function createKanbanSurface(scope: BundleScope): KanbanSurface {
   const tenantId = scope.tenantId;
 
@@ -94,19 +101,44 @@ export function createKanbanSurface(scope: BundleScope): KanbanSurface {
   const loadScopedBoard = async (boardId: string): Promise<NonNullable<Awaited<ReturnType<typeof getBoard>>>> => {
     const board = await getBoard(boardId);
     if (!board || board.tenantId !== tenantId) {
-      throw Object.assign(new Error(`board ${boardId} not found`), { code: 'kanban_board_not_found' });
+      throw boardNotFound(boardId);
     }
     return board;
   };
   const loadScopedCard = async (taskId: string): Promise<{ card: KanbanCard; board: NonNullable<Awaited<ReturnType<typeof getBoard>>> }> => {
     const card = await getCard(taskId);
-    if (!card) throw Object.assign(new Error(`task ${taskId} not found`), { code: 'kanban_task_not_found' });
+    if (!card) throw taskNotFound(taskId);
     const board = await loadScopedBoard(card.boardId);
     return { card, board };
   };
 
+  /** ADR 0774 D5 — a run writes a board with its person's authority: a project's board
+   * takes write on that project, any other board (and creating one) takes
+   * `workspace:write`. The person is the run's actor, else whoever caused it
+   * (`runOrgScopeSubject`, ADR 0832 D3), as for canvases (`assertCanvasRunAccess`). A run
+   * with no person (a webhook, a system job) has nobody to ask and keeps its workspace
+   * reach. Asked before anything is read back or written. `taskId` names the card the
+   * caller asked for, so a board they may not see answers as a missing card.
+   *
+   * One exception to the board routes' rule: a run of a configured operator key, the
+   * workspace's own principal, writes any project's board, as it did before. */
+  const assertBoardWrite = async (board?: KanbanBoard, taskId?: string): Promise<void> => {
+    const person = runOrgScopeSubject(scope);
+    if (!person) return;
+    const owner = board ? boardSubject(board) : null;
+    const level = owner && !isConfiguredOperatorIssuerFor(person, tenantId)
+      ? await resolveSubjectAccess(tenantId, owner, person)
+      : null;
+    if (board && level === 'none') throw taskId === undefined ? boardNotFound(board.id) : taskNotFound(taskId);
+    const allowed = level !== null ? levelSatisfies(level, 'write') : await runPersonHasWorkflowScope(scope, 'workspace:write');
+    if (!allowed) {
+      throw new OpenwopError('forbidden_scope', 'Missing required scope: workspace:write', 403, { requiredScope: 'workspace:write' });
+    }
+  };
+
   return {
     async boardCreate({ name, columns, description, idempotencyKey }) {
+      await assertBoardWrite();
       const board = await createBoard({
         tenantId,
         name,
@@ -142,6 +174,7 @@ export function createKanbanSurface(scope: BundleScope): KanbanSurface {
       // tenant before reserving a durable receipt, so a foreign id creates
       // neither a cross-tenant write nor a transient retry lease.
       const source = await loadScopedCard(taskId);
+      await assertBoardWrite(source.board, taskId);
       const reservation = await reserveKanbanOperation(
         tenantId,
         'task.assign',
@@ -194,7 +227,8 @@ export function createKanbanSurface(scope: BundleScope): KanbanSurface {
     },
 
     async taskCreateBatch({ parentTaskId, subtasks, idempotencyKey }) {
-      const { card: parent } = await loadScopedCard(parentTaskId);
+      const { card: parent, board } = await loadScopedCard(parentTaskId);
+      await assertBoardWrite(board, parentTaskId);
       const subtaskIds: string[] = [];
       for (const s of subtasks ?? []) {
         const card = await createCard({
@@ -303,6 +337,7 @@ export function createKanbanSurface(scope: BundleScope): KanbanSurface {
       // node cannot name someone else as the requester.
       const { requestedBy: _ignored, ...rest } = args as typeof args & { requestedBy?: unknown };
       const requestedBy = runOrgScopeSubject(scope);
+      await assertBoardWrite(await loadScopedBoard(rest.boardId));
       const result = await applyBoardCommand({ ...rest, type: 'work-items.materialize', tenantId, ...(requestedBy ? { requestedBy } : {}) });
       // …and not echoed into the run's outputs: it is a person id, recorded for the
       // daemon's delivery, not part of what the node produced (grade `L4`).
@@ -320,6 +355,9 @@ export function createKanbanSurface(scope: BundleScope): KanbanSurface {
 
     async moveTask(taskId, toColumn) {
       const { card, board } = await loadScopedCard(taskId);
+      // A card's assignee may move that card without board access (ADR 0049 D4). The run's
+      // ACTOR only: whoever merely caused a run is never granted anything (ADR 0832 D3).
+      if (!card.assigneeId || card.assigneeId !== scope.actingUserId) await assertBoardWrite(board, taskId);
       // Resolve `toColumn` against the board by id, then by case-insensitive name.
       const col = board?.columns.find((c) => c.id === toColumn)
         ?? board?.columns.find((c) => c.name.toLowerCase() === String(toColumn).toLowerCase());

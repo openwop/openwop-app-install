@@ -1,5 +1,5 @@
-import { test, expect, type APIRequestContext, type APIResponse, type Locator } from '@playwright/test';
-import { API } from './support/session.js';
+import { test, expect, type APIRequestContext, type Locator } from '@playwright/test';
+import { API, pinTenantToggle } from './support/session.js';
 
 /**
  * No HORIZONTAL OVERFLOW at narrow viewports.
@@ -38,7 +38,7 @@ import { API } from './support/session.js';
  * deny card cannot. Only then does "no overflow" mean anything.
  *
  * Sabotage-witnessed (wave 53): the ≤640px release of `.page-header__actions`'
- * `flex-shrink: 0` pin reverted (forms detail red); the ≤860px `.app-body`
+ * `flex-shrink: 0` pin reverted (forms detail red); the under-600px (ADR 1350) `.app-body`
  * bottom padding removed (all four mobile-chat cases red); the admin rail no
  * longer closing on navigation (/orgs red). List-route witness under re-probe:
  * the ≤720px single-column `.dash-grid` reverted to two fixed-min columns
@@ -60,40 +60,6 @@ async function loginPersonal(ctx: APIRequestContext, email: string): Promise<str
   const tenantId = ((await res.json()) as { user?: { tenantId?: string } }).user?.tenantId;
   if (!tenantId) throw new Error(`login ${email} returned no tenant`);
   return tenantId;
-}
-
-/**
- * Turn a toggle on for THIS test's own tenant only (README trap 4; the
- * pair-canvas.spec.ts pattern). The forms case used to write the GLOBAL `forms`
- * row and never restore it, and to `test.skip` silently if the write failed.
- * Returns the undo for `finally`.
- */
-type ToggleConfig = Record<string, unknown> & { tenantOverrides?: Record<string, unknown> };
-async function pinTenantToggle(ctx: APIRequestContext, id: string, tenantId: string): Promise<() => Promise<void>> {
-  const url = `${API}/feature-toggles/admin/configs/${encodeURIComponent(id)}`;
-  const write = async (status: 'on' | null): Promise<void> => {
-    // The config is ONE global row holding every tenant's override, and the PUT is
-    // compare-and-swap. Two workers pinning the same toggle for different tenants
-    // race, and the loser gets a 409. Read again and re-apply: only this tenant's
-    // key changes, so the retry cannot undo the other worker's write.
-    const attempt = async (): Promise<APIResponse> => {
-      const get = await ctx.get(url);
-      expect(get.status(), `read toggle ${id}: ${await get.text()}`).toBe(200);
-      const config = (await get.json()) as ToggleConfig;
-      const overrides = { ...(config.tenantOverrides ?? {}) };
-      if (status) overrides[tenantId] = { status };
-      else delete overrides[tenantId];
-      return ctx.put(url, { data: { ...config, id, tenantOverrides: overrides } });
-    };
-    let put = await attempt();
-    for (let retry = 0; retry < 5 && put.status() === 409; retry += 1) put = await attempt();
-    expect(put.status(), `${status ? 'pin' : 'unpin'} ${id} for ${tenantId}: ${await put.text()}`).toBe(200);
-    const saved = (await put.json()) as ToggleConfig;
-    if (status) expect(saved.tenantOverrides?.[tenantId]).toMatchObject({ status });
-    else expect(saved.tenantOverrides?.[tenantId]).toBeUndefined();
-  };
-  await write('on');
-  return () => write(null);
 }
 
 test.describe('narrow viewport — no horizontal overflow', () => {
@@ -389,7 +355,7 @@ test.describe('narrow viewport — detail routes', () => {
 });
 
 /**
- * ADR 0139 adaptive-navigation correction — the ≤860px quick-access bar must
+ * ADR 0139 adaptive-navigation correction — the compact (under 600px, ADR 1350) quick-access bar must
  * remain separate from the demo-host banner and the app body must reserve its
  * height. This supersedes the old floating-launcher overlap regression gate.
  *
@@ -407,10 +373,10 @@ test.describe('mobile chat — quick access never covers the session banner', ()
       await page.setViewportSize({ width, height: 844 });
       await page.goto('/chat');
 
-      const banner = page.locator('.demo-host-banner');
+      const banner = page.locator('.demo-host-banner:not([data-testid])'); // not the operator's Data Health line, which can sit beside it
       const quickAccess = page.getByRole('navigation', { name: 'Workspace quick access' });
       await expect(banner, 'banner missing — the anonymous in-memory disclosure should render here').toBeVisible({ timeout: 60_000 });
-      await expect(quickAccess, 'quick access missing — ≤860px must show persistent workspace navigation').toBeVisible();
+      await expect(quickAccess, 'quick access missing — under 600px must show persistent workspace navigation').toBeVisible();
       await expect(quickAccess.getByRole('button', { name: 'More' })).toBeVisible();
 
       const rects = await page.evaluate(() => {
@@ -498,7 +464,7 @@ test.describe('mobile shell — closed drawer keyboard exclusion', () => {
 });
 
 /**
- * DSA-026 (ADR 0510 Phase 7) — ≤860px the admin rail is a compact disclosure,
+ * DSA-026 (ADR 0510 Phase 7) — under 840px (ADR 1350) the admin rail is a compact disclosure,
  * never a wrapping link cloud. The row names the current destination; sections
  * expand on demand and close on navigation.
  */
@@ -571,11 +537,13 @@ test('pocket composer and non-modal navigation remain reachable above the mobile
     });
   };
   try {
-    // 639 is still full-width; 640 and 860 retain the desktop-shaped pocket
-    // while sharing mobile navigation. 861 proves the breakpoint's other side.
+    // ADR 1350: 599 has the bottom bar, 600 and 839 the rail (no bar), 840 the drawer.
+    // ADR 1267 CHAT-7: under 840 the pocket is full screen; from 840 it is a side pane.
     for (const viewport of [
       { width: 390, height: 844 }, { width: 390, height: 568 },
+      { width: 599, height: 640 }, { width: 600, height: 640 },
       { width: 639, height: 640 }, { width: 640, height: 640 },
+      { width: 839, height: 640 }, { width: 840, height: 640 }, { width: 840, height: 720 },
       { width: 860, height: 640 }, { width: 861, height: 720 },
       { width: 1280, height: 720 },
     ]) {
@@ -608,7 +576,7 @@ test('pocket composer and non-modal navigation remain reachable above the mobile
       if (!bounds) throw new Error('visible pocket has no browser bounds');
       expect(bounds.y).toBeGreaterThanOrEqual(0);
       expect(bounds.y + bounds.height).toBeLessThanOrEqual(viewport.height);
-      if (viewport.width <= 860) {
+      if (viewport.width < 600) { // ADR 1350: the bar is compact-only; 600+ is the rail
         const nav = page.locator('nav.app-mobile-nav');
         await expect(nav).toBeVisible();
         const bar = await nav.boundingBox();
@@ -619,8 +587,9 @@ test('pocket composer and non-modal navigation remain reachable above the mobile
       } else {
         await expect(page.locator('nav.app-mobile-nav')).toBeHidden();
       }
-      if (viewport.width <= 639) expect(bounds.width).toBe(viewport.width);
-      else expect(bounds.width).toBe(420);
+      // ADR 1267 CHAT-7: full screen under 840px, a --chat-pane-w (400px) side pane from 840.
+      if (viewport.width < 840) expect(bounds.width).toBe(viewport.width);
+      else expect(bounds.width).toBe(400);
       await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
       await hit(message);
       await hit(panel.getByRole('button', { name: 'Send', exact: true }));
@@ -725,7 +694,7 @@ test('tutorial offer and pocket composer retain their own real hit targets at 86
       if (!pocketBounds || !hintBounds) throw new Error('offered surfaces have no real browser bounds');
       expect(pocketBounds.y).toBeGreaterThanOrEqual(0);
       expect(pocketBounds.y + pocketBounds.height).toBeLessThanOrEqual(hintBounds.y);
-      if (viewport.width <= 860) {
+      if (viewport.width < 600) { // ADR 1350: the bar is compact-only; 600+ is the rail
         const nav = page.locator('nav.app-mobile-nav');
         await expect(nav).toBeVisible();
         const bar = await nav.boundingBox();

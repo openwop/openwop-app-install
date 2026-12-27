@@ -6,6 +6,18 @@
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { listOrgs } from '../../host/accessControlService.js';
 import { getContentLanguageSettings } from '../../host/contentLocales.js';
+import { subjectReadsAsset } from '../../host/assetAccess.js';
+import { resolveMediaAsset } from '../../host/inMemorySurfaces.js';
+import type { MayShowPicture } from '../../host/contentKernel/entitiesService.js';
+
+/** Whether everyone named may open a picture (act-as names two people). A token that names
+ *  no stored file shows nothing, so it is left alone. */
+export const pictureReader = (tenantId: string, subjects: ReadonlyArray<string | undefined>, causedBy?: string): MayShowPicture => async (token) => {
+  const entry = await resolveMediaAsset(token);
+  if (!entry) return true;
+  for (const s of subjects) if (!(await subjectReadsAsset(tenantId, token, entry, s, causedBy))) return false;
+  return true;
+};
 
 /**
  * ADR 0406 — the ONE locale-context resolver for entity localization

@@ -51,7 +51,10 @@ describe('ENG-01 — booking gaps', () => {
     await waitFor(() => expect(createBookingLink).toHaveBeenCalledTimes(1));
     expect(createBookingLink.mock.calls[0]![1]).toMatchObject({ title: 'Demo', bufferBeforeMin: 10, bufferAfterMin: 15 });
     // The form went back to "None".
-    await waitFor(() => expect(before().value).toBe('0'));
+    // The form closes once a link exists; "New booking page" opens it again, reset.
+    await waitFor(() => expect(screen.queryByLabelText('Meeting name')).toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: 'New booking page' }));
+    expect(before().value).toBe('0');
     fireEvent.change(screen.getByLabelText('Meeting name'), { target: { value: 'Plain' } });
     fireEvent.click(screen.getByRole('button', { name: 'Create link' }));
     await waitFor(() => expect(createBookingLink).toHaveBeenCalledTimes(2));

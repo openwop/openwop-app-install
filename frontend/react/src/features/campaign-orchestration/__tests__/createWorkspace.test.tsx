@@ -8,13 +8,20 @@
  *
  * The board and the button are real; the network is stubbed at `fetch`, so the
  * client's request and its reading of the server's refusals are under test too.
+ *
+ * ADR 1347 D9 — the board's "Search articles" section reads nothing until it is
+ * opened (so the Generate cases see no extra request). "Write a search article"
+ * asks first and POSTs the person's topic; a finished brief with no draft offers
+ * "Write the draft", which POSTs that brief's draft route; a full campaign offers
+ * no new article. Sabotages, each red: the list read on mount; the article started
+ * without asking; the topic not sent; "Write the draft" offered on a running brief.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, cleanup, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import '../../../i18n/index.js';
 import { CreateBoard } from '../CampaignStepPanels.js';
-import type { CampaignProgress } from '../progressClient.js';
+import type { CampaignLabelOptions, CampaignProgress } from '../progressClient.js';
 import type { WorkspaceBrief } from '../campaignStudioClient.js';
 import { toast } from '../../../ui/toast.js';
 
@@ -37,9 +44,10 @@ function progress(waiting = 2, createState = 'needs-you'): CampaignProgress {
   } as unknown as CampaignProgress;
 }
 const BRIEF: WorkspaceBrief = { id: 'b1', name: 'Spring', status: 'confirmed', messaging: { primaryValueProp: 'Old value prop' }, kernel: { headline: 'Refill, do not rebuy.', supportingStatement: '', proofPoints: [], primaryCta: '', secondaryCta: '', tone: '', channelTones: {}, sourceDocIds: [], generatedAt: '2026-12-01T00:00:00Z' } };
-const board = (p: CampaignProgress, extra: { brief?: WorkspaceBrief | null | 'failed'; withCampaign?: boolean } = {}): void => {
+const board = (p: CampaignProgress, extra: { brief?: WorkspaceBrief | null | 'failed'; withCampaign?: boolean; labelOptions?: CampaignLabelOptions | 'failed' } = {}): void => {
   render(<MemoryRouter><CreateBoard progress={p} reviewPath="/review" briefPath="/brief-step"
     {...(extra.withCampaign === false ? {} : { campaignId: 'camp 1', onRetried })}
+    {...(extra.labelOptions ? { labelOptions: extra.labelOptions } : {})}
     {...(extra.brief !== undefined ? { brief: extra.brief } : {})} /></MemoryRouter>);
 };
 const card = (name: string): HTMLElement => screen.getAllByTestId('channel-card').find((c) => within(c).queryByRole('heading', { name })) as HTMLElement;
@@ -58,6 +66,18 @@ describe('ADR 1246 P5 — the Create workspace', () => {
     expect(within(card('Social posts')).getByText('Not started')).toBeTruthy();
     expect(screen.getAllByRole('button', { name: /^Generate / }).map((b) => b.getAttribute('aria-label'))).toEqual(['Generate Social posts']);
     expect(card('Social posts').className).toContain('channel-card--empty');
+  });
+
+  // CMP-06 (ADR 1274 D3) — a draft made from a kernel the brief no longer holds says so,
+  // on that card only.
+  it('a channel the server marks out of date carries the chip and why; the others do not', () => {
+    const p = progress();
+    const create = p.steps.find((x) => x.step === 'create')!;
+    create.channels = create.channels!.map((c) => (c.channel === 'landing_page' ? { ...c, outOfDate: true as const } : c));
+    board(p);
+    expect(within(card('Landing page')).getByText('Out of date')).toBeTruthy();
+    expect(within(card('Landing page')).getByText(/drafted from an earlier core message/i)).toBeTruthy();
+    expect(screen.getAllByTestId('channel-out-of-date')).toHaveLength(1);
   });
 
   it('a running channel links to its run as "Watch the run"; a waiting draft links to Review', () => {
@@ -115,8 +135,29 @@ describe('ADR 1246 P5 — the Create workspace', () => {
     const [url, init] = fetchMock.mock.calls[0]!;
     expect(String(url)).toMatch(/\/host\/openwop-app\/campaign-orchestration\/campaigns\/camp%201\/channels\/social_posts\/start$/);
     expect(init?.method).toBe('POST');
+    expect(JSON.parse(String(init?.body))).toEqual({});
     expect(toast.success).toHaveBeenCalledWith('Social posts is being drafted.');
     expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('ADR 1347 D4: Generate offers the same persona, stage, pain and tone choices, and sends only those chosen', async () => {
+    fetchMock.mockImplementation(async () => answer(201, { runId: 'run-new', campaignId: 'camp 1', channel: 'social_posts' }));
+    const labelOptions: CampaignLabelOptions = { personas: [{ id: 'per:ops', name: 'Ops', role: 'COO', pains: ['slow picking'] }], stages: ['unaware', 'problem_aware'], tones: ['urgent'] };
+    board(progress(), { labelOptions });
+    fireEvent.click(screen.getByRole('button', { name: 'Generate Social posts' }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText(/^Write for/), { target: { value: 'per:ops' } });
+    fireEvent.change(within(dialog).getByLabelText(/^Buyer stage/), { target: { value: 'problem_aware' } });
+    fireEvent.change(within(dialog).getByLabelText(/^Tone/), { target: { value: 'urgent' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Start the run' }));
+    await waitFor(() => expect(onRetried).toHaveBeenCalledTimes(1));
+    expect(JSON.parse(String(fetchMock.mock.calls[0]![1]?.body))).toEqual({ personaId: 'per:ops', buyerStage: 'problem_aware', tone: 'urgent' });
+    cleanup();
+    // A failed read is said, and Generate still offers to start.
+    board(progress(), { labelOptions: 'failed' });
+    fireEvent.click(screen.getByRole('button', { name: 'Generate Social posts' }));
+    expect(within(screen.getByRole('dialog')).getByText(/could not be loaded/)).toBeTruthy();
+    expect(within(screen.getByRole('dialog')).queryByLabelText(/^Write for/)).toBeNull();
   });
 
   it('a refusal keeps the dialog open with the words for the server\'s reason; never reported as started', async () => {
@@ -148,5 +189,65 @@ describe('ADR 1246 P5 — the Create workspace', () => {
     cleanup();
     board(progress(), { withCampaign: false });
     expect(screen.queryByRole('button', { name: /^Generate / })).toBeNull();
+  });
+});
+
+describe('ADR 1347 D9 — search articles on the Create step', () => {
+  const ROWS = { max: 10, articles: [
+    { briefRunId: 'brief-done', startedAt: '2026-12-01T10:00:00Z', briefStatus: 'completed' },
+    { briefRunId: 'brief-run', startedAt: '2026-12-01T09:00:00Z', briefStatus: 'running' },
+    { briefRunId: 'brief-drafted', startedAt: '2026-12-01T08:00:00Z', briefStatus: 'completed', draftRunId: 'draft-1', draftStatus: 'running' },
+  ] };
+  const route = (posted: unknown): void => {
+    fetchMock.mockImplementation(async (_url, init) => (init?.method === 'POST' ? answer(201, posted) : answer(200, ROWS)));
+  };
+  const postsTo = (re: RegExp) => fetchMock.mock.calls.filter(([u, i]) => i?.method === 'POST' && re.test(String(u)));
+
+  const openSection = (): void => { fireEvent.click(screen.getByRole('button', { name: 'Show' })); };
+
+  it('nothing is read until the section is opened', async () => {
+    route({});
+    board(progress());
+    expect(screen.queryByRole('button', { name: 'Write a search article' })).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+    openSection();
+    await screen.findAllByTestId('search-article');
+    expect(fetchMock.mock.calls.map(([u]) => String(u))).toEqual([expect.stringMatching(/campaigns\/camp%201\/search-articles$/)]);
+  });
+
+  it('"Write a search article" asks first, then POSTs the person\'s topic', async () => {
+    route({ briefRunId: 'brief-new', topic: 'Refill tips' });
+    board(progress());
+    openSection();
+    fireEvent.click(await screen.findByRole('button', { name: 'Write a search article' }));
+    expect(postsTo(/search-articles$/)).toHaveLength(0);
+    const dialog = screen.getByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText(/Topic/), { target: { value: 'Refill tips' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Start the run' }));
+    await waitFor(() => expect(postsTo(/campaigns\/camp%201\/search-articles$/)).toHaveLength(1));
+    expect(JSON.parse(String(postsTo(/search-articles$/)[0]![1]!.body))).toEqual({ topic: 'Refill tips' });
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Researching "Refill tips".'));
+  });
+
+  it('"Write the draft" only for a finished brief with no draft, and it POSTs that brief\'s draft route', async () => {
+    route({ briefRunId: 'brief-done', draftRunId: 'draft-2' });
+    board(progress());
+    openSection();
+    const rows = await screen.findAllByTestId('search-article');
+    expect(rows).toHaveLength(3);
+    expect(screen.getAllByRole('button', { name: 'Write the draft' })).toHaveLength(1);
+    expect(within(rows[0]!).getByRole('button', { name: 'Write the draft' })).toBeTruthy();
+    expect(within(rows[2]!).getByRole('link', { name: 'Draft' }).getAttribute('href')).toBe('/runs/draft-1');
+    fireEvent.click(within(rows[0]!).getByRole('button', { name: 'Write the draft' }));
+    await waitFor(() => expect(postsTo(/search-articles\/brief-done\/draft$/)).toHaveLength(1));
+  });
+
+  it('a full campaign offers no new article and says why', async () => {
+    fetchMock.mockImplementation(async () => answer(200, { ...ROWS, max: 3 }));
+    board(progress());
+    openSection();
+    await screen.findAllByTestId('search-article');
+    expect((screen.getByRole('button', { name: 'Write a search article' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText('This campaign has as many search articles as it can hold.')).toBeTruthy();
   });
 });

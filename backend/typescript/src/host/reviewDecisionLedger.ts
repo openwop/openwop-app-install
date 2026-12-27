@@ -22,6 +22,8 @@
 
 import { createHash } from 'node:crypto';
 import { DurableCollection } from './hostExtPersistence.js';
+import { personOf, type VoteOwner } from './approvalIdentity.js';
+import { isDelegatedSubject, issuerOfStoredKey } from './delegatedSubject.js';
 import { declareCollection } from './dataCatalog.js';
 import { registerSubjectEraser } from './subjectErasure.js';
 import { subjectKeyForms } from './subjectErasureRedaction.js';
@@ -60,11 +62,15 @@ export interface ReviewDecision {
    *  type only to tolerate LEGACY rows written before this field existed — the
    *  eraser handles those via a ref-match-only full scan (see `eraseReviewDecisionsForSubject`). */
   tenantId?: string;
-  /** ADR 0464 — the key ref, set ONLY at erasure time so the readable
+  /** ADR 1355 — the canonical id of the person this vote counts for, when it is not
+   *  `reviewerRef` (which stays the id they were eligible under). One person's votes
+   *  share it, so they overwrite each other. Absent when the two are the same.
+   *
+   *  ADR 0464 — also the key ref set at erasure time so the readable
    *  `reviewerRef` FIELD can be anonymized without two erased voters colliding on
    *  one key. Since ADR 1169/1170 CAT-10 it is `erased:<sha256(gate, ref)>` when
-   *  the ref named the erased subject (the row is re-keyed), never the raw id. Absent on every normal write (the key then derives from
-   *  `reviewerRef` exactly as before). See `keyOf` + `eraseReviewDecisionsForSubject`. */
+   *  the ref named the erased subject (the row is re-keyed), never the raw id. When absent the key derives from
+   *  `reviewerRef`. See `keyOf` + `eraseReviewDecisionsForSubject`. */
   keyRef?: string;
   outcome: DecisionOutcome;
   /** ADR 0924 P2a (H2) — set on every vote of a per-party quorum row. Erasure
@@ -96,6 +102,42 @@ declareCollection('review:decision', { // ADR 1169 P2
  *  the dedup: a reviewer who votes twice has exactly one row, so they count once. */
 export async function appendDecision(d: ReviewDecision): Promise<void> {
   await decisions.put(d);
+}
+
+/**
+ * ADR 1355 — record one PERSON's decision. `person` is who it counts for; `knownAs`
+ * is every id they are known by, so a vote they cast earlier under another of them
+ * is replaced, not added to. Delete first, then write: an interruption loses a vote
+ * that can be cast again, and never counts one twice.
+ */
+export async function recordPersonDecision(d: Omit<ReviewDecision, 'keyRef'>, who: VoteOwner): Promise<void> {
+  const mine = new Set([who.person, ...who.knownAs]);
+  const next: ReviewDecision = who.person === d.reviewerRef ? { ...d } : { ...d, keyRef: who.person };
+  for (const row of await listGateDecisions(d.gateId)) {
+    if (keyOf(row) !== keyOf(next) && (mine.has(row.keyRef ?? row.reviewerRef) || (await votePersonOf(row)) === who.person)) await decisions.delete(keyOf(row));
+  }
+  await appendDecision(next);
+}
+
+/** ADR 1355 — the person a recorded vote counts for. A vote stored under a key's id
+ *  counts for the key's issuer, read in the vote's own tenant; a key that cannot be
+ *  traced stays a voter of its own. */
+export async function votePersonOf(d: ReviewDecision): Promise<string> {
+  const ref = d.keyRef ?? d.reviewerRef;
+  const issuer = d.tenantId !== undefined && isDelegatedSubject(ref) ? await issuerOfStoredKey(d.tenantId, ref) : null;
+  return personOf(issuer ?? ref);
+}
+
+/** One row per person: the newest. Folds a pair recorded under two ids before
+ *  votes were keyed by person. */
+async function onePerPerson(rows: readonly ReviewDecision[]): Promise<ReviewDecision[]> {
+  const newest = new Map<string, ReviewDecision>();
+  for (const r of rows) {
+    const person = await votePersonOf(r);
+    const cur = newest.get(person);
+    if (!cur || r.decidedAt >= cur.decidedAt) newest.set(person, r);
+  }
+  return [...newest.values()];
 }
 
 export interface DecisionTally {
@@ -243,7 +285,7 @@ export function evaluateQuorumTally(tally: DecisionTally, policy: QuorumPolicy):
 
 /** Tally a gate's durable decisions into distinct accept/reject reviewer sets. */
 export async function tallyDecisions(gateId: string): Promise<DecisionTally> {
-  const rows = await decisions.listByPrefix(`${gateId}:`);
+  const rows = await onePerPerson(await decisions.listByPrefix(`${gateId}:`));
   const accepts: string[] = [];
   const rejects: string[] = [];
   const acceptsByParty: Record<VoteParty, string[]> = { agency: [], client: [] };
@@ -304,32 +346,39 @@ export async function eraseReviewDecisionsForSubject(tenantId: string, subjectKe
   if (!tenantId || !subjectKey) return 0;
   // Match every subject-key form (raw + scoped) — the DSAR entry accepts either.
   const { forms } = subjectKeyForms(subjectKey);
+  // ADR 1355 — every row of this PERSON goes together, to one digest: two rows that
+  // counted once before erasure still do. Read now, while their user row and keys exist.
+  const erasedPeople = new Set(await Promise.all([...forms].map((f) => personOf(f))));
+  const people = new Map<string, Promise<string>>();
   let touched = 0;
   for (const d of await decisions.list()) {
     // Tenant scope: honour a present tenantId; legacy rows (absent) fall through.
     if (d.tenantId !== undefined && d.tenantId !== tenantId) continue;
-    const hitReviewer = forms.has(d.reviewerRef);
+    const refAt = `${d.tenantId ?? ''}\u0000${d.keyRef ?? d.reviewerRef}`;
+    const reading = people.get(refAt) ?? votePersonOf(d);
+    people.set(refAt, reading);
+    const person = await reading;
+    const hitReviewer = forms.has(d.reviewerRef) || erasedPeople.has(person);
     const hitActedBy = d.actedBy !== undefined && forms.has(d.actedBy);
     // ADR 1169/1170 CAT-10 — the ref the KEY is built from. Before this, erasure
     // froze the subject's raw id into `keyRef`, so the id survived in a field
     // AND in the storage key. Now a key ref naming the subject is replaced by a
-    // digest of (gate, ref) and the row is RE-KEYED: still one distinct vote per
+    // digest of (gate, person) and the row is RE-KEYED: still one distinct vote per
     // voter at the gate (two erased voters get two digests, never one key), so
     // the tally and a resolved gate's outcome are unchanged. Rows an older run
     // already froze (keyRef = raw id) are re-keyed the same way.
     const keyRefNow = d.keyRef ?? d.reviewerRef;
-    const hitKey = forms.has(keyRefNow);
-    if (!hitReviewer && !hitActedBy && !hitKey) continue;
+    // ADR 1355 — a key ref that differs from `reviewerRef` is that same voter's
+    // person key, so it goes with them.
+    const hitKey = hitReviewer || forms.has(keyRefNow);
+    if (!hitActedBy && !hitKey) continue;
     const next: ReviewDecision = {
       ...d,
-      ...(hitKey ? { keyRef: erasedKeyRef(d.gateId, keyRefNow) } : {}),
+      ...(hitKey ? { keyRef: keyRefNow.startsWith(ERASED_KEY_PREFIX) ? keyRefNow : erasedKeyRef(d.gateId, person) } : {}),
       ...(hitReviewer ? { reviewerRef: ERASED_REF } : {}),
       ...(hitActedBy ? { actedBy: ERASED_REF } : {}),
       ...(d.reason !== undefined ? { reason: ERASED_REF } : {}),
     };
-    // An anonymized reviewerRef must not become the key ref (two erased voters
-    // would collide on `[erased]`): freeze the other principal's ref instead.
-    if (!hitKey && hitReviewer) next.keyRef = keyRefNow;
     if (next.reviewerRef === d.reviewerRef && next.actedBy === d.actedBy
         && next.reason === d.reason && next.keyRef === d.keyRef) continue;
     if (keyOf(next) !== keyOf(d)) {
@@ -338,6 +387,9 @@ export async function eraseReviewDecisionsForSubject(tenantId: string, subjectKe
       // twice. The digest is deterministic, so a concurrent erasure of the same
       // row writes the same key.
       await decisions.delete(keyOf(d));
+      // Another row of the same person may hold that key already: the newest vote stands.
+      const held = await decisions.get(keyOf(next));
+      if (held && held.decidedAt > d.decidedAt) { touched += 1; continue; }
     }
     await decisions.put(next);
     touched += 1;
@@ -346,10 +398,11 @@ export async function eraseReviewDecisionsForSubject(tenantId: string, subjectKe
 }
 
 /** The key ref an erased voter's row is re-keyed to: a SHA-256 of the gate and
- *  the original ref. Deterministic (so retries and concurrent erasures agree),
+ *  the voter's person key. Deterministic (so retries and concurrent erasures agree),
  *  distinct per voter at a gate, and it never stores the id itself. */
+const ERASED_KEY_PREFIX = 'erased:';
 function erasedKeyRef(gateId: string, ref: string): string {
-  return `erased:${createHash('sha256').update(`${gateId}\u0000${ref}`).digest('hex')}`;
+  return `${ERASED_KEY_PREFIX}${createHash('sha256').update(`${gateId}\u0000${ref}`).digest('hex')}`;
 }
 
 /** ADR 0464 — cover this host store on the subject-erasure seam. Called from

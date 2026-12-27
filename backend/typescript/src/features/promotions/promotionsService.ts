@@ -36,6 +36,7 @@ import type { SubjectExportSections } from '../../host/subjectExport.js';
 import { getProducts, listOrders, quantizeMoney, CURRENCIES, ORDER_IDEM_STALE_MS, type Order, type Product } from '../commerce/commerceService.js';
 import type { OrderDiscountContext, OrderDiscountResult, AppliedPromotion } from '../commerce/promotionSeam.js';
 import { resolveSegmentMembers } from '../crm/segmentsService.js';
+import { orgAudience } from '../crm/contactAudience.js';
 import { resolveToggle } from '../../host/featureToggles/service.js';
 import { createLogger } from '../../observability/logger.js';
 
@@ -139,7 +140,7 @@ function currencyOrThrow(raw: string): string {
 
 const promotions = new DurableCollection<Promotion>('promotions:promo', (p) => p.promotionId, undefined, (p) => p.tenantId);
 declareCollection('promotions:promo', { // ADR 1169 P2
-  owner: 'promotions', description: 'A rule-based promotion of an org: type, reward, product scope, thresholds, budget, currency, CRM segment target, schedule, priority and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the org pricing record; deleted only by the merchant or the demo seed' },
+  owner: 'promotions', description: 'A rule-based promotion of an org: type, reward, product scope, thresholds, budget, currency, CRM segment target, schedule, priority and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'erasePromotions', retention: { kind: 'permanent', reason: 'the org pricing record; deleted only by the merchant or the demo seed' },
   references: [{ field: 'scope.productIds', target: 'commerce:product', onDelete: 'unlink' }, { field: 'segmentId', target: 'crm:segment', onDelete: 'keep' }],
 });
 
@@ -705,7 +706,9 @@ async function evaluatePromotions(ctx: OrderDiscountContext, active: Promotion[]
     // Segment targeting: a targeted promo needs a matching contact; skip otherwise.
     if (promo.segmentId) {
       if (!ctx.contactId) continue;
-      const members = await resolveSegmentMembers(ctx.tenantId, promo.segmentId).catch(() => []);
+      // ADR 1256 P4 (Q2) — the store's org's audience: another client's segment member is not this store's.
+      const audience = await orgAudience(ctx.tenantId, ctx.orgId || ctx.tenantId);
+      const members = (await resolveSegmentMembers(ctx.tenantId, promo.segmentId).catch(() => [])).filter((m) => audience.reaches(m));
       if (!members.some((m) => m.contactId === ctx.contactId)) continue;
     }
 

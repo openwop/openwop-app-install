@@ -25,6 +25,7 @@ import http from 'node:http';
 import { getSetCookies } from './headerCookies.js';
 import { createApp } from '../src/index.js';
 import { ensureConversationMeta } from '../src/host/conversationStore.js';
+import { createMember } from '../src/host/accessControlService.js';
 
 let server: http.Server;
 let BASE: string;
@@ -172,5 +173,27 @@ describe('CS-BE-1 — conversation resolve is caller-visibility gated', () => {
     // No chatSessionId, no meta for the gate-derived id → unowned → visible.
     const runId = await createConversationRun(alice.call);
     expect((await exchange(mallory.call, runId, 'unowned is tenant-visible')).status).toBe(200);
+  });
+
+  it('with enforcement on, a Viewer who may see a conversation still sends a turn (ADR 0778 C3), and only they', async () => {
+    const vera = await loginClient('vera-authz@x.test');
+    await createMember({ tenantId: TENANT, orgId: 'org-authz', subject: vera.userId, displayName: 'Vera', roles: ['viewer'] });
+    const open = await createConversationRun(alice.call);
+    const owned = await createConversationRun(alice.call, 'conv-owned-by-alice');
+    const prev = process.env.OPENWOP_AUTHORIZATION_ENFORCEMENT;
+    process.env.OPENWOP_AUTHORIZATION_ENFORCEMENT = 'true';
+    try {
+      const sent = await exchange(vera.call, open, 'hello from a viewer');
+      expect(sent.status, JSON.stringify(sent.body)).toBe(200);
+      // Not visible to her: the conversation's own gate still answers.
+      const hidden = await exchange(vera.call, owned, 'not mine');
+      expect(hidden.status).toBe(404);
+      expect(hidden.body.error).toBe('interrupt_not_found');
+      // No membership at all: the entry gate refuses.
+      expect((await exchange(mallory.call, open, 'no role')).status).toBe(403);
+    } finally {
+      if (prev === undefined) delete process.env.OPENWOP_AUTHORIZATION_ENFORCEMENT; else process.env.OPENWOP_AUTHORIZATION_ENFORCEMENT = prev;
+    }
+    expect(await userTurnTexts(alice.call, open)).toEqual(['hello from a viewer']);
   });
 });

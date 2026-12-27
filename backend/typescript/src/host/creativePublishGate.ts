@@ -1,7 +1,7 @@
 /**
  * ADR 0945 D5 — the ONE publish-edge gate for creative that leaves the tenant.
- * Called by `adsAdapter.publishAd` and the campaign-ops CMS destination
- * adapter (ADR 0922 D2); the social adapter (ADR 0953) calls it when it ships.
+ * Called by `adsAdapter.publishAd`, the campaign-ops CMS destination
+ * adapter (ADR 0922 D2) and `socialAdapter.publishPost` (ADR 0953).
  *
  * It refuses, in order:
  *  - `fidelity_unverified` for AI bytes that are not a library asset (nothing

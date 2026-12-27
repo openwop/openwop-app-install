@@ -35,7 +35,8 @@ export const messages = {
   copyFeedUrl: 'Copy feed.rss URL',
 
   // SEO editor header
-  copyPublicUrl: 'Copy public URL',
+  copyPublicUrl: 'Copy page address',
+  noPageAddress: 'No page address yet. Connect a domain to get one.',
   publishToGoLive: 'Publish in the CMS to go live',
 
   // SEO editor field labels
@@ -61,6 +62,7 @@ export const messages = {
   copied: 'Copied',
   seoSaved: 'SEO saved',
   seoLiveTier: 'This page is live or scheduled, so only a workspace admin can change its SEO.',
+  seoChanged: 'Someone changed this page’s search settings after you opened it. Reload to see their change, then make your edit again.',
 
   // Toasts / errors
   loadPagesFailed: 'Failed to load pages.',

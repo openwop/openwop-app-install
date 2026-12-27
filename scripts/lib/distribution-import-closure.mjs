@@ -137,7 +137,8 @@ const edgeMemo = new Map();
 function parseModuleEdges(src, fileName) {
   const ts = typescript();
   const kind = fileName.endsWith('.tsx') ? ts.ScriptKind.TSX : /\.m?js$/.test(fileName) ? ts.ScriptKind.JS : ts.ScriptKind.TS;
-  const sf = ts.createSourceFile(fileName, src, ts.ScriptTarget.Latest, false, kind);
+  // No JSDoc: a comment holds no edge, and parsing them is time spent on every file.
+  const sf = ts.createSourceFile(fileName, src, { languageVersion: ts.ScriptTarget.Latest, jsDocParsingMode: ts.JSDocParsingMode.ParseNone }, false, kind);
   const out = [];
   const isRelSpec = (node) => node !== undefined && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) && /^\.\.?\//.test(node.text);
   const allTypeElements = (els) => els.length > 0 && els.every((e) => e.isTypeOnly);
@@ -161,6 +162,50 @@ function parseModuleEdges(src, fileName) {
   };
   visit(sf);
   return out.map((e) => ({ ...e, line: sf.getLineAndCharacterOfPosition(e.pos).line + 1 }));
+}
+
+/**
+ * A text-level SUPERSET of the specifiers `moduleEdges` can return, used only to
+ * decide whether a file needs the AST parse at all. It never produces an edge:
+ * a file it passes is parsed exactly as before, so the edges (and their lines)
+ * come from the AST alone.
+ *
+ * Why it is a superset. Every edge's specifier is a string or no-substitution
+ * template literal whose cooked text starts with `.`, so its raw text starts
+ * with `.` or with an escape (`\`). For each quote character q, `REL_SPEC_RES`
+ * matches from every q followed by either, up to the next q or backslash. A
+ * match never consumes a q, so every q in the file is tried as an opening
+ * quote, and no earlier match can swallow a literal's opening quote (the #6704
+ * failure). For an unescaped q-literal the capture therefore ends exactly at
+ * its closing quote and IS its cooked text, and `keeps` is asked the same
+ * question the scan asks of the edge. A capture holding a backslash
+ * (`'..\x2f…'`, `'\x2e./…'`) or a CR (a template normalises CRLF) may differ
+ * from the cooked text, so the file is parsed. Comments, regexes and prose only
+ * add candidates, never remove one.
+ *
+ * MEASURED 2026-12-22 at load ~20: the scan's output on the real tree is
+ * identical with and without it, it parses about half the bytes it used to,
+ * and a `scanTree` takes ~30% less CPU. The parse was ~80% of that scan, which
+ * `check-feature-import-boundary` pays in-process and again in its sabotage
+ * child.
+ */
+const REL_SPEC_RES = [/'([.\\][^'\\]*\\?)/g, /"([.\\][^"\\]*\\?)/g, /`([.\\][^`\\]*\\?)/g];
+export function mayHaveCrossFeatureEdge(src, keeps) {
+  const candidates = relativeSpecifierCandidates(src);
+  return candidates === null || candidates.some(keeps);
+}
+
+/** That superset itself: every relative specifier `moduleEdges(src)` can return, or
+ *  null when only the parse can say (an escape or a CR in a candidate). */
+export function relativeSpecifierCandidates(src) {
+  const out = new Set();
+  for (const re of REL_SPEC_RES) {
+    for (const m of src.matchAll(re)) {
+      if (/[\\\r]/.test(m[1])) return null;
+      if (/^\.\.?\//.test(m[1])) out.add(m[1]);
+    }
+  }
+  return [...out];
 }
 
 /**
@@ -193,6 +238,12 @@ export function scanImportEdges({ root, srcDir, registryFile, featureImportersOn
     // Cheap prefilter: an edge into a feature package needs `features/` in the
     // specifier, or (from inside src/features/) a `../` sibling path.
     if (!src.includes('features/') && !(abs.startsWith(featuresDir + sep) && src.includes('../'))) continue;
+    // Exact prefilter: skip the TypeScript parse when no relative specifier in
+    // the file could survive the `target` test below. See mayHaveCrossFeatureEdge.
+    if (!mayHaveCrossFeatureEdge(src, (spec) => {
+      const target = ownerOf(resolve(dirname(abs), spec));
+      return target !== null && target !== from;
+    })) continue;
     for (const m of moduleEdges(src, abs)) {
       const target = ownerOf(resolve(dirname(abs), m.spec));
       if (target === null || target === from) continue;

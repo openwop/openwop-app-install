@@ -69,7 +69,7 @@ export interface WidgetConfig {
 const keyOf = (w: Pick<WidgetConfig, 'tenantId' | 'orgId' | 'widgetId'>): string => `${w.tenantId}:${w.orgId}:${w.widgetId}`;
 const widgets = new DurableCollection<WidgetConfig>('chatwidget:config', keyOf);
 declareCollection('chatwidget:config', { // ADR 1169 P2
-  owner: 'chat-widget', description: 'A public chat widget of an org: agent, allowed domains, caps, anonymous tool grant, business name, privacy URL, the embed capability token, status and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the widget' },
+  owner: 'chat-widget', description: 'A public chat widget of an org: agent, allowed domains, caps, anonymous tool grant, business name, privacy URL, the embed capability token, status and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseChatWidgetConfigSubject', retention: { kind: 'permanent', reason: 'kept until a user deletes the widget' },
 });
 
 // PUB-6: token → widget-key secondary index, so the UNAUTHENTICATED `resolveWidgetByToken`

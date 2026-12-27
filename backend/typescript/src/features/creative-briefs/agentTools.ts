@@ -57,7 +57,7 @@ async function resolveReadOrg(scope: BriefToolScope, orgIdInput: unknown): Promi
 
 export function registerCreativeBriefsAgentTools(): void {
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     def: {
       name: CREATIVE_BRIEFS_LIST_TOOL_ID,
@@ -98,7 +98,7 @@ export function registerCreativeBriefsAgentTools(): void {
   // directing. Schema-carrying: `directions[]` order is what a render or reel's
   // `directionIndex` cites, so the output is never compacted.
   registerFeatureAgentTool({
-    contentTrust: 'untrusted',
+    contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'read',
     schemaCarrying: true,
     def: {
@@ -126,7 +126,7 @@ export function registerCreativeBriefsAgentTools(): void {
       if (!briefId) return toolError('validation_error', 'Pass `briefId` (from openwop:creative-briefs.list).');
       const b = await getBrief(scope.tenantId, gate.orgId, briefId);
       if (!b) return toolError('not_found', 'Creative brief not found in this organization.');
-      const names = await resolveMoodBoardNames(b);
+      const names = await resolveMoodBoardNames(b, scope.actingUserId);
       return {
         content: JSON.stringify({
           orgId: gate.orgId,

@@ -54,5 +54,6 @@ describe.skipIf(!dsn)('ADR 1180 P3 — postgres live', () => {
       return r ? ({ v: r.v, ns: r.ns, tenant_id: r.tenant_id, version: Number(r.version), updated_at: r.updated_at } satisfies RawStampRow) : null;
     },
     clear: async (keys) => { await client!.query(`DELETE FROM host_ext_kv WHERE k = ANY($1::text[])`, [keys]); },
+    expiresAt: async (k) => (await client!.query<{ expires_at: string | null }>(`SELECT expires_at FROM host_ext_kv WHERE k = $1`, [k])).rows[0]?.expires_at ?? null,
   });
 });

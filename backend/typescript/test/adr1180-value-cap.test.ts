@@ -31,8 +31,10 @@ import {
   HostExtValueTooLargeError,
   __resetHostExtValueCapLog,
   hostExtValueCapMode,
+  hostExtValueCapSnapshot,
   initHostExtPersistence,
 } from '../src/host/hostExtPersistence.js';
+import { valueCapCheck } from '../src/features/data-health/service.js';
 import { errorEnvelopeMiddleware } from '../src/middleware/errorEnvelope.js';
 import type { Storage } from '../src/storage/storage.js';
 
@@ -214,6 +216,33 @@ describe('ADR 1180 DOC-10 — the value-size cap at the write seam', () => {
     const c = col('media:bytes');
     await c.put({ id: 'a', tenantId: 't1', blob: big(300 * 1024) });
     expect(await c.get('a')).not.toBeNull();
+  });
+
+  it('ADR 1220 P1: an over-cap write counts once, an under-cap one never, and the value-cap check reads the counts (no content)', async () => {
+    expect(valueCapCheck(hostExtValueCapSnapshot())).toMatchObject({ id: 'value-cap', status: 'ok', code: 'clean' });
+    const c = col();
+    await c.put({ id: 'small', tenantId: 't1', blob: big(10 * 1024) });
+    expect(hostExtValueCapSnapshot().overCap).toBe(0);
+    // enforce (the runner default): refused, counted once as over-cap AND refused.
+    await expect(c.put({ id: 'a', tenantId: 't1', blob: `SECRET-${big(300 * 1024)}` })).rejects.toBeInstanceOf(HostExtValueTooLargeError);
+    // exempt in enforce: over-cap, not refused.
+    await col('media:bytes').put({ id: 'm', tenantId: 't1', blob: big(300 * 1024) });
+    const snap = hostExtValueCapSnapshot();
+    expect(snap).toMatchObject({ mode: 'enforce', overCap: 2, refused: 1 });
+    expect(snap.namespaces.map((n) => [n.namespace, n.overCap, n.refused, n.exempt])).toEqual([['test:value-cap', 1, 1, false], ['media:bytes', 1, 0, true]]);
+    expect(JSON.stringify(snap)).not.toContain('SECRET-');
+    const refused = valueCapCheck(snap);
+    expect(refused).toMatchObject({ status: 'attention', code: 'refused', params: { refused: 1, overCap: 2, topCount: 2, ns0: 'test:value-cap', nsExempt1: 1 } });
+    expect(JSON.stringify(refused)).not.toContain('SECRET-');
+    // warn: stored and counted, never attention.
+    outsideTestRunner('development');
+    captureLogs();
+    __resetHostExtValueCapLog();
+    await c.put({ id: 'b', tenantId: 't1', blob: big(300 * 1024) });
+    vi.restoreAllMocks();
+    expect(valueCapCheck(hostExtValueCapSnapshot())).toMatchObject({ status: 'info', code: 'over-cap', params: { overCap: 1, refused: 0 } });
+    process.env.OPENWOP_HOSTEXT_VALUE_CAP_MODE = 'off';
+    expect(valueCapCheck(hostExtValueCapSnapshot())).toMatchObject({ status: 'info', code: 'off' });
   });
 });
 

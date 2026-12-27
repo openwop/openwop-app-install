@@ -34,11 +34,12 @@ export function NavRailItemContent({ classPrefix, icon, label, locked, lockedLab
   return (
     <>
       <span className={`${classPrefix}-icon nav-rail-item-icon`} aria-hidden>{icon}</span>
-      {/* The desktop rail intentionally hides its visible label when compact.
-          Keep the destination name in the accessibility tree: an icon alone
-          is not a link name, and tooltips are not a reliable accessible name. */}
+      {/* Compact is a Material 3 navigation rail (ADR 1350 D2): the label sits
+          under the icon, visible, and stays the link's text, so the accessible
+          name is the destination's name. A separate class keeps the drawer's
+          `*-label` rules (hidden when collapsed) off it. */}
       {compact
-        ? <span className="sr-only">{label}</span>
+        ? <span className="nav-rail-item-rail-label">{label}</span>
         : <span className={`${classPrefix}-label nav-rail-item-label`}>{label}</span>}
       {locked && !compact ? <span role="img" className="app-nav-lock" aria-label={lockedLabel}><LockIcon size={13} /></span>
         : badge && !compact ? <span className="nav-badge nav-badge--beta">{badge}</span> : null}

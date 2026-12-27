@@ -90,6 +90,16 @@ only in a pack version.
   packs keep the versions they were synced or published at.
 - Test: `scripts/test-train-allocate-versions.mjs` (gate self-test lane).
 
+> **ADDED 2026-12-23: the hook also settles `CHANGELOG.md` when two cars only add to it.**
+> Most PRs add their entry at the top of a section, so two of them clash there although
+> their code does not. MEASURED: of eleven open PRs merged in order, three stopped on
+> `CHANGELOG.md` and nothing else. `resolve` now keeps both entries, the train's first,
+> when each side is whole new entries at one place (the diff3 base is empty, each side opens
+> with an entry, and what follows does too) and no entry is on both. A line added to an
+> existing entry, an entry both sides add, an edit or a
+> removal of an existing line, a hunk that carries a heading, and every other file are
+> still the author's to resolve.
+
 **D4 — the defect-pin vocabulary check skips translation catalogs.** The creative-briefs
 size help, "Leave both empty if it is not fixed yet.", matched "NOT FIXED". The check is
 about prose in tests that blesses a defect; product copy is never that, and rewording

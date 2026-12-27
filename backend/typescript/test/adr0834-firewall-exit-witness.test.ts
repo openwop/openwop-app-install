@@ -70,7 +70,7 @@ beforeAll(async () => {
   // a witness must see EXECUTION, never infer it from a verdict.
   for (const [name, effect] of [[CODE_EXEC, 'write'], [PROBE_READ, 'read']] as const) {
     registerFeatureAgentTool({
-      contentTrust: 'trusted', effect,
+      contentTrust: 'trusted', contentOrigin: 'workspace', effect,
       def: { name, description: `ADR 0834 probe ${name}`, inputSchema: { type: 'object' } },
       run: async () => { executed.push(name); return { content: 'ran' }; },
     });
@@ -115,7 +115,7 @@ describe('S4 — off-host and arbitrary fan-out tools are held in safe mode', ()
   const DECLARED = 'openwop:adr0834.probe-declared';
   beforeAll(() => {
     registerFeatureAgentTool({
-      contentTrust: 'trusted', effect: 'write', safeModeApproval: { reason: 'probe reason' },
+      contentTrust: 'trusted', contentOrigin: 'workspace', effect: 'write', safeModeApproval: { reason: 'probe reason' },
       def: { name: DECLARED, description: 'ADR 0834 declared probe', inputSchema: { type: 'object' } },
       run: async () => ({ content: 'ran' }),
     });

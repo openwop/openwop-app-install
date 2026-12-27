@@ -27,7 +27,7 @@
  */
 
 import { isInternalHref } from '../../../lib/internalHref.js';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useLocation, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { config, fetchOpts } from '../../../client/config.js';
@@ -39,13 +39,17 @@ import { RenderSections } from '../../cms/SectionRenderer.js';
 import type { Section } from '../../cms/cmsClient.js';
 import { fetchPublicPageResult } from '../../site/siteClient.js';
 import { getVisitorKey, consentTokenFor } from '../../site/visitorConsent.js';
-import { noteLanding, utmParams, visitSource } from '../../site/visitorSignal.js';
+import { noteLanding, trackPageview, utmParams, visitSource } from '../../site/visitorSignal.js';
 import { useVisitorConsent } from '../../site/useVisitorConsent.js';
 import { VisitorConsentBanner } from '../../site/VisitorConsentBanner.js';
 import { FormEmbedProvider } from '../../forms/render/embedContext.js';
 import { FunnelCheckoutPanel, FunnelOneClickPanel, waitForPaid, type Purchase, type StepOffer } from './FunnelOfferPanel.js';
 import { clearPlace, readPlace, resumeLinkUrl, savePlace } from './funnelResume.js';
 import { copyToClipboard } from '../../../ui/copyToClipboard.js';
+import { HEAT_PAGE, usePublicHeat } from '../../site/usePublicHeat.js';
+
+// FRM-10 (ADR-1324) — forms that open over a step; never on a money or application step.
+const FormDisplays = lazy(() => import('../../forms/FormDisplays.js').then((m) => ({ default: m.FormDisplays })));
 
 interface ViewStep {
   ix: number;
@@ -65,8 +69,18 @@ interface ViewPayload {
   complete?: boolean;
   /** VP-R2-3 (FN-G5) — the operator-authored "what now" for a finished funnel. */
   completionCta?: { label: string; url: string };
+  /** ADR 1326 D2 — on the entry, where this consented visitor stopped last time
+   *  (kept by the server, so it holds across browsers that share the visitor key). */
+  resume?: { stepIx: number; stepId: string };
 }
 
+/** ADR 1322 D3 — the referring site's HOST only (never its path), so the server can
+ *  name one source word for the step's counts. Nothing is sent without a referrer. */
+function referrerHostParam(orgId: string): { ref?: string } {
+  const r = visitSource(orgId).referrer;
+  if (!r) return {};
+  try { return { ref: new URL(r).hostname }; } catch { return {}; }
+}
 const PUB = (orgId: string) => `${config.baseUrl}/host/openwop-app/public/${encodeURIComponent(orgId)}/funnels`;
 
 type ViewState =
@@ -117,6 +131,8 @@ export function FunnelViewerPage({ orgId, slug }: { orgId: string; slug: string 
   // can do, so ANY failed load with a step on screen keeps it and offers retry.
   const [advanceFailed, setAdvanceFailed] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
+  // BEH-01 (ADR 1288) — each step's clicks, under its own key: a funnel is many pages.
+  usePublicHeat(orgId, state.kind === 'step' ? HEAT_PAGE.funnelStep(slug, state.step.stepId) : null);
   // ADR 0860 D5 — the visitor key exists only once the visitor's decision allows
   // it, and is read in an EFFECT (it may write storage), never during render. The
   // ref feeds the loaders; the state feeds the embedded form's context. A decision
@@ -131,6 +147,9 @@ export function FunnelViewerPage({ orgId, slug }: { orgId: string; slug: string 
     vkRef.current = getVisitorKey(orgId);
     setVk(vkRef.current);
   }, [orgId, consent.decision]);
+  // ADR 1276 D4 (ANL-03) — one pageview per funnel opened, for the funnel's address.
+  // Steps do not change the address; per-step views stay the funnel report's.
+  useEffect(() => trackPageview(orgId), [orgId, slug]);
   const [purchase] = useState<Purchase | null>(() => takePurchase(orgId, slug));
   const consentHeaders = useCallback((): Record<string, string> => {
     const token = vkRef.current ? consentTokenFor(orgId) : undefined;
@@ -189,6 +208,14 @@ export function FunnelViewerPage({ orgId, slug }: { orgId: string; slug: string 
     }
   }, [orgId, slug, consentHeaders]);
 
+  /** ADR 1326 D2 — "Start again" also removes the place the server kept. Best
+   *  effort: the offer is already gone from the screen either way. */
+  const forgetKeptPlace = useCallback((): void => {
+    const key = vkRef.current;
+    if (!key) return;
+    void fetch(`${PUB(orgId)}/${encodeURIComponent(slug)}/visit?${new URLSearchParams({ vk: key }).toString()}`, fetchOpts({ method: 'DELETE', headers: consentHeaders() })).catch(() => undefined);
+  }, [orgId, slug, consentHeaders]);
+
   /** Render a payload. `hasSession` = a step is on screen and must survive any
    *  failure (FN-R2-1). Returns true when something rendered. */
   const show = useCallback(async (result: CallResult, hasSession: boolean, isStale: () => boolean): Promise<boolean> => {
@@ -241,7 +268,7 @@ export function FunnelViewerPage({ orgId, slug }: { orgId: string; slug: string 
     const key = vkRef.current;
     // The campaign tags ride every step request: the funnel's routing rules and its
     // step events read them, and neither needs a visitor key.
-    const q = new URLSearchParams({ ...(key ? { vk: key } : {}), ...utmParams(visitSource(orgId).utm) }).toString();
+    const q = new URLSearchParams({ ...(key ? { vk: key } : {}), ...utmParams(visitSource(orgId).utm), ...referrerHostParam(orgId) }).toString();
     void call(`${path}${q ? `?${q}` : ''}`).then(async (r) => {
       if (gen !== navGen.current) return; // a newer navigation superseded this load
       // FN-R2-5 — a dead ?step deep link falls back to the ENTRY once instead
@@ -275,7 +302,7 @@ export function FunnelViewerPage({ orgId, slug }: { orgId: string; slug: string 
     try {
       const key = vkRef.current;
       const sub = submissionId ?? returnSubmission.current ?? undefined;
-      const q = new URLSearchParams({ from: fromStepId, ...(key ? { vk: key } : {}), ...(sub ? { submission: sub } : {}), ...utmParams(visitSource(orgId).utm) });
+      const q = new URLSearchParams({ from: fromStepId, ...(key ? { vk: key } : {}), ...(sub ? { submission: sub } : {}), ...utmParams(visitSource(orgId).utm), ...referrerHostParam(orgId) });
       const r = await call(`/next?${q.toString()}`);
       if (gen !== navGen.current) return; // Back was clicked mid-flight — it wins
       // FN-G4 — distinguish "this advance failed" from "this funnel is gone".
@@ -356,8 +383,13 @@ export function FunnelViewerPage({ orgId, slug }: { orgId: string; slug: string 
     if (!placeChecked.current) {
       placeChecked.current = true;
       if (plainEntry.current && ix === 0) {
-        const place = readPlace(orgId, slug, Date.now());
-        if (place && place.stepCount === stepCount) setResumeIx(place.ix);
+        // ADR 1326 D2 — the server's kept place first; the device's own as before.
+        const kept = state.payload.resume;
+        if (kept && Number.isInteger(kept.stepIx) && kept.stepIx > 0 && kept.stepIx < stepCount) setResumeIx(kept.stepIx);
+        else {
+          const place = readPlace(orgId, slug, Date.now());
+          if (place && place.stepCount === stepCount) setResumeIx(place.ix);
+        }
       }
     }
     if (ix > 0) {
@@ -467,7 +499,7 @@ export function FunnelViewerPage({ orgId, slug }: { orgId: string; slug: string 
             >
               {t('viewerResumeContinue', { n: resumeIx + 1 })}
             </button>
-            <button type="button" className="fp-btn fp-btn--ghost u-w-auto" onClick={() => { clearPlace(orgId, slug); setResumeIx(null); }}>
+            <button type="button" className="fp-btn fp-btn--ghost u-w-auto" onClick={() => { clearPlace(orgId, slug); setResumeIx(null); forgetKeptPlace(); }}>
               {t('viewerResumeRestart')}
             </button>
             {/* ADR 0559 (A1) — only on a funnel the operator opted in. The link is the
@@ -564,6 +596,8 @@ export function FunnelViewerPage({ orgId, slug }: { orgId: string; slug: string 
           </button>
         )}
       </div>
+      {/* Outside the step's form context: a pop-up's submission is not the step's. */}
+      <Suspense fallback={null}><FormDisplays key={step.stepId} orgId={orgId} page={step.pageSlug} place={step.kind} /></Suspense>
       {/* ADR 0860 D6 — this surface uses a visitor key, so it carries the choice. */}
       {consentLayer}
     </div>

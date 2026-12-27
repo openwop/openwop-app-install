@@ -2,7 +2,7 @@
 
 Status: Accepted (decided 2026-12-19). Not yet built. The `/architect` security pass
 (2026-12-19, below) found 2 Blockers, 4 Majors and 3 Minors; all are folded into the
-Decision and the phases.
+Decision and the phases. · **Addition 2026-12-22: accepted, phases open** (approved answers and handover)
 
 Date: 2026-12-19
 
@@ -289,3 +289,129 @@ Strengths noted: the change narrows an existing, already-reviewed lane (ADR 0468
 instead of adding a second public-agent system; the credential stays the workspace's own
 binding with no managed fallback; visitor input is already fenced.
 
+---
+
+## Addition 2026-12-22 — approved answers, qualifying questions and handover
+
+Status: Accepted (2026-12-22, user direction: build all planned work)
+Requirement: ENG-10 (R2)
+
+> Append this file to `1264-widget-visitor-tools-scoped-to-agent-allowlist.md`. ADR 1264
+> owns visitor tools and its phases stand. This text adds D7 to D10 and phases P6 to P8.
+> They need no visitor tool, so they work while `OPENWOP_ANON_ACTOR_ENABLED` is off.
+> Paths are under `backend/typescript/src/` unless they start with another top folder.
+
+### Context
+
+The default visitor reply is one model completion with the agent's prompt
+(`features/chat-widget/publicGateway.ts:118`). It searches nothing, so it can invent an
+answer. There is no way to reach a person. Two pieces already exist and are not joined:
+
+- Knowledge search with passages: `searchDetailed` (`features/kb/kbService.ts:3081`).
+- Tickets a visitor can write to and read back: `features/service-desk/widgetRoutes.ts`,
+  `createTicket` and `ticketIdFor` (`tickets.ts`), and replies through `deliverOutbound`
+  (`delivery.ts:108`), whose `widget` channel makes a reply visible on the visitor's thread.
+
+### Decision
+
+#### D7. Answers come from chosen knowledge, or not at all
+
+`WidgetConfig.answers?: { mode: 'open' | 'approved-only'; collectionIds: string[] }`.
+Existing widgets keep `open`. New widgets start at `approved-only`.
+
+- The operator chooses collections of the widget's own client. Choosing one is an explicit
+  statement that its text may be shown to the public. The save needs `workspace:write` in
+  that client and read access to the collection. The screen lists how many
+  documents become public.
+- The gateway, not the model, runs the search before the reply, with the operator's chosen
+  collections only and the public caller lane that shared collections use
+  (`features/kb/shareResolver.ts`). A document with access rules of its own is left out.
+- **The rule is enforced by the host.** With no passage above the collection's score floor,
+  the model is not called. The visitor gets a fixed sentence in their language: "I do not
+  have an approved answer to that", with the handover offer. With passages, the model must
+  return a structured result `{ answer, passageIds }` through `responseSchema`. An empty or
+  unknown `passageIds` gives the same fixed sentence. One repair attempt is allowed.
+- Passages are fenced as untrusted text. The reply shows the document title as its source,
+  and a link only when the document has a public address.
+- Results per thread are recorded as `answered`, `no_answer` or `handed_over`. The widget
+  page shows these three counts and lists unanswered questions, so staff can add documents.
+
+#### D8. Qualifying questions
+
+`WidgetConfig.qualify?: { questions: Array<{ id; text; kind: 'text' | 'choice'; choices? }> }`,
+at most three. The gateway asks them in order, after the first answer and before handover.
+The host asks and stores them; the model does not decide what is asked. Answers live on the
+visitor thread and expire with it. They move to the ticket when the visitor hands over.
+They never grade a lead by themselves. Lead qualification stays with ADR 0954.
+
+#### D9. Handover to a person
+
+- The visitor can press "Talk to a person" at any time. It is also offered after a missing
+  answer. The model cannot refuse it.
+- `POST /host/openwop-app/public/widget/handover` takes the session id, an optional email
+  and an optional name, each with a sentence saying why it is asked for. It creates one
+  ticket through `createTicket` with `channel: 'widget'`, the widget's client,
+  `replyChannel: { kind: 'widget' }` and external key `chat:<thread id>`, so pressing twice
+  makes one ticket. The first message holds the conversation so far and the answers from D8.
+- `Ticket.handling` is defined by ADR 1335 D4 as `'ai-drafts' |
+  'human'`, default `human`. A handover ticket is `human`. This text adds a third value,
+  `'ai-replies'`, allowed only on a `chat:` ticket and set only by staff ("Let the assistant
+  answer again"). Unless it is `ai-replies`, the gateway does not call the model once a ticket
+  exists: a new visitor message is appended with `appendMessageResult`. A person's reply sets
+  `human` again, as that ADR says. SMS and social tickets
+  refuse `ai-replies`.
+- Replies are read by the embedded chat on its next poll, through a widget route that
+  returns only public messages. Internal notes never leave the server. Polling runs every
+  five seconds while the chat is open and stops when it is closed.
+- If the visitor left an email and the chat is closed, one notice says a reply is waiting.
+  It uses `sendTransactional` and contains no message text.
+- **Hours.** `WidgetConfig.hours?` uses the same weekly shape as booking pages. Outside
+  them the visitor is told when people are back. The host never says that someone is there
+  when nobody is.
+- With the service desk off, the button is not shown and the missing answer sentence offers
+  the client's contact page. The widget settings say what must be turned on.
+
+#### D10. Stated limits
+
+The disclosure line that the visitor is talking to an AI stays, and changes to the person's
+display name when a person answers. Turn and session limits still apply before handover.
+After handover, visitor messages count against a separate limit of 30 an hour per session.
+
+### Matrix (what changes)
+
+| Row | Answer |
+|---|---|
+| Feature-package | `features/chat-widget`, with one field in `features/service-desk` |
+| Toggle + admin UI | Existing `chat-widget`, and `service-desk` with `service-desk.widget` for handover |
+| Workflow surface, node pack, agent pack | None |
+| AI-chat / envelopes | No tool. Structured output through `responseSchema` |
+| Public surface | Two routes beside the existing ones, behind the same domain, token, honeypot and rate checks |
+| RBAC + isolation | Collections must belong to the widget's client. The ticket takes its client from the widget, never from the request |
+| Replay / fork | The default lane has no run. Tool turns keep ADR 1264 D5: they cannot be forked |
+| Frontend | `WidgetsPage`, `WidgetConversations`, the embed script |
+
+**RFC verdict:** host-only. No wire change. **Alternatives rejected:** telling the model in
+its prompt to answer only from documents, which cannot be enforced; a second live-chat
+inbox; making knowledge a visitor tool only, which would keep ENG-10 behind a server switch.
+
+**Privacy.** Threads keep their seven-day life. Ticket erasure and export already cover the
+requester and message text. The email is used for this conversation only and gives no
+marketing consent. A ticket made from a chat copies text into a longer-lived record, and the
+handover screen says so.
+
+### Phases
+
+| Phase | One PR | Files | Done when | Extend | Sabotage |
+|---|---|---|---|---|---|
+| P6 | D7: approved answers | `widgetService.ts`, `publicGateway.ts`, `approvedAnswer.ts`, `WidgetsPage.tsx` | No passage means no model call. An invented passage id gives the fixed sentence. Another client's collection is refused | `chat-widget-public-gateway.test.ts` | Call the model with no passages |
+| P7 | D9, D10: handover | `publicGateway.ts`, `service-desk/{ticketTypes,tickets}.ts`, embed script | While a person handles the ticket the model is never called. Two presses make one ticket. An internal note is never returned | `adr1018-widget-conversations.test.ts`, `service-desk.test.ts` | Skip the `handling` check |
+| P8 | D8: questions, and the unanswered list | `widgetService.ts`, `visitorThreads.ts`, `WidgetConversations.tsx` | At most three questions. Answers reach the ticket | `chat-widget-service.test.ts` | Let the model pick the questions |
+
+**Dependencies and overlaps.** KNO-13 (ADR 1285) decides who may read a document at search
+time; P6 uses it. P7 follows P2 of ADR 1335, which adds
+`handling`. If P7 lands first, it adds the field with that contract.
+
+### Open questions, with the default taken
+
+1. Should existing widgets move to approved-only? Default: no, only new ones; the page advises it.
+2. Must a visitor leave an email? Default: no.

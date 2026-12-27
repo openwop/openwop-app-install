@@ -37,6 +37,8 @@ import {
 } from '../types.js';
 import { getNotificationEmitter } from '../notifications/emitter.js';
 import { openSseChannel } from '../host/sseChannel.js';
+import { mayViewInterruptReview } from '../host/reviewProjection.js';
+import { authCtx as reviewReadCtx } from './reviews.js';
 import { isWorkspaceRootPair, onMemberAuthorityLost } from '../host/accessControlService.js';
 import { subjectKeyForms } from '../host/subjectErasureRedaction.js';
 import { isCurrentNotificationAudience, notificationSubject, subjectNotificationRoles } from '../notifications/audience.js';
@@ -155,8 +157,22 @@ export function registerNotificationRoutes(app: Express, deps: Deps): void {
         // An addressed row (incl. an ADR 0816 materialised role row) is judged by
         // its addressee alone; only an UNADDRESSED role row needs the role check.
         if (!n.recipientUserId && n.recipientRole && recipient && !roles.includes(n.recipientRole)) return;
-        res.write(`event: notification\n`);
-        res.write(`data: ${JSON.stringify(projectNotification(n))}\n\n`);
+        const write = (): void => {
+          res.write(`event: notification\n`);
+          res.write(`data: ${JSON.stringify(projectNotification(n))}\n\n`);
+        };
+        // ADR 1121 / 1133 — the `review.updated` hint is addressed to nobody, so it reached
+        // every member with the ids and the vote count of a client's or a private project's gate. It goes
+        // only to people the inbox shows that review to. Read per frame, so a member
+        // who lost access stops at once. A failed read drops the hint: it is a
+        // refresh prompt, and the list is read again on its own.
+        if (n.type === 'review.updated' && n.interruptId && !isWildcard) {
+          void mayViewInterruptReview(storage, reviewReadCtx(req), n.interruptId)
+            .then((may) => { if (may && !channel.closed) write(); })
+            .catch(() => { /* a cache hint, never critical */ });
+          return;
+        }
+        write();
       });
 
       const key = tenantId !== undefined && recipient ? streamKey(tenantId, recipient) : null;

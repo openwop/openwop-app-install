@@ -10,7 +10,6 @@
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { scrubOrderCreator, scrubRefundCreator, scrubStockMovementActor } from './commerceService.js';
 import { scrubQuoteCreator, scrubQuoteRevisionActor } from './quotes.js';
-import { scrubProductSubCreator } from './subscriptions.js';
 import { scrubPriceListCreator } from './pricing.js';
 
 import { registerProductSourceVerifier } from '../media/mediaService.js';
@@ -27,14 +26,16 @@ import { registerCommerceTransactionalTemplates } from './transactionalTemplates
 import { startCommerceReservationSweep } from './reservationSweep.js';
 import { startCatalogIndexSweep } from './catalogIndexSweep.js';
 import { backfillAffiliateLedger } from './affiliate.js';
-import { registerSubscriptionRecurrence, registerProductDeletionCleanup } from './subscriptions.js';
+import { eraseSubscriptionsForContact, exportCommerceSubscriptions, registerSubscriptionRecurrence, registerProductDeletionCleanup, scrubProductSubCreator } from './subscriptions.js';
 import { onCrmRecordDeleted } from '../../host/crmRecordLifecycle.js';
-import { registerSubjectEraser, subjectEraserRowGuard } from '../../host/subjectErasure.js';
+import { registerSubjectEraser, subjectEraserRowGuard, SubjectEraserNeedsOperatorError } from '../../host/subjectErasure.js';
 import { registerSubjectExporter } from '../../host/subjectExport.js';
 import { exportCommerceSubject } from './commerceService.js';
 import { deleteSavedPaymentMethodsForContact, anonymizeOrderShippingForContacts, clearOrderSourceForSubject, deleteCartsForUser, catalogIndexGauge } from './commerceService.js';
 import { registerIntegrityGauge } from '../../host/integrityGauges.js';
 import { registerCommerceAssetGrantProvider } from './assetGrantProvider.js';
+import { productGridResolver } from './productGrid.js';
+import { registerContentSectionResolver } from '../../host/contentDataSources.js';
 import { registerFeatureDataPagedExporter } from '../../host/featureDataExport.js';
 import { exportCommerceDataPage } from './dataExport.js';
 import { commerceAppMigrations } from './appMigrations.js';
@@ -52,6 +53,7 @@ export const commerceFeature: BackendFeature = {
     registerProductSourceVerifier(isProductSource); // ADR 0945 P2 — media's product-hint check asks the catalog
     registerFeatureDataPagedExporter('commerce', exportCommerceDataPage); // ADR 0820 §7 + ADR 1110 P3 — read-only, paged export, served after a plan lapse
     registerIntegrityGauge('commerce-catalog-index', catalogIndexGauge); // ADR 1110 D1 — drift + pending intents, daily
+    registerContentSectionResolver('productGrid', productGridResolver); // a page's product grid, drawn on the server
     registerCommerceAssetGrantProvider(); // ADR 1122 P1b — listed products grant their images
     registerCommerceRoutes(deps);
     // ADR 0447 D3 — opening-balance backfill: frozen `balanceOwed` values become
@@ -94,6 +96,7 @@ export const commerceFeature: BackendFeature = {
     // `deleteCartsForUser` for why a contactId-shaped key correctly matches nothing.
     // ADR 1170 P2 — the access-export mirror of the eraser below.
     registerSubjectExporter(exportCommerceSubject, { mirrors: ['eraseCommerce'] });
+    registerSubjectExporter(exportCommerceSubscriptions, { mirrors: ['eraseCommerce'] });
     registerSubjectEraser(async function eraseCommerce(tenantId, subjectKey) {
       const contactIds = new Set<string>([subjectKey]);
       // ADR 1237 P5 — one order that cannot be rewritten must not keep the person's
@@ -112,7 +115,14 @@ export const commerceFeature: BackendFeature = {
       for (const scrub of [scrubRefundCreator, scrubStockMovementActor, scrubQuoteCreator, scrubQuoteRevisionActor, scrubProductSubCreator, scrubPriceListCreator]) {
         await guard.row(() => scrub(tenantId, isThem, ERASED_ACTOR), scrub.name);
       }
-      guard.done();
+      // ADR-1328 D7 — LAST, because it waits on Stripe and an eraser has a time limit: a
+      // slow Stripe must not keep the legs above. It stops the buyer's charges before it
+      // clears their id; a refusal fails the row, so the erasure reports itself incomplete.
+      const subscriptions = await guard.row(() => eraseSubscriptionsForContact(tenantId, subjectKey, guard), 'eraseSubscriptionsForContact');
+      try { guard.done(); } catch (err) {
+        throw subscriptions?.needsOperator ? new SubjectEraserNeedsOperatorError('stripe', err) : err;
+      }
+      return subscriptions?.atStripe ? { keptOutside: 'stripe' } : undefined;
     });
     // ADR 0905 D6 — the transactional transport (the brokered spine) is registered by
     // the `email` feature now, which owns it; commerce only sends through the host seam,

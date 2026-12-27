@@ -26,7 +26,10 @@ import { createLogger } from '../../../observability/logger.js';
 import { isErasureTombstoned, tombstoneId, tombstoneKeyForms } from '../../consent/consentService.js';
 import { declarePiiFields } from '../../../host/dataClassification.js';
 import { subjectKeyForms } from '../../../host/subjectErasureRedaction.js';
-import { getContact } from '../contactsService.js';
+import { getContact, setContactOwnerIfNone } from '../contactsService.js';
+import { createActivity, makeLinkValidators } from '../crmEntitiesService.js';
+import type { CrmEmitOptions } from '../emit.js';
+import { leadUrl } from './leadUrl.js';
 import { commitLeadRoutingDecision, getLeadGrade, getLeadProfile, getLeadRoutingDecision, getPendingLeadRoute, listLeadRoutingCapacityProfiles, restorePendingGrade, type LeadSource } from './leadStore.js';
 import { V0_MODEL_ID, type Band } from './model.js';
 import { getModelVersion } from './modelStore.js';
@@ -59,7 +62,7 @@ const pointers = new DurableCollection<RoutingPointer>(
   'crm:lead-rr', (p) => `${p.tenantId}::${p.orgId}::${p.poolId}`, undefined, (p) => p.tenantId,
 );
 declareCollection('crm:lead-rr', { // ADR 1169 P2
-  owner: 'crm', description: 'A routing pointer for one pool (rule round-robin or an owner capacity pool) with its pending reservations', tenantKey: 'indexed', pii: ['poolId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'routing state; an erasure deletes the owner capacity pools' },
+  owner: 'crm', description: 'A routing pointer for one pool (rule round-robin or an owner capacity pool) with its pending reservations', tenantKey: 'indexed', pii: ['poolId'], erasure: 'eraser', eraser: 'eraseCrmTaskAssignees', retention: { kind: 'permanent', reason: 'routing state; an erasure deletes the owner capacity pools' },
 });
 // CHAN-F19 #7 (ADR 0464 §9) — an owner's capacity pool id is a tenant-salted hash
 // of their member subject, a lookup key that re-identifies them. Declared so the
@@ -171,12 +174,13 @@ function ruleMatches(rule: LeadRoutingRule, lead: { band?: Band; source: LeadSou
 }
 
 /** Route one lead for THIS run; idempotent per (contactId, routingEpoch). */
-export async function routeLead(input: { tenantId: string; orgId: string; contactId: string; routingEpoch: number; runId: string; excludeOwnerHashes?: readonly string[] }): Promise<{ decision: RoutingDecision; replayed: boolean }> {
+export async function routeLead(input: { tenantId: string; orgId: string; contactId: string; routingEpoch: number; runId: string; excludeOwnerHashes?: readonly string[]; origin?: CrmEmitOptions['origin'] }): Promise<{ decision: RoutingDecision; replayed: boolean }> {
   const { tenantId, orgId, contactId, routingEpoch, runId } = input;
   const exclude = new Set(input.excludeOwnerHashes ?? []);
   const recorded = await getRoutingDecision(tenantId, orgId, contactId, routingEpoch);
   if (recorded) {
     await restorePendingGrade(tenantId, orgId, contactId, recorded.runId);
+    await adoptContactOwner(recorded, input.origin); // finishes a round that stopped before it
     return { decision: recorded, replayed: true };
   }
 
@@ -287,11 +291,50 @@ export async function routeLead(input: { tenantId: string; orgId: string; contac
   await restorePendingGrade(tenantId, orgId, contactId, committed.decision.runId);
   if (committed.replayed) return committed;
   if (chosen) {
+    await adoptContactOwner(committed.decision, input.origin);
     await notifyOwner(tenantId, orgId, contactId, routingEpoch, chosen);
   } else {
     log.info('lead_unassigned', { tenantId, orgId, contactId, routingEpoch, skipped: skipped.length });
   }
   return committed;
+}
+
+/** The author of the history entry below. Not the new owner: an entry they wrote
+ *  would count as their first touch and stop the clock (`checkFirstTouch`). */
+export const LEAD_ROUTING_ACTOR = 'system:crm-lead-routing';
+const ownerEntryId = (d: RoutingDecision): string => `act:lead-owner:${createHash('sha256').update([d.tenantId, d.orgId, d.contactId, String(d.routingEpoch)].join('\u0000')).digest('hex').slice(0, 32)}`;
+
+/**
+ * ADR 0954 P6 (added 2026-12-22) — a routed lead whose contact has NO owner gets the
+ * same person as the contact's owner, with one entry in the contact's history. An
+ * owner already there is never replaced, and a contact moved to another client is
+ * left alone. The round is recorded on the contact in the same write as the owner, so
+ * if a person clears the owner afterwards a re-executed or forked route node leaves it
+ * cleared, and one that stopped before the entry still writes it (once: its id is
+ * fixed). Best effort, like the notice: the assignment is already committed and must
+ * not fail over it. The lead's owner and the contact's owner can differ.
+ */
+async function adoptContactOwner(decision: RoutingDecision, origin?: CrmEmitOptions['origin']): Promise<void> {
+  const { tenantId, orgId, contactId, routingEpoch, chosen } = decision;
+  if (!chosen) return;
+  try {
+    const activityId = ownerEntryId(decision);
+    // A round that already set the owner owes its entry even if the lead has moved on.
+    if ((await getContact(contactId))?.ownerRoutingRound !== activityId) {
+      const current = await getLeadProfile(tenantId, orgId, contactId);
+      if (!current || current.status === 'closed' || current.routingEpoch !== routingEpoch || current.owner !== chosen || !(await eligible(tenantId, orgId, chosen))) return;
+    }
+    const emit = { actor: LEAD_ROUTING_ACTOR, ...(origin ? { origin } : {}) };
+    if (!(await setContactOwnerIfNone({ tenantId, orgId, contactId, owner: chosen, round: activityId }, emit))) return;
+    // Names nobody: the owner is on the contact, and this row outlives them there.
+    await createActivity({
+      tenantId, orgId, contactId, activityId, kind: 'note', createdBy: LEAD_ROUTING_ACTOR, skipCapCheck: true,
+      body: 'Contact owner set by lead routing. The contact had no owner, so the person this lead was assigned to became the owner.',
+      validators: makeLinkValidators(tenantId, orgId), ...emit,
+    });
+  } catch (err) {
+    log.warn('lead_contact_owner_failed', { tenantId, orgId, contactId, error: err instanceof Error ? err.message : String(err) });
+  }
 }
 
 async function notifyOwner(tenantId: string, orgId: string, contactId: string, epoch: number, owner: string): Promise<void> {
@@ -305,7 +348,7 @@ async function notifyOwner(tenantId: string, orgId: string, contactId: string, e
       notificationId, tenantId, recipientUserId: owner, type: 'crm.lead.assigned', priority: 'normal',
       title: 'New lead assigned',
       message: 'A new lead was assigned to you. Open Leads to view it.',
-      actionUrl: `/campaign-studio?client=${encodeURIComponent(orgId)}&lead=${encodeURIComponent(contactId)}`,
+      actionUrl: leadUrl(orgId, contactId),
       metadata: { kind: 'crm.lead.assigned', orgId, contactId },
     });
   } catch (err) {

@@ -121,4 +121,9 @@ export const messages = {
   unsavedLeaveTitle: 'Sair sem salvar?',
   unsavedLeaveBody: 'As alterações não salvas desta página serão descartadas. Salve antes para mantê-las.',
   unsavedLeaveConfirm: 'Descartar alterações',
+  // ADR-1346: a plan limit was reached (Refusal)
+  planLimitClients: 'Limite de clientes atingido: este espaço de trabalho usa {{used}} dos {{limit}} do seu plano. Mude de plano para adicionar outro.',
+  planLimitCampaigns: 'Limite de campanhas ativas atingido: este espaço de trabalho usa {{used}} das {{limit}} do seu plano. Conclua ou arquive uma campanha, ou mude de plano.',
+  planLimitOther: 'Limite do plano atingido: este espaço de trabalho usa {{used}} de {{limit}}. Mude de plano para adicionar mais.',
+  planLimitLink: 'Ver seu plano',
 } as const;

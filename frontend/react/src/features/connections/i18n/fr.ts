@@ -260,6 +260,9 @@ export const messages = {
   requireMfaTitle: 'Exigence de deux facteurs',
   requireMfaLabel: 'Exiger l’authentification à deux facteurs pour cet espace de travail',
   requireMfaHint: 'Les membres dont la session n’a pas vérifié de second facteur sont refusés jusqu’à ce qu’ils s’inscrivent (Paramètres → Sécurité) et se reconnectent. Les membres SSO la satisfont via leur fournisseur d’identité. Les clés d’API (identifiants machine) sont exemptées — faites-les tourner si cela compte pour votre espace de travail.',
+  spenderTitle: "Qui peut approuver les dépenses publicitaires",
+  spenderLabel: "Exiger un responsable des dépenses pour approuver les dépenses publicitaires",
+  spenderHint: "Activé, une approbation de dépense publicitaire demande aussi quelqu'un qui a le droit de dépense (« Approuver les dépenses publicitaires » sur un rôle). Les administrateurs et propriétaires l'ont. Il ne peut être activé que si quelqu'un détient ce droit.",
   // ADR 0783 D1 — a connection as a workflow data source
   dataSourceAction: "Source de données",
   dataSourceLabel: "Source de données pour {{name}}",

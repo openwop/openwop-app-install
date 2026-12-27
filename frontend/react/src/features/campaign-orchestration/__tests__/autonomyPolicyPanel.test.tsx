@@ -101,6 +101,14 @@ describe('AutonomyPolicyPanel', () => {
     expect((screen.getByRole('radio', { name: /Guarded/ }) as HTMLInputElement).checked).toBe(true);
   });
 
+  it('Review everything does not claim every step waits: its creative drafts run on their own (presets.ts; prod walk, 2026-12-25)', async () => {
+    h.getAutonomy.mockResolvedValue(view());
+    render(<AutonomyPolicyPanel scope={{ kind: 'campaign', campaignId: 'c1' }} />);
+    const level = (await screen.findByRole('radio', { name: /Review everything/ })).closest('label')!;
+    expect(level.textContent).toContain('Creative is drafted on its own; every other step waits for an approval.');
+    expect(level.textContent).not.toContain('Every step waits');
+  });
+
   it('choosing a level saves the preset with the loaded etag, only once applied', async () => {
     h.getAutonomy.mockResolvedValue(view());
     h.saveAutonomy.mockResolvedValue(view({ policy: { policyId: 'preset:review-everything', version: 1, name: 'Review everything', rules: [], hash: 'h2' }, etag: 'etag-2' }));

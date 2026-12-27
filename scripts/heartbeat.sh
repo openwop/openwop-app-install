@@ -106,7 +106,7 @@ report_status
 slot_status=$(bash scripts/heavy.sh --status 2>/dev/null)
 case "$slot_status" in
   *"holder: free"*) ;;
-  *) say "slot busy — no train this tick"; ONLY_DEPLOY=1 ;;
+  *) say "slot busy — no train this tick"; ONLY_DEPLOY=1; SLOT_BUSY=1 ;;
 esac
 # The continuous drain (launchd dev.openwop.drain) owns trains while it is alive;
 # the heartbeat then only reads, reports and deploys.
@@ -183,8 +183,10 @@ done < "$CONFIG"
 
 # 2b. GATE a smash-held repo (ADR 1210 D3). smash-gate.sh lifts a deploy hold on
 #     green, but nothing ran it, so bookai's hold stood from 2026-11-30 on. At most
-#     ONE gate per tick, only when this tick would also have been free to train
-#     (slot free, no drain loop, no train started above), oldest hold first.
+#     ONE gate per tick, only when the slot is free and no train started above,
+#     oldest hold first. A live drain loop does NOT stop it: the drain owns trains,
+#     not smash gates, and since the drain runs 24/7 (2026-12-20) waiting for "no
+#     drain" meant no smash hold was ever gated (casavoga, 2026-12-20..24).
 #     A hold written by a PERSON ("held by …") is a decision, not a pending gate:
 #     it is never gated or cleared here. A red gate keeps the hold, is reported
 #     once, and is not retried until the repo's main moves (smash-gate-red.tsv).
@@ -223,7 +225,7 @@ done < "$CONFIG"
 if [ -n "$smash_pick" ]; then
   if [ "${OPENWOP_HEARTBEAT_SMASH_GATE:-on}" = off ]; then
     say "$smash_pick: smash hold — auto-gate off (OPENWOP_HEARTBEAT_SMASH_GATE=off)"
-  elif [ "${ONLY_DEPLOY:-0}" -eq 1 ] || [ "$started" -gt 0 ]; then
+  elif [ "${SLOT_BUSY:-0}" -eq 1 ] || [ "$started" -gt 0 ]; then
     say "$smash_pick: smash hold — gate waits for a free tick"
   elif [ "$DRY" -eq 1 ]; then
     say "$smash_pick: would gate the smashed main at ${smash_pick_tip:0:9}"

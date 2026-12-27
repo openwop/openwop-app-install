@@ -42,10 +42,12 @@ import { handoffPromptBlock } from './handoff/handoffRecord.js';
 import { collectRunContextBlocks } from './runContextProviders.js';
 import { runAgentDispatchLive, AgentNotFoundError, AgentVersionUnavailableError, type AgentDispatchRequest, type AgentEvent, type AgentKnowledgeRetrieve, type AgentMemoryPort } from './agentDispatch.js';
 import { SuspendSignal } from '../executor/suspendSignal.js';
-import { readClarificationStamp, runClarifyingDispatch } from './agentClarificationTurn.js';
+import { readClarificationStamp, runClarifyingDispatch, runCreatorApprover } from './agentClarificationTurn.js';
+import { holdModeFor } from './untrustedWriteHold.js';
+import { runHasUntrustedContext } from './approvalTrust.js';
 import { ASK_USER_TOOL } from './clarificationLift.js';
 import { createLogger } from '../observability/logger.js';
-import { createAgentToolProvider, builtinAgentToolIds } from './agentToolProvider.js';
+import { createAgentToolProvider, builtinAgentToolIds, builtinAgentTool } from './agentToolProvider.js';
 import { resolveAgentIdentity } from './agentIdentity.js';
 import { getBorrowedRecallResolver } from './twinRecallSurface.js';
 import { resolveAgentKnowledgeRetrieve, resolveDispatchMemory } from './agentKnowledgeComposition.js';
@@ -225,6 +227,9 @@ const agentRunnerNode: NodeModule = {
       runId: ctx.runId,
       agentProfileId: runnerIdentity.profileId,
       ...(ctx.actingUserId ? { actingUserId: ctx.actingUserId } : {}),
+      // Parity with the chat, voice and dispatch lanes (ADR 0627 D3): the owner of a
+      // personal workspace may have no member row to be asked about.
+      ...(ctx.personalTenant ? { personalTenant: ctx.personalTenant } : {}),
     });
     // ADR 0150 — the RUN-LANE capability firewall. The chat lane gates the
     // safe-mode baseline (code-exec / off-host egress / composed workflows) for a
@@ -396,12 +401,26 @@ const agentRunnerNode: NodeModule = {
     // (checked after the dispatch below) and stops the next model round.
     const replayGuard = createReplayToolGuard(ctx.runId
       ? await maybeCaptureExecuteTool(toolProvider.executeTool, { tenantId: ctx.tenantId, runId: ctx.runId, agentId: runnerIdentity.agentId, segment: ctx.nodeId, lane: 'run' })
-      : toolProvider.executeTool);
+      : toolProvider.executeTool,
+    // RFC 0256 §D / G3 — a builtin's declared replay posture; anything without
+    // one (an MCP tool, an unlabelled builtin) is non-deterministic.
+    { replayPolicyOf: (name) => builtinAgentTool(name)?.replayPolicy });
     // ADR 1009 — before the tool runs, so a tool that fails after reading still
-    // counts. Same rule as ADR 1001 D4: any tool output is untrusted to the model.
+    // counts. Narrowed 2026-12-21 (ADR 1009 P2, user decision): only a tool that
+    // brings in OUTSIDE content (or has no label) marks the run; a read of the
+    // workspace's own data no longer does.
     const executeTool: typeof replayGuard.executeTool = async (call) => {
-      await ctx.markUntrustedContext?.();
+      if (builtinAgentTool(call.name)?.contentOrigin !== 'workspace') await ctx.markUntrustedContext?.();
       return replayGuard.executeTool(call);
+    };
+    // ADR 1009 P2b — the untrusted-write hold. The run's creator decides a held
+    // call when a person created the run by signing in and the run can pause;
+    // otherwise (a schedule, a trigger, an API key, the host) it is refused.
+    const runOfTenant = run && run.tenantId === ctx.tenantId ? run : null;
+    const holdApprover = ctx.suspend ? runCreatorApprover(runOfTenant, ctx.actingUserId) : undefined;
+    const untrustedHold = {
+      mode: holdModeFor(holdApprover ? 'suspend' : false),
+      startUntrusted: ctx.trustBoundary === 'untrusted' || (runOfTenant !== null && runHasUntrustedContext((runOfTenant.metadata ?? {}) as Record<string, unknown>)),
     };
     // ADR 1014 D3 — the node's own agent runs the version its pin recorded; any
     // other unpinned agent runs what `stable` serves, recorded once per run (M6), so
@@ -414,7 +433,7 @@ const agentRunnerNode: NodeModule = {
       runVersion = served.version;
     }
     try {
-      const dispatch = (extra: Pick<AgentDispatchRequest, 'clarification' | 'resumeFrom'>) => runAgentDispatchLive(
+      const dispatch = (extra: Pick<AgentDispatchRequest, 'clarification' | 'resumeFrom' | 'trustDecision'>) => runAgentDispatchLive(
         {
           ...extra,
           // ADR 0277 — dispatch the RESOLVED manifest id, never the raw input. A
@@ -447,6 +466,7 @@ const agentRunnerNode: NodeModule = {
           resolveTool: toolProvider.resolveTool,
           executeTool,
           ...(ctx.markUntrustedContext ? { onUntrustedContext: ctx.markUntrustedContext } : {}),
+          untrustedHold,
           // ADR 0150 — gate the SENSITIVE tools on the run lane (see the hook build above).
           firewall,
           // ADR 0102 — resolve this standing agent's tool permissions for the
@@ -485,6 +505,7 @@ const agentRunnerNode: NodeModule = {
         ctx,
         stamp: run && run.tenantId === ctx.tenantId ? readClarificationStamp(run.metadata as Record<string, unknown> | undefined) : null,
         dispatch,
+        ...(untrustedHold.mode === 'suspend' && holdApprover ? { approver: holdApprover } : {}),
         // Surface the loop's RFC 0064 agent.* events onto THIS run's event log so a
         // subscribed client renders live tool progress on the run bubble. Best-effort
         // ordering: emit sequentially (observability, not determinism — §Q4).

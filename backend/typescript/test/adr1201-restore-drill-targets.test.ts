@@ -134,16 +134,25 @@ describe('ADR 1201 D2b — the drill judges the tier targets', () => {
     const stale = drill(['--tier', 'small-team', '--newest-backup'], { archiveAt: utcAgo(26) });
     expect(stale.status).toBe(1);
     expect(stale.out).toContain('the daily RPO is already broken');
+    // RT-8 — a dump dated hours ahead is a wrong zone or clock, never a fresh backup.
+    const future = drill(['--tier', 'small-team', '--newest-backup'], { archiveAt: utcAgo(-3) });
+    expect(future.status, future.out).toBe(1);
+    expect(future.out).toContain('in the future');
     const unreadable = drill(['--tier', 'small-team', '--newest-backup'], { archiveAt: 'sometime' });
     expect(unreadable.status).toBe(1);
     expect(unreadable.out).toContain('could not read when the dump was created');
   });
 
-  it('3. a tier or PITR typo refuses to run (exit 2), from the flag or the env var', () => {
+  it('3. a tier or PITR typo, production without PITR, or a flag missing its value refuses to run (exit 2), from the flag or the env var', () => {
     for (const [args, env] of [
       [['--tier', 'Production'], {}],
       [[], { OPENWOP_RECOVERY_TIER: 'prod' }],
       [['--tier', 'small-team', '--pitr', 'yes'], {}],
+      // RT-9 — production with PITR off is refused, as the app and up.sh refuse it.
+      [['--tier', 'production', '--pitr', 'off'], {}],
+      [[], { OPENWOP_RECOVERY_TIER: 'production', OPENWOP_RECOVERY_PITR: 'false' }],
+      // RT-7 — a value flag given last is a usage error, not a failed drill.
+      [['--tier'], {}],
     ] as const) {
       const r = drill([...args], { env: { ...env } });
       expect(r.status, r.out).toBe(2);

@@ -258,6 +258,7 @@ export async function runKnowledgeSyncOnce(deps: { storage: Storage }, source: S
         ...ingestInput,
         contentTrust: 'untrusted', // ADR 0027 — synced drive content is never trusted
         silent: true,
+        syncJob: true, // ADR 1285 — the owner may not be able to open a restricted document; its file still syncs
       }, caller); // KBC-1
       // ADR 0605 Tier 2 — stamp the owning tenant so teardown can find this row.
       // It also BACKFILLS in place: a legacy cursor is rewritten with its tenant
@@ -289,7 +290,7 @@ export async function runKnowledgeSyncOnce(deps: { storage: Storage }, source: S
       // miss counts as removed. This used to swallow EVERY delete failure, then drop
       // the cursor and count the file as pruned: a reindex lock or a collection gate
       // left the document in place forever, behind a "N removed" summary.
-      await deleteSyncedFile(source, { sourceId: source.id, externalFileId: p.fileId, documentId: p.documentId, revision: '' }, caller); // KBC-1; ADR 0643 D3 bulk lane
+      await deleteSyncedFile(source, { sourceId: source.id, externalFileId: p.fileId, documentId: p.documentId, revision: '' }, caller, { syncJob: true }); // KBC-1; ADR 0643 D3 bulk lane
       pruned += 1;
     } catch (err) {
       // The connection owner lost the collection mid-pass: stop pruning, keep every
@@ -336,7 +337,7 @@ async function sweepAfterDelete(source: SyncSource): Promise<void> {
   try { caller = { subject: (await getConnection(source.tenantId, source.connectionId))?.userId }; }
   catch { /* the sweep below then fails closed per file */ }
   for (const fs of await listFileStates(source.id)) {
-    try { await deleteSyncedFile(source, fs, caller); }
+    try { await deleteSyncedFile(source, fs, caller, { syncJob: true }); }
     catch (err) { log.warn('knowledge_sync_orphan_sweep_failed', { sourceId: source.id, error: err instanceof Error ? err.message : String(err) }); }
   }
 }

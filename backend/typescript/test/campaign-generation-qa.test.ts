@@ -43,8 +43,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   PLATFORM_LIMITS, AD_FIELD_SCHEMA_MAX, validateAdVariants, validateSocialPosts, truncateAt, truncateCited, strictClaimFailures, adPlatformOf, socialPlatformOf,
-  findNearDuplicates, readabilityBand, findUnsupportedClaims, verifyClaims,
+  findNearDuplicates, readabilityBand, findUnsupportedClaims, verifyClaims, claimEvidence, groundingSources, passageFingerprint,
 } from '../../../packs/feature.campaign-channels.nodes/platformLimits.mjs';
+import { passageFingerprint as kbPassageFingerprint } from '../src/features/kb/kbService.js';
 import { nodes as channelNodes, CHANNEL_SPEC, claimTextsOf, strictClaimFields, offerTermIssues } from '../../../packs/feature.campaign-channels.nodes/index.mjs';
 import { stripSourceMarkers } from '../src/host/contentRules/sourceMarkers.js';
 import { foldChannelChecks } from '../src/features/campaign-orchestration/channelChecks.js';
@@ -66,6 +67,7 @@ function briefFeature(extra: Record<string, unknown> = {}) {
   return {
     assembleContext: async () => ({ found: true, brief: { id: 'b1', orgId: 'o1', productName: 'FlashPick', ...extra }, contextText: 'CONTEXT', valid: true, enabledChannels: ['landing_page', 'ad_variants', 'email_sequence', 'creative_briefs', 'social_posts'], kernel: { headline: 'H', primaryCta: 'C', proofPoints: [] }, personaOrder: ['cfo-1'] }),
     getKernel: async () => ({ found: true, kernel: { headline: 'H', primaryCta: 'C', proofPoints: [] } }),
+    draftVerdicts: async (a: { draft: unknown }) => ({ draft: a.draft, leftOut: [], kept: 1 }), // ADR-1347: nothing rejected
   };
 }
 
@@ -605,6 +607,7 @@ describe('per-claim claim-verdict verification (ADR 0355 decision 2)', () => {
       const started = performance.now();
       expect(strictClaimFailures([text], [{ text: 'nothing relevant' }]).count, unit).toBeGreaterThan(0);
       findUnsupportedClaims(text);
+      claimEvidence([text], [{ text: 'nothing relevant' }]); // KNO-06 reads every sentence too
       truncateCited(text, 280);
       expect(performance.now() - started, `a run of ${JSON.stringify(unit)}`).toBeLessThan(3_000);
     }
@@ -711,6 +714,79 @@ describe('per-claim claim-verdict verification (ADR 0355 decision 2)', () => {
     const draft = out.outputs!.draft as { sections: Array<{ body: string }>; withheldClaims?: unknown };
     expect(draft.sections[0]!.body).toBe('Calm. We are 99% faster [src_1].');
     expect(draft.withheldClaims).toBeUndefined();
+  });
+
+  // KNO-06 (ADR 1286) — every factual claim with the sources it cites and the sources
+  // that state it; the run keeps each source as a reference the reader can open.
+  it('(m) KNO-06: a figure or a citation makes a claim; each names the passages it cites and the ones that state it', () => {
+    const ctx = [
+      { documentId: 'd1', chunkIndex: 0, text: 'Founded in 1998, Acme serves 450 warehouses.' },
+      { documentId: 'd2', chunkIndex: 3, text: 'Pickers rate the handheld scanner highly for comfort.' },
+    ];
+    expect(claimEvidence([
+      'Acme serves 450 warehouses [src_1].', // a figure the cited source states
+      'Acme serves 450 warehouses [src_2].', // stated, but by another source than the one cited
+      'Acme serves 900 warehouses [src_1].', // no source states it
+      'We have served customers since 1998.', // a figure with no citation
+      'Pickers love the comfortable scanner [src_2].', // no figure: cited, so a claim; its words are in source 2
+      'Pickers love it [src_7].', // an invented source is no citation
+      'Plans start at $49.', // a price is the offer's, not a fact a source states
+      'Order by June 30.', // a date
+      'Call 555 123 4567 today.', // a phone number
+      'Teams pick calmly.', // no figure, no citation: not a claim
+    ], ctx)).toEqual([
+      { claim: 'Acme serves 450 warehouses [src_1].', verdict: 'supported', cited: [1], matched: [1] },
+      { claim: 'Acme serves 450 warehouses [src_2].', verdict: 'miscited', cited: [2], matched: [1] },
+      { claim: 'Acme serves 900 warehouses [src_1].', verdict: 'unsupported', cited: [1], matched: [] },
+      { claim: 'We have served customers since 1998.', verdict: 'uncited', cited: [], matched: [1] },
+      { claim: 'Pickers love the comfortable scanner [src_2].', verdict: 'supported', cited: [2], matched: [2] },
+      { claim: 'Pickers love it [src_7].', verdict: 'uncited', cited: [], matched: [2] }, // source 2 says it; the citation is invented
+    ]);
+    // A percentage, a multiplier and a superlative still count, as in verifyClaims.
+    expect(claimEvidence(['We are 40% faster.', 'Best-in-class picking.'], ctx).map((e: { verdict: string }) => e.verdict)).toEqual(['uncited', 'uncited']);
+    // A scale counts with one digit: "4 million" is a figure.
+    expect(claimEvidence(['Over 4 million picks.'], ctx)).toHaveLength(1);
+  });
+
+  it('(n) KNO-06: the run keeps each source as a reference with a fingerprint the KB computes the same way, never its text', async () => {
+    expect(passageFingerprint('Founded in 1998.')).toBe(kbPassageFingerprint('Founded in 1998.'));
+    expect(passageFingerprint('Founded in 1998.')).not.toBe(passageFingerprint('Founded in 1999.'));
+    expect(passageFingerprint('é — 中文')).toBe(kbPassageFingerprint('é — 中文'));
+    const contexts = [
+      { documentId: 'd1', chunkIndex: 2, text: 'Benchmarks show 2x throughput.', title: 'Benchmarks', headingPath: ['Results'], pageNumber: 4 },
+      { text: 'a hit the retrieval did not identify' },
+      { documentId: 'd3', chunkIndex: 0, text: 'Second passage.' },
+    ];
+    expect(groundingSources(contexts, 'kc1')).toEqual([
+      { n: 1, collectionId: 'kc1', documentId: 'd1', chunkIndex: 2, headingPath: ['Results'], pageNumber: 4, fingerprint: passageFingerprint('Benchmarks show 2x throughput.') },
+      { n: 3, collectionId: 'kc1', documentId: 'd3', chunkIndex: 0, fingerprint: passageFingerprint('Second passage.') },
+    ]);
+    const out = await channelNodes['feature.campaign-channels.nodes.generate']({
+      features: { 'campaign-brief': briefFeature({ kbCollectionId: 'kc1' }), kb: kbWith(contexts as Array<{ text: string }>) },
+      callAI: async () => ({ data: { title: 'T', sections: [{ type: 'hero', heading: 'H', body: 'Get 2x throughput [src_1]. Serving 300 sites.' }] } }), inputs: { briefId: 'b1', channel: 'landing_page' },
+    });
+    expect(out.status, JSON.stringify(out.error)).toBe('success');
+    const o = out.outputs as Record<string, unknown> & { qualityReport: { issues: Array<{ code?: string; claims?: string[] }>; claimEvidence: unknown[]; overallScore: number } };
+    expect(o.sources).toEqual(groundingSources(contexts, 'kc1'));
+    expect(JSON.stringify(o.sources)).not.toContain('Benchmarks show'); // references, not the passage
+    expect(o.qualityReport.claimEvidence).toEqual([
+      { claim: 'Get 2x throughput [src_1].', verdict: 'supported', cited: [1], matched: [1] },
+      { claim: 'Serving 300 sites.', verdict: 'uncited', cited: [], matched: [] },
+    ]);
+    // The claim the narrow check never looked at is named, and costs the draft nothing.
+    expect(o.qualityReport.issues).toContainEqual(expect.objectContaining({ code: 'claims_unbacked', claims: ['Serving 300 sites.'] }));
+    const plain = await channelNodes['feature.campaign-channels.nodes.generate']({
+      features: { 'campaign-brief': briefFeature({ kbCollectionId: 'kc1' }), kb: kbWith(contexts as Array<{ text: string }>) },
+      callAI: async () => ({ data: { title: 'T', sections: [{ type: 'hero', heading: 'H', body: 'Get 2x throughput [src_1].' }] } }), inputs: { briefId: 'b1', channel: 'landing_page' },
+    });
+    expect((plain.outputs as { qualityReport: { overallScore: number } }).qualityReport.overallScore).toBe(o.qualityReport.overallScore);
+    // Ungrounded: no sources and no evidence are recorded, not empty lists that read as "checked".
+    const off = await channelNodes['feature.campaign-channels.nodes.generate']({
+      features: { 'campaign-brief': briefFeature({ groundingPolicy: 'off' }) },
+      callAI: async () => ({ data: { title: 'T', sections: [{ type: 'hero', heading: 'H', body: 'Serving 300 sites.' }] } }), inputs: { briefId: 'b1', channel: 'landing_page' },
+    });
+    expect(off.outputs).not.toHaveProperty('sources');
+    expect((off.outputs as { qualityReport: Record<string, unknown> }).qualityReport).not.toHaveProperty('claimEvidence');
   });
 
   it('the fields strict withholding walks are exactly the fields strict checking reads, for every channel', () => {

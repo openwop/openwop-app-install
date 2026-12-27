@@ -102,6 +102,13 @@ export const SITE_FORM_STRINGS = {
     fr: 'Vos réponses sautent l’étape « {{step}} », cette question ne s’applique donc pas. Effacez-la pour envoyer.',
     'pt-BR': 'Suas respostas pulam a etapa “{{step}}”, então esta pergunta não se aplica. Apague-a para enviar.',
   },
+  // ADR 1323 D2 — the consent words changed after the page was opened.
+  errConsentChanged: {
+    en: 'The wording of this consent has changed. Read it again, and tick the box if you agree.',
+    es: 'El texto de este consentimiento ha cambiado. Léelo de nuevo y marca la casilla si estás de acuerdo.',
+    fr: 'Le texte de ce consentement a changé. Relisez-le et cochez la case si vous êtes d’accord.',
+    'pt-BR': 'O texto deste consentimento mudou. Leia de novo e marque a caixa se concordar.',
+  },
 } as const satisfies Record<string, Record<SiteFormLocale, string>>;
 
 export type SiteFormKey = keyof typeof SITE_FORM_STRINGS;

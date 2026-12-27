@@ -26,12 +26,13 @@ import { listOrgs } from '../../host/accessControlService.js';
 import type { Request } from 'express';
 import { randomUUID } from 'node:crypto';
 import { startWorkflowRun } from '../../host/runStarter.js';
+import { runClientReader } from '../../host/runClientAccess.js';
 import { resolveLaunchWorkflow } from '../../host/resolveLaunchDefinition.js';
 import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { createLogger } from '../../observability/logger.js';
 import { getEventLog } from '../../executor/eventLog.js';
-import { resolveToggle } from '../../host/featureToggles/service.js';
+import { resolveOne, resolveToggle } from '../../host/featureToggles/service.js';
 import type { ResolvedAssignment, ToggleSubject } from '../../host/featureToggles/types.js';
 import { authorizeOrgScope, launchSubjectOf, requireString, requireTenantScope } from '../featureRoute.js';
 import { resolveCallerUser } from '../users/usersGuards.js';
@@ -41,6 +42,7 @@ import { computeLeadScore } from './leadScoreService.js';
 import { CRM_TRIAGE_WORKFLOW_ID, triageVariantFor } from './triageDispatch.js';
 import { crmMutated } from './emit.js';
 import {
+  contactVersion,
   createContact,
   deleteContact,
   getContact,
@@ -57,8 +59,13 @@ import {
 import { findDuplicateContacts, mergeContacts, unmergeContacts } from './crmMergeService.js';
 import { matchCandidates } from './matchCandidatesService.js';
 import { getMergeEvent, listMergeEvents, type MergeEvent } from './crmMergeEventsService.js';
-import { canSeeContact, claimContactForClient, contactViewerForRequest, requireVisibleContact, requireWritableContact, visibleContacts, type ContactViewer } from './contactVisibility.js';
+import { dismissableBy, formSuggestionsFor, NO_FORM_CONTACT, patchFor } from './formContactMap.js';
+import type { FieldDef } from './entities/fieldDefs.js';
+import { dismissContactSuggestion } from '../forms/formsService.js';
+import { canSeeContact, claimContactForClient, contactRefCheck, contactViewerForRequest, requireVisibleContact, requireWritableContact, visibleContacts, type ContactViewer } from './contactVisibility.js';
 import { createContactMergeApproval } from '../../host/approvalService.js';
+import { readContactTouches } from '../../host/contactTouches.js';
+import { sessionsForContact } from '../analytics/identityLinkService.js';
 import { convertContact } from './convertService.js';
 import { toCsv, customFieldColumns } from './csvExport.js';
 import {
@@ -218,6 +225,9 @@ function patchString(value: unknown, field: string): string | null | undefined {
   return value;
 }
 
+/** ADR 1275 — the most touches one contact read lists (the first is always kept). */
+const CONTACT_TOUCHES_MAX = 200;
+
 export function registerCrmRoutes(deps: RouteDeps): void {
   const { app, storage, hostSuite } = deps;
 
@@ -299,6 +309,127 @@ export function registerCrmRoutes(deps: RouteDeps): void {
     } catch (err) { next(err); }
   });
 
+  // ADR 1275 (Campaign Studio CRM-03) — the contact's first, last and every
+  // campaign touch: the marketing visits (UTMs, an ad click, an email click) of the
+  // sessions deterministically linked to the contact (a form submit, an email click;
+  // ADR 0226/0857). Read at request time from the analytics events, like the touch
+  // paths (ADR 0956: no derived store to erase). A touch is shown only from an org
+  // the caller may see the contact through: an assigned contact's own client, or,
+  // for a not-assigned one, the orgs the caller can read. So a client's people never
+  // see another client's campaigns through a shared visitor.
+  app.get('/host/openwop-app/crm/contacts/:contactId/touches', async (req, res, next) => {
+    try {
+      await requireEnabled(req);
+      const tenantId = tenantOf(req);
+      const viewer = await contactViewerForRequest(req);
+      const found = await getContact(req.params.contactId);
+      const contact = requireVisibleContact(viewer, found && found.tenantId === tenantId ? found : null, req.params.contactId);
+      const orgAllowed = (orgId: string): boolean => (contact.orgId
+        ? orgId === contact.orgId
+        : viewer.all || (orgId === tenantId ? viewer.rootRead : viewer.readable.has(orgId)));
+      const sessions = new Set(await sessionsForContact(tenantId, contact.contactId, { fresh: true }));
+      const touches = await readContactTouches(tenantId, sessions, orgAllowed);
+      if (touches === null) { res.json({ status: 'unavailable' }); return; }
+      res.json({
+        status: 'ok',
+        first: touches[0] ?? null,
+        last: touches[touches.length - 1] ?? null,
+        // Newest last; the first touch above is kept whatever the cap drops.
+        touches: touches.slice(-CONTACT_TOUCHES_MAX),
+        total: touches.length,
+        linkedSessions: sessions.size,
+      });
+    } catch (err) { next(err); }
+  });
+
+  // ADR 1323 D5 (Campaign Studio FRM-05) — "This person sent new details". An anonymous
+  // form post never writes an existing contact (ADR 0627 D6: anyone can type someone
+  // else's address), so the details its submissions carry are listed here, derived on
+  // read from the submissions, their forms' maps and the current record, and a person
+  // with write on the contact accepts them through `updateContact`. Only submissions
+  // from a client the reader may see through this contact are used (the touches rule),
+  // so one client's people never read another client's form answers.
+  const contactFieldCheck = async (tenantId: string): Promise<{ defs: Map<string, FieldDef>; check: (key: string, value: string | number | boolean) => Promise<boolean> }> => {
+    const defList = await listContactFieldDefs(tenantId);
+    return {
+      defs: new Map(defList.map((d) => [d.key, d])),
+      check: async (key, value) => {
+        try { await resolveContactCustomFields(tenantId, { [key]: value }, false, NO_FORM_CONTACT, { defs: defList }); return true; } catch { return false; }
+      },
+    };
+  };
+
+  // ADR 1106 D4: these two routes are crm's only calls into the forms package. A build
+  // without forms never registers its toggle, so it resolves off and neither route runs
+  // forms code: the read lists nothing and an accept is not found. resolveOne also applies
+  // forms' plan check (ADR 0819), so a plan without forms cannot reach it through CRM.
+  const formsOn = async (req: Request): Promise<boolean> => (await resolveOne('forms', subjectOf(req)))?.enabled === true;
+
+  app.get('/host/openwop-app/crm/contacts/:contactId/form-suggestions', async (req, res, next) => {
+    try {
+      await requireEnabled(req);
+      if (!(await formsOn(req))) { res.json({ suggestions: [] }); return; }
+      const tenantId = tenantOf(req);
+      const viewer = await contactViewerForRequest(req);
+      const found = await getContact(req.params.contactId);
+      const contact = requireVisibleContact(viewer, found && found.tenantId === tenantId ? found : null, req.params.contactId);
+      const { defs, check } = await contactFieldCheck(tenantId);
+      res.json({ suggestions: await formSuggestionsFor(contact, viewer, defs, check) });
+    } catch (err) { next(err); }
+  });
+
+  app.post('/host/openwop-app/crm/contacts/:contactId/form-suggestions', async (req, res, next) => {
+    try {
+      await requireEnabled(req);
+      if (!(await formsOn(req))) throw new OpenwopError('not_found', 'Forms is off for this workspace.', 404);
+      await requireTenantScope(req, 'workspace:write');
+      const tenantId = tenantOf(req);
+      const contact = await writableContact(req, req.params.contactId);
+      const viewer = await contactViewerForRequest(req);
+      const body = (req.body ?? {}) as { submissionId?: unknown; values?: unknown; dismiss?: unknown; contactVersion?: unknown };
+      const submissionId = typeof body.submissionId === 'string' ? body.submissionId : '';
+      if (!submissionId) throw new OpenwopError('validation_error', '`submissionId` is required.', 400, { field: 'submissionId' });
+      const { defs, check } = await contactFieldCheck(tenantId);
+      const suggestion = (await formSuggestionsFor(contact, viewer, defs, check)).find((s) => s.submissionId === submissionId);
+      if (body.dismiss === true) {
+        // Only a submission this reader can see through the contact. One with nothing
+        // new left is still dismissable, so a stale page can clear it.
+        if (!suggestion && !(await dismissableBy(viewer, contact, tenantId, submissionId))) {
+          throw new OpenwopError('not_found', 'Submission not found.', 404, { submissionId });
+        }
+        await dismissContactSuggestion(tenantId, contact.contactId, submissionId);
+        res.json({ dismissed: true });
+        return;
+      }
+      if (!suggestion) throw new OpenwopError('conflict', 'This submission has no new details for this contact.', 409, { reason: 'suggestion_stale', submissionId });
+      // The version the page compared against: a contact edited since (to any value,
+      // including another custom field) is refused, never overwritten.
+      if (typeof body.contactVersion !== 'string' || !body.contactVersion) {
+        throw new OpenwopError('validation_error', '`contactVersion` (from the suggestion) is required to accept.', 400, { field: 'contactVersion' });
+      }
+      const stale = (): OpenwopError => new OpenwopError('conflict', 'These details changed since the page was loaded.', 409, { reason: 'suggestion_stale', submissionId });
+      if (body.contactVersion !== contactVersion(contact)) throw stale();
+      let chosen = suggestion.values;
+      if (body.values !== undefined) {
+        if (!Array.isArray(body.values) || body.values.length === 0 || !body.values.every((v) => typeof v === 'string')) {
+          throw new OpenwopError('validation_error', '`values` must list the contact fields to accept.', 400, { field: 'values' });
+        }
+        const wanted = new Set(body.values as string[]);
+        chosen = suggestion.values.filter((v) => wanted.has(v.to));
+        // A value the page showed that is no longer new (someone edited the contact).
+        if (chosen.length !== wanted.size) throw stale();
+      }
+      let updated;
+      try {
+        updated = await updateContact(contact.contactId, patchFor(contact, chosen), { actor: principalOf(req) }, { ifVersion: body.contactVersion });
+      } catch (err) {
+        if (err instanceof OpenwopError && (err.details as { reason?: unknown } | undefined)?.reason === 'contact_changed') throw stale();
+        throw err;
+      }
+      res.json({ contact: updated });
+    } catch (err) { next(err); }
+  });
+
   app.post('/host/openwop-app/crm/contacts', async (req, res, next) => {
     try {
       await requireEnabled(req);
@@ -306,7 +437,7 @@ export function registerCrmRoutes(deps: RouteDeps): void {
       // ADR 1256 D4 — the client it belongs to: write on that client, or (none) an admin.
       const orgId = await createOrgFor(req);
       const body = (req.body ?? {}) as { name?: unknown; email?: unknown; company?: unknown; stage?: unknown; owner?: unknown; customFields?: unknown; title?: unknown; address?: unknown; leadSource?: unknown; phone?: unknown };
-      const customFields = await resolveContactCustomFields(tenantOf(req), body.customFields, true);
+      const customFields = await resolveContactCustomFields(tenantOf(req), body.customFields, true, contactRefCheck(() => contactViewerForRequest(req), tenantOf(req), orgId ?? tenantOf(req)));
       const contact = await createContact({
         tenantId: tenantOf(req),
         ...(orgId ? { orgId } : {}),
@@ -382,9 +513,9 @@ export function registerCrmRoutes(deps: RouteDeps): void {
     try {
       await requireEnabled(req);
       await requireTenantScope(req, 'workspace:write'); // ADR 0627 D3 (CRM-6)
-      await writableContact(req, req.params.id);
+      const current = await writableContact(req, req.params.id);
       const body = (req.body ?? {}) as { name?: unknown; email?: unknown; company?: unknown; stage?: unknown; owner?: unknown; customFields?: unknown; title?: unknown; address?: unknown; leadSource?: unknown; phone?: unknown };
-      const customFields = await resolveContactCustomFields(tenantOf(req), 'customFields' in body ? body.customFields : undefined, false);
+      const customFields = await resolveContactCustomFields(tenantOf(req), 'customFields' in body ? body.customFields : undefined, false, contactRefCheck(() => contactViewerForRequest(req), tenantOf(req), current.orgId ?? tenantOf(req)), { current: current.customFields });
       const updated = await updateContact(req.params.id, {
         ...(typeof body.name === 'string' ? { name: body.name } : {}),
         email: patchString(body.email, 'email'),
@@ -615,8 +746,9 @@ export function registerCrmRoutes(deps: RouteDeps): void {
       const run = await storage.getRun(req.params.runId);
       const metadata = (run?.metadata ?? {}) as { featureVariant?: { feature?: string }; crm?: unknown };
       // Tenant-scoped AND CRM-specific: only a CRM-stamped run resolves here, so
-      // this endpoint can't be used to read arbitrary runs' metadata.
-      if (!run || run.tenantId !== tenantOf(req) || metadata.featureVariant?.feature !== TOGGLE_ID) {
+      // this endpoint can't be used to read arbitrary runs' metadata. And only to a
+      // caller who may open the run itself (its client, its private project).
+      if (!run || run.tenantId !== tenantOf(req) || metadata.featureVariant?.feature !== TOGGLE_ID || !(await (await runClientReader(req, run.tenantId))(run))) {
         throw new OpenwopError('not_found', 'CRM run not found.', 404, { runId: req.params.runId });
       }
       res.json({

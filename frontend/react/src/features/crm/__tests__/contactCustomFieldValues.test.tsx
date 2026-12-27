@@ -26,6 +26,10 @@ const api = vi.hoisted(() => ({
   listContactFields: vi.fn<typeof CrmClient.listContactFields>(),
   createContact: vi.fn<typeof CrmClient.createContact>(),
   updateContactFields: vi.fn<typeof CrmClient.updateContactFields>(),
+  getContactTouches: vi.fn<typeof CrmClient.getContactTouches>(),
+  getFormSuggestions: vi.fn<typeof CrmClient.getFormSuggestions>(),
+  acceptFormSuggestion: vi.fn<typeof CrmClient.acceptFormSuggestion>(),
+  dismissFormSuggestion: vi.fn<typeof CrmClient.dismissFormSuggestion>(),
 }));
 vi.mock('../crmClient.js', async (orig) => {
   const actual = await orig<Record<string, unknown>>();
@@ -33,7 +37,8 @@ vi.mock('../crmClient.js', async (orig) => {
 });
 
 import { ContactsTab } from '../ContactsTab.js';
-import type { Contact, ContactFieldDef } from '../crmClient.js';
+import type { Contact, ContactFieldDef, ContactTouch, FormSuggestion } from '../crmClient.js';
+import { CrmRequestError } from '../crmRequestError.js';
 
 const DEFS: ContactFieldDef[] = [
   { defId: 'f1', key: 'tier', label: 'Tier', type: 'enum', required: false, options: ['Bronze', 'Gold'], createdAt: '2026-01-01T00:00:00Z' },
@@ -128,3 +133,117 @@ describe('CRM-UX-7 — custom-field values on the contact form', () => {
     expect(screen.getByRole('link', { name: 'Define contact fields' })).toBeTruthy();
   });
 });
+
+// ADR 1275 (CRM-03) — the same contacts table opens a contact's campaign touches:
+// read on open for that contact only, first and last named, every touch listed,
+// and each state said (never a blank dialog).
+describe('Contacts — a contact\'s campaign touches (CRM-03)', () => {
+  const AD: ContactTouch = { at: '2026-12-01T10:00:00Z', orgId: 'o1', channel: 'cpc', campaignId: 'camp-1', campaignName: 'Spring sale', utmCampaign: 'spring-sale', source: 'google', medium: 'cpc', adRef: 'ad-42', path: '/spring' };
+  const MAIL: ContactTouch = { at: '2026-12-05T10:00:00Z', orgId: 'o1', channel: 'email', campaignId: null, campaignName: null, utmCampaign: 'newsletter-12', source: 'newsletter', medium: 'email', path: '/blog' };
+  const open = async (): Promise<HTMLElement> => {
+    view();
+    fireEvent.click(await screen.findByRole('button', { name: 'Campaign touches for Ada Lovelace' }));
+    return screen.findByRole('dialog');
+  };
+
+  it('opens on demand for that contact, names the first and last touch and lists every touch newest first', async () => {
+    api.getContactTouches.mockResolvedValue({ status: 'ok', first: AD, last: MAIL, touches: [AD, MAIL], total: 2, linkedSessions: 2 });
+    view();
+    await screen.findByRole('button', { name: 'Campaign touches for Ada Lovelace' });
+    expect(api.getContactTouches, 'never fanned out across the list').not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Campaign touches for Ada Lovelace' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(api.getContactTouches).toHaveBeenCalledWith('c1');
+    const [first, last] = await within(dialog).findAllByTestId('touch-summary');
+    expect(first!.textContent).toContain('First touch');
+    expect(first!.textContent).toContain('Spring sale');
+    expect(first!.textContent).toContain('google / cpc');
+    expect(first!.textContent).toContain('Landed on /spring');
+    expect(last!.textContent).toContain('Last touch');
+    expect(last!.textContent).toContain('newsletter-12');
+    const rows = within(dialog).getAllByTestId('touch-row');
+    expect(rows.map((r) => r.textContent)).toEqual([expect.stringContaining('newsletter-12'), expect.stringContaining('ad-42')]);
+  });
+
+  it('with one touch, the first is named and no separate last', async () => {
+    api.getContactTouches.mockResolvedValue({ status: 'ok', first: AD, last: AD, touches: [AD], total: 1, linkedSessions: 1 });
+    const dialog = await open();
+    expect(await within(dialog).findAllByTestId('touch-summary')).toHaveLength(1);
+  });
+
+  it.each([
+    ['no linked visit', { status: 'ok' as const, first: null, last: null, touches: [], total: 0, linkedSessions: 0 }, /No visit is linked to this contact yet/],
+    ['linked visits with no tag', { status: 'ok' as const, first: null, last: null, touches: [], total: 0, linkedSessions: 3 }, /carry no campaign tag/],
+    ['a build that cannot read touches', { status: 'unavailable' as const }, /not available in this workspace/],
+  ])('says so when there is %s', async (_name, body, text) => {
+    api.getContactTouches.mockResolvedValue(body);
+    const dialog = await open();
+    expect(await within(dialog).findByText(text)).toBeTruthy();
+    expect(within(dialog).queryAllByTestId('touch-row')).toHaveLength(0);
+  });
+
+  it('a failed read is said, never an empty list', async () => {
+    api.getContactTouches.mockRejectedValue(new Error('down'));
+    const dialog = await open();
+    expect(await within(dialog).findByText(/Couldn’t load the touches/)).toBeTruthy();
+  });
+});
+
+// ADR 1323 D5 (FRM-05) — a form never writes an existing contact, so the details its
+// own submissions carry are offered here: read on open, accepted one by one or all at
+// once, or dismissed, and a contact edited meanwhile is said, never written over.
+describe('Contacts — new details from forms (FRM-05)', () => {
+  const SUG: FormSuggestion = {
+    submissionId: 's1', formId: 'f1', formTitle: 'Spring offer', submittedAt: '2026-12-05T10:00:00Z', contactVersion: 'v1',
+    values: [
+      { to: 'phone', label: 'Mobile', value: '+15559876543', current: '+15551234567' },
+      { to: 'custom:tier', label: 'Plan', value: 'Bronze', current: 'Gold' },
+    ],
+  };
+  const open = async (): Promise<HTMLElement> => {
+    view();
+    const button = await screen.findByRole('button', { name: 'Details Ada Lovelace sent in forms' });
+    expect(api.getFormSuggestions, 'never fanned out across the list').not.toHaveBeenCalled();
+    fireEvent.click(button);
+    return screen.findByRole('dialog');
+  };
+
+  it('lists each new value beside what the contact holds, and accepts one value, then all, then dismisses', async () => {
+    api.getFormSuggestions.mockResolvedValue([SUG]);
+    api.acceptFormSuggestion.mockResolvedValue(ADA);
+    api.dismissFormSuggestion.mockResolvedValue(undefined);
+    const dialog = await open();
+    expect(api.getFormSuggestions).toHaveBeenCalledWith('c1');
+    const rows = await within(dialog).findAllByTestId('form-details-value');
+    expect(rows.map((r) => r.textContent)).toEqual([
+      expect.stringMatching(/^Phone\+15559876543Now: \+15551234567Use$/),
+      expect.stringMatching(/^PlanBronzeNow: GoldUse$/),
+    ]);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Use the new Phone' }));
+    await waitFor(() => expect(api.acceptFormSuggestion).toHaveBeenCalledWith('c1', 's1', 'v1', ['phone']));
+    expect(await within(dialog).findByRole('status')).toHaveProperty('textContent', 'Contact updated.');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Use all' }));
+    await waitFor(() => expect(api.acceptFormSuggestion).toHaveBeenLastCalledWith('c1', 's1', 'v1', undefined));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Dismiss' }));
+    await waitFor(() => expect(api.dismissFormSuggestion).toHaveBeenCalledWith('c1', 's1'));
+  });
+
+  it('a contact changed since the list was read is said, and the list re-read', async () => {
+    api.getFormSuggestions.mockResolvedValue([SUG]);
+    api.acceptFormSuggestion.mockRejectedValue(new CrmRequestError('stale', 409));
+    const dialog = await open();
+    fireEvent.click(await within(dialog).findByRole('button', { name: 'Use all' }));
+    expect(await within(dialog).findByText(/changed since this list was loaded/)).toBeTruthy();
+    await waitFor(() => expect(api.getFormSuggestions).toHaveBeenCalledTimes(2));
+  });
+
+  it('nothing new, and a failed read, are each said', async () => {
+    api.getFormSuggestions.mockResolvedValue([]);
+    expect(await within(await open()).findByText('No new details from forms.')).toBeTruthy();
+    cleanup();
+    api.getFormSuggestions.mockClear(); // the second open is a fresh page: no read before its click
+    api.getFormSuggestions.mockRejectedValue(new Error('down'));
+    expect(await within(await open()).findByText('The details from forms could not be loaded.')).toBeTruthy();
+  });
+});
+

@@ -372,6 +372,12 @@ const collapseRuns = (text) => text.replace(/\s+/g, (run) => (run.includes('\n')
 /** Whether a sentence states a checkable fact once its offers are set aside. An offer
  *  never hides a claim beside it ("20% off and 3x faster"). */
 function statesFact(sentence) {
+  return CLAIM.test(offersSetAside(sentence).replace(GUARANTEE, '~'));
+}
+
+/** The sentence with its offers (discounts, price terms, promises) set aside, as
+ *  `statesFact` reads it. */
+function offersSetAside(sentence) {
   const text = collapseRuns(stripSourceMarkers(sentence));
   let rest = text;
   if (!MEASURED.test(text.replace(/limited[- ]time/gi, ' '))) {
@@ -384,7 +390,7 @@ function statesFact(sentence) {
   rest = setAside(priced, PRICE_TERM, (_from, to) => closes(priced, to));
   const promised = rest;
   rest = setAside(promised, PROMISE, (from) => PROMISER.test(leadIn(promised, from) ?? 'x'));
-  return CLAIM.test(rest.replace(GUARANTEE, '~'));
+  return rest;
 }
 
 /** The claims that fail a draft under strict grounding: cited but not supported, or
@@ -532,3 +538,115 @@ export const ITERATION_OPS = {
   'add-proof': 'Rework the copy so each main claim is followed by supporting proof. Use ONLY the proof points in the messaging kernel and the knowledge sources provided. Do not invent statistics, quotes, customers, awards or results. Where no proof exists for a claim, leave the claim without proof rather than making one up.',
   'change-angle': 'Rework the copy around a different angle from the messaging kernel than the most obvious one: lead with another benefit, audience pain or proof point that the kernel already contains. Keep every claim within the kernel. Do not invent offers or facts.',
 };
+
+// ── KNO-06 (ADR 1286) — every factual claim, and the passage behind it ─────────
+
+/** A figure a reader takes as a fact: a number of two or more digits, or one with a
+ *  scale ("4 million", "3.5bn", "12k"). What is set aside first is not a fact a source
+ *  states: offers (as strict grounding reads them), prices without a scale ("$49"),
+ *  dates and times ("June 30", "9am"), and phone numbers. */
+const FIGURE = /(?<![\p{L}\d.,])\d{2,}(?:[.,]\d+)*|(?<![\p{L}\d.,])\d+(?:[.,]\d+)?\s?(?:million|billion|bn|k|m)(?![\p{L}])/iu;
+const NOT_A_FACT = [
+  /[$€£¥]\s?\d[\d.,]*(?!\s?(?:million|billion|bn|k|m)(?![\p{L}]))/giu,
+  new RegExp(DATE, 'giu'),
+  /(?<![\p{L}\d])(?:[01]?\d|2[0-3])(?::[0-5]\d)?\s?(?:am|pm)(?![\p{L}])/giu,
+  /\+?\d[\d\s().-]{6,}\d/g,
+  /(?<![\p{L}\d])(?:19|20)\d\d(?![\d])(?=\s?(?:[-–]|to)\s?(?:19|20)\d\d)/g,
+];
+function statesFigure(sentence) {
+  let rest = offersSetAside(sentence);
+  for (const re of NOT_A_FACT) rest = rest.replace(re, '~');
+  return FIGURE.test(rest);
+}
+
+/** A short, stable fingerprint of a passage's text (FNV-1a, 32 bits, hex). The KB
+ *  computes the same over the passage it serves, so a reader can tell when the passage
+ *  changed after the draft cited it. Not a security hash. */
+export function passageFingerprint(text) {
+  let h = 0x811c9dc5;
+  const t = String(text ?? '');
+  for (let i = 0; i < t.length; i += 1) {
+    h ^= t.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0');
+}
+
+/**
+ * The sources a draft's `[src_N]` markers name: N is the Nth retrieved passage. Kept as
+ * REFERENCES (document, chunk, heading, page, fingerprint), never the passage text or
+ * the title: the passage is read again from the knowledge base, through its own access
+ * check, when a person opens it. An entry the retrieval did not identify is left out,
+ * and its number stays unused.
+ */
+export function groundingSources(contexts, collectionId) {
+  const out = [];
+  (Array.isArray(contexts) ? contexts : []).forEach((c, i) => {
+    if (!c || typeof c.documentId !== 'string' || !Number.isSafeInteger(c.chunkIndex) || c.chunkIndex < 0) return;
+    out.push({
+      n: i + 1,
+      collectionId: String(collectionId ?? ''),
+      documentId: c.documentId,
+      chunkIndex: c.chunkIndex,
+      ...(Array.isArray(c.headingPath) && c.headingPath.length > 0 ? { headingPath: c.headingPath.filter((h) => typeof h === 'string').slice(0, 6) } : {}),
+      ...(Number.isSafeInteger(c.pageNumber) ? { pageNumber: c.pageNumber } : {}),
+      fingerprint: passageFingerprint(c.text),
+    });
+  });
+  return out;
+}
+
+/**
+ * KNO-06 — every factual claim in the draft, the sources it cites, and the sources that
+ * state it. A sentence is a claim when it carries a percentage, a multiplier or a
+ * superlative (as before), a figure (`statesFigure`), or a citation: a sentence the model
+ * cited is one it presented as a fact.
+ *
+ * - `cited`: the retrieved sources its markers name (invented numbers are dropped).
+ * - `matched`: the retrieved sources whose text states it. For a figure, every figure
+ *   token must be in the source; otherwise its salient words must be (the superlative
+ *   test, at the same threshold).
+ * - `verdict`: `uncited` (no real marker), `supported` (a CITED source states it),
+ *   `miscited` (only another source states it), `unsupported` (no source does).
+ *
+ * Report only: strict grounding still withholds by `strictClaimVerdicts`, unchanged.
+ * Pure and deterministic, so it is replay-safe.
+ */
+export function claimEvidence(claimTexts, contexts) {
+  const NUMBER = /(?<!\d)\d+(?:[.,]\d+)?(?:%|x\b)?/gi;
+  const tokenize = (t) => String(t ?? '').toLowerCase().match(/[a-z0-9']+/g) ?? [];
+  const chunkSets = (Array.isArray(contexts) ? contexts : []).map((c) => new Set(tokenize(c && c.text)));
+  const inRange = (n) => n >= 1 && n <= chunkSets.length;
+  const out = [];
+  const seen = new Set();
+  for (const field of Array.isArray(claimTexts) ? claimTexts : []) {
+    if (typeof field !== 'string' || field.length === 0) continue;
+    for (const raw of claimSentences(field)) {
+      const cited = [...new Set(sourceMarkersIn(raw).flatMap((m) => sourceNumbersOf(m)).filter(inRange))].sort((a, b) => a - b);
+      const markerCount = sourceMarkersIn(raw).length;
+      if (!(CLAIM.test(raw) || statesFigure(raw) || markerCount > 0)) continue;
+      const claim = raw.trim().slice(0, 160);
+      if (seen.has(claim)) continue;
+      seen.add(claim);
+      const plain = stripSourceMarkers(raw);
+      const figures = (plain.match(NUMBER) ?? []).map(tokenize).filter((t) => t.length > 0);
+      let matched;
+      if (figures.length > 0) {
+        matched = chunkSets.map((cs, i) => (figures.every((ft) => ft.every((t) => cs.has(t))) ? i + 1 : 0)).filter((n) => n > 0);
+      } else {
+        const words = new Set(tokenize(plain).filter((t) => !CLAIM_STOPWORDS.has(t)));
+        matched = words.size === 0 ? [] : chunkSets.map((cs, i) => {
+          let inter = 0;
+          for (const t of words) if (cs.has(t)) inter += 1;
+          return inter / words.size >= CLAIM_SUPPORT_MIN_OVERLAP ? i + 1 : 0;
+        }).filter((n) => n > 0);
+      }
+      const verdict = cited.length === 0 ? 'uncited'
+        : matched.some((n) => cited.includes(n)) ? 'supported'
+          : matched.length > 0 ? 'miscited' : 'unsupported';
+      out.push({ claim, verdict, cited, matched });
+      if (out.length >= 60) return out;
+    }
+  }
+  return out;
+}

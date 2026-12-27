@@ -46,8 +46,10 @@ import { beginCopilotAuthorization, completeCopilotAuthorization, copilotReturnU
 import { COPILOT_PROVIDER_ID } from '../aiProviders/copilotSubscription.js';
 import { storeSubscriptionCredential, subscriptionCredentialRef } from '../byok/subscriptionCredential.js';
 import { removeSecret } from '../byok/secretResolver.js';
-import { callerSubject, personalTenantOf } from '../host/requestSubject.js';
-import { requireProtocolScope, requireProtocolScopeIn } from '../host/protocolAuthorization.js';
+import { callerSubject, personalTenantOf, tenantOf } from '../host/requestSubject.js';
+import { mayManageWebhooksIn, requireKeyDeclaredScope, requireProtocolScope, requireProtocolScopeIn } from '../host/protocolAuthorization.js';
+import { callerHoldsTenantScope } from '../features/featureRoute.js';
+import { resolveSubjectScopesUnion } from '../host/accessControlService.js';
 import { requireNonAnonymousPrincipal } from '../middleware/auth.js';
 import { apiKeysConfigured } from '../middleware/apiKeyTenants.js';
 import type { LogReasonCode } from '../observability/logReasonCodes.js';
@@ -293,8 +295,12 @@ export function registerAgentRoutes(app: Express, deps: AgentRoutesDeps = {}): v
   // Dispatch one turn of a manifest agent (RFC 0070 floor). Deterministic by
   // default (replay-safe, conformance-stable); a real model turn when the body
   // sets `live: true` AND the host wired an AI adapter (deps.hostSuite). Live
-  // turns default to the managed tier so no BYOK is required.
-  app.post('/host/openwop-app/agents/:agentId/dispatch', async (req, res) => {
+  // turns default to the managed tier so no BYOK is required. A live turn needs a
+  // signed-in caller holding `runs:create` in the active workspace, read the way the
+  // agent area reads authority (`callerHoldsTenantScope`, ADR 0775 D1; ADR 0889 D3
+  // note, 2026-12-23); the deterministic turn is unchanged.
+  const liveDispatchAnon = requireNonAnonymousPrincipal('live agent dispatch');
+  app.post('/host/openwop-app/agents/:agentId/dispatch', async (req, res, next) => {
     // CTI-1 (AGENTRT-2): gate dispatch on the SAME tenant visibility as the GET
     // routes. Without this a caller could INVOKE another tenant's user-authored
     // agent (its private manifest — system prompt, tool allowlist) by id even
@@ -322,8 +328,29 @@ export function registerAgentRoutes(app: Express, deps: AgentRoutesDeps = {}): v
       simulateConfidence: typeof body.simulateConfidence === 'number' ? body.simulateConfidence : undefined,
       validateHandoff: body.validateHandoff,
     };
+    const live = body.live === true && deps.hostSuite !== undefined;
+    if (live) {
+      // `requireNonAnonymousPrincipal` is synchronous: not calling back IS its refusal.
+      let signedIn = false;
+      liveDispatchAnon(req, res, () => { signedIn = true; });
+      if (!signedIn) return;
+      try {
+        requireKeyDeclaredScope(req, 'runs:create'); // a narrowed key gets the RFC 0200 challenge
+        const tenantId = tenantOf(req);
+        // A key in a personal workspace acts for its owner before any member row exists
+        // (ADR 0795 D1), which only the delegated subject's own union answers.
+        const holds = (await callerHoldsTenantScope(req, tenantId, 'runs:create'))
+          || (await resolveSubjectScopesUnion(tenantId, callerSubject(req) ?? '')).scopes.includes('runs:create');
+        if (!holds) {
+          throw new OpenwopError('forbidden_scope', 'Missing required scope: runs:create', 403, { requiredScope: 'runs:create' });
+        }
+      } catch (err) {
+        next(err); // the central envelope: a 403, not `dispatch_error`
+        return;
+      }
+    }
     try {
-      if (body.live === true && deps.hostSuite) {
+      if (live && deps.hostSuite) {
         const tenantId = (req as AgentReqLike).tenantId ?? 'default';
         // Ad-hoc dispatch (not a persisted run): a synthetic scope, empty BYOK
         // secrets, no event-log emit. RCL-3(b) — the dispatch id is minted ONCE
@@ -974,6 +1001,7 @@ export function registerAgentRoutes(app: Express, deps: AgentRoutesDeps = {}): v
         durableTasks: process.env.OPENWOP_A2A_DURABLE_TASKS === 'true',
         tenantId,
         principalId: caller.principalId,
+        ...(caller.operator ? { operator: true } : {}),
       });
       // JSON-RPC transport is always HTTP 200; method/params errors live in the body.
       res.status(200).json(rpc);
@@ -1209,7 +1237,10 @@ export function registerAgentRoutes(app: Express, deps: AgentRoutesDeps = {}): v
       // The persisted record is already the a2a-task-state.schema.json shape
       // (taskId, runId, contextId?, state, interruptKind?, updatedAt, pushConfig?),
       // minus the sealed push credential, which no read returns (RFC 0214 §A).
-      res.status(200).json(publicTaskRecord(rec));
+      // The push target is a webhook address: left out for a caller who may read
+      // the task but not manage webhooks (the field is optional in the schema).
+      const { pushConfig, ...task } = publicTaskRecord(rec);
+      res.status(200).json(pushConfig && (await mayManageWebhooksIn(req, caller.tenantId)) ? { ...task, pushConfig } : task);
     } catch (err) {
       next(err);
     }

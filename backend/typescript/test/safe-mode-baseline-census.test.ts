@@ -35,6 +35,7 @@ const HOST_ASKS: ReadonlyArray<readonly [string, string]> = [
   ['openwop:workflows.compose-and-run', 'runs a model-written workflow unreviewed — http/email nodes included (declared, ADR 0834)'],
   ['openwop:destination-sync.run', 'forwards model-supplied records to a peer host (declared, ADR 0834)'],
   ['openwop:agent-evals.run', 'spends model calls on every task × trial of an eval suite (declared, ADR 0889)'],
+  ['openwop:email.schedule', 'sets a real later send of an approved campaign from the person\'s own connection; the person confirms each call (declared, ADR 1257)'],
 ];
 /** ADR 1031 P2 — plus each feature package's rows (`ratchetTables.json` idTables `safeMode.asks`). */
 const ASKS: ReadonlyArray<readonly [string, string]> = [...HOST_ASKS, ...Object.entries(declaredIdTable<string>('safeMode.asks'))];
@@ -63,7 +64,11 @@ const HOST_NO_ASK_WRITES: ReadonlyArray<readonly [string, string]> = [
   ['openwop:campaign-channels.generate', FIXED_RUN],
   ['openwop:campaign-orchestration.run', FIXED_RUN],
   ['openwop:campaign-studio.render', DRAFT],
+  ['openwop:cms.add-to-release', DRAFT],
+  ['openwop:cms.create-release', DRAFT],
+  ['openwop:cms.propose-page-changes', DRAFT],
   ['openwop:cms.submit-page', OWN_GATE],
+  ['openwop:cms.submit-release', OWN_GATE],
   ['openwop:cms.update-section-draft', DRAFT],
   ['openwop:comments.post', 'an in-host comment; mentions notify tenant members through the inbox'],
   ['openwop:conversations.export-document', DRAFT],
@@ -150,6 +155,7 @@ const HOST_READS: readonly string[] = [
   'openwop:campaign-intel.forecast',
   'openwop:campaign-intel.pacing',
   'openwop:campaign-intel.plan-budget',
+  'openwop:campaign-intel.compare-splits',
   'openwop:campaign-orchestration.get-campaign',
   'openwop:campaign-orchestration.get-autonomy',
   'openwop:campaign-orchestration.status',
@@ -159,7 +165,9 @@ const HOST_READS: readonly string[] = [
   'openwop:ask-user', // ADR 1001 D7: ends the turn with questions to the acting person; no off-host send
   'openwop:cms.get-draft-page',
   'openwop:cms.get-page',
+  'openwop:cms.get-release',
   'openwop:cms.list-pages',
+  'openwop:cms.list-section-fields',
   'openwop:cms.translate-section',
   'openwop:comments.list',
   'openwop:computer-use.status',
@@ -299,6 +307,43 @@ describe('safe-mode baseline census (ADR 0834 D4)', () => {
 
   it('a READS entry really is effect:read (a write cannot hide in the read table)', () => {
     for (const id of READS) expect(builtinAgentTool(id)?.effect, id).toBe('read');
+  });
+
+  // ADR 1009 P2 / RFC 0256 §C (user decision 2026-12-21) — the tools whose result
+  // carries content from OUTSIDE the workspace: the open web, MCP, inbound email and
+  // messages, imported documents, external merchants and listings. An `outside` result
+  // makes the turn untrusted, and the turn's later writes then wait for the run
+  // creator's approval. The set is exact. A tool added to it adds holds; a tool dropped
+  // from it lets outside text steer writes unasked. Either change is a decision for
+  // this table, not a side effect of a refactor.
+  const OUTSIDE: ReadonlyArray<readonly [string, string]> = [
+    ['openwop:ai.research.web', 'the open web'],
+    ['openwop:core.openwop.http.fetch', 'a fetched page'],
+    ['openwop:knowledge.search', 'knowledge-base chunks are imported documents'],
+    ['openwop:core.rag.retriever-basic', 'retrieved passages are imported documents'],
+    ['openwop:core.rag.retriever-contextual-compression', 'retrieved passages are imported documents'],
+    ['openwop:notebooks.search', 'notebook sources are imported documents and web pages'],
+    ['openwop:notebooks.ask', 'answers quote notebook sources'],
+    ['openwop:projects.knowledge.search', 'project knowledge is uploaded documents'],
+    ['openwop:servicedesk.list-tickets', 'tickets are inbound messages'],
+    ['openwop:servicedesk.get-ticket', 'a ticket thread is inbound messages'],
+    ['openwop:forms.list-submissions', 'public form submissions'],
+    ['openwop:conversations.search', 'conversations include channel and widget visitors'],
+    ['openwop:job-search.listings.read', 'external job listings'],
+    ['openwop:marketplace.search', 'listings published by other publishers'],
+    ['openwop:feature.commerce.buyer.nodes.track-order', "the external merchant's reply"],
+    ['openwop:feature.commerce.buyer.nodes.build-cart', "the external merchant's reply"],
+    ['openwop:feature.commerce.buyer.nodes.checkout', "the external merchant's reply"],
+    ['openwop:feature.code-exec.nodes.run', 'sandbox output can carry anything the code fetched'],
+    ['openwop:runs.diagnose', "embeds predecessors' outputs verbatim, which can be fetched or web content"],
+    ['openwop:computer-use.status', 'the result summary and pending action are derived from visited pages'],
+    ['openwop:dealers.list-registrations', 'external partners submit registrations through the token portal'],
+  ];
+
+  it('contentOrigin: the outside set is exact, and every live tool declares one (ADR 1009 P2)', () => {
+    const live = builtinAgentToolIds();
+    for (const id of live) expect(['outside', 'workspace'], id).toContain(builtinAgentTool(id)?.contentOrigin);
+    expect(live.filter((id) => builtinAgentTool(id)?.contentOrigin === 'outside').sort()).toEqual(OUTSIDE.map(([id]) => id).sort());
   });
 
   it('compose-and-run points the model at the reviewed lane when held', () => {

@@ -24,7 +24,7 @@ export interface PublicFormField {
   label: string;
   /** ADR 0558 — `pageBreak` is a step marker: `label` names the step, `when`
    *  says when it is shown, and it is never a question (never validated or sent). */
-  type: 'text' | 'email' | 'number' | 'textarea' | 'select' | 'checkbox' | 'tel' | 'date' | 'pageBreak';
+  type: 'text' | 'email' | 'number' | 'textarea' | 'select' | 'checkbox' | 'tel' | 'date' | 'pageBreak' | 'multiselect' | 'hidden';
   required: boolean;
   options?: string[];
   /** UX_UPGRADE-forms F-G1 — optional per-field help text (authored in the
@@ -42,19 +42,53 @@ export interface PublicFormField {
   sensitivity?: 'payment' | 'health' | 'credential';
   /** Issue 6237 — HTML autofill token, passed to the control as `autoComplete`. */
   autocomplete?: string;
+  /** ADR 1323 D1 — a `select` drawn as radio buttons. */
+  display?: 'radio';
+  /** ADR 1323 D1 — a `hidden` field's source: the link parameter, else the fixed value
+   *  (which the server applies whatever is posted). */
+  hidden?: { param?: string; value?: string };
+  /** ADR 1323 D1 — the author's words for a failed check of this field. */
+  errorMessage?: string;
+  /** ADR 1323 D2 — the consent words under a checkbox, and their version. The submit names
+   *  the version it showed for every ticked box; a changed text is refused. */
+  consent?: { text: string; version: number };
+}
+
+/** ADR 1323 D2 — the consent versions a form showed, one per consent box. */
+export function consentVersionsOf(fields: PublicFormField[]): Record<string, number> {
+  return Object.fromEntries(fields.filter((f) => f.type === 'checkbox' && f.consent).map((f) => [f.key, f.consent!.version]));
+}
+
+/** ADR 1323 D1 — a hidden field is filled from the link, never shown and never judged here. */
+const asked = (f: PublicFormField): boolean => f.type !== 'pageBreak' && f.type !== 'hidden';
+
+/** ADR 1323 D1 — the hidden fields' values from a page address (`?campaign=spring`), capped
+ *  like any answer. A field with no parameter, or a parameter not in the address, gets
+ *  nothing: the server applies its fixed value. */
+export function hiddenValuesFrom(fields: PublicFormField[], search: string): Record<string, string> {
+  const query = new URLSearchParams(search);
+  const out: Record<string, string> = {};
+  for (const f of fields) {
+    const param = f.type === 'hidden' ? f.hidden?.param : undefined;
+    const v = param ? query.get(param)?.trim() : undefined;
+    if (v) out[f.key] = v.slice(0, 5000);
+  }
+  return out;
 }
 
 // `number` maps to the engine's EXISTING `number` FieldKind (`formEngine.ts:25`)
 // — no new validation machinery, the same reuse this bridge exists for.
-const KIND_BY_TYPE = { text: 'text', email: 'email', number: 'number', textarea: 'text', select: 'enum', checkbox: 'boolean', tel: 'text', date: 'text' } as const;
+// ADR 1323 D1 — a multiselect is judged by `choiceErrors` below (the engine has no list
+// kind); it reaches the engine as optional text so only `choiceErrors` speaks for it.
+const KIND_BY_TYPE = { text: 'text', email: 'email', number: 'number', textarea: 'text', select: 'enum', checkbox: 'boolean', tel: 'text', date: 'text', multiselect: 'text' } as const;
 
 export function toDerivedFields(fields: PublicFormField[]): DerivedField[] {
   // ADR 0558 — a step marker is never a question, whatever list it arrives in.
-  return fields.flatMap((f) => (f.type === 'pageBreak' ? [] : [{ ...f, type: f.type }])).map((f) => ({
+  return fields.flatMap((f) => (f.type === 'pageBreak' || f.type === 'hidden' ? [] : [{ ...f, type: f.type }])).map((f) => ({
     name: f.key,
     kind: KIND_BY_TYPE[f.type],
     label: f.label,
-    required: f.required,
+    required: f.type === 'multiselect' ? false : f.required,
     ...(f.type === 'select' ? { options: f.options ?? [] } : {}),
   }));
 }
@@ -84,6 +118,16 @@ function engineValues(fields: PublicFormField[], values: Record<string, unknown>
       }
     }
   }
+  return out;
+}
+
+/** ADR 1323 D1 — the engine reads a multiple-choice answer as optional text, so it is
+ *  left out of what the engine sees; `choiceErrors` judges it. */
+function textOnly(fields: PublicFormField[], values: Record<string, unknown>): Record<string, unknown> {
+  const multi = fields.filter((f) => f.type === 'multiselect').map((f) => f.key);
+  if (multi.length === 0) return values;
+  const out = { ...values };
+  for (const k of multi) delete out[k];
   return out;
 }
 
@@ -138,6 +182,20 @@ function formatErrors(fields: PublicFormField[], values: Record<string, unknown>
   return out;
 }
 
+/** ADR 1323 D1 — a multiple-choice answer, judged as the server judges it: required means
+ *  at least one ticked option, and only declared options count. */
+function choiceErrors(fields: PublicFormField[], values: Record<string, unknown>): FieldError[] {
+  const out: FieldError[] = [];
+  for (const f of fields) {
+    if (f.type !== 'multiselect') continue;
+    const v = values[f.key];
+    const picked = Array.isArray(v) ? v : [];
+    if (picked.some((x) => typeof x !== 'string' || !(f.options ?? []).includes(x))) out.push({ name: f.key, key: 'errEnum' });
+    else if (f.required && picked.length === 0) out.push({ name: f.key, key: 'errRequired' });
+  }
+  return out;
+}
+
 /** R2 F4 — a required checkbox must be TRUE (consent semantics): the engine
  *  treats `false` as a present value, so check-then-uncheck satisfied
  *  "required". Mirrors the server rule exactly. */
@@ -147,9 +205,10 @@ function consentErrors(fields: PublicFormField[], values: Record<string, unknown
     .map((f) => ({ name: f.key, key: 'errRequired' as const }));
 }
 
-export function validatePublicValues(fields: PublicFormField[], values: Record<string, unknown>): FieldError[] {
-  const engine = validateInputs(toDerivedFields(fields), engineValues(fields, values));
-  const extras = [...lengthErrors(fields, values), ...consentErrors(fields, values), ...constraintErrors(fields, values), ...formatErrors(fields, values)];
+export function validatePublicValues(all: PublicFormField[], values: Record<string, unknown>): FieldError[] {
+  const fields = all.filter(asked);
+  const engine = validateInputs(toDerivedFields(fields), engineValues(fields, textOnly(fields, values)));
+  const extras = [...choiceErrors(fields, values), ...lengthErrors(fields, values), ...consentErrors(fields, values), ...constraintErrors(fields, values), ...formatErrors(fields, values)];
   const flagged = new Set(engine.map((e) => e.name));
   return [...engine, ...extras.filter((e) => !flagged.has(e.name))];
 }
@@ -166,9 +225,10 @@ export function validatePublicField(
   values: Record<string, unknown>,
 ): FieldError | undefined {
   const field = fields.find((f) => f.key === key);
-  if (!field) return undefined;
+  if (!field || !asked(field)) return undefined;
   const one = { [key]: values[key] };
-  return validateInputs(toDerivedFields([field]), engineValues([field], one))[0]
+  return choiceErrors([field], one)[0]
+    ?? validateInputs(toDerivedFields([field]), engineValues([field], textOnly([field], one)))[0]
     ?? lengthErrors([field], one)[0]
     ?? consentErrors([field], one)[0]
     ?? constraintErrors([field], one)[0]

@@ -97,11 +97,25 @@ function specificity(sel: string): Spec {
   return [ids, classes, types];
 }
 
+/** `sel` with every `:<name>(…)` removed, argument and all, at any nesting depth. */
+function stripPseudo(sel: string, name: string): string {
+  let s = sel;
+  for (;;) {
+    const at = s.indexOf(`:${name}(`);
+    if (at < 0) return s;
+    let depth = 1; let k = at + name.length + 2;
+    while (k < s.length && depth) { if (s[k] === '(') depth += 1; else if (s[k] === ')') depth -= 1; k += 1; }
+    s = s.slice(0, at) + s.slice(k);
+  }
+}
+
 /** The last compound targets a single-line select: a `select` type, or a class used on a
- *  `<select>` in markup; not `[multiple]`/`[size]`. */
+ *  `<select>` in markup; not `[multiple]`/`[size]`. A select named only inside `:has(…)`
+ *  is a condition on a relative of the subject, never the subject, so it does not count
+ *  (ADR 1267's notched label, `label:has(+ select)`, styles the label, not the select). */
 const targetsSingleLineSelect = (sel: string, selectClasses: ReadonlySet<string> = new Set()): boolean => {
-  const last = sel.trim().split(/[\s>+~]+(?![^(]*\))/).pop() ?? '';
-  const flat = last.replace(/:not\((?:[^()]|\([^()]*\))*\)/g, '');
+  const last = stripPseudo(sel, 'has').trim().split(/[\s>+~]+(?![^(]*\))/).pop() ?? '';
+  const flat = stripPseudo(last, 'not');
   if (/\[(multiple|size)\b/.test(flat)) return false;
   if (/(?:^|[(,\s])select\b/.test(flat)) return true;
   // A compound that names another element (`a.btn-sm`) is not a select, whatever its classes.
@@ -160,5 +174,16 @@ describe(`#5883 — the drawn select arrow survives the cascade (${BASE})`, () =
     expect(selectClassNames(SRC).has('nb-transform__select')).toBe(true);
     expect(targetsSingleLineSelect('.a .b .nb-transform__select', selectClassNames(SRC))).toBe(true);
     expect(targetsSingleLineSelect('a.btn.btn-sm', selectClassNames(SRC))).toBe(false);
+  });
+
+  it('a select named only inside :has() is not the subject; a select subject with :has() still is', () => {
+    // ADR 1267's notched label: it styles the label next to a select, never the select.
+    expect(targetsSingleLineSelect('.field > label:first-child:has(+ :is(input, select, textarea))')).toBe(false);
+    expect(targetsSingleLineSelect(':where(body:has(.app-shell)) :is(.field > label:first-child:not(:where(.sr-only, :is(.u-flex:not(.u-flex-col)) > *)):has(+ :is(input:not([type="checkbox"]), select, textarea)), label > span:first-child:has(+ select))')).toBe(false);
+    expect(specificity('.field > label:first-child:has(+ select)')[1]).toBeGreaterThanOrEqual(2); // it outranks the base: only the subject test keeps it out
+    // A real offender keeps being caught with :has() on it, before or after the select.
+    expect(targetsSingleLineSelect('.fp-formcard__card .form-card select:has(+ .field-help)')).toBe(true);
+    expect(targetsSingleLineSelect('.fp-formcard__card .form-card:has(select) select')).toBe(true);
+    expect(targetsSingleLineSelect('.a .b :is(input, select):has(~ .hint)')).toBe(true);
   });
 });

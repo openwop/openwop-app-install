@@ -27,6 +27,10 @@ import { OpenwopError } from '../../types.js';
 import type { CampaignStopReason } from '../../host/autonomyPolicy/enforce.js';
 import { runOrgScopeSubject } from '../../host/accessControlService.js';
 import { CONTACT_STAGES, type ContactStage } from '../crm/contactsService.js';
+import { smsBodyProblem, smsSegments } from '../../host/smsText.js';
+
+/** ADR 1347 D9 — at most this many texts per SMS draft (the channel's schema bound). */
+const MAX_DRAFT_TEXTS = 3;
 
 /** First non-empty string in a possibly-mixed array (subject-line variants). */
 function firstStr(v: unknown): string {
@@ -104,6 +108,45 @@ export function buildEmailSurface(scope: BundleScope): FeatureSurface {
         campaignIds.push(cmp.campaignId);
       }
       return { campaignIds, templateIds, steps: templateIds.length };
+    },
+
+    // ADR 1347 D9 (GEN-02) — the ONE SMS rule set (host/smsText.ts) for the sms
+    // channel's generate node: per text, why a marketing text is refused (or null) and
+    // its nominal segment count. A read; nothing is stored.
+    checkSms: async (args) => {
+      const bodies = Array.isArray(args.bodies) ? (args.bodies as unknown[]).slice(0, MAX_DRAFT_TEXTS * 4) : [];
+      return {
+        results: bodies.map((b) => {
+          const body = typeof b === 'string' ? b : '';
+          const count = smsSegments(body);
+          return { problem: smsBodyProblem(body), segments: count.kind === 'counted' ? count.segments : null };
+        }),
+      };
+    },
+
+    // ADR 1347 D9 (GEN-02) — the approved texts of an sms draft become SMS templates
+    // (format `sms`), one per text. NEVER sends: a journey sends a template, through the
+    // consent, quiet-hours and STOP checks of `campaign-journeys/smsSend.ts`.
+    // `createTemplate` checks each body against `smsBodyProblem` again. Idempotent on
+    // `idemBase` (the publish node passes node + brief + content), like the email
+    // sequence's drafts.
+    createDraftSmsTemplates: async (args) => {
+      const orgId = requireString(args.orgId, 'orgId');
+      const createdBy = scope.runId ?? 'workflow';
+      const base = optStr(args.idemBase) ?? `${scope.runId ?? 'run'}`;
+      const name = str(args.name) || 'Campaign text';
+      const messages = Array.isArray(args.messages) ? (args.messages as Array<Record<string, unknown>>) : [];
+      if (messages.length === 0 || messages.length > MAX_DRAFT_TEXTS) {
+        throw new OpenwopError('validation_error', `An SMS draft holds 1 to ${MAX_DRAFT_TEXTS} texts.`, 400, { field: 'messages' });
+      }
+      const templateIds: string[] = [];
+      for (let idx = 0; idx < messages.length; idx++) {
+        const body = str(messages[idx]?.body);
+        const templateId = await draftRowId('template', tenantId, orgId, 'tpl:', `${base}:sms-${idx + 1}`);
+        const tpl = await createTemplate({ tenantId, orgId, name: `${name} · Text ${idx + 1}`, subject: '', body, format: 'sms', createdBy, templateId });
+        templateIds.push(tpl.templateId);
+      }
+      return { templateIds, count: templateIds.length };
     },
 
     // ADR 0905 D5 — a run may SUBMIT a campaign for send review; it can never approve

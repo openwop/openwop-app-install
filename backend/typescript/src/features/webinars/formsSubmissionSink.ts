@@ -16,7 +16,7 @@
 
 import { createLogger } from '../../observability/logger.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
-import { registerSubmissionSink } from '../forms/submissionSinks.js';
+import { answersWithoutHidden, registerSubmissionSink } from '../forms/submissionSinks.js';
 import { resolveToggle } from '../../host/featureToggles/service.js';
 import { ownerPublicRuntimeLapsed } from '../../host/publicLapse.js';
 import { getFormBinding, getMarketingEvent } from './entities/marketingEvent.js';
@@ -58,7 +58,7 @@ export function registerWebinarFormsSink(): void {
         // is DROPPED for webinar purposes; that must at least be visible in the
         // logs (the delete path is currently unreachable, but unguarded).
         if (!event) { log.warn('webinar sink — binding points at a missing event, submission not registered', { formId: form.formId, eventId: binding.eventId }); return undefined; }
-        const contact = pickContact((submission.values ?? {}) as Record<string, unknown>);
+        const contact = pickContact(answersWithoutHidden(form, submission.values ?? {})); // ADR 1323 D1
         if (!contact) return undefined;
 
         // Record the LOCAL registration (contact + activity) FIRST. ADR 1054 D3 (grade-code

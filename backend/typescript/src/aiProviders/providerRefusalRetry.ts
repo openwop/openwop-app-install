@@ -14,7 +14,10 @@
  *     `providers/dispatch.ts` `fetchWith429Retry` has already retried it
  *     (3 attempts, honouring `Retry-After`) for every chat provider; a second
  *     retry layer on top would make nine calls to a provider that said stop.
- *   - `transient` (5xx, timeout): retried after a backoff, recorded with the
+ *     A timeout is fatal here too (corrected 2026-12-23): the request already had
+ *     the whole call limit (120 s by default), and sending the same request again
+ *     made a step take 4 to 6 minutes to report the same failure.
+ *   - `transient` (5xx, cut stream): retried after a backoff, recorded with the
  *     host-extension reason below, and if the loop ends on one, that error is
  *     thrown itself.
  * Anything else (not an `AiProviderError`, or another code) keeps the old
@@ -25,8 +28,8 @@
  *  so this needs no wire change. */
 export const PROVIDER_ERROR_RETRY_REASON = 'x-host-openwop-app-provider-error';
 
-const FATAL_CODES = new Set(['byok_required_but_unresolved', 'model_not_supported', 'invalid_request', 'provider_rate_limited']);
-const TRANSIENT_CODES = new Set(['provider_unavailable', 'provider_timed_out']);
+const FATAL_CODES = new Set(['byok_required_but_unresolved', 'model_not_supported', 'invalid_request', 'provider_rate_limited', 'provider_timed_out']);
+const TRANSIENT_CODES = new Set(['provider_unavailable']);
 
 export type ProviderRefusalKind = 'fatal' | 'transient';
 

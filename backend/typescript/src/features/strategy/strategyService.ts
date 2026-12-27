@@ -72,7 +72,7 @@ declarePiiFields('strategy.record', ['summary', 'rationale', 'accountableExecuti
 
 const strategies = new DurableCollection<Strategy>('strategy:record', (s) => `${s.tenantId}::${s.id}`);
 declareCollection('strategy:record', { // ADR 1169 P2
-  owner: 'strategy', description: 'A strategy: narrative summary and rationale, objectives and key results, initiatives and their owners, horizon, status, links, the owner, the accountable executive and the creating user', tenantKey: 'id-prefix', pii: ['createdBy', 'ownerUserId', 'initiatives', 'summary', 'rationale', 'accountableExecutive'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'long-lived planning data; delete archives, and only a hard delete removes the row' },
+  owner: 'strategy', description: 'A strategy: narrative summary and rationale, objectives and key results, initiatives and their owners, horizon, status, links, the owner, the accountable executive and the creating user', tenantKey: 'id-prefix', rowKey: { kind: 'tenant-id', separator: '::' }, pii: ['createdBy', 'ownerUserId', 'initiatives', 'summary', 'rationale', 'accountableExecutive'], erasure: 'eraser', eraser: 'eraseSubjectStrategy', retention: { kind: 'permanent', reason: 'long-lived planning data; delete archives, and only a hard delete removes the row' },
 });
 
 /** Test-only: drop all strategy rows. */

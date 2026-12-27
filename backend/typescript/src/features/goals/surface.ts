@@ -10,6 +10,7 @@
  * through the same closed-world `validateGoalInput` as the route (D9).
  */
 
+import { runOrgScopeSubject } from '../../host/accessControlService.js';
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { surfaceOptStr, surfaceStr, type FeatureSurface } from '../../host/featureSurfaces.js';
 import { hasBounds, type GoalBounds, type GoalState } from './types.js';
@@ -45,7 +46,7 @@ export function buildGoalsSurface(scope: BundleScope): FeatureSurface {
   // stand in for an absent actor; ownership on create is stamped from the actor
   // ALONE, because `orgScopeSubject` must never grant. No person ⇒ the ADR 0412
   // tenant-trusted system lane, as before.
-  const person = scope.actingUserId ?? scope.orgScopeSubject;
+  const person = runOrgScopeSubject(scope);
   return {
     create: async (args) => orRefusal(async () => {
       const check = surfaceStr(args.check) || 'verifier';
@@ -82,7 +83,10 @@ export function buildGoalsSurface(scope: BundleScope): FeatureSurface {
         workflowId: surfaceStr(args.workflowId),
         cronExpr: surfaceStr(args.cronExpr),
         ...(surfaceOptStr(args.timezone) ? { timezone: surfaceOptStr(args.timezone) } : {}),
-        ...(scope.actingUserId ? { actingUserId: scope.actingUserId } : {}),
+        // A sub-workflow has no actor, only the person who caused it. The job names them
+        // the same way: its runs are checked against them, and it stops when they leave.
+        ...(scope.actingUserId ? { actingUserId: scope.actingUserId } : person ? { causedBy: person } : {}),
+        ...(scope.actingUserId && scope.personalTenant === tenant ? { personalTenant: tenant } : {}),
       }, person),
     }),
     bindRun: async (args) => orRefusal(async () => ({

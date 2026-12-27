@@ -13,9 +13,12 @@
  * are Phase 7 migration targets, not license for new ad-hoc widths.
  *
  *   content  480 · 600 · 640   — text/measure and small-panel adaptations
- *   shell    720 · 760 · 860   — app-shell drawer/column collapses
+ *   shell    720 · 760 · 860   — app-shell drawer/column collapses (legacy)
  *   rail     900               — side-rail visibility
  *   canvas   1024              — editor chassis minimums
+ *   window   600 · 840 · 1200  — Material 3 window size classes (ADR 1350 D6):
+ *                                compact < 600 ≤ medium < 840 ≤ expanded < 1200 ≤ large.
+ *                                New shell and layout queries use these.
  */
 import { readFileSync } from 'node:fs';
 import { firstPartyFiles } from './lib/firstPartyFiles.mjs';
@@ -25,7 +28,7 @@ import { dirname, join, relative } from 'node:path';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SRC = join(__dirname, '..', 'src');
 
-const VOCABULARY = [480, 600, 640, 720, 760, 860, 900, 1024];
+const VOCABULARY = [480, 600, 640, 720, 760, 840, 860, 900, 1024, 1200];
 const ALLOWED = new Set(VOCABULARY.flatMap((b) => [`${b}px`, `${b - 1}px`]));
 
 /** Pre-vocabulary stragglers (file-scoped, shrink-only — migrate in Phase 7,
@@ -38,7 +41,6 @@ const EXCEPTIONS = new Map([
   ['621px', 1],
   ['700px', 3],
   ['761px', 2],
-  ['861px', 2],
   ['920px', 1],
   ['1020px', 1],
 ]);

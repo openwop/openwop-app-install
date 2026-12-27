@@ -41,4 +41,17 @@ describe('host artifact-type registry', () => {
     expect(bad).toMatchObject({ registered: true, registrationSource: 'pack', valid: false });
     expect((bad.errors ?? []).length, 'the pack schema really validates').toBeGreaterThan(0);
   });
+
+  it('validates a type registered again, and a second type, with a schema `$id` already compiled', () => {
+    const schema = (field: string) => ({ $id: 'https://packs.example.test/x/1.0.0/y.schema.json', type: 'object', required: [field] });
+    const register = (artifactTypeId: string, field: string): void =>
+      registerArtifactType({ artifactTypeId, title: 'Y', schema: schema(field), export: [], registrationSource: 'pack' });
+    register('vendor.y', 'a');
+    expect(validateArtifact('vendor.y', { a: 1 }).valid).toBe(true);
+    register('vendor.y', 'b');
+    expect(validateArtifact('vendor.y', { a: 1 }).valid, 'the new schema decides').toBe(false);
+    expect(validateArtifact('vendor.y', { b: 1 }).valid).toBe(true);
+    register('vendor.z', 'c');
+    expect(validateArtifact('vendor.z', { c: 1 }).valid).toBe(true);
+  });
 });

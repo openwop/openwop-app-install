@@ -156,6 +156,8 @@ export const messages = {
   googleCustomerIdHelp: "A conta de 10 dígitos que recebe as conversões, por exemplo 123-456-7890.",
   conversionActionsMapLabel: "Ações de conversão",
   conversionActionsMapHelp: "Uma por linha: nome do evento = customers/<id>/conversionActions/<id>. Eventos sem linha não são enviados ao Google.",
+  leadConversionLabelLabel: "Rótulo de conversão de lead",
+  leadConversionLabelHelp: "Opcional. A parte depois da barra no valor send_to do Google (AW-123456789/AbC-D_efG12). Com ele, a página de agradecimento de um formulário informa o lead ao Google com o mesmo id do envio do servidor, para que conte uma só vez. Exige um id de tag AW-.",
   conversionActionsBadLines: "Estas linhas não estão no formato \"evento = customers/<id>/conversionActions/<id>\": {{lines}}",
   googleActionsMapped_one: "{{count}} ação de conversão mapeada",
   googleActionsMapped_other: "{{count}} ações de conversão mapeadas",

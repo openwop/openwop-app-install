@@ -197,12 +197,13 @@ export async function finalize(ctx) {
   return { status: 'success', outputs: { campaign: out.campaign, ...(artifact ? { artifact } : {}) } };
 }
 
-/** ADR 0161 — map my 5 channel types onto the canvas.campaign channel enum. */
+/** ADR 0161 — map my channel types onto the canvas.campaign channel enum (`sms`
+ *  since ADR 1347 D9; the canvas enum already had it). */
 const CANVAS_CHANNEL_TYPE = {
-  landing_page: 'content', ad_variants: 'display', email_sequence: 'email', creative_briefs: 'content', social_posts: 'social',
+  landing_page: 'content', ad_variants: 'display', email_sequence: 'email', creative_briefs: 'content', social_posts: 'social', sms: 'sms',
 };
 const CHANNEL_LABEL = {
-  landing_page: 'Landing page', ad_variants: 'Ad variants', email_sequence: 'Email sequence', creative_briefs: 'Creative briefs', social_posts: 'Social posts',
+  landing_page: 'Landing page', ad_variants: 'Ad variants', email_sequence: 'Email sequence', creative_briefs: 'Creative briefs', social_posts: 'Social posts', sms: 'Text messages (SMS)',
 };
 const clip = (v, n) => str(v).slice(0, n);
 
@@ -364,7 +365,11 @@ export async function startChannel(ctx) {
     throw Object.assign(new Error("host does not expose ctx.features['campaign-orchestration'].startChannel (ADR 1246)"), { code: 'host_capability_missing', capability: 'host.sample.campaign-studio' });
   }
   const channel = str((ctx.config ?? {}).channel) || str((ctx.inputs ?? {}).channel);
-  const out = await cs.startChannel({ channel });
+  // ADR 1347 D4 — optional labels; the host checks each against the brief (one parser).
+  const i = ctx.inputs ?? {};
+  const labels = {};
+  for (const k of ['personaId', 'buyerStage', 'pain', 'tone']) if (str(i[k])) labels[k] = str(i[k]);
+  const out = await cs.startChannel({ channel, ...labels });
   return { status: 'success', outputs: { runId: out.runId, campaignId: out.campaignId, channel: out.channel, resumed: out.resumed === true } };
 }
 
